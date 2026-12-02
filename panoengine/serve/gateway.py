@@ -6,15 +6,27 @@
 # (least-loaded — decode time varies wildly with sequence length, so
 # round-robin skews badly). Streaming responses pass through chunk-by-chunk.
 #
-# Optional bearer-key auth (`--api-keys k1,k2`): when set, every /v1 request
-# must carry `Authorization: Bearer <key>`. With `--upstream-key` the backends
-# are dialed with THAT bearer instead of the client's (the control plane starts
-# them with VLLM_API_KEY set to it), so a replica whose port is publicly
-# reachable — as it is on any cloud launch — cannot be used to skip the check
-# above. Health: each target's /health is
+# Auth: every request must carry `Authorization: Bearer <key>` for a key the
+# gateway knows. Keys are known by sha256 DIGEST only: the control plane seeds
+# the set at launch (PANOFABRIC_GATEWAY_KEY_SET) and replaces it with
+# PUT /gateway/keys whenever a key is created, revoked or expires, so revoking a
+# key needs no restart and the raw key never reaches the serving host. With
+# `--auth-required` an EMPTY set rejects everything; without it, a gateway that
+# was given no keys at all serves open (`auth: none` endpoints, local demos).
+# The legacy plaintext `--api-keys` still work and are hashed on the way in.
+#
+# With `--upstream-key` the backends are dialed with THAT bearer instead of the
+# client's (the control plane starts them with VLLM_API_KEY set to it), so a
+# replica whose port is publicly reachable — as it is on any cloud launch —
+# cannot be used to skip the check above. Health: each target's /health is
 # polled in the background; unhealthy targets are skipped (and everything is
 # eligible again if every target looks down, so a cold-starting deployment
 # still converges instead of 503ing forever).
+#
+# Usage: every forwarded request is metered per (key, served model) — see
+# metering.py — and the control plane pulls the counters from GET /gateway/usage.
+# The admin token (the control plane's own credential) may also call /v1/*: its
+# GETs (the dashboard's model/metrics panels) are not metered.
 #
 # Launched by the control plane as a CoordinatorPlan (same pattern as the RL
 # relay); runs standalone too:
@@ -25,12 +37,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import hmac
+import json
 import logging
 import os
 import time
+from dataclasses import dataclass
 
 import aiohttp
 from aiohttp import web
+
+from panoengine.serve.metering import (
+    SseUsageFilter,
+    UsageMeter,
+    ask_for_stream_usage,
+    usage_from_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,20 +65,93 @@ _HOP_HEADERS = {"host", "content-length", "transfer-encoding", "connection",
 # token can trail a long prefill.
 _SOCK_READ_S = 300.0
 
+# Bumped when the control plane can rely on a new admin route. 2 = digest keys
+# (PUT /gateway/keys), usage counters (GET /gateway/usage), admin-only health.
+GATEWAY_VERSION = 2
+
+# The key id requests made with the admin token are metered under.
+ADMIN_KEY_ID = "_admin"
+# Requests to an endpoint that serves open (no keys, auth not required).
+OPEN_KEY_ID = ""
+
+# How much of a non-streaming response is kept to read its usage record: a
+# completion's JSON is far smaller; a bigger body (a huge embeddings batch) is
+# passed through unmetered rather than held in memory.
+_TEE_LIMIT = 8 * 1024 * 1024
+
+
+def key_digest(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class KeyEntry:
+    key_id: str
+    expires_at: float | None = None  # Unix seconds; None never expires
+
+
+def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
+    """(set_hash, digest -> entry) from the control plane's key-set document:
+    {"set_hash": str, "keys": [{"key_id", "sha256", "expires_at"?}]}. Raises
+    ValueError on anything else, so a malformed push never clears the keys."""
+    if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
+        raise ValueError('key set must be {"set_hash": ..., "keys": [...]}')
+    keys: dict[str, KeyEntry] = {}
+    for k in body["keys"]:
+        if not isinstance(k, dict):
+            raise ValueError("each key must be an object")
+        digest, key_id = k.get("sha256"), k.get("key_id")
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise ValueError("each key needs a 64-hex-char sha256")
+        if not isinstance(key_id, str) or not key_id:
+            raise ValueError("each key needs a key_id")
+        expires = k.get("expires_at")
+        if expires is not None and not isinstance(expires, (int, float)):
+            raise ValueError("expires_at must be Unix seconds or null")
+        keys[digest.lower()] = KeyEntry(key_id, expires)
+    return str(body.get("set_hash") or ""), keys
+
+
+def upstream_key_middleware(api_key: str):
+    """For a backend that sits behind this gateway but binds a public port (the
+    splice's stage 0): /v1/* answers only the gateway's upstream key, the same
+    contract vLLM replicas get from VLLM_API_KEY. /health stays open for readiness
+    probes, and /admin/* keeps its own token. An empty key checks nothing."""
+
+    @web.middleware
+    async def check(request: web.Request, handler):
+        if api_key and request.path.startswith("/v1/"):
+            auth = request.headers.get("Authorization", "")
+            if not hmac.compare_digest(auth.encode(), f"Bearer {api_key}".encode()):
+                return web.json_response({"error": "invalid or missing API key"},
+                                         status=401)
+        return await handler(request)
+
+    return check
+
 
 class Gateway:
-    """Routing/health state for one deployment. Counters are mutated only from the
-    single aiohttp event loop (no awaits between read and write), so no locks."""
+    """Routing/health/auth/metering state for one deployment. Counters are mutated
+    only from the single aiohttp event loop (no awaits between read and write), so
+    no locks."""
 
     def __init__(self, targets: list[str], *, api_keys: list[str] | None = None,
+                 key_set: dict | None = None, auth_required: bool = False,
                  admin_token: str = "", upstream_key: str = "",
-                 health_interval_s: float = 5.0):
+                 served_name: str = "", health_interval_s: float = 5.0):
         if not targets:
             raise ValueError("gateway needs at least one target")
-        self.api_keys = set(api_keys or [])
+        self.keys: dict[str, KeyEntry] = {
+            key_digest(k): KeyEntry("legacy") for k in (api_keys or [])}
+        self.key_set_hash = ""
+        if key_set is not None:
+            self.key_set_hash, self.keys = parse_key_set(key_set)
+        self.auth_required = auth_required
         self.admin_token = admin_token
         self.upstream_key = upstream_key
+        self.served_name = served_name or "default"
         self.health_interval_s = health_interval_s
+        self.meter = UsageMeter()
         self.num_requests = 0
         self.num_rejected = 0
         self._session: aiohttp.ClientSession | None = None
@@ -93,33 +189,60 @@ class Gateway:
         pool = [t for t in self.targets if self.healthy[t]] or self.targets
         return min(pool, key=lambda t: self.inflight[t])
 
-    def _authorized(self, request: web.Request) -> bool:
-        if not self.api_keys:
-            return True
+    # ------------------------------ auth ----------------------------- #
+
+    def _is_admin(self, request: web.Request) -> bool:
         auth = request.headers.get("Authorization", "")
-        return auth.startswith("Bearer ") and auth[7:] in self.api_keys
+        return bool(self.admin_token) and hmac.compare_digest(
+            auth.encode(), f"Bearer {self.admin_token}".encode())
+
+    def key_id_for(self, request: web.Request) -> str | None:
+        """The key id a request is served (and metered) under, or None to reject it."""
+        if self._is_admin(request):
+            return ADMIN_KEY_ID
+        if not self.keys and not self.auth_required:
+            return OPEN_KEY_ID
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or len(auth) == len("Bearer "):
+            return None
+        entry = self.keys.get(key_digest(auth[len("Bearer "):]))
+        if entry is None:
+            return None
+        if entry.expires_at is not None and entry.expires_at <= time.time():
+            return None
+        return entry.key_id
+
+    # ---------------------------- proxying ---------------------------- #
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
-        if not self._authorized(request):
+        key_id = self.key_id_for(request)
+        if key_id is None:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
                                      status=401)
+        metered = not (key_id == ADMIN_KEY_ID and request.method == "GET")
+        counts = self.meter.counts(key_id, self.served_name) if metered else None
         target = self.pick()
         url = f"{target}{request.path_qs}"
-        # The client's own bearer stops HERE (it was just checked against
-        # api_keys); with an upstream key the backend gets the internal one it
-        # was launched with instead — that key is what makes a replica
-        # reachable only THROUGH this gateway, since on a cloud launch its own
-        # port is public. Drop every casing of the inbound header, or aiohttp
-        # would forward the client's alongside ours.
+        # The client's own bearer stops HERE (it was just checked above); with
+        # an upstream key the backend gets the internal one it was launched
+        # with instead — that key is what makes a replica reachable only
+        # THROUGH this gateway, since on a cloud launch its own port is public.
+        # Drop every casing of the inbound header, or aiohttp would forward the
+        # client's alongside ours.
         drop = _HOP_HEADERS | ({"authorization"} if self.upstream_key else set())
         headers = {k: v for k, v in request.headers.items()
                    if k.lower() not in drop}
         if self.upstream_key:
             headers["Authorization"] = f"Bearer {self.upstream_key}"
         body = await request.read()
+        strip_usage = False
+        if counts is not None and request.method == "POST":
+            body, strip_usage = ask_for_stream_usage(body)
         self.inflight[target] = self.inflight.get(target, 0) + 1
         self.num_requests += 1
+        if counts is not None:
+            counts.requests += 1
         resp: web.StreamResponse | None = None
         try:
             async with self._http().request(
@@ -136,8 +259,9 @@ class Gateway:
                 resp = web.StreamResponse(status=upstream.status,
                                           headers=out_headers)
                 await resp.prepare(request)
-                async for chunk in upstream.content.iter_any():
-                    await resp.write(chunk)
+                if counts is not None and upstream.status >= 400:
+                    counts.errors += 1
+                await self._relay(upstream, resp, counts, strip_usage=strip_usage)
                 await resp.write_eof()
                 return resp
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -148,6 +272,8 @@ class Gateway:
                 # longer be sent — close the stream and let the client see a
                 # truncated response rather than raising inside aiohttp.
                 return resp
+            if counts is not None:
+                counts.errors += 1
             return web.json_response(
                 {"error": f"upstream {target} unavailable"}, status=502)
         finally:
@@ -158,9 +284,51 @@ class Gateway:
             if target in self.inflight:
                 self.inflight[target] = max(0, self.inflight[target] - 1)
 
+    async def _relay(self, upstream: aiohttp.ClientResponse,
+                     resp: web.StreamResponse, counts, *, strip_usage: bool) -> None:
+        """Copy the backend's body to the client, picking up its usage record."""
+        if counts is None:
+            async for chunk in upstream.content.iter_any():
+                await resp.write(chunk)
+            return
+        if upstream.content_type == "text/event-stream":
+            sse = SseUsageFilter(strip=strip_usage)
+            try:
+                async for chunk in upstream.content.iter_any():
+                    if out := sse.feed(chunk):
+                        await resp.write(out)
+                if rest := sse.flush():
+                    await resp.write(rest)
+            finally:
+                if sse.usage is None:
+                    counts.incomplete += 1
+                else:
+                    counts.add_usage(sse.usage)
+            return
+        kept = bytearray()
+        async for chunk in upstream.content.iter_any():
+            await resp.write(chunk)
+            if len(kept) + len(chunk) <= _TEE_LIMIT:
+                kept += chunk
+        if usage := usage_from_json(bytes(kept)):
+            counts.add_usage(usage)
+
+    # ---------------------------- admin ------------------------------ #
+
+    def _require_admin(self, request: web.Request) -> web.Response | None:
+        if not self._is_admin(request):
+            return web.json_response({"error": "admin token required"},
+                                     status=401)
+        return None
+
     async def handle_health(self, request: web.Request) -> web.Response:
-        del request
+        """Per-target detail (backend addresses) — the control plane's view."""
+        if denied := self._require_admin(request):
+            return denied
         return web.json_response({
+            "version": GATEWAY_VERSION,
+            "instance": self.meter.instance,
+            "key_set_hash": self.key_set_hash,
             "targets": {t: {"healthy": self.healthy[t],
                             "inflight": self.inflight[t]}
                         for t in self.targets},
@@ -168,14 +336,18 @@ class Gateway:
             "rejected": self.num_rejected,
         })
 
+    async def handle_public_health(self, request: web.Request) -> web.Response:
+        """Liveness for monitors and load balancers: no backend detail."""
+        del request
+        up = sum(self.healthy.values())
+        return web.json_response({"healthy_targets": up}, status=200 if up else 503)
+
     async def handle_retarget(self, request: web.Request) -> web.Response:
         """Control-plane push of the live backend set (requires the launch's
         admin token — the plan-time targets are placeholders on cloud
         launches, where island addresses exist only after provisioning)."""
-        auth = request.headers.get("Authorization", "")
-        if not self.admin_token or auth != f"Bearer {self.admin_token}":
-            return web.json_response({"error": "admin token required"},
-                                     status=401)
+        if denied := self._require_admin(request):
+            return denied
         body = await request.json()
         try:
             self.retarget(list(body["targets"]))
@@ -183,6 +355,22 @@ class Gateway:
             return web.json_response({"error": str(exc)}, status=400)
         logger.info("retargeted -> %s", ", ".join(self.targets))
         return web.json_response({"targets": self.targets})
+
+    async def handle_keys(self, request: web.Request) -> web.Response:
+        """Control-plane push of the whole key set, replacing the previous one."""
+        if denied := self._require_admin(request):
+            return denied
+        try:
+            self.key_set_hash, self.keys = parse_key_set(await request.json())
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        logger.info("key set %s: %d keys", self.key_set_hash or "-", len(self.keys))
+        return web.json_response({"set_hash": self.key_set_hash})
+
+    async def handle_usage(self, request: web.Request) -> web.Response:
+        if denied := self._require_admin(request):
+            return denied
+        return web.json_response(self.meter.snapshot())
 
     # ---------------------------- health ----------------------------- #
 
@@ -214,8 +402,11 @@ class Gateway:
     def app(self) -> web.Application:
         app = web.Application(client_max_size=64 * 1024 * 1024)
         app.add_routes([
+            web.get("/health", self.handle_public_health),
             web.get("/gateway/health", self.handle_health),
             web.post("/gateway/targets", self.handle_retarget),
+            web.put("/gateway/keys", self.handle_keys),
+            web.get("/gateway/usage", self.handle_usage),
             web.route("*", "/{path:.*}", self.handle),
         ])
 
@@ -249,10 +440,16 @@ def main() -> None:
     p.add_argument("--targets", required=True,
                    help="comma-separated backend base URLs")
     p.add_argument("--api-keys", default="",
-                   help="comma-separated bearer keys; empty = no auth")
+                   help="comma-separated plaintext bearer keys (legacy; the "
+                        "control plane pushes digests instead)")
+    p.add_argument("--auth-required", action="store_true",
+                   help="reject every request when no key is known, instead of "
+                        "serving open (env PANOFABRIC_GATEWAY_AUTH_REQUIRED=1)")
+    p.add_argument("--served-name", default="",
+                   help="the model name usage is metered under")
     p.add_argument("--admin-token", default="",
-                   help="bearer for POST /gateway/targets (control-plane "
-                        "retargeting); empty disables the route")
+                   help="bearer for the /gateway/* admin routes (control-plane "
+                        "retargeting, keys, usage); empty disables them")
     p.add_argument("--upstream-key", default="",
                    help="bearer sent to the BACKENDS in place of the client's "
                         "(they are launched with VLLM_API_KEY set to it), so a "
@@ -264,12 +461,17 @@ def main() -> None:
     api_keys = os.environ.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
     admin_token = os.environ.get("PANOFABRIC_GATEWAY_ADMIN_TOKEN",
                                  args.admin_token)
+    key_set_env = os.environ.get("PANOFABRIC_GATEWAY_KEY_SET", "")
     gw = Gateway(
         [t for t in args.targets.split(",") if t.strip()],
         api_keys=[k for k in api_keys.split(",") if k.strip()],
+        key_set=json.loads(key_set_env) if key_set_env else None,
+        auth_required=(args.auth_required
+                       or os.environ.get("PANOFABRIC_GATEWAY_AUTH_REQUIRED") == "1"),
         admin_token=admin_token,
         upstream_key=os.environ.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY",
                                     args.upstream_key),
+        served_name=args.served_name,
     )
     started = time.monotonic()
     try:

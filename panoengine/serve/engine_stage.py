@@ -605,7 +605,8 @@ class SpliceServer:
     (temperature forced to 0) so the splice stays deterministic."""
 
     def __init__(self, stage: EngineStage, http_port: int | None, *,
-                 admin_token: str = "", max_model_len: int = 8192,
+                 admin_token: str = "", api_key: str = "",
+                 max_model_len: int = 8192,
                  model_name: str = "cross-site-pipeline", waves: int = 0):
         import queue as _q
         self.stage = stage
@@ -622,6 +623,9 @@ class SpliceServer:
         self.results: dict[str, "_q.Queue"] = {}
         self.seq = 0
         self.admin_token = admin_token
+        # The gateway's upstream key: /v1/* on stage 0's public port answers
+        # only the gateway in front of it (see gateway.upstream_key_middleware).
+        self.api_key = api_key
         self.max_model_len = max_model_len
         # What /v1/models advertises and responses echo. Clients (chat UIs)
         # show this in their model picker, so it must be the REAL repo id —
@@ -678,6 +682,8 @@ class SpliceServer:
         from aiohttp import web
         from transformers import AutoTokenizer
 
+        from panoengine.serve.gateway import upstream_key_middleware
+
         tok = AutoTokenizer.from_pretrained(self.stage.stage_dir)
         server = self
 
@@ -724,19 +730,33 @@ class SpliceServer:
             server.inbox.put({"rid": rid, "prompt": prompt,
                               "max_tokens": max_tokens})
             loop = asyncio.get_event_loop()
+            n_out = 0  # one delta per decode step, i.e. per generated token
+
+            def usage() -> dict:
+                return {"prompt_tokens": n_prompt, "completion_tokens": n_out,
+                        "total_tokens": n_prompt + n_out}
+
             if body.get("stream"):
+                opts = body.get("stream_options")
+                want_usage = isinstance(opts, dict) and bool(opts.get("include_usage"))
                 resp = web.StreamResponse(headers={
                     "Content-Type": "text/event-stream"})
                 await resp.prepare(request)
                 try:
                     while True:
                         delta, fin = await loop.run_in_executor(None, out_q.get)
+                        n_out += 1
                         chunk = {"object": "chat.completion.chunk", "choices": [{
                             "index": 0, "delta": {"content": delta},
                             "finish_reason": "stop" if fin else None}]}
                         await resp.write(
                             f"data: {json.dumps(chunk)}\n\n".encode())
                         if fin:
+                            if want_usage:
+                                last = {"object": "chat.completion.chunk",
+                                        "choices": [], "usage": usage()}
+                                await resp.write(
+                                    f"data: {json.dumps(last)}\n\n".encode())
                             await resp.write(b"data: [DONE]\n\n")
                             return resp
                 except (ConnectionResetError, asyncio.CancelledError):
@@ -745,6 +765,7 @@ class SpliceServer:
             text = ""
             while True:
                 delta, fin = await loop.run_in_executor(None, out_q.get)
+                n_out += 1
                 text += delta
                 if fin:
                     return web.json_response({
@@ -752,7 +773,8 @@ class SpliceServer:
                         "model": self.model_name,
                         "choices": [{"index": 0, "finish_reason": "stop",
                                      "message": {"role": "assistant",
-                                                 "content": text}}]})
+                                                 "content": text}}],
+                        "usage": usage()})
 
         async def reload_weights(request):
             # Replacing the served model is privileged: gate it on the
@@ -780,7 +802,7 @@ class SpliceServer:
                  # how it is served, for anything that wants the detail
                  "panofabric_serving": "spliced pipeline"}]})
 
-        app = web.Application()
+        app = web.Application(middlewares=[upstream_key_middleware(server.api_key)])
         app.add_routes([web.post("/v1/chat/completions", chat),
                         web.post("/admin/reload", reload_weights),
                         web.get("/v1/models", models),
@@ -1276,6 +1298,7 @@ def main() -> None:
                                   os.environ.get(
                                       "PANOFABRIC_RELOAD_ADMIN_TOKEN",
                                       args.admin_token)),
+                              api_key=os.environ.get("VLLM_API_KEY", ""),
                               max_model_len=args.max_model_len,
                               model_name=(args.served_model_name
                                           or args.ensure_from

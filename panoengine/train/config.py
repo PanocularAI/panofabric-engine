@@ -36,6 +36,8 @@ from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
 from torchtitan.hf_datasets.text_datasets import DATASETS
 from torchtitan.protocols.module import Module
 
+from panoengine.train.export import install_from_env
+
 __all__ = ["EngineTrainer", "apply_cli_knobs", "fault_tolerant"]
 
 
@@ -75,7 +77,10 @@ class EngineTrainer(FaultTolerantTrainer):
         ``seq_len`` (a text sequence); ResNet sets 1 (one image)."""
 
     def __init__(self, config: Config):
-        super().__init__(apply_cli_knobs(config))
+        config = apply_cli_knobs(config)
+        super().__init__(config)
+        # Serving-format exports, when the control plane asked for them (PF_EXPORT_*).
+        install_from_env(self.engine, config.hf_assets_path)
 
 
 def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:

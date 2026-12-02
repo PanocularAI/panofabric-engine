@@ -277,6 +277,7 @@ class Gateway:
         self.healthy: dict[str, bool] = {}
         # Draining target -> when it is dropped whatever is still in flight.
         self.draining: dict[str, float] = {}
+        self._turn = 0   # rotates picks among equally loaded targets
         self.retarget(targets)
 
     def retarget(self, targets: list[str],
@@ -335,16 +336,25 @@ class Gateway:
         `exclude` (all of them if none is healthy — cold start, or every target
         flapped — so we forward and let the real error surface instead of
         synthesizing 503s), the ones under `cap` in-flight (0 = no cap); of
-        those, a session's rendezvous-hash winner, else the least-loaded. None
-        when nothing is left to try or every candidate is full."""
-        pool = [t for t in self.targets if t not in exclude]
-        pool = [t for t in pool if self.healthy[t]] or pool
-        room = [t for t in pool if not cap or self.inflight[t] < cap]
+        those, a session's rendezvous-hash winner, else the least-loaded, taking
+        turns among equally loaded ones (an idle fleet would otherwise send
+        every request to its first replica). None when nothing is left to try
+        or every candidate is full."""
+        room = self._room(exclude, cap)
         if not room:
             return None
         if session:
             return max(room, key=lambda t: _rendezvous(session, t))
-        return min(room, key=lambda t: self.inflight[t])
+        low = min(self.inflight[t] for t in room)
+        ties = [t for t in room if self.inflight[t] == low]
+        self._turn += 1
+        return ties[self._turn % len(ties)]
+
+    def _room(self, exclude: frozenset[str], cap: int) -> list[str]:
+        """The targets pick() chooses from (see there); no side effects."""
+        pool = [t for t in self.targets if t not in exclude]
+        pool = [t for t in pool if self.healthy[t]] or pool
+        return [t for t in pool if not cap or self.inflight[t] < cap]
 
     # ------------------------------ auth ----------------------------- #
 
@@ -415,7 +425,7 @@ class Gateway:
         while True:
             tried.add(target)
             retry = (len(tried) <= _MAX_RETRIES
-                     and self.pick(session, exclude=frozenset(tried), cap=cap) is not None)
+                     and bool(self._room(frozenset(tried), cap)))
             resp = await self._forward(request, target, upstream, may_retry=retry)
             if resp is not None:
                 return resp

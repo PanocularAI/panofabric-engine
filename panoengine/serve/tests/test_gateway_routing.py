@@ -122,6 +122,7 @@ async def _until(pred: Callable[[], bool]) -> None:
 
 def test_connect_error_is_retried_on_another_target():
     async def scenario(s, base, gw, fleet):
+        gw.inflight[fleet[0].url] = 1   # least-loaded picks the dead target first
         status, body, _ = await _chat(s, base)
         assert (status, body["backend"]) == (200, "b")
         assert gw.num_retries == 1
@@ -199,6 +200,21 @@ def test_without_a_session_the_least_loaded_replica_wins():
     gw.healthy.update({"http://a": True, "http://b": True})
     gw.inflight["http://a"] = 2
     assert gw.pick() == "http://b"
+
+
+def test_an_idle_fleet_takes_turns():
+    gw = Gateway(["http://a", "http://b", "http://c"])
+    gw.healthy.update(dict.fromkeys(gw.targets, True))
+    assert sorted(gw.pick() for _ in range(6)) == ["http://a", "http://a", "http://b",
+                                                  "http://b", "http://c", "http://c"]
+
+
+def test_sequential_requests_alternate_over_two_replicas():
+    async def scenario(s, base, gw, fleet):
+        served = [(await _chat(s, base))[1]["backend"] for _ in range(4)]
+        assert sorted(served) == ["a", "a", "b", "b"]
+
+    _run(scenario, lambda: [Backend("a"), Backend("b")])
 
 
 # ---------------------------------------------------------------- admission -- #

@@ -10,10 +10,12 @@
 # gateway knows. Keys are known by sha256 DIGEST only: the control plane seeds
 # the set at launch (PANOFABRIC_GATEWAY_KEY_SET) and replaces it with
 # PUT /gateway/keys whenever a key is created, revoked or expires, so revoking a
-# key needs no restart and the raw key never reaches the serving host. With
-# `--auth-required` an EMPTY set rejects everything; without it, a gateway that
-# was given no keys at all serves open (`auth: none` endpoints, local demos).
-# The legacy plaintext `--api-keys` still work and are hashed on the way in.
+# key needs no restart and the raw key never reaches the serving host. The
+# legacy plaintext `--api-keys` still work: they are hashed on the way in and
+# kept apart from the pushed set, so a push never drops them. A gateway serves
+# open (`auth: none` endpoints, local demos) only while it has never held a key
+# and runs without `--auth-required`; once any key was loaded, revoking the last
+# one leaves an empty set that rejects everything.
 #
 # With `--upstream-key` the backends are dialed with THAT bearer instead of the
 # client's (the control plane starts them with VLLM_API_KEY set to it), so a
@@ -21,7 +23,9 @@
 # cannot be used to skip the check above. Health: each target's /health is
 # polled in the background; unhealthy targets are skipped (and everything is
 # eligible again if every target looks down, so a cold-starting deployment
-# still converges instead of 503ing forever).
+# still converges instead of 503ing forever). GET /health is the public liveness
+# probe (healthy-target count only); GET /gateway/health has the per-target
+# detail, including backend addresses, so it takes the admin token.
 #
 # Usage: every forwarded request is metered per (key, served model) — see
 # metering.py — and the control plane pulls the counters from GET /gateway/usage.
@@ -141,12 +145,16 @@ class Gateway:
                  served_name: str = "", health_interval_s: float = 5.0):
         if not targets:
             raise ValueError("gateway needs at least one target")
-        self.keys: dict[str, KeyEntry] = {
+        # Legacy plaintext keys live apart from the pushed set: no push replaces them.
+        self.legacy_keys: dict[str, KeyEntry] = {
             key_digest(k): KeyEntry("legacy") for k in (api_keys or [])}
+        self.keys: dict[str, KeyEntry] = {}
         self.key_set_hash = ""
         if key_set is not None:
             self.key_set_hash, self.keys = parse_key_set(key_set)
-        self.auth_required = auth_required
+        # Sticky: once any key was loaded, revoking the last one must not open
+        # the endpoint to everyone (see handle_keys).
+        self.auth_required = auth_required or bool(self.keys or self.legacy_keys)
         self.admin_token = admin_token
         self.upstream_key = upstream_key
         self.served_name = served_name or "default"
@@ -200,12 +208,13 @@ class Gateway:
         """The key id a request is served (and metered) under, or None to reject it."""
         if self._is_admin(request):
             return ADMIN_KEY_ID
-        if not self.keys and not self.auth_required:
+        if not self.auth_required:
             return OPEN_KEY_ID
         auth = request.headers.get("Authorization", "")
         if not auth.startswith("Bearer ") or len(auth) == len("Bearer "):
             return None
-        entry = self.keys.get(key_digest(auth[len("Bearer "):]))
+        digest = key_digest(auth[len("Bearer "):])
+        entry = self.keys.get(digest) or self.legacy_keys.get(digest)
         if entry is None:
             return None
         if entry.expires_at is not None and entry.expires_at <= time.time():
@@ -238,7 +247,7 @@ class Gateway:
         body = await request.read()
         strip_usage = False
         if counts is not None and request.method == "POST":
-            body, strip_usage = ask_for_stream_usage(body)
+            body, strip_usage = ask_for_stream_usage(request.path, body)
         self.inflight[target] = self.inflight.get(target, 0) + 1
         self.num_requests += 1
         if counts is not None:
@@ -265,15 +274,20 @@ class Gateway:
                 await resp.write_eof()
                 return resp
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            if resp is not None and (request.transport is None
+                                     or request.transport.is_closing()):
+                # The CLIENT hung up mid-response (aiohttp raises a failed
+                # write to it as a ClientError too): the backend is fine.
+                return resp
             self.healthy[target] = False   # re-probed by the health loop
             logger.warning("target %s failed mid-request: %s", target, exc)
+            if counts is not None and (resp is None or resp.status < 400):
+                counts.errors += 1   # a >= 400 status was counted already
             if resp is not None:
                 # response already started (streaming): a 502 body can no
                 # longer be sent — close the stream and let the client see a
                 # truncated response rather than raising inside aiohttp.
                 return resp
-            if counts is not None:
-                counts.errors += 1
             return web.json_response(
                 {"error": f"upstream {target} unavailable"}, status=502)
         finally:
@@ -305,12 +319,17 @@ class Gateway:
                 else:
                     counts.add_usage(sse.usage)
             return
-        kept = bytearray()
+        # Only a JSON body can hold a usage record; a body over the limit is
+        # dropped from the tee for good, never patched together from what's left.
+        kept = bytearray() if upstream.content_type == "application/json" else None
         async for chunk in upstream.content.iter_any():
             await resp.write(chunk)
-            if len(kept) + len(chunk) <= _TEE_LIMIT:
-                kept += chunk
-        if usage := usage_from_json(bytes(kept)):
+            if kept is not None:
+                if len(kept) + len(chunk) <= _TEE_LIMIT:
+                    kept += chunk
+                else:
+                    kept = None
+        if kept and (usage := usage_from_json(bytes(kept))):
             counts.add_usage(usage)
 
     # ---------------------------- admin ------------------------------ #
@@ -364,6 +383,7 @@ class Gateway:
             self.key_set_hash, self.keys = parse_key_set(await request.json())
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        self.auth_required = self.auth_required or bool(self.keys)
         logger.info("key set %s: %d keys", self.key_set_hash or "-", len(self.keys))
         return web.json_response({"set_hash": self.key_set_hash})
 

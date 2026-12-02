@@ -730,7 +730,7 @@ class SpliceServer:
             server.inbox.put({"rid": rid, "prompt": prompt,
                               "max_tokens": max_tokens})
             loop = asyncio.get_event_loop()
-            n_out = 0  # one delta per decode step, i.e. per generated token
+            n_out = 0  # tokens generated so far, as the driver loop reports them
 
             def usage() -> dict:
                 return {"prompt_tokens": n_prompt, "completion_tokens": n_out,
@@ -744,8 +744,8 @@ class SpliceServer:
                 await resp.prepare(request)
                 try:
                     while True:
-                        delta, fin = await loop.run_in_executor(None, out_q.get)
-                        n_out += 1
+                        delta, fin, n_out = await loop.run_in_executor(
+                            None, out_q.get)
                         chunk = {"object": "chat.completion.chunk", "choices": [{
                             "index": 0, "delta": {"content": delta},
                             "finish_reason": "stop" if fin else None}]}
@@ -764,8 +764,7 @@ class SpliceServer:
                     raise
             text = ""
             while True:
-                delta, fin = await loop.run_in_executor(None, out_q.get)
-                n_out += 1
+                delta, fin, n_out = await loop.run_in_executor(None, out_q.get)
                 text += delta
                 if fin:
                     return web.json_response({
@@ -855,11 +854,12 @@ class SpliceServer:
 
     def _fail_requests(self, admits: list[dict], exc: Exception) -> None:
         """Hand an admit-time error back to the waiting HTTP handlers instead
-        of leaving them blocked on their result queues forever."""
+        of leaving them blocked on their result queues forever. Result-queue
+        items are (text delta, finished, tokens generated so far)."""
         for a in admits:
             q = self.results.pop(a["rid"], None)
             if q is not None:
-                q.put((f"\n[error: {exc}]", True))
+                q.put((f"\n[error: {exc}]", True, 0))
 
     def _heartbeat(self) -> None:
         """No-op ctl frame emitted while idle: keeps follower/peer recvs
@@ -915,7 +915,8 @@ class SpliceServer:
                 if delta or out.finished:
                     q = self.results.get(out.request_id)
                     if q is not None:
-                        q.put((delta, out.finished))
+                        q.put((delta, out.finished,
+                               len(out.outputs[0].token_ids)))
                 if out.finished:
                     prev.pop(out.request_id, None)
                     self.results.pop(out.request_id, None)
@@ -1057,7 +1058,7 @@ class SpliceServer:
                 finished = eos or length_done
                 q = self.results.get(rid)
                 if q is not None and (delta or finished):
-                    q.put((delta, finished))
+                    q.put((delta, finished, len(true_ids[rid])))
                 if eos and not length_done:
                     # every stage runs ignore_eos: ONLY this loop sees true
                     # tokens, so the stop is ours to call — as a synchronized

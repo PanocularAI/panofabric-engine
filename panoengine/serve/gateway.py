@@ -46,7 +46,8 @@
 # The gateway binds its port only once the first target's /health answers 2xx,
 # since the control plane reads a TCP connect to that port as "ready", and it
 # lives exactly as long as the backend: it exits with the child's code (1 when
-# the child exited 0) and passes SIGTERM/SIGINT on to it. The child gets the
+# the child exited 0), and on SIGTERM/SIGINT stops the child and exits 128+signal
+# (never 0: a serving process never finishes on its own). The child gets the
 # gateway's environment minus the gateway's own secrets.
 
 from __future__ import annotations
@@ -328,17 +329,21 @@ class Gateway:
             return
         if upstream.content_type == "text/event-stream":
             sse = SseUsageFilter(strip=strip_usage)
+            ended = False
             try:
                 async for chunk in upstream.content.iter_any():
                     if out := sse.feed(chunk):
                         await resp.write(out)
                 if rest := sse.flush():
                     await resp.write(rest)
+                ended = True
             finally:
-                if sse.usage is None:
-                    counts.incomplete += 1
-                else:
+                # A cut-off stream's tokens are unknown even when it already
+                # carried some usage (Anthropic's message_start does).
+                if ended and sse.usage is not None:
                     counts.add_usage(sse.usage)
+                else:
+                    counts.incomplete += 1
             return
         # Only a JSON body can hold a usage record; a body over the limit is
         # dropped from the tee for good, never patched together from what's left.
@@ -506,16 +511,20 @@ async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
 async def _serve_with_backend(host: str, port: int, gw: Gateway, backend: list[str],
                               *, poll_s: float = _BACKEND_POLL_S) -> int:
     """Co-located mode (see the module comment). Returns the exit code."""
-    stop = asyncio.Event()
     loop = asyncio.get_running_loop()
+    stopped: asyncio.Future[int] = loop.create_future()  # -> the signal number
+
+    def on_signal(sig: int) -> None:
+        if not stopped.done():
+            stopped.set_result(sig)
+
     # Before the child exists, so a teardown during the model download can't
     # kill the gateway and orphan the backend.
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop.set)
+        loop.add_signal_handler(sig, on_signal, sig)
     env = {k: v for k, v in os.environ.items() if k not in _GATEWAY_SECRETS}
     child = await asyncio.create_subprocess_exec(*backend, env=env)
     exited = asyncio.ensure_future(child.wait())
-    stopped = asyncio.ensure_future(stop.wait())
     ready = asyncio.ensure_future(_until_healthy(gw, gw.targets[0], poll_s))
     runner: web.AppRunner | None = None
     try:
@@ -531,7 +540,7 @@ async def _serve_with_backend(host: str, port: int, gw: Gateway, backend: list[s
                                return_when=asyncio.FIRST_COMPLETED)
         if not exited.done():
             logger.info("signalled: stopping the backend")
-            return 0
+            return 128 + stopped.result()
         code = child.returncode
         logger.error("backend exited with %s; the gateway goes with it", code)
         # a serving backend never finishes on its own, so exit 0 is a failure

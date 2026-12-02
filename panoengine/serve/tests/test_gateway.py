@@ -84,12 +84,23 @@ def _openai_backend(seen: list[dict]) -> web.Application:
         await resp.write_eof()
         return resp
 
+    async def messages(request):
+        """An Anthropic-style stream that dies right after message_start."""
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        start = {"type": "message_start",
+                 "message": {"usage": {"input_tokens": 25, "output_tokens": 1}}}
+        await resp.write(f"event: message_start\ndata: {json.dumps(start)}\n\n".encode())
+        request.transport.abort()
+        return resp
+
     async def plain(request):
         return web.Response(text=json.dumps({"usage": USAGE}), content_type="text/plain")
 
     app = web.Application()
     app.add_routes([web.get("/health", health), web.get("/v1/models", models),
-                    web.post("/v1/chat/completions", chat), web.post("/v1/plain", plain)])
+                    web.post("/v1/chat/completions", chat), web.post("/v1/plain", plain),
+                    web.post("/v1/messages", messages)])
     return app
 
 
@@ -298,6 +309,17 @@ def test_backend_dying_mid_stream_counts_as_an_error():
         await _chat(s, base, "k1", stream=True, die=True)
         row = (await _usage(s, base))[("ik_1", "served")]
         assert (row["errors"], row["incomplete"]) == (1, 1)
+
+    _run(scenario, auth_required=True, key_set=_key_set(("ik_1", "k1")))
+
+
+def test_stream_cut_off_after_partial_usage_is_incomplete():
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}/v1/messages", json={"stream": True},
+                          headers={"Authorization": "Bearer k1"}) as r:
+            await r.read()
+        row = (await _usage(s, base))[("ik_1", "served")]
+        assert (row["incomplete"], row["input_tokens"]) == (1, 0)
 
     _run(scenario, auth_required=True, key_set=_key_set(("ik_1", "k1")))
 
@@ -608,7 +630,7 @@ def test_colocated_gateway_stops_its_backend_on_sigterm(tmp_path):
         asyncio.run(_until(lambda: (tmp_path / "env.json").exists()))
         child = json.loads((tmp_path / "env.json").read_text())["pid"]
         proc.send_signal(signal.SIGTERM)
-        assert proc.wait(timeout=15) == 0
+        assert proc.wait(timeout=15) == 128 + signal.SIGTERM
         with pytest.raises(ProcessLookupError):
             os.kill(child, 0)
     finally:

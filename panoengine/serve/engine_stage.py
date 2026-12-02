@@ -605,6 +605,7 @@ class SpliceServer:
     (temperature forced to 0) so the splice stays deterministic."""
 
     def __init__(self, stage: EngineStage, http_port: int | None, *,
+                 http_host: str = "0.0.0.0",
                  admin_token: str = "", api_key: str = "",
                  max_model_len: int = 8192,
                  model_name: str = "cross-site-pipeline", waves: int = 0):
@@ -612,6 +613,9 @@ class SpliceServer:
         self.stage = stage
         self.eng = stage.llm.llm_engine
         self.http_port = http_port
+        # 127.0.0.1 behind a co-located gateway (panoengine.serve.gateway runs this
+        # stage as its child): then only that gateway can reach /v1/* at all.
+        self.http_host = http_host
         # waves >= 1: interleaved mode — requests are partitioned into
         # `waves` groups; each group steps independently so a stage computes
         # wave j while wave i's frames are on the wire, instead of the whole
@@ -812,7 +816,7 @@ class SpliceServer:
             asyncio.set_event_loop(loop)
             runner = web.AppRunner(app)
             loop.run_until_complete(runner.setup())
-            site = web.TCPSite(runner, "0.0.0.0", self.http_port)
+            site = web.TCPSite(runner, self.http_host, self.http_port)
             loop.run_until_complete(site.start())
             loop.run_forever()
 
@@ -1261,6 +1265,9 @@ def main() -> None:
                    help="SERVING splice: stage 0 exposes an OpenAI-compatible "
                         "server on this port (no --prompt needed); other "
                         "stages follow the broadcast control frames")
+    p.add_argument("--serve-host", default="0.0.0.0",
+                   help="address stage 0's OpenAI server binds; 127.0.0.1 "
+                        "behind a co-located gateway")
     p.add_argument("--waves", type=int, default=0,
                    help="serving splice: interleave requests across this "
                         "many independent wave groups so stages compute one "
@@ -1295,6 +1302,7 @@ def main() -> None:
                                        and not stage.is_first):
         # serving splice: every stage runs the manual lockstep loop forever
         server = SpliceServer(stage, args.serve_port,
+                              http_host=args.serve_host,
                               admin_token=(
                                   os.environ.get(
                                       "PANOFABRIC_RELOAD_ADMIN_TOKEN",

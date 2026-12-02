@@ -36,6 +36,18 @@
 # relay); runs standalone too:
 #   python -m panoengine.serve.gateway --port 8800 \
 #       --targets http://127.0.0.1:8801,http://127.0.0.1:8802
+#
+# Co-located mode: everything after the FIRST `--` is a backend command the
+# gateway runs as its child, on the same node (a single-replica endpoint needs no
+# gateway machine, and a Slurm compute node can't be dialed from outside anyway):
+#   python -m panoengine.serve.gateway --port 8000 \
+#       --targets http://127.0.0.1:8001 --served-name my-model \
+#       -- python -m vllm.entrypoints.openai.api_server --port 8001 ...
+# The gateway binds its port only once the first target's /health answers 2xx,
+# since the control plane reads a TCP connect to that port as "ready", and it
+# lives exactly as long as the backend: it exits with the child's code (1 when
+# the child exited 0) and passes SIGTERM/SIGINT on to it. The child gets the
+# gateway's environment minus the gateway's own secrets.
 
 from __future__ import annotations
 
@@ -46,6 +58,8 @@ import hmac
 import json
 import logging
 import os
+import signal
+import sys
 import time
 from dataclasses import dataclass
 
@@ -82,6 +96,13 @@ OPEN_KEY_ID = ""
 # completion's JSON is far smaller; a bigger body (a huge embeddings batch) is
 # passed through unmetered rather than held in memory.
 _TEE_LIMIT = 8 * 1024 * 1024
+
+# Co-located mode (see the module comment): the gateway's secrets a backend child
+# never inherits, how often its /health is polled before the gateway binds, and
+# how long it gets between SIGTERM and SIGKILL.
+_GATEWAY_SECRETS = ("PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET")
+_BACKEND_POLL_S = 0.5
+_BACKEND_STOP_S = 10.0
 
 
 def key_digest(raw_key: str) -> str:
@@ -443,13 +464,91 @@ class Gateway:
         return app
 
 
-async def _serve(host: str, port: int, gw: Gateway) -> None:
+async def _bind(host: str, port: int, gw: Gateway) -> web.AppRunner:
     runner = web.AppRunner(gw.app())
     await runner.setup()
     await web.TCPSite(runner, host, port).start()
     print(f"GATEWAY_ADDR=http://{host}:{port}", flush=True)
     logger.info("gateway on %s:%d -> %s", host, port, ", ".join(gw.targets))
+    return runner
+
+
+async def _serve(host: str, port: int, gw: Gateway) -> None:
+    await _bind(host, port, gw)
     await asyncio.Event().wait()
+
+
+def split_backend_argv(argv: list[str]) -> tuple[list[str], list[str] | None]:
+    """(gateway args, backend command or None): everything after the FIRST `--`
+    is the backend's, any later `--` included (the backend may be a wrapper that
+    passes args on to vLLM the same way)."""
+    if "--" not in argv:
+        return argv, None
+    i = argv.index("--")
+    return argv[:i], argv[i + 1 :]
+
+
+async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
+    """Return once `target`/health answers 2xx. No deadline: a model download
+    can take long, and the control plane's own launch deadline covers it."""
+    while True:
+        try:
+            async with gw._http().get(
+                f"{target}/health", timeout=aiohttp.ClientTimeout(total=4)
+            ) as resp:
+                if 200 <= resp.status < 300:
+                    return
+        except (aiohttp.ClientError, TimeoutError):
+            pass
+        await asyncio.sleep(poll_s)
+
+
+async def _serve_with_backend(host: str, port: int, gw: Gateway, backend: list[str],
+                              *, poll_s: float = _BACKEND_POLL_S) -> int:
+    """Co-located mode (see the module comment). Returns the exit code."""
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    # Before the child exists, so a teardown during the model download can't
+    # kill the gateway and orphan the backend.
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    env = {k: v for k, v in os.environ.items() if k not in _GATEWAY_SECRETS}
+    child = await asyncio.create_subprocess_exec(*backend, env=env)
+    exited = asyncio.ensure_future(child.wait())
+    stopped = asyncio.ensure_future(stop.wait())
+    ready = asyncio.ensure_future(_until_healthy(gw, gw.targets[0], poll_s))
+    runner: web.AppRunner | None = None
+    try:
+        await asyncio.wait({exited, stopped, ready},
+                           return_when=asyncio.FIRST_COMPLETED)
+        if not (exited.done() or stopped.done()):
+            ready.result()  # re-raise if the poll itself broke: never bind blind
+            # proven healthy just now: don't make the first requests wait for
+            # the health loop to find that out again
+            gw.healthy[gw.targets[0]] = True
+            runner = await _bind(host, port, gw)
+            await asyncio.wait({exited, stopped},
+                               return_when=asyncio.FIRST_COMPLETED)
+        if not exited.done():
+            logger.info("signalled: stopping the backend")
+            return 0
+        code = child.returncode
+        logger.error("backend exited with %s; the gateway goes with it", code)
+        # a serving backend never finishes on its own, so exit 0 is a failure
+        # too; a signal death (negative code) exits as a shell would report it
+        return (128 - code) if code < 0 else (code or 1)
+    finally:
+        ready.cancel()
+        stopped.cancel()
+        if child.returncode is None:
+            child.terminate()
+            if not (await asyncio.wait({exited}, timeout=_BACKEND_STOP_S))[0]:
+                child.kill()
+                await exited
+        if runner is not None:
+            await runner.cleanup()
+        if gw._session is not None and not gw._session.closed:
+            await gw._session.close()
 
 
 def main() -> None:
@@ -475,7 +574,10 @@ def main() -> None:
                         "(they are launched with VLLM_API_KEY set to it), so a "
                         "publicly-reachable replica port cannot bypass this "
                         "gateway's api-key check")
-    args = p.parse_args()
+    gateway_argv, backend = split_backend_argv(sys.argv[1:])
+    args = p.parse_args(gateway_argv)
+    if backend == []:
+        p.error("nothing after `--`: give the backend command to run")
     # Secrets come from the environment (argv is visible in `ps` and lands in
     # cloud job scripts/logs); the flags stay for standalone use.
     api_keys = os.environ.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
@@ -493,6 +595,8 @@ def main() -> None:
                                     args.upstream_key),
         served_name=args.served_name,
     )
+    if backend:
+        sys.exit(asyncio.run(_serve_with_backend(args.host, args.port, gw, backend)))
     started = time.monotonic()
     try:
         asyncio.run(_serve(args.host, args.port, gw))

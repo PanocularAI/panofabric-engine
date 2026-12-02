@@ -1,0 +1,187 @@
+# Copyright (c) Panocular AI.
+#
+# Usage metering for the inference gateway.
+#
+# The gateway counts every request it forwards per (inference key, served model):
+# requests, errors, prompt / completion / cached tokens. The counters are
+# CUMULATIVE since the gateway booted and carry a per-boot `instance` id, so the
+# control plane can pull them as often as it likes. It stores the last snapshot and
+# adds `now - last`, which makes a repeated or retried pull add zero, and a new
+# `instance` tells it the counters restarted from zero.
+#
+# Token counts come from the response's `usage` record, in either naming: OpenAI
+# chat/completions (`prompt_tokens`, `completion_tokens`) or the Responses and
+# Anthropic Messages APIs (`input_tokens`, `output_tokens`). A non-streaming
+# response carries it in its JSON body. A chat/completions stream carries it only
+# when the client asked (`stream_options.include_usage`), so the gateway asks on
+# the client's behalf and drops that extra final event before the client sees it.
+# Other streams carry it on their own, nested in `response.usage` (Responses'
+# `response.completed`) or `message.usage` (Anthropic's `message_start`), and an
+# Anthropic stream repeats it CUMULATIVELY in `message_delta`: so one stream's
+# usage events are merged, never summed, and the stream is counted once at its
+# end. A stream that ends without a usage record (client disconnect, backend
+# crash) is counted as `incomplete`, with its tokens unknown.
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+from dataclasses import asdict, dataclass
+
+
+@dataclass
+class Counts:
+    """One (key, model) row of cumulative counters."""
+
+    requests: int = 0
+    errors: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    incomplete: int = 0
+
+    def add_usage(self, usage: dict) -> None:
+        """Add one response's usage record, in either API's field names."""
+        self.input_tokens += int(
+            usage.get("prompt_tokens") or usage.get("input_tokens") or 0
+        )
+        self.output_tokens += int(
+            usage.get("completion_tokens") or usage.get("output_tokens") or 0
+        )
+        details = (
+            usage.get("prompt_tokens_details")
+            or usage.get("input_tokens_details")
+            or {}
+        )
+        self.cached_tokens += int(details.get("cached_tokens") or 0)
+
+
+class UsageMeter:
+    """Cumulative counters since this gateway booted (see the module comment)."""
+
+    def __init__(self) -> None:
+        self.instance = secrets.token_hex(8)
+        self._counts: dict[tuple[str, str], Counts] = {}
+
+    def counts(self, key_id: str, model: str) -> Counts:
+        return self._counts.setdefault((key_id, model), Counts())
+
+    def snapshot(self) -> dict:
+        return {
+            "instance": self.instance,
+            "counters": [
+                {"key_id": key_id, "model": model, **asdict(c)}
+                for (key_id, model), c in sorted(self._counts.items())
+            ],
+        }
+
+
+# The OpenAI routes whose streams report usage only when asked to.
+_STREAM_USAGE_PATHS = frozenset({"/v1/chat/completions", "/v1/completions"})
+# The `object` of those routes' stream chunks: only such a chunk is ever dropped.
+_CHUNK_OBJECTS = frozenset({"chat.completion.chunk", "text_completion"})
+
+
+def ask_for_stream_usage(path: str, body: bytes) -> tuple[bytes, bool]:
+    """For a streaming chat/completions request, make the backend send its final
+    usage event.
+
+    Returns the body to forward and whether to strip that event: True exactly when
+    the gateway asked on the client's behalf, since a client that never asked may not
+    expect an event with an empty `choices` list. Any other route, and anything that
+    isn't a streaming JSON object, passes through untouched."""
+    if path not in _STREAM_USAGE_PATHS:
+        return body, False
+    try:
+        req = json.loads(body)
+    except ValueError:
+        return body, False
+    if not isinstance(req, dict) or not req.get("stream"):
+        return body, False
+    opts = req.get("stream_options")
+    if not isinstance(opts, dict):
+        opts = {}
+    if opts.get("include_usage"):
+        return body, False
+    req["stream_options"] = {**opts, "include_usage": True}
+    return json.dumps(req).encode(), True
+
+
+def usage_from_json(body: bytes) -> dict | None:
+    """The `usage` record of a non-streaming JSON response, if it has one."""
+    try:
+        obj = json.loads(body)
+    except ValueError:
+        return None
+    usage = obj.get("usage") if isinstance(obj, dict) else None
+    return usage if isinstance(usage, dict) else None
+
+
+# An SSE event ends at a blank line, in any of the spec's line endings.
+_EVENT_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
+# Buffered bytes with no event end in sight before the filter gives up on a stream.
+_MAX_EVENT = 1024 * 1024
+
+
+class SseUsageFilter:
+    """Passes a server-sent-events stream through event by event, keeping the usage
+    record and, with `strip`, dropping the usage-only event the client didn't ask
+    for. Every other event is re-emitted byte for byte."""
+
+    # ponytail: a stream that buffers _MAX_EVENT bytes without an event end is
+    # passed through unparsed from then on and counted incomplete; token deltas
+    # are tiny, so raise the cap only if a backend streams bigger events.
+
+    def __init__(self, *, strip: bool) -> None:
+        self._strip = strip
+        self._buf = b""
+        self._gave_up = False
+        self.usage: dict | None = None  # merged across the stream's usage events
+
+    def feed(self, chunk: bytes) -> bytes:
+        if self._gave_up:
+            return chunk
+        self._buf += chunk
+        out: list[bytes] = []
+        while end := _EVENT_END.search(self._buf):
+            event, self._buf = self._buf[: end.end()], self._buf[end.end() :]
+            if self._scan(event) and self._strip:
+                continue
+            out.append(event)
+        if len(self._buf) > _MAX_EVENT:
+            self._gave_up, self.usage = True, None
+            out.append(self.flush())
+        return b"".join(out)
+
+    def flush(self) -> bytes:
+        rest, self._buf = self._buf, b""
+        return rest
+
+    def _scan(self, event: bytes) -> bool:
+        """Merge the event's usage, if it has any; True when it is a chat or
+        completions chunk carrying nothing else (no choices), so safe to drop."""
+        if b'"usage"' not in event:
+            return False
+        for line in event.splitlines():
+            if not line.startswith(b"data:"):
+                continue
+            try:
+                obj = json.loads(line[5:].strip())
+            except ValueError:
+                return False
+            if not isinstance(obj, dict):
+                return False
+            usage = obj.get("usage")
+            if not isinstance(usage, dict):
+                inner = obj.get("response") or obj.get("message")
+                usage = inner.get("usage") if isinstance(inner, dict) else None
+            if not isinstance(usage, dict):
+                return False
+            # latest non-null value per field: Anthropic repeats cumulative counts
+            self.usage = {
+                **(self.usage or {}),
+                **{k: v for k, v in usage.items() if v is not None},
+            }
+            return obj.get("object") in _CHUNK_OBJECTS and not obj.get("choices")
+        return False

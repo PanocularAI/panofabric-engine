@@ -489,7 +489,7 @@ def test_routing_health_and_auth():
         await b2.start_server()
         u1 = f"http://127.0.0.1:{b1.port}"
         u2 = f"http://127.0.0.1:{b2.port}"
-        gw = Gateway([u1, u2], api_keys=["k-test"])
+        gw = Gateway([u1, u2], api_keys=["k-test"], admin_token="adm")
         gw_server = TestServer(gw.app())
         await gw_server.start_server()
         try:
@@ -508,9 +508,12 @@ def test_routing_health_and_auth():
                     async with s.post(gw_url, json={"m": 1}, headers=hdrs) as r:
                         assert r.status == 200
                         assert (await r.json())["backend"] == "b1"
-                # gateway health endpoint (no auth: it's operational, not /v1)
+                # gateway health detail lists backend addresses: admin only
+                health = f"http://127.0.0.1:{gw_server.port}/gateway/health"
+                async with s.get(health) as r:
+                    assert r.status == 401
                 async with s.get(
-                    f"http://127.0.0.1:{gw_server.port}/gateway/health"
+                    health, headers={"Authorization": "Bearer adm"}
                 ) as r:
                     payload = await r.json()
                     assert payload["targets"][u1]["healthy"] is True

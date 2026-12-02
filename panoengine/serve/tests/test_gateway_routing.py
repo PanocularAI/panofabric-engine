@@ -238,6 +238,37 @@ def test_a_full_fleet_answers_429_with_retry_after_and_admin_reads_pass():
     _run(scenario, lambda: [Backend("b")], max_inflight=1)
 
 
+def test_a_burst_takes_only_the_slots_there_are():
+    """Every request of a burst arrives before any is forwarded, its body trailing
+    its headers as a real client's may: the cap must hold for all of them, not
+    only once one is already in flight."""
+    async def call(base: str) -> int:
+        reader, writer = await asyncio.open_connection("127.0.0.1", int(base.rsplit(":", 1)[1]))
+        body = b'{"m": 1}'
+        writer.write(b"POST /v1/chat/completions HTTP/1.1\r\nHost: gw\r\n"
+                     b"Authorization: Bearer k\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body))
+        await writer.drain()
+        await asyncio.sleep(0.05)   # the body trails the headers
+        writer.write(body)
+        await writer.drain()
+        status = int((await reader.readline()).split()[1])
+        await reader.read()
+        writer.close()
+        return status
+
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.hold.clear()
+        burst = [asyncio.ensure_future(call(base)) for _ in range(6)]
+        await _until(lambda: sum(f.done() for f in burst) == 4)
+        b.hold.set()
+        assert sorted([await f for f in burst]) == [200, 200, 429, 429, 429, 429]
+        assert b.seen == 2
+
+    _run(scenario, lambda: [Backend("b")], max_inflight=2)
+
+
 # ----------------------------------------------------------------- draining -- #
 
 

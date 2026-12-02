@@ -390,6 +390,13 @@ class Gateway:
                                      status=401)
         metered = not (key_id == ADMIN_KEY_ID and request.method == "GET")
         counts = self.meter.counts(key_id, self.served_name) if metered else None
+        # Read the body first: from the pick below until _forward counts the
+        # request in flight there must be no await, or a burst of requests would
+        # all pass the in-flight cap before any of them took its slot.
+        body = await request.read()
+        strip_usage = False
+        if counts is not None and request.method == "POST":
+            body, strip_usage = ask_for_stream_usage(request.path, body)
         session = request.headers.get(SESSION_HEADER) or None
         # The control plane's reads skip admission: the dashboard must still see
         # a saturated fleet answering.
@@ -416,10 +423,6 @@ class Gateway:
                    if k.lower() not in drop}
         if self.upstream_key:
             headers["Authorization"] = f"Bearer {self.upstream_key}"
-        body = await request.read()
-        strip_usage = False
-        if counts is not None and request.method == "POST":
-            body, strip_usage = ask_for_stream_usage(request.path, body)
         upstream = _Upstream(headers, body, counts, strip_usage)
         tried: set[str] = set()
         while True:

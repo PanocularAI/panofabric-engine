@@ -1,0 +1,349 @@
+# Copyright (c) Panocular AI.
+#
+# Gateway routing on a replica fleet: retries, sticky sessions, admission control,
+# draining targets and the fleet's /metrics — against fake backends over real
+# sockets. Needs only aiohttp (no torch).
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+
+import aiohttp
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
+from panoengine.serve.gateway import GATEWAY_VERSION, SESSION_HEADER, Gateway, merge_metrics
+
+ADMIN = {"Authorization": "Bearer adm"}
+KEY = {"Authorization": "Bearer k"}
+
+
+class Backend:
+    """A fake replica: answers chat with its name (or `status`), holds a request
+    while `hold` is clear, and serves `metrics` on /metrics."""
+
+    def __init__(self, name: str, *, status: int = 200, metrics: str = "") -> None:
+        self.name = name
+        self.status = status
+        self.metrics = metrics
+        self.hold = asyncio.Event()
+        self.hold.set()
+        self.seen = 0
+        self.server = TestServer(self._app())
+
+    def _app(self) -> web.Application:
+        async def health(request):
+            return web.Response(status=200)
+
+        async def chat(request):
+            self.seen += 1
+            await self.hold.wait()
+            if self.status != 200:
+                return web.json_response({"error": self.name}, status=self.status)
+            return web.json_response({"backend": self.name})
+
+        async def metrics(request):
+            return web.Response(text=self.metrics)
+
+        app = web.Application()
+        app.add_routes([web.get("/health", health), web.get("/metrics", metrics),
+                        web.post("/v1/chat/completions", chat)])
+        return app
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.port}"
+
+
+Scenario = Callable[[aiohttp.ClientSession, str, Gateway, list[Backend]], Awaitable[None]]
+
+
+def _run(scenario: Scenario, backends: list[Backend] | Callable[[], list[Backend]],
+         *, dead: int = 0, **gateway_kw) -> None:
+    """Serve a gateway over the backends (plus `dead` targets that refuse
+    connections, listed first), all marked healthy, and run the scenario."""
+
+    async def main() -> None:
+        fleet = backends() if callable(backends) else backends
+        for b in fleet:
+            await b.server.start_server()
+        targets = [f"http://127.0.0.1:{9 + i}" for i in range(dead)] + [b.url for b in fleet]
+        gw = Gateway(targets, api_keys=["k"], admin_token="adm", served_name="m",
+                     health_interval_s=3600, **gateway_kw)
+        runner = web.AppRunner(gw.app())
+        await runner.setup()
+        runner.app["prober"].cancel()   # health is the scenario's to set
+        for t in targets:
+            gw.healthy[t] = True
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        try:
+            async with aiohttp.ClientSession() as s:
+                await scenario(s, f"http://127.0.0.1:{runner.addresses[0][1]}", gw, fleet)
+        finally:
+            await runner.cleanup()
+            for b in fleet:
+                await b.server.close()
+
+    asyncio.run(main())
+
+
+async def _chat(s: aiohttp.ClientSession, base: str, *, session: str | None = None,
+                headers: dict | None = None) -> tuple[int, dict, dict]:
+    hdrs = {**(headers or KEY), **({SESSION_HEADER: session} if session else {})}
+    async with s.post(f"{base}/v1/chat/completions", json={"m": 1}, headers=hdrs) as r:
+        return r.status, await r.json(), dict(r.headers)
+
+
+async def _push(s: aiohttp.ClientSession, base: str, targets: list[str],
+                draining: list[str] | None = None) -> dict:
+    body = {"targets": targets, **({"draining": draining} if draining is not None else {})}
+    async with s.post(f"{base}/gateway/targets", json=body, headers=ADMIN) as r:
+        assert r.status == 200
+        return await r.json()
+
+
+async def _health(s: aiohttp.ClientSession, base: str) -> dict:
+    async with s.get(f"{base}/gateway/health", headers=ADMIN) as r:
+        return await r.json()
+
+
+async def _until(pred: Callable[[], bool]) -> None:
+    for _ in range(500):
+        if pred():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("timed out")
+
+
+# ------------------------------------------------------------------ retries -- #
+
+
+def test_connect_error_is_retried_on_another_target():
+    async def scenario(s, base, gw, fleet):
+        status, body, _ = await _chat(s, base)
+        assert (status, body["backend"]) == (200, "b")
+        assert gw.num_retries == 1
+        assert gw.healthy["http://127.0.0.1:9"] is False
+        snap = gw.meter.snapshot()["counters"][0]
+        assert (snap["requests"], snap["errors"]) == (1, 0)   # one client request
+
+    _run(scenario, lambda: [Backend("b")], dead=1)
+
+
+@pytest.mark.parametrize("status", [502, 503])
+def test_unavailable_status_is_retried_on_another_target(status):
+    async def scenario(s, base, gw, fleet):
+        down, up = fleet
+        gw.inflight[up.url] = 1   # least-loaded picks `down` first
+        got, body, _ = await _chat(s, base)
+        assert (got, body["backend"]) == (200, "up")
+        assert (down.seen, up.seen, gw.num_retries) == (1, 1, 1)
+
+    _run(scenario, lambda: [Backend("down", status=status), Backend("up")])
+
+
+def test_retries_stop_after_two_and_relay_the_last_answer():
+    async def scenario(s, base, gw, fleet):
+        got, body, _ = await _chat(s, base)
+        assert got == 503
+        assert sum(b.seen for b in fleet) == 3   # the first try and two retries
+        assert gw.num_retries == 2
+
+    _run(scenario, lambda: [Backend(f"b{i}", status=503) for i in range(4)])
+
+
+def test_other_errors_are_not_retried():
+    async def scenario(s, base, gw, fleet):
+        got, _, _ = await _chat(s, base)
+        assert got == 500
+        assert (sum(b.seen for b in fleet), gw.num_retries) == (1, 0)
+
+    _run(scenario, lambda: [Backend(f"b{i}", status=500) for i in range(2)])
+
+
+# ------------------------------------------------------------------- sticky -- #
+
+
+def test_a_session_sticks_to_one_replica_while_others_spread():
+    async def scenario(s, base, gw, fleet):
+        first = {(await _chat(s, base, session="alice"))[1]["backend"] for _ in range(5)}
+        assert len(first) == 1
+        spread = {(await _chat(s, base, session=f"user-{i}"))[1]["backend"]
+                  for i in range(20)}
+        assert len(spread) > 1
+
+    _run(scenario, lambda: [Backend(f"b{i}") for i in range(3)])
+
+
+def test_a_session_moves_only_when_its_replica_leaves():
+    async def scenario(s, base, gw, fleet):
+        home = {(await _chat(s, base, session=f"u{i}"))[1]["backend"]: i
+                for i in range(30)}
+        by_name = {b.name: b for b in fleet}
+        gone = next(iter(home))
+        await _push(s, base, [b.url for b in fleet if b.name != gone])
+        for name, i in home.items():
+            now = (await _chat(s, base, session=f"u{i}"))[1]["backend"]
+            assert now != gone
+            if name != gone:
+                assert now == name   # sessions of the other replicas stay put
+        assert by_name[gone].url not in gw.inflight
+
+    _run(scenario, lambda: [Backend(f"b{i}") for i in range(3)])
+
+
+def test_without_a_session_the_least_loaded_replica_wins():
+    gw = Gateway(["http://a", "http://b"])
+    gw.healthy.update({"http://a": True, "http://b": True})
+    gw.inflight["http://a"] = 2
+    assert gw.pick() == "http://b"
+
+
+# ---------------------------------------------------------------- admission -- #
+
+
+def test_a_full_fleet_answers_429_with_retry_after_and_admin_reads_pass():
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.hold.clear()
+        pending = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: gw.inflight[b.url] == 1)
+        got, _, headers = await _chat(s, base)
+        assert got == 429 and headers["Retry-After"] == "1"
+        async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+            assert r.status == 200   # the dashboard still sees the fleet
+        b.hold.set()
+        assert (await pending)[0] == 200
+        assert (await _chat(s, base))[0] == 200
+        assert (await _health(s, base))["overloaded"] == 1
+
+    _run(scenario, lambda: [Backend("b")], max_inflight=1)
+
+
+# ----------------------------------------------------------------- draining -- #
+
+
+def test_a_draining_target_finishes_its_requests_takes_no_new_ones_then_goes():
+    async def scenario(s, base, gw, fleet):
+        old, new = fleet
+        gw.inflight[new.url] = 1   # the slow request lands on `old`
+        old.hold.clear()
+        slow = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: old.seen == 1)
+        gw.inflight[new.url] = 0
+        await _push(s, base, [new.url], draining=[old.url])
+        health = await _health(s, base)
+        assert health["targets"][old.url] == {"healthy": True, "inflight": 1, "draining": True}
+        assert health["version"] == GATEWAY_VERSION
+        for _ in range(3):
+            assert (await _chat(s, base))[1]["backend"] == "new"
+        # a later push that leaves the drain out does not cut it short
+        await _push(s, base, [new.url])
+        assert old.url in (await _health(s, base))["targets"]
+        old.hold.set()
+        assert (await slow)[1]["backend"] == "old"
+        assert old.url not in (await _health(s, base))["targets"]
+        assert old.seen == 1
+
+    _run(scenario, lambda: [Backend("old"), Backend("new")])
+
+
+def test_an_idle_draining_target_goes_at_once():
+    async def scenario(s, base, gw, fleet):
+        old, new = fleet
+        body = await _push(s, base, [new.url], draining=[old.url])
+        assert body == {"targets": [new.url], "draining": []}
+        assert old.url not in gw.inflight
+
+    _run(scenario, lambda: [Backend("old"), Backend("new")])
+
+
+def test_a_drain_is_dropped_when_its_time_runs_out():
+    async def scenario(s, base, gw, fleet):
+        old, new = fleet
+        gw.inflight[new.url] = 1
+        old.hold.clear()
+        slow = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: old.seen == 1)
+        await _push(s, base, [new.url], draining=[old.url])
+        assert old.url not in (await _health(s, base))["targets"]   # drain_s = 0
+        old.hold.set()
+        await slow
+        assert old.url not in gw.inflight   # the late finish resurrects nothing
+
+    _run(scenario, lambda: [Backend("old"), Backend("new")], drain_s=0.0)
+
+
+def test_listing_a_draining_target_again_brings_it_back():
+    gw = Gateway(["http://a", "http://b"], health_interval_s=3600)
+    gw.inflight["http://a"] = 1
+    gw.retarget(["http://b"], ["http://a"])
+    assert gw.draining.keys() == {"http://a"}
+    gw.retarget(["http://a", "http://b"])
+    assert not gw.draining and gw.targets == ["http://a", "http://b"]
+
+
+def test_draining_an_unknown_target_is_ignored():
+    gw = Gateway(["http://a"], health_interval_s=3600)
+    gw.retarget(["http://a"], ["http://elsewhere"])
+    assert not gw.draining and "http://elsewhere" not in gw.inflight
+
+
+# ------------------------------------------------------------------ metrics -- #
+
+
+VLLM_METRICS = """# HELP vllm:num_requests_running Number of requests running.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="m"} 2.0
+# HELP vllm:e2e_request_latency_seconds Latency.
+# TYPE vllm:e2e_request_latency_seconds histogram
+vllm:e2e_request_latency_seconds_bucket{le="1.0",model_name="m"} 3.0
+vllm:e2e_request_latency_seconds_count{model_name="m"} 3.0
+"""
+
+
+def test_fleet_metrics_label_every_replica_and_add_the_routers_own():
+    async def scenario(s, base, gw, fleet):
+        async with s.get(f"{base}/metrics", headers=KEY) as r:
+            assert r.status == 200
+            text = await r.text()
+        lines = text.splitlines()
+        assert lines.count("# TYPE vllm:num_requests_running gauge") == 1
+        assert 'vllm:num_requests_running{replica="0",model_name="m"} 2.0' in lines
+        assert 'vllm:num_requests_running{replica="1",model_name="m"} 2.0' in lines
+        # a histogram's series stay under their family's header
+        hist = lines.index("# TYPE vllm:e2e_request_latency_seconds histogram")
+        assert lines[hist + 1].startswith('vllm:e2e_request_latency_seconds_bucket{replica="0"')
+        assert 'panofabric_gateway_inflight{replica="1"} 0' in lines
+        assert 'panofabric_gateway_rejected_total{reason="capacity"} 0' in lines
+        assert "127.0.0.1" not in text   # no backend addresses
+        async with s.get(f"{base}/metrics") as r:
+            assert r.status == 401
+
+    _run(scenario, lambda: [Backend("a", metrics=VLLM_METRICS),
+                            Backend("b", metrics=VLLM_METRICS)])
+
+
+def test_a_replica_whose_metrics_fail_is_left_out():
+    async def scenario(s, base, gw, fleet):
+        async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+            text = await r.text()
+        assert 'vllm:num_requests_running{replica="1",model_name="m"} 2.0' in text
+        assert 'replica="0",model_name' not in text
+
+    _run(scenario, lambda: [Backend("b", metrics=VLLM_METRICS)], dead=1)
+
+
+@pytest.mark.parametrize(("sample", "labelled"), [
+    ("x 1", 'x{replica="7"} 1'),
+    ("x{} 1", 'x{replica="7"} 1'),
+    ('x{a="b"} 1 123', 'x{replica="7",a="b"} 1 123'),
+])
+def test_merge_metrics_adds_the_replica_label(sample, labelled):
+    assert merge_metrics([("7", sample)]).splitlines() == [labelled]
+
+
+def test_merge_metrics_of_nothing_is_empty():
+    assert merge_metrics([]) == ""

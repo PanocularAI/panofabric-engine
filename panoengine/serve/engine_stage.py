@@ -877,9 +877,10 @@ class SpliceServer:
                 site = web.TCPSite(runner, self.http_host, self.http_port)
                 loop.run_until_complete(site.start())
                 box["runner"] = runner
-            except OSError as exc:        # e.g. the port is taken: fail stage 0 loudly
+            except Exception as exc:  # e.g. the port is taken: raised below as the cause
                 box["error"] = exc
-            bound.set()
+            finally:
+                bound.set()
             if "runner" in box:
                 loop.run_forever()
 

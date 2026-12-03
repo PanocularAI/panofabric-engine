@@ -23,6 +23,9 @@ from panoengine.serve.tests.test_gateway_routing import _chat as _fleet_chat
 from panoengine.serve.tests.test_gateway_routing import _run as _run_fleet
 
 
+_K2 = {"Authorization": "Bearer k2"}
+
+
 def _limited(rpm: int | None, *, key_id: str = "ik_1", raw: str = "k1") -> dict:
     return {"set_hash": "h", "keys": [
         {"key_id": key_id, "sha256": key_digest(raw), "expires_at": None, "rpm_limit": rpm}]}
@@ -199,3 +202,49 @@ def test_playground_chats_take_a_place_in_a_full_fleet_like_any_other():
         assert (await pending)[0] == 200
 
     _run_fleet(scenario, lambda: [Backend("b")], max_inflight=1)
+
+
+# ------------------------------------------------ limits and the counters -- #
+
+
+def test_a_key_holders_metrics_reads_take_from_its_rate_limit():
+    """Each /metrics read scrapes every replica: a key holder's count against its
+    limit like its chats do. The admin token is never limited."""
+    async def scenario(s, base, gw, seen):
+        async with s.get(f"{base}/metrics", headers={"Authorization": "Bearer k1"}) as r:
+            assert r.status == 200
+        async with s.get(f"{base}/metrics", headers={"Authorization": "Bearer k1"}) as r:
+            assert r.status == 429
+            assert int(r.headers["Retry-After"]) >= 1
+        assert (await _chat(s, base, "k1"))[0] == 429   # one bucket for both
+        for _ in range(3):
+            async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+                assert r.status == 200
+
+    _run(scenario, auth_required=True, key_set=_limited(1))
+
+
+def test_a_request_refused_for_capacity_spends_none_of_its_keys_rate_limit():
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.hold.clear()
+        pending = asyncio.ensure_future(_fleet_chat(s, base, headers=_K2))
+        await _until(lambda: gw.inflight[b.url] == 1)
+        assert (await _fleet_chat(s, base, headers=_K2))[0] == 429   # the fleet is full
+        b.hold.set()
+        assert (await pending)[0] == 200
+        assert (await _fleet_chat(s, base, headers=_K2))[0] == 200   # its 2nd request
+
+    _run_fleet(scenario, lambda: [Backend("b")], max_inflight=1,
+               key_set=_limited(2, raw="k2"))
+
+
+def test_rate_limited_requests_count_in_requests_total_as_capacity_refusals_do():
+    async def scenario(s, base, gw, seen):
+        assert [(await _chat(s, base, "k1"))[0] for _ in range(2)] == [200, 429]
+        async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+            lines = (await r.text()).splitlines()
+        assert "panofabric_gateway_requests_total 2" in lines
+        assert 'panofabric_gateway_rejected_total{reason="rate_limit"} 1' in lines
+
+    _run(scenario, auth_required=True, key_set=_limited(1))

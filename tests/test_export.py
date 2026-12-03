@@ -346,8 +346,8 @@ def test_export_group_that_cannot_be_made_fails_the_export_not_training(tmp_path
     exporter = ex.ServingExport(settings, publisher, make_group=make_group)
     exporter.install(engine := FakeEngine(FakeCheckpointer()))
     _train(engine, 2)
+    # The group comes first, so a failed one fails the step before it ever began.
     assert lines.rows == [
-        {"step": 2, "status": "exporting"},
         {"step": 2, "status": "failed", "error": "the export's process group could not be made"},
     ]
     assert _on_disk(tmp_path) == []

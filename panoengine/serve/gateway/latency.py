@@ -6,10 +6,12 @@
 # answer as a slow replica.
 #   stream  the time to the first byte of a streamed (text/event-stream) answer's
 #           body: with vLLM, its first token (its headers go out before that)
-#   whole   the total time of any other answer, until its body's last byte
-# Both count from when the gateway sent the request. Only POSTs answered 2xx are
-# sampled: a fast refusal or a model listing would drag the numbers down, and
-# errors are counted elsewhere.
+#   whole   the total time of a non-streamed answer, until its body's last byte
+# Both count from when the gateway sent the request. Only generation answered 2xx
+# is timed (see answer_kind): errors are counted elsewhere, and a fast refusal, a
+# model listing, a tokenization or an embedding would drag the numbers down. A
+# Responses stream is not timed either: vLLM opens it with events it sends before
+# generating, so its first byte says nothing about the model.
 #
 # Two views of the same samples:
 #   - GET /gateway/health: p50/p95 (nearest rank) over a sliding window, the newest
@@ -39,6 +41,10 @@ WINDOW_SAMPLES = 1024
 BUCKETS_S = (0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600)
 _LE = (*(f"{b:g}" for b in BUCKETS_S), "+Inf")
 
+# The generation routes. A first byte means a first token on these three only.
+_STREAM_ROUTES = frozenset({"/v1/chat/completions", "/v1/completions", "/v1/messages"})
+_WHOLE_ROUTES = _STREAM_ROUTES | {"/v1/responses"}
+
 METRIC = "panofabric_gateway_latency_seconds"
 # The health fields per kind: what the time measures, then the percentile.
 _FIELD = {"stream": "ttfb_ms", "whole": "total_ms"}
@@ -52,6 +58,16 @@ class _Series:
     recent: deque[tuple[float, float]]
     buckets: list[int] = field(default_factory=lambda: [0] * len(_LE))
     total_s: float = 0.0
+
+
+def answer_kind(path: str, status: int, content_type: str) -> Kind | None:
+    """How an answer to a request for `path` is timed, or None when it is not (see
+    the module comment)."""
+    if not 200 <= status < 300:
+        return None
+    if content_type == "text/event-stream":
+        return "stream" if path in _STREAM_ROUTES else None
+    return "whole" if path in _WHOLE_ROUTES else None
 
 
 def _nearest_rank(ordered: list[float], q: float) -> float:
@@ -101,9 +117,10 @@ class Latency:
     def exposition(self, labels: dict[str, str]) -> list[str]:
         """The histogram family for /metrics: a series per kind for every target
         in `labels` (target -> its replica label), zeros where it has no sample."""
-        lines = [f"# HELP {METRIC} Successful answers' latency per replica, as the gateway "
-                 'sees it: kind="stream" is the time to the first byte of a streamed '
-                 'answer\'s body, kind="whole" the total time of any other answer.',
+        lines = [f"# HELP {METRIC} Successful generations' latency per replica, as the "
+                 'gateway sees it: kind="stream" is the time to the first byte of a '
+                 'streamed answer\'s body, kind="whole" the total time of a non-streamed '
+                 "one.",
                  f"# TYPE {METRIC} histogram"]
         for target, label in labels.items():
             for kind in KINDS:

@@ -8,9 +8,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
+import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
+from panoengine.serve.gateway import Gateway
 from panoengine.serve.gateway.latency import Latency
 from panoengine.serve.tests.test_gateway_routing import (
     ADMIN,
@@ -21,6 +26,7 @@ from panoengine.serve.tests.test_gateway_routing import (
     _health,
     _push,
     _run,
+    _serve,
     _until,
 )
 
@@ -248,3 +254,96 @@ def test_fleet_metrics_carry_each_replicas_latency_histograms():
             in lines
 
     _run(scenario, lambda: [Backend("b")], clock=clock)
+
+
+# ----------------------------------------------------------- which routes -- #
+
+
+def _any_route_backend() -> web.Application:
+    """Answers every POST: an event stream when the body asks for one, else JSON."""
+    async def answer(request):
+        if not (await request.json()).get("stream"):
+            return web.json_response({"ok": True})
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        await resp.write(b"data: {}\n\n")
+        await resp.write_eof()
+        return resp
+
+    app = web.Application()
+    app.add_routes([web.post("/{path:.*}", answer)])
+    return app
+
+
+def _with(backend: web.Application, scenario, **gateway_kw) -> None:
+    async def main():
+        server = TestServer(backend)
+        await server.start_server()
+        try:
+            await _serve(scenario, [], extra=[f"http://127.0.0.1:{server.port}"],
+                         **gateway_kw)
+        finally:
+            await server.close()
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize(("path", "stream", "kind"), [
+    ("/v1/chat/completions", False, "whole"),
+    ("/v1/chat/completions", True, "stream"),
+    ("/v1/completions", False, "whole"),
+    ("/v1/completions", True, "stream"),
+    ("/v1/messages", False, "whole"),
+    ("/v1/messages", True, "stream"),
+    ("/v1/responses", False, "whole"),
+    # vLLM opens a Responses stream with events sent before it generates
+    ("/v1/responses", True, None),
+    ("/v1/embeddings", False, None),
+    ("/tokenize", False, None),
+])
+def test_only_generation_routes_are_timed(path, stream, kind):
+    async def scenario(s, base, gw, fleet):
+        async with s.post(f"{base}{path}", json={"stream": stream}, headers=KEY) as r:
+            assert r.status == 200
+            await r.read()
+        (target,) = gw.targets
+        latency = (await _health(s, base))["targets"][target]["latency"]
+        assert {k: latency[k]["samples"] for k in ("stream", "whole")} == {
+            "stream": int(kind == "stream"), "whole": int(kind == "whole")}
+
+    _with(_any_route_backend(), scenario)
+
+
+def test_a_whole_answer_cut_off_mid_body_is_not_timed():
+    async def cut(request):
+        resp = web.StreamResponse(headers={"Content-Type": "application/json"})
+        await resp.prepare(request)
+        await resp.write(b'{"choices": [')
+        request.transport.abort()
+        return resp
+
+    app = web.Application()
+    app.add_routes([web.post("/v1/chat/completions", cut)])
+
+    async def scenario(s, base, gw, fleet):
+        with contextlib.suppress(aiohttp.ClientError):
+            async with s.post(f"{base}/v1/chat/completions", json={}, headers=KEY) as r:
+                await r.read()
+        (target,) = gw.targets
+        assert (await _health(s, base))["targets"][target]["latency"]["whole"]["samples"] == 0
+
+    _with(app, scenario)
+
+
+def test_a_late_answer_from_a_dropped_target_does_not_bring_its_latency_back():
+    """A target can be dropped while its answer's last byte is on the way: that
+    answer must not leave a sample behind for when the target is added again."""
+    async def main():
+        gw = Gateway(["http://a", "http://b"])
+        flight = gw.fleet.begin("http://a")
+        gw.retarget(["http://b"])
+        gw.fleet.observe(flight, "whole")
+        gw.retarget(["http://a", "http://b"])
+        assert gw.fleet.latency.report("http://a")["whole"]["samples"] == 0
+
+    asyncio.run(main())

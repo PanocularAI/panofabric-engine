@@ -29,8 +29,8 @@ import hmac
 import os
 import secrets
 
-# The env var the control plane puts the run's token in. controld pins this literal
-# (spec/islands.py SPLICE_LINK_TOKEN_ENV): change both or neither.
+# The env var the control plane puts the run's token in. The control plane uses the
+# same literal: change both or neither.
 LINK_TOKEN_ENV = "PANOFABRIC_SPLICE_LINK_TOKEN"
 # How long either side waits for the other's next handshake frame.
 HANDSHAKE_TIMEOUT_S = 10.0

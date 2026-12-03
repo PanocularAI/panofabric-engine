@@ -159,6 +159,34 @@ def test_finish_does_not_export_twice(tmp_path):
     assert lines.statuses == [(2, "exporting"), (2, "ready")]
 
 
+def test_finish_waits_for_uploads_only_as_long_as_asked(tmp_path):
+    release = threading.Event()
+
+    class StuckHub(FakeHub):
+        def upload(self, folder, repo, *, message):
+            release.wait(5)
+            return super().upload(folder, repo, message=message)
+
+    exporter, lines = _exporter(tmp_path, "final", hub=StuckHub(), hub_repo="ws-r1")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    engine.num_completed_steps = 3
+    exporter.finish(engine, wait_s=0.05)
+    release.set()
+    assert lines.rows[-1]["status"] == "failed"
+    assert lines.rows[-1]["error"] == "the upload did not finish within 0s"
+
+
+def test_stopping_early_reports_why_the_last_state_is_not_exported(tmp_path):
+    exporter, lines = _exporter(tmp_path, "every_save")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 2)  # step 2's save exported
+    engine.num_completed_steps = 3  # then the loss diverged
+    exporter.stop_early(engine, "the loss diverged", wait_s=1)
+    assert lines.rows[-1] == {"step": 3, "status": "failed", "error": "the loss diverged"}
+    assert (2, "ready") in lines.statuses
+    assert not (tmp_path / "exports" / "step-3").exists()
+
+
 def test_ready_directory_is_servable(tmp_path):
     exporter, lines = _exporter(tmp_path, "final")
     exporter.install(engine := FakeEngine(FakeCheckpointer()))

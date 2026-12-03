@@ -334,6 +334,7 @@ def test_train_end_to_end_pure_learner_on_fakes(caplog):
             ),
             get_full_state_dict_cpu=_ep(get_full),
             load_full_state_dict_cpu=_ep(load_full),
+            finish_export=_ep(lambda: _areturn(None)),
         )
         r._get_rank_0_value = lambda x: x
         r.trainer_dp_degree = 1

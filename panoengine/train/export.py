@@ -283,12 +283,21 @@ class ServingExport:
 
         engine.save_checkpoint = save_then_export
 
-    def finish(self, engine) -> None:
-        """After training: export the state it ended on if that wasn't exported yet."""
+    def finish(self, engine, *, wait_s: float = UPLOAD_WAIT_S) -> None:
+        """After training: export the state it ended on if that wasn't exported yet,
+        then give the uploads still running ``wait_s`` seconds."""
         step = engine.num_completed_steps
         if step > 0 and step != self._exported:
             self.export(engine.checkpointer, step)
-        self.publisher.wait()
+        self.publisher.wait(wait_s)
+
+    def stop_early(self, engine, reason: str, *, wait_s: float = UPLOAD_WAIT_S) -> None:
+        """Training stopped before its end (``reason``, shown to the user): the state it
+        stopped on is not exported, which its step's checkpoint says; the uploads
+        already started get ``wait_s`` seconds."""
+        if _is_rank0():
+            self.publisher.report(engine.num_completed_steps, "failed", error=reason)
+        self.publisher.wait(wait_s)
 
     def export(self, checkpointer, step: int) -> None:
         """Write ``step``'s HF directory from the live model through ``checkpointer``."""

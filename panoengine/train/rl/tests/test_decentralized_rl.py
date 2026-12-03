@@ -7,6 +7,7 @@
 # Per-strategy tests live next to their package (heloco/test_heloco.py etc).
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -33,11 +34,20 @@ from panoengine.train.rl.config_registry import (
     rl_heloco_qwen3_1_7b,
     wrap_replica,
 )
-from panoengine.train.rl.controller import RLControllerMixin
+from panoengine.train.rl.actors import (
+    FINAL_UPLOAD_WAIT_S,
+    DiLoCoManagerTrainer,
+    HeLoCoPolicyTrainer,
+    ServingExportTrainer,
+    SnapshotPolicyTrainer,
+)
+from panoengine.train.rl.controller import RLControllerMixin, RLTrainer
 from panoengine.train.rl.replicas import (
     DiLoCoRLReplica,
     HeLoCoRLReplica,
+    SoloRLReplica,
 )
+from torchtitan.rl import controller as _rl_controller_mod
 from panoengine.train.rl.train import _host_gpu_index, PerHostProvisioner
 
 #: The CPU-light guard runs a child interpreter. It used to rely on cwd=<torchtitan
@@ -415,6 +425,7 @@ class _LoopHost(RLControllerMixin):
         self._sync_fails = set(sync_fails)
         self.sync_attempts = 0
         self.windows_run = 0
+        self.trainer = _ExportingTrainer(self.calls)
 
     def _build_sync_pipeline(self):
         # Provided by RLTrainer on real hosts; the loop tests fake the window
@@ -481,27 +492,85 @@ def test_train_step_bound_hook_order():
         ("validate", 4),
         ("resume",),
         ("teardown",),
+        ("export",),  # the final state, before post-training validation
         ("validate", 4),  # post-training validation
         ("cleanup",),
     ]
 
 
 class _ExportingTrainer:
-    """The trainer actor mesh's finish_export endpoint, as train() calls it."""
+    """The trainer actor mesh's export endpoints, as train() calls them."""
 
     def __init__(self, calls):
-        self.finish_export = SimpleNamespace(call=self._call)
         self._calls = calls
+        self.finish_export = SimpleNamespace(call=self._finish)
+        self.stop_export = SimpleNamespace(call=self._stop)
 
-    async def _call(self):
+    async def _finish(self):
         self._calls.append(("export",))
 
+    async def _stop(self, reason):
+        self._calls.append(("export_stopped", reason))
 
-def test_train_exports_the_final_state_before_post_training_validation():
-    host = _LoopHost(num_outer_steps=1, sync_every=2)
-    host.trainer = _ExportingTrainer(host.calls)
+
+def test_train_that_diverges_says_why_its_state_is_not_exported():
+    host = _LoopHost(num_outer_steps=5, diverge_after=1)
     asyncio.run(host.train())
-    assert host.calls[-4:] == [("teardown",), ("export",), ("validate", 2), ("cleanup",)]
+    assert ("export",) not in host.calls
+    [(_, reason)] = [c for c in host.calls if c[0] == "export_stopped"]
+    assert "diverged" in reason
+
+
+def _endpoint(cls, name):
+    """The plain method behind a Monarch endpoint, to call on an actor built bare."""
+    return inspect.unwrap(cls.__dict__[name]._method)
+
+
+class _Exporter:
+    def __init__(self):
+        self.calls = []
+
+    def finish(self, engine, *, wait_s):
+        self.calls.append(("finish", engine, wait_s))
+
+    def stop_early(self, engine, reason, *, wait_s):
+        self.calls.append(("stop_early", engine, reason, wait_s))
+
+
+def test_trainer_actor_s_export_endpoints_drive_its_exporter():
+    actor = object.__new__(ServingExportTrainer)
+    actor.engine = object()
+    actor._serving_export = exporter = _Exporter()
+    asyncio.run(_endpoint(ServingExportTrainer, "finish_export")(actor))
+    asyncio.run(_endpoint(ServingExportTrainer, "stop_export")(actor, "why"))
+    assert exporter.calls == [
+        ("finish", actor.engine, FINAL_UPLOAD_WAIT_S),
+        ("stop_early", actor.engine, "why", FINAL_UPLOAD_WAIT_S),
+    ]
+
+
+def test_trainer_actor_that_exports_nothing_has_no_exporter():
+    actor = object.__new__(ServingExportTrainer)
+    actor._serving_export = None
+    asyncio.run(_endpoint(ServingExportTrainer, "finish_export")(actor))  # no-op
+
+
+def test_solo_replica_spawns_the_exporting_trainer(monkeypatch):
+    spawned = []
+
+    async def base_setup(self, *, trainer_mesh, generator_meshes):
+        spawned.append(_rl_controller_mod.TrainerActor)
+
+    monkeypatch.setattr(RLTrainer, "setup_async", base_setup)
+    replica = object.__new__(SoloRLReplica)
+    asyncio.run(replica.setup_async(trainer_mesh=None, generator_meshes=[]))
+    assert spawned == [ServingExportTrainer]
+    assert _rl_controller_mod.TrainerActor is not ServingExportTrainer  # scoped swap
+
+
+@pytest.mark.parametrize("cls", [SnapshotPolicyTrainer, HeLoCoPolicyTrainer, DiLoCoManagerTrainer])
+def test_every_strategy_s_trainer_has_the_export_endpoints(cls):
+    assert issubclass(cls, ServingExportTrainer)
 
 
 _MONARCH_VERBS = frozenset(

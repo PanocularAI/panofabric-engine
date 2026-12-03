@@ -227,6 +227,14 @@ class RLTrainer(Controller):
         return optim_output, fwd_bwd["loss/mean"]
 
 
+# Why an RL run that stopped on a diverged loss has no export of its last state (shown
+# to the user on that step's checkpoint).
+STOPPED_ON_DIVERGENCE = (
+    "training stopped early because the loss diverged, so the state it stopped on "
+    "was not exported"
+)
+
+
 class RLControllerMixin:
     """The shared controller loop for RLTrainer-based coordinators.
 
@@ -504,6 +512,7 @@ class RLControllerMixin:
                 )
                 if diverged:
                     logger.error("[replica %d] loss diverged; stopping", rid)
+                    await self.trainer.stop_export.call(STOPPED_ON_DIVERGENCE)
                     return
 
                 # A failed outer sync must not kill the run. torchft's contract
@@ -600,12 +609,9 @@ class RLControllerMixin:
             if stop_producers is not None:
                 await stop_producers()
             await self._train_teardown()
-            # The serving export of the state training ended on (a no-op unless
-            # the control plane asked for one; getattr: tests drive train() on
-            # fakes whose trainer has no such endpoint).
-            finish_export = getattr(getattr(self, "trainer", None), "finish_export", None)
-            if finish_export is not None:
-                await finish_export.call()
+            # The serving export of the state training ended on (a no-op unless the
+            # control plane asked for one): every strategy's trainer actor has it.
+            await self.trainer.finish_export.call()
             logger.info("[replica %d] post-training validation", rid)
             post_acc = self._aggregate_validation(
                 await self._validate_fixed(global_step)

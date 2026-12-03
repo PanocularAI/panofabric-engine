@@ -54,6 +54,14 @@ def _replies_with_full_copy() -> bool:
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
+# How long an RL trainer waits at the end for its Hub uploads. The trainer AND every
+# generator still hold their GPUs while it waits, so it is far tighter than a pretrain
+# trainer's UPLOAD_WAIT_S; past it the upload is reported failed and the run ends.
+# ponytail: a fixed bound, ample for a ~9B model (18 GB) on a cloud uplink; release the
+# generators' GPUs before the wait if larger models need longer.
+FINAL_UPLOAD_WAIT_S = 600.0
+
+
 class ServingExportTrainer(TrainerActor):
     """torchtitan's RL trainer actor plus the serving-format checkpoint export the
     control plane asks for (PF_EXPORT_*, see panoengine.train.export).
@@ -73,7 +81,14 @@ class ServingExportTrainer(TrainerActor):
         """Export the state training ended on (unless already exported) and wait for
         its upload; a no-op when the run exports nothing. Every rank takes part."""
         if self._serving_export is not None:
-            self._serving_export.finish(self.engine)
+            self._serving_export.finish(self.engine, wait_s=FINAL_UPLOAD_WAIT_S)
+
+    @concurrent_endpoint
+    async def stop_export(self, reason: str) -> None:
+        """Training stopped early (``reason``): say its last state is not exported, and
+        wait for the uploads already started; a no-op when the run exports nothing."""
+        if self._serving_export is not None:
+            self._serving_export.stop_early(self.engine, reason, wait_s=FINAL_UPLOAD_WAIT_S)
 
 
 class DiLoCoManagerTrainer(ServingExportTrainer):

@@ -111,3 +111,66 @@ def test_claim_reload_is_atomic():
     srv._reload_lock = threading.Lock()
     assert srv._claim_reload() == "http://relay/m"
     assert srv._claim_reload() is None          # claimed once
+
+
+def _bare_server():
+    """A SpliceServer with only the request bookkeeping (no engine, no stage)."""
+    import queue
+    import threading
+
+    from panoengine.serve.engine_stage import SpliceServer
+
+    srv = SpliceServer.__new__(SpliceServer)
+    srv._aborts, srv.results, srv._reload_lock = [], {}, threading.Lock()
+    srv.results["r1"] = queue.Queue()
+    return srv
+
+
+def test_a_non_streaming_request_whose_client_left_is_aborted():
+    """Regression: only the streaming path aborted on disconnect, so a non-streaming
+    request whose client (the gateway) gave up kept every stage decoding it to
+    max_tokens."""
+    import asyncio
+
+    srv = _bare_server()
+    q = srv.results["r1"]
+    q.put(("Hel", False, 1))
+    q.put(("lo", False, 2))
+    gone = iter([False, True])
+    got = asyncio.run(srv._collect("r1", q, lambda: next(gone)))
+    assert got is None
+    assert srv._aborts == ["r1"]
+
+
+def test_a_non_streaming_request_completes_without_an_abort():
+    import asyncio
+
+    srv = _bare_server()
+    q = srv.results["r1"]
+    for item in (("Hel", False, 1), ("lo", True, 2)):
+        q.put(item)
+    assert asyncio.run(srv._collect("r1", q, lambda: False)) == ("Hello", 2)
+    assert srv._aborts == []
+
+
+def test_stage0_binds_the_host_serve_host_names():
+    """--serve-host reaches stage 0's server, and its HTTP site binds that address
+    (loopback behind a co-located gateway)."""
+    import socket
+    from types import SimpleNamespace
+
+    from aiohttp import web
+
+    from panoengine.serve import engine_stage as es
+
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    args = es.build_parser().parse_args(
+        ["--stage-dir", "x", "--serve-port", str(port), "--serve-host", "127.0.0.1"])
+    stage = SimpleNamespace(llm=SimpleNamespace(llm_engine=None))
+    srv = es.splice_server(stage, args)
+    assert (srv.http_host, srv.http_port) == ("127.0.0.1", port)
+    runner = srv._serve_in_background(web.Application())
+    assert runner.addresses == [("127.0.0.1", port)]
+    assert es.build_parser().parse_args(["--stage-dir", "x"]).serve_host == "0.0.0.0"

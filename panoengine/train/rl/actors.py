@@ -67,10 +67,12 @@ class ServingExportTrainer(TrainerActor):
     control plane asks for (PF_EXPORT_*, see panoengine.train.export).
 
     Every strategy's trainer actor derives from it -- SoloRLReplica spawns it in
-    place of the base TrainerActor -- so a single-trainer RL run exports its
-    trainer's model whatever the strategy: after the saves the policy names (the
-    preset's checkpointer interval) and, through ``finish_export`` at the end of
-    training, the state the run ended on (the RL loops never pass ``last_step``)."""
+    place of the base TrainerActor -- so every trainer has the endpoints train()
+    calls. Only a trainer that syncs with no one (rl_solo, the async-inference
+    learner) is asked to export by the control plane: after the saves the policy
+    names (the preset's checkpointer interval) and, through ``finish_export`` at the
+    end of training, the state the run ended on (the RL loops never pass
+    ``last_step``). A synced trainer's own weights aren't the run's model."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

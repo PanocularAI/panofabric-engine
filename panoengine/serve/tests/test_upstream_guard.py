@@ -44,16 +44,18 @@ def _http(method: str, path: str, auth: str | None = None) -> dict:
 
 @pytest.mark.parametrize(("method", "path", "auth", "status"), [
     ("GET", "/health", None, 200),               # the gateway's probe
+    ("GET", "/metrics", None, 200),              # read-only, generate nothing
+    ("GET", "/version", None, 200),
     ("GET", "/v1/models", None, 401),
-    ("POST", "/invocations", None, 401),         # outside vLLM's own key check
-    ("GET", "/metrics", None, 401),
-    ("POST", "/health", None, 401),               # only GET is the probe
+    ("POST", "/invocations", None, 401),
+    ("GET", "/invocations", None, 401),
+    ("POST", "/health", None, 401),               # only their GETs are open
+    ("POST", "/metrics", None, 401),
     ("POST", "/invocations", "Bearer wrong", 401),
     ("POST", "/invocations", KEY, 401),           # the scheme is part of it
     ("POST", "/invocations", f"Bearer {KEY}", 200),
-    ("GET", "/metrics", f"Bearer {KEY}", 200),
 ])
-def test_every_route_but_the_health_probe_needs_the_upstream_key(
+def test_every_route_but_the_read_only_gets_needs_the_upstream_key(
         monkeypatch, method, path, auth, status):
     monkeypatch.setenv("VLLM_API_KEY", KEY)
     sent, called = _call(_http(method, path, auth))

@@ -36,6 +36,9 @@
 # that finds every replica at N in-flight gets 429 + Retry-After instead of
 # queueing without bound (admin READS are exempt, so the dashboard still sees a
 # saturated fleet; playground chats are not).
+#
+# Latency: each successful answer is timed per replica, streamed and non-streamed
+# apart (latency.py), for /gateway/health and /metrics.
 
 from __future__ import annotations
 
@@ -67,6 +70,7 @@ from panoengine.serve.gateway.keys import (
     KeyRateLimiter,
     KeyRing,
 )
+from panoengine.serve.gateway.latency import Kind
 from panoengine.serve.metering import (
     Counts,
     SseUsageFilter,
@@ -93,9 +97,10 @@ READ_TIMEOUT_S = 1800.0
 # 5 = `capabilities` in /gateway/health, keys blocked for budget (402).
 GATEWAY_VERSION = 5
 # What this gateway does, by name, in /gateway/health: the control plane requires
-# the ones a run uses before it announces the endpoint.
+# the ones a run uses before it announces the endpoint. Features added since 5 are
+# announced here only, not by a version bump.
 CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
-                "upstream-guard", "budget-block")
+                "upstream-guard", "budget-block", "latency")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -147,6 +152,14 @@ async def _read_up_to(content: aiohttp.StreamReader, limit: int,
     except TimeoutError:
         pass
     return bytes(kept)
+
+
+def _latency_kind(upstream: aiohttp.ClientResponse) -> Kind | None:
+    """How an answer is timed (see latency.py): a POST answered 2xx, streamed or
+    whole; anything else is not."""
+    if upstream.method != "POST" or not 200 <= upstream.status < 300:
+        return None
+    return "stream" if upstream.content_type == "text/event-stream" else "whole"
 
 
 @dataclass(frozen=True)
@@ -526,10 +539,24 @@ class Gateway:
 
     async def _chunks(self, upstream: aiohttp.ClientResponse,
                       flight: InFlight) -> AsyncIterator[bytes]:
-        """The backend's body as it arrives, noting when (see Fleet._end_requests)."""
+        """The backend's body as it arrives, noting when (see Fleet._end_requests),
+        and the answer's time (see latency.py): a streamed one's at its first byte, a
+        whole one's once its last byte is relayed (not if the relay fails first)."""
+        kind = _latency_kind(upstream)
         async for chunk in upstream.content.iter_any():
             flight.last_byte = self._clock()
+            if kind == "stream":
+                self._sample(flight, kind)
+                kind = None   # timed at its first byte only
             yield chunk
+        if kind == "whole":
+            self._sample(flight, kind)
+
+    def _sample(self, flight: InFlight, kind: Kind) -> None:
+        """`flight`'s answer took until its latest byte, unless its target was
+        dropped meanwhile: never resurrect one."""
+        if flight.target in self.fleet.inflight:
+            self.fleet.latency.record(flight.target, kind, flight.last_byte - flight.started)
 
     async def _relay(self, upstream: aiohttp.ClientResponse, resp: web.StreamResponse,
                      up: _Upstream, flight: InFlight) -> None:
@@ -566,7 +593,8 @@ class Gateway:
             "key_set_hash": self.auth.set_hash,
             "targets": {t: {"healthy": fleet.healthy[t],
                             "inflight": fleet.inflight[t],
-                            "draining": t in fleet.draining}
+                            "draining": t in fleet.draining,
+                            "latency": fleet.latency.report(t)}
                         for t in [*fleet.targets, *fleet.draining]},
             "requests": self.num_requests,
             "rejected": self.num_rejected,
@@ -659,6 +687,7 @@ class Gateway:
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
                     f"panofabric_gateway_draining {len(self.fleet.draining)}"),
+            *self.fleet.latency.exposition({t: self.replica_label(t) for t in targets}),
         ]
         return "\n".join(lines) + "\n"
 

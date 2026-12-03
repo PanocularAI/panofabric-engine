@@ -29,6 +29,8 @@ from dataclasses import dataclass
 
 import aiohttp
 
+from panoengine.serve.gateway.latency import Latency
+
 logger = logging.getLogger(__name__)
 
 # A backend that is wedged fails its health probes: once it failed this many in a
@@ -52,9 +54,11 @@ def _rendezvous(session: str, target: str) -> bytes:
 @dataclass(eq=False)
 class InFlight:
     """One request in flight to a target: the deadline that ends it early (see
-    Fleet._end_requests), and when its backend last sent it a byte."""
+    Fleet._end_requests), when it was sent and when its backend last sent it a byte."""
 
+    target: str
     deadline: asyncio.Timeout
+    started: float
     last_byte: float
 
 
@@ -79,6 +83,7 @@ class Fleet:
         # Requests in flight per target, and its failed health probes in a row.
         self._requests: dict[str, set[InFlight]] = {}
         self._misses: dict[str, int] = {}
+        self.latency = Latency(clock)   # per target, kept while it is known
         self.retarget(targets)
 
     def retarget(self, targets: list[str],
@@ -129,6 +134,7 @@ class Fleet:
     def _forget(self, target: str) -> None:
         """What is left of a dropped target: its requests can only hang now."""
         self._misses.pop(target, None)
+        self.latency.forget(target)
         self._end_requests(target, silent_s=0.0)
 
     # ---------------------------- routing ---------------------------- #
@@ -164,7 +170,8 @@ class Fleet:
     def begin(self, target: str) -> InFlight:
         """A request to `target` is in flight from now: counted against its cap."""
         self.inflight[target] = self.inflight.get(target, 0) + 1
-        return InFlight(asyncio.timeout(None), self._clock())
+        now = self._clock()
+        return InFlight(target, asyncio.timeout(None), started=now, last_byte=now)
 
     def track(self, target: str, flight: InFlight) -> None:
         """List `flight` so _end_requests can end it: only once its deadline is

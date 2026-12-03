@@ -44,8 +44,11 @@
 # `POST /gateway/targets` may name targets to DRAIN: they take no new requests
 # and are dropped once their in-flight count reaches 0, or after 120 s. GET
 # /metrics is the FLEET's: every replica's vLLM metrics, each sample labelled
-# replica="<replica_label(target)>" (stable, no address), plus the gateway's own
-# routing counters.
+# replica="<Gateway.replica_label(target)>", plus the gateway's own routing
+# counters. A replica label is an HMAC of the target's address keyed with the
+# admin token (a random per-process key without one): stable for the gateway's
+# lifetime, and no address for key holders to read; errors a client sees name
+# replicas by that label too.
 #
 # Launched by the control plane as a CoordinatorPlan (same pattern as the RL
 # relay); runs standalone too:
@@ -74,6 +77,7 @@ import hmac
 import json
 import logging
 import os
+import secrets
 import signal
 import sys
 import time
@@ -175,13 +179,6 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
             raise ValueError("expires_at must be Unix seconds or null")
         keys[digest.lower()] = KeyEntry(key_id, expires)
     return str(body.get("set_hash") or ""), keys
-
-
-def replica_label(target: str) -> str:
-    """A target's `replica` label in the fleet's metrics: its own (a scale-down
-    that shifts the target list must not hand one replica's series to another)
-    and no backend address (any key holder may read /metrics)."""
-    return hashlib.sha256(target.encode()).hexdigest()[:8]
 
 
 # Metric families whose value only grows: a stale copy is still right.
@@ -303,6 +300,8 @@ class Gateway:
         # the endpoint to everyone (see handle_keys).
         self.auth_required = auth_required or bool(self.keys or self.legacy_keys)
         self.admin_token = admin_token
+        # Keys replica labels: see replica_label.
+        self._label_key = admin_token.encode() or secrets.token_bytes(32)
         self.upstream_key = upstream_key
         self.served_name = served_name or "default"
         self.health_interval_s = health_interval_s
@@ -371,6 +370,13 @@ class Gateway:
             self.inflight.pop(t, None)
             self.healthy.pop(t, None)
             logger.info("target %s drained", t)
+
+    def replica_label(self, target: str) -> str:
+        """A target's `replica` label in the fleet's metrics and in client-facing
+        errors: its own (a scale-down that shifts the target list must not hand
+        one replica's series to another), and keyed with this gateway's secret, so
+        it gives a key holder nothing to recover the backend address from."""
+        return hmac.new(self._label_key, target.encode(), hashlib.sha256).hexdigest()[:8]
 
     def _http(self) -> aiohttp.ClientSession:
         """One long-lived session (connection pool / keep-alive to the
@@ -537,7 +543,7 @@ class Gateway:
                 self.healthy[target] = False   # re-probed by the health loop
             logger.warning("target %s failed mid-request: %s", target, exc)
             if resp is None and retries_left and isinstance(exc, _CONNECT_ERRORS):
-                body = json.dumps({"error": f"upstream {target} unavailable"}).encode()
+                body = json.dumps({"error": self._unavailable(target)}).encode()
                 return _Failed(502, {"Content-Type": "application/json"}, body)
             if counts is not None and (resp is None or resp.status < 400):
                 counts.errors += 1   # a >= 400 status was counted already
@@ -546,8 +552,7 @@ class Gateway:
                 # longer be sent — close the stream and let the client see a
                 # truncated response rather than raising inside aiohttp.
                 return resp
-            return web.json_response(
-                {"error": f"upstream {target} unavailable"}, status=502)
+            return web.json_response({"error": self._unavailable(target)}, status=502)
         finally:
             # A retarget mid-request drops this target from the counters
             # (the scheduler re-points the fleet after every recovery, which
@@ -558,6 +563,9 @@ class Gateway:
             if target in self.inflight:
                 self.inflight[target] = max(0, self.inflight[target] - 1)
                 self._finish_drains()
+
+    def _unavailable(self, target: str) -> str:
+        return f"replica {self.replica_label(target)} unavailable"
 
     async def _relay(self, upstream: aiohttp.ClientResponse,
                      resp: web.StreamResponse, counts, *, strip_usage: bool) -> None:
@@ -634,7 +642,7 @@ class Gateway:
 
     async def handle_metrics(self, request: web.Request) -> web.Response:
         """The fleet's Prometheus metrics: every replica's own (draining ones
-        included), each sample labelled replica="<replica_label(target)>", then
+        included), each sample labelled replica="<self.replica_label(target)>", then
         the gateway's routing counters. Only healthy replicas are scraped, with a
         short timeout, so one that stopped answering cannot hold up the whole
         reply past the dashboard proxy's own timeout; for one that was not
@@ -650,8 +658,8 @@ class Gateway:
         fresh = {t: text for t, text in zip(live, texts) if text is not None}
         self._last_metrics = {t: self._last_metrics[t] for t in known
                               if t in self._last_metrics} | fresh
-        parts = [(replica_label(t), fresh[t]) if t in fresh
-                 else (replica_label(t), monotonic_only(self._last_metrics[t]))
+        parts = [(self.replica_label(t), fresh[t]) if t in fresh
+                 else (self.replica_label(t), monotonic_only(self._last_metrics[t]))
                  for t in known if t in self._last_metrics]
         return web.Response(text=merge_metrics(parts) + self._router_metrics(known),
                             content_type="text/plain")
@@ -672,7 +680,8 @@ class Gateway:
         """The gateway's own counters, per replica where they have one."""
         def per_replica(name: str, kind: str, help_: str, value) -> list[str]:
             return [f"# HELP {name} {help_}", f"# TYPE {name} {kind}",
-                    *(f'{name}{{replica="{replica_label(t)}"}} {value(t)}' for t in targets)]
+                    *(f'{name}{{replica="{self.replica_label(t)}"}} {value(t)}'
+                      for t in targets)]
 
         def single(name: str, kind: str, help_: str, *samples: str) -> list[str]:
             return [f"# HELP {name} {help_}", f"# TYPE {name} {kind}", *samples]

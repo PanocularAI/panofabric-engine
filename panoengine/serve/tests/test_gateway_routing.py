@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import Awaitable, Callable
 
 import aiohttp
@@ -19,7 +20,6 @@ from panoengine.serve.gateway import (
     SESSION_HEADER,
     Gateway,
     merge_metrics,
-    replica_label,
 )
 
 ADMIN = {"Authorization": "Bearer adm"}
@@ -207,8 +207,9 @@ def test_a_backend_that_drops_the_connection_before_answering_is_not_retried():
     async def scenario(s, base, gw, fleet):
         (ok,) = fleet
         gw.inflight[ok.url] = 1   # least-loaded picks the dropping backend first
-        status, _, _ = await _chat(s, base)
+        status, body, _ = await _chat(s, base)
         assert status == 502
+        assert body == {"error": f"replica {gw.replica_label(gw.targets[0])} unavailable"}
         assert (ok.seen, gw.num_retries) == (0, 0)
 
     async def drop(reader, writer):
@@ -224,6 +225,16 @@ def test_a_backend_that_drops_the_connection_before_answering_is_not_retried():
             server.close()
 
     asyncio.run(main())
+
+
+def test_an_unreachable_replica_is_named_by_its_label_not_its_address():
+    """Backend addresses are for the admin routes only."""
+    async def scenario(s, base, gw, fleet):
+        status, body, _ = await _chat(s, base)
+        assert status == 502
+        assert body == {"error": f"replica {gw.replica_label(gw.targets[0])} unavailable"}
+
+    _run(scenario, [], dead=1)
 
 
 # ------------------------------------------------------------------- sticky -- #
@@ -460,7 +471,7 @@ def test_fleet_metrics_label_every_replica_and_add_the_routers_own():
             assert r.status == 200
             text = await r.text()
         lines = text.splitlines()
-        a, b = (replica_label(x.url) for x in fleet)
+        a, b = (gw.replica_label(x.url) for x in fleet)
         assert lines.count("# TYPE vllm:num_requests_running gauge") == 1
         assert f'vllm:num_requests_running{{replica="{a}",model_name="m"}} 2.0' in lines
         assert f'vllm:num_requests_running{{replica="{b}",model_name="m"}} 2.0' in lines
@@ -483,7 +494,7 @@ def test_a_replica_whose_metrics_fail_is_left_out():
         async with s.get(f"{base}/metrics", headers=ADMIN) as r:
             text = await r.text()
         (b,) = fleet
-        label = replica_label(b.url)
+        label = gw.replica_label(b.url)
         assert f'vllm:num_requests_running{{replica="{label}",model_name="m"}} 2.0' in text
         assert text.count(',model_name="m"} 2.0') == 1   # nothing for the dead one
 
@@ -500,7 +511,7 @@ def test_an_unhealthy_replica_is_not_scraped():
         async with s.get(f"{base}/metrics", headers=ADMIN) as r:
             text = await r.text()
         assert "never read" not in text
-        label = replica_label(up.url)
+        label = gw.replica_label(up.url)
         assert f'vllm:num_requests_running{{replica="{label}",model_name="m"}} 2.0' in text
 
     _run(scenario, lambda: [Backend("down", metrics=VLLM_METRICS),
@@ -515,8 +526,8 @@ def test_a_replicas_label_survives_a_fleet_change():
         await _push(s, base, [second.url])
         async with s.get(f"{base}/metrics", headers=ADMIN) as r:
             text = await r.text()
-        assert f'replica="{replica_label(second.url)}",model_name' in text
-        assert replica_label(first.url) != replica_label(second.url)
+        assert f'replica="{gw.replica_label(second.url)}",model_name' in text
+        assert gw.replica_label(first.url) != gw.replica_label(second.url)
 
     _run(scenario, lambda: [Backend("a", metrics=VLLM_METRICS),
                             Backend("b", metrics=VLLM_METRICS)])
@@ -526,7 +537,7 @@ def test_a_replica_that_stops_answering_keeps_its_counters_not_its_gauges():
     """Summed fleet counters must not dip and spike when one replica flaps."""
     async def scenario(s, base, gw, fleet):
         (b,) = fleet
-        series = f'vllm:e2e_request_latency_seconds_count{{replica="{replica_label(b.url)}",'
+        series = f'vllm:e2e_request_latency_seconds_count{{replica="{gw.replica_label(b.url)}",'
         async with s.get(f"{base}/metrics", headers=ADMIN) as r:
             assert series in await r.text()
         gw.healthy[b.url] = False
@@ -549,3 +560,14 @@ def test_merge_metrics_adds_the_replica_label(sample, labelled):
 
 def test_merge_metrics_of_nothing_is_empty():
     assert merge_metrics([]) == ""
+
+
+def test_replica_labels_are_keyed_with_the_gateway_secret():
+    """Stable for one gateway's secret, opaque without it."""
+    t = "http://10.0.0.1:8000"
+    one = Gateway([t], admin_token="one")
+    assert one.replica_label(t) == Gateway([t], admin_token="one").replica_label(t)
+    assert one.replica_label(t) != Gateway([t], admin_token="two").replica_label(t)
+    assert one.replica_label(t) != hashlib.sha256(t.encode()).hexdigest()[:8]
+    # with no admin token, a secret of its own
+    assert Gateway([t]).replica_label(t) != Gateway([t]).replica_label(t)

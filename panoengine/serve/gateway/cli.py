@@ -18,8 +18,22 @@ import time
 
 from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
 from panoengine.serve.gateway.colocated import serve_with_backend, split_backend_argv
+from panoengine.serve.gateway.prefix import PREFIX_CHARS
 
 logger = logging.getLogger(__name__)
+
+
+def prefix_routing_chars(mode: str, chars: int) -> int:
+    """The gateway's prefix_chars for `--prefix-routing MODE` and
+    `--prefix-routing-chars CHARS`: CHARS when on, 0 when off. Raises ValueError for
+    anything else, so a typo fails the launch instead of routing differently."""
+    if mode not in ("on", "off"):
+        raise ValueError(f"prefix routing must be on or off, not {mode!r}")
+    if mode == "off":
+        return 0
+    if chars < 1:
+        raise ValueError(f"prefix routing needs at least 1 character, not {chars}")
+    return chars
 
 
 async def _serve(host: str, port: int, gw: Gateway) -> None:
@@ -60,10 +74,25 @@ def main() -> None:
                         "(they are launched with VLLM_API_KEY set to it), so a "
                         "publicly-reachable replica port cannot bypass this "
                         "gateway's api-key check")
+    p.add_argument("--prefix-routing", default="on",
+                   help="on: send requests that share a prompt prefix to the same "
+                        "replica while its load allows, so its prefix cache hits; off: "
+                        "least-loaded only (env PANOFABRIC_GATEWAY_PREFIX_ROUTING)")
+    p.add_argument("--prefix-routing-chars", type=int, default=PREFIX_CHARS,
+                   help="characters of each leading message (or of a completions "
+                        "prompt) that make a request's prefix (env "
+                        "PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS)")
     gateway_argv, backend = split_backend_argv(sys.argv[1:])
     args = p.parse_args(gateway_argv)
     if backend == []:
         p.error("nothing after `--`: give the backend command to run")
+    try:
+        prefix_chars = prefix_routing_chars(
+            os.environ.get("PANOFABRIC_GATEWAY_PREFIX_ROUTING") or args.prefix_routing,
+            int(os.environ.get("PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS")
+                or args.prefix_routing_chars))
+    except ValueError as exc:
+        p.error(str(exc))
     # Secrets come from the environment (argv is visible in `ps` and lands in
     # cloud job scripts/logs); the flags stay for standalone use.
     api_keys = os.environ.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
@@ -84,6 +113,7 @@ def main() -> None:
                          or args.max_inflight_per_target),
         read_timeout_s=float(os.environ.get("PANOFABRIC_GATEWAY_READ_TIMEOUT_S")
                              or args.read_timeout_s),
+        prefix_chars=prefix_chars,
     )
     if backend:
         sys.exit(asyncio.run(serve_with_backend(args.host, args.port, gw, backend)))

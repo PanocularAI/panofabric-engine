@@ -1,0 +1,291 @@
+# Copyright (c) Panocular AI.
+#
+# Prefix-aware routing: requests that share a prompt prefix go to the same replica
+# (so its prefix cache hits) while its load allows. The key's extraction and the
+# pick rule are pure; the rest runs against fake backends over real sockets (the
+# harness of test_gateway_routing.py).
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from panoengine.serve.gateway import Gateway
+from panoengine.serve.gateway.cli import prefix_routing_chars
+from panoengine.serve.gateway.fleet import PREFIX_SLACK
+from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
+from panoengine.serve.tests.test_gateway_routing import (
+    ADMIN,
+    KEY,
+    Backend,
+    _health,
+    _run,
+    _until,
+)
+
+CHAT = "/v1/chat/completions"
+SYSTEM = "You are a careful assistant. " * 10
+
+
+def _messages(*turns: str | list, system: str = SYSTEM) -> list[dict]:
+    """A conversation: the system prompt, then user and assistant turns in order."""
+    return [{"role": "system", "content": system},
+            *({"role": ("user", "assistant")[i % 2], "content": t}
+              for i, t in enumerate(turns))]
+
+
+def _key(body: dict, path: str = CHAT, chars: int = PREFIX_CHARS) -> str | None:
+    return prefix_key(path, json.dumps(body).encode(), chars=chars)
+
+
+# --------------------------------------------------------------- the key -- #
+
+
+def test_later_turns_of_a_conversation_share_its_key():
+    first = _key({"messages": _messages("What is a cat?")})
+    later = _key({"messages": _messages("What is a cat?", "A small mammal.", "And a dog?"),
+                  "stream": True, "temperature": 0.2})
+    assert first is not None and first == later
+
+
+def test_conversations_that_share_only_a_long_system_prompt_differ():
+    """The cut is per message: a system prompt longer than it still leaves the
+    first question in the key."""
+    long_system = "x" * (3 * PREFIX_CHARS)
+    one = _key({"messages": _messages("What is a cat?", system=long_system)})
+    two = _key({"messages": _messages("What is a dog?", system=long_system)})
+    assert one != two
+
+
+def test_each_message_counts_only_up_to_the_cut():
+    head = "same opening " * 10
+    one = _key({"messages": _messages(head + "and then this")}, chars=len(head))
+    two = _key({"messages": _messages(head + "but then that")}, chars=len(head))
+    assert one == two
+    assert _key({"messages": _messages("a")}) != _key({"messages": _messages("b")})
+
+
+def test_a_multimodal_messages_text_parts_make_its_key():
+    parts = [{"type": "text", "text": "Describe this."},
+             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+    other_image = [parts[0], {"type": "image_url", "image_url": {"url": "data:,BBBB"}}]
+    assert _key({"messages": _messages(parts)}) == _key({"messages": _messages(other_image)})
+    assert _key({"messages": _messages(parts)}) != _key({"messages": _messages("Other.")})
+
+
+def test_a_lone_surrogate_in_a_message_still_makes_a_key():
+    body = b'{"messages": [{"role": "user", "content": "\\ud800"}]}'
+    assert prefix_key(CHAT, body, chars=PREFIX_CHARS) is not None
+
+
+@pytest.mark.parametrize("prompt", ["Once upon a time", ["Once upon a time"]])
+def test_a_completions_key_is_its_prompts_head(prompt):
+    key = _key({"prompt": prompt}, path="/v1/completions", chars=9)
+    assert key is not None
+    assert key == _key({"prompt": "Once upon another"}, path="/v1/completions", chars=9)
+
+
+@pytest.mark.parametrize(("path", "body"), [
+    ("/v1/embeddings", json.dumps({"input": "x"}).encode()),
+    (CHAT, json.dumps({"model": "m"}).encode()),
+    (CHAT, b"not json"),
+    (CHAT, b"[1, 2]"),
+    (CHAT, json.dumps({"messages": "hi"}).encode()),
+    (CHAT, json.dumps({"messages": ["hi"]}).encode()),
+    (CHAT, json.dumps({"messages": []}).encode()),
+    (CHAT, b"[" * 100_000 + b"]" * 100_000),
+    ("/v1/completions", json.dumps({"prompt": ["a", "b"]}).encode()),
+    ("/v1/completions", json.dumps({"prompt": [1, 2, 3]}).encode()),
+    ("/v1/completions", json.dumps({"prompt": ""}).encode()),
+])
+def test_a_request_with_no_usable_prefix_has_no_key(path, body):
+    assert prefix_key(path, body, chars=PREFIX_CHARS) is None
+
+
+# -------------------------------------------------------------- the pick -- #
+
+
+def _fleet(n: int = 3) -> Gateway:
+    gw = Gateway([f"http://r{i}" for i in range(n)])
+    gw.healthy.update(dict.fromkeys(gw.targets, True))
+    return gw
+
+
+def test_a_prefix_goes_to_one_replica_and_different_prefixes_spread():
+    gw = _fleet()
+    assert len({gw.fleet.pick(prefix="p") for _ in range(10)}) == 1
+    assert len({gw.fleet.pick(prefix=f"p{i}") for i in range(30)}) == 3
+    assert (gw.fleet.prefix_hits, gw.fleet.prefix_misses) == (40, 0)
+
+
+def test_a_home_busier_than_the_least_loaded_by_more_than_the_slack_is_passed_over():
+    gw = _fleet()
+    home = gw.fleet.pick(prefix="p")
+    gw.inflight[home] = PREFIX_SLACK   # within the slack of the idle others
+    assert gw.fleet.pick(prefix="p") == home
+    gw.inflight[home] = PREFIX_SLACK + 1
+    assert gw.fleet.pick(prefix="p") != home
+    assert (gw.fleet.prefix_hits, gw.fleet.prefix_misses) == (2, 1)
+
+
+def test_a_full_home_is_passed_over_for_the_least_loaded():
+    gw = _fleet()
+    home = gw.fleet.pick(prefix="p")
+    others = [t for t in gw.targets if t != home]
+    gw.inflight.update({home: 2, others[0]: 1, others[1]: 0})
+    assert gw.fleet.pick(prefix="p", cap=2) == others[1]
+    assert gw.fleet.prefix_misses == 1
+
+
+def test_an_unhealthy_home_hands_its_prefix_to_the_next_replica_and_back():
+    gw = _fleet()
+    home = gw.fleet.pick(prefix="p")
+    gw.healthy[home] = False
+    stand_in = gw.fleet.pick(prefix="p")
+    assert stand_in != home
+    assert gw.fleet.pick(prefix="p") == stand_in
+    gw.healthy[home] = True
+    assert gw.fleet.pick(prefix="p") == home
+
+
+# ------------------------------------------------------------- end to end -- #
+
+
+async def _send(s, base: str, body: dict, *, headers: dict | None = None) -> str:
+    async with s.post(f"{base}{CHAT}", json=body, headers=headers or KEY) as r:
+        assert r.status == 200
+        return (await r.json())["backend"]
+
+
+async def _prefix_counts(s, base: str) -> tuple[int, int]:
+    async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+        lines = (await r.text()).splitlines()
+    counts = [next(line for line in lines
+                   if line.startswith(f'panofabric_gateway_prefix_routing_total{{result="{x}"}}'))
+              for x in ("hit", "miss")]
+    return int(counts[0].rsplit(" ", 1)[1]), int(counts[1].rsplit(" ", 1)[1])
+
+
+def _three() -> list[Backend]:
+    return [Backend(f"b{i}") for i in range(3)]
+
+
+def test_every_turn_of_a_conversation_lands_on_one_replica():
+    async def scenario(s, base, gw, fleet):
+        turns = ["Hi.", "Hello!", "What is a cat?", "A mammal.", "And a dog?"]
+        served = {await _send(s, base, {"messages": _messages(*turns[:n])})
+                  for n in (1, 3, 5)}
+        assert len(served) == 1
+        assert await _prefix_counts(s, base) == (3, 0)
+
+    _run(scenario, _three)
+
+
+def test_conversations_with_one_system_prompt_still_spread():
+    async def scenario(s, base, gw, fleet):
+        long_system = "Follow the house style. " * 500
+        served = {await _send(s, base, {"messages": _messages(f"Question {i}",
+                                                              system=long_system)})
+                  for i in range(20)}
+        assert len(served) > 1
+
+    _run(scenario, _three)
+
+
+def test_a_session_header_wins_over_the_prefix_and_is_not_counted():
+    async def scenario(s, base, gw, fleet):
+        body = {"messages": _messages("What is a cat?")}
+        served = {await _send(s, base, body, headers={**KEY, "X-Session-ID": f"user-{i}"})
+                  for i in range(20)}
+        assert len(served) > 1
+        assert await _prefix_counts(s, base) == (0, 0)
+
+    _run(scenario, _three)
+
+
+def test_a_busy_home_spills_over_and_counts_a_miss():
+    async def scenario(s, base, gw, fleet):
+        body = {"messages": _messages("What is a cat?")}
+        home = await _send(s, base, body)
+        by_name = {b.name: b for b in fleet}
+        gw.inflight[by_name[home].url] = PREFIX_SLACK + 1
+        assert await _send(s, base, body) != home
+        assert await _prefix_counts(s, base) == (1, 1)
+
+    _run(scenario, _three)
+
+
+def test_requests_without_a_prefix_are_routed_least_loaded_and_not_counted():
+    async def scenario(s, base, gw, fleet):
+        served = [await _send(s, base, {"m": 1}) for _ in range(6)]
+        assert sorted(served) == ["b0", "b0", "b1", "b1", "b2", "b2"]
+        assert await _prefix_counts(s, base) == (0, 0)
+
+    _run(scenario, _three)
+
+
+def test_with_prefix_routing_off_requests_are_routed_least_loaded_as_before():
+    async def scenario(s, base, gw, fleet):
+        body = {"messages": _messages("What is a cat?")}
+        served = [await _send(s, base, body) for _ in range(4)]
+        assert sorted(served) == ["a", "a", "b", "b"]
+        assert "prefix-routing" not in (await _health(s, base))["capabilities"]
+        async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+            assert "prefix_routing" not in await r.text()
+
+    _run(scenario, lambda: [Backend("a"), Backend("b")], prefix_chars=0)
+
+
+def test_a_burst_sharing_a_prefix_takes_only_the_slots_there_are():
+    """The body is read before the pick, and nothing awaits between the pick and
+    the slot it takes: a burst whose bodies trail their headers spills from the
+    prefix's full home to the other replica, then gets 429s."""
+    body = json.dumps({"messages": _messages("What is a cat?")}).encode()
+
+    async def call(base: str) -> int:
+        reader, writer = await asyncio.open_connection("127.0.0.1",
+                                                       int(base.rsplit(":", 1)[1]))
+        writer.write(b"POST /v1/chat/completions HTTP/1.1\r\nHost: gw\r\n"
+                     b"Authorization: Bearer k\r\nContent-Type: application/json\r\n"
+                     b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body))
+        await writer.drain()
+        await asyncio.sleep(0.05)   # the body trails the headers
+        writer.write(body)
+        await writer.drain()
+        status = int((await reader.readline()).split()[1])
+        await reader.read()
+        writer.close()
+        return status
+
+    async def scenario(s, base, gw, fleet):
+        for b in fleet:
+            b.hold.clear()
+        burst = [asyncio.ensure_future(call(base)) for _ in range(6)]
+        try:
+            await _until(lambda: sum(f.done() for f in burst) == 2)
+        finally:   # a failure must not leave requests held
+            for b in fleet:
+                b.hold.set()
+        assert sorted([await f for f in burst]) == [200] * 4 + [429] * 2
+        assert [b.seen for b in fleet] == [2, 2]
+        assert await _prefix_counts(s, base) == (2, 2)
+
+    _run(scenario, lambda: [Backend("a"), Backend("b")], max_inflight=2)
+
+
+# ------------------------------------------------------------------- config -- #
+
+
+@pytest.mark.parametrize(("mode", "chars", "expected"), [
+    ("on", 2048, 2048), ("on", 1, 1), ("off", 2048, 0), ("off", 0, 0),
+])
+def test_the_command_line_turns_prefix_routing_on_or_off(mode, chars, expected):
+    assert prefix_routing_chars(mode, chars) == expected
+
+
+@pytest.mark.parametrize(("mode", "chars"), [("yes", 2048), ("", 2048), ("on", 0)])
+def test_a_bad_prefix_routing_setting_is_refused(mode, chars):
+    with pytest.raises(ValueError, match="prefix routing"):
+        prefix_routing_chars(mode, chars)

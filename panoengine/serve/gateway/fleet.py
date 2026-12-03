@@ -13,8 +13,13 @@
 #
 # Routing: a request carrying `X-Session-ID` goes to the same replica while that
 # replica stays healthy and has room (rendezvous hashing over the routable
-# targets, so a fleet change moves only the sessions of the replica that left);
-# others go to the least-loaded one, taking turns when equally loaded.
+# targets, so a fleet change moves only the sessions of the replica that left).
+# A request with a prompt-prefix key (prefix.py) goes to its prefix's home: the
+# key's rendezvous winner among the healthy routable targets, whatever their load,
+# so its prefix cache hits. The home takes it while it has room and at most
+# PREFIX_SLACK more requests in flight than the least-loaded target that has room;
+# otherwise, and for every other request, the least-loaded one takes it, taking
+# turns when equally loaded. A retry is never sent by prefix (its home just failed).
 # `POST /gateway/targets` may name targets to DRAIN: they take no new requests and
 # are dropped once their in-flight count reaches 0, or after 120 s (what is still
 # in flight then is ended, as it is for a target a push leaves out).
@@ -42,12 +47,15 @@ PROBE_TIMEOUT_S = 4.0
 
 SESSION_HEADER = "X-Session-ID"
 DRAIN_S = 120.0
+# How many more requests than the least-loaded target a prefix's home may have in
+# flight and still take one (see the module comment).
+PREFIX_SLACK = 4
 
 
 def _rendezvous(session: str, target: str) -> bytes:
-    """A session's score for a target (highest random weight hashing): the
-    session sticks to its top-scoring target, and when targets come or go only
-    the sessions whose winner changed move."""
+    """A session's (or a prefix key's) score for a target (highest random weight
+    hashing): the session sticks to its top-scoring target, and when targets come
+    or go only the sessions whose winner changed move."""
     return hashlib.sha256(f"{session}\0{target}".encode()).digest()
 
 
@@ -80,6 +88,9 @@ class Fleet:
         # Draining target -> when it is dropped whatever is still in flight.
         self.draining: dict[str, float] = {}
         self._turn = 0   # rotates picks among equally loaded targets
+        # Picks by prefix that went to the prefix's home, and those that did not.
+        self.prefix_hits = 0
+        self.prefix_misses = 0
         # Requests in flight per target, and its failed health probes in a row.
         self._requests: dict[str, set[InFlight]] = {}
         self._misses: dict[str, int] = {}
@@ -139,14 +150,15 @@ class Fleet:
 
     # ---------------------------- routing ---------------------------- #
 
-    def pick(self, session: str | None = None, *, exclude: frozenset[str] = frozenset(),
-             cap: int = 0) -> str | None:
+    def pick(self, session: str | None = None, *, prefix: str | None = None,
+             exclude: frozenset[str] = frozenset(), cap: int = 0) -> str | None:
         """The target for a request: among the healthy routable targets not in
         `exclude` (all of them if none is healthy — cold start, or every target
         flapped — so we forward and let the real error surface instead of
         synthesizing 503s), the ones under `cap` in-flight (0 = no cap); of
-        those, a session's rendezvous-hash winner, else the least-loaded, taking
-        turns among equally loaded ones (an idle fleet would otherwise send
+        those, a session's rendezvous-hash winner, else the `prefix` key's home
+        while its load allows (counted as a hit or a miss), else the least-loaded,
+        taking turns among equally loaded ones (an idle fleet would otherwise send
         every request to its first replica). None when nothing is left to try
         or every candidate is full."""
         room = self._room(exclude, cap)
@@ -154,6 +166,19 @@ class Fleet:
             return None
         if session:
             return max(room, key=lambda t: _rendezvous(session, t))
+        if prefix:
+            return self._by_prefix(prefix, room)
+        return self._least_loaded(room)
+
+    def _by_prefix(self, prefix: str, room: list[str]) -> str:
+        """The prefix's home when it is in `room` and within PREFIX_SLACK of the
+        least-loaded there; else the least-loaded (see the module comment)."""
+        home = max(self._room(frozenset(), 0), key=lambda t: _rendezvous(prefix, t))
+        low = min(self.inflight[t] for t in room)
+        if home in room and self.inflight[home] <= low + PREFIX_SLACK:
+            self.prefix_hits += 1
+            return home
+        self.prefix_misses += 1
         return self._least_loaded(room)
 
     def _least_loaded(self, room: list[str]) -> str:

@@ -627,12 +627,14 @@ def test_saved_steps_skips_incomplete_saves(tmp_path):
     assert ex.saved_steps(tmp_path) == [3, 6]
 
 
-def test_prune_spares_the_export_just_written(tmp_path):
+def test_prune_keeps_the_newest_and_the_export_just_written(tmp_path):
     for step in (2, 4, 6, 8):
         (tmp_path / f"step-{step}").mkdir()
     (tmp_path / ".step-9-x").mkdir()  # an export still being written
-    assert ex.prune(tmp_path, 2, latest=4) == [2, 6]
-    assert sorted(p.name for p in tmp_path.iterdir()) == [".step-9-x", "step-4", "step-8"]
+    assert ex.prune(tmp_path, 2, latest=4) == [2]  # 6 and 8 are newer than 4
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        ".step-9-x", "step-4", "step-6", "step-8",
+    ]
 
 
 _TRAINER = [
@@ -748,12 +750,25 @@ def tiny_run(tmp_path, monkeypatch):
 
 def test_cli_keeps_the_latest_exports_on_disk(tmp_path, tiny_run):
     lines = Lines()
-    for step in (2, 4, 6, 2):  # step 2 again, after it was removed
+    for step in (2, 4, 6):
         assert ex.main(["--step", str(step), *tiny_run], report=lines) == 0
     assert [(s, st) for s, st in lines.statuses if st != "exporting"] == [
-        (2, "ready"), (4, "ready"), (6, "ready"), (2, "removed"), (2, "ready"), (4, "removed"),
+        (2, "ready"), (4, "ready"), (6, "ready"), (2, "removed"),
     ]
-    assert _on_disk(tmp_path) == ["step-2", "step-6"]
+    assert _on_disk(tmp_path) == ["step-4", "step-6"]
+
+
+def test_cli_export_of_an_older_step_removes_no_newer_export(tmp_path, tiny_run):
+    folder = tmp_path / "outputs/checkpoint/r1/replica-0"
+    for step in (3, 9):
+        (folder / f"step-{step}").symlink_to(folder / "step-2")
+    lines = Lines()
+    for step in (6, 9, 3):  # 6 and 9 ready (keep 2), then step 3 on demand
+        assert ex.main(["--step", str(step), *tiny_run], report=lines) == 0
+    assert [(s, st) for s, st in lines.statuses if st != "exporting"] == [
+        (6, "ready"), (9, "ready"), (3, "ready"),
+    ]
+    assert _on_disk(tmp_path) == ["step-3", "step-6", "step-9"]
 
 
 def test_cli_hub_failure_leaves_nothing_on_disk(tmp_path, tiny_run, monkeypatch):

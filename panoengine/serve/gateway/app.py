@@ -72,10 +72,12 @@ from panoengine.serve.gateway.keys import (
 )
 from panoengine.serve.gateway.latency import Kind, answer_kind
 from panoengine.serve.metering import (
+    GENERATION_ROUTES,
     Counts,
     SseUsageFilter,
     UsageMeter,
     ask_for_stream_usage,
+    parse_json,
     usage_from_json,
 )
 
@@ -247,6 +249,7 @@ class Gateway:
         self.num_overloaded = 0
         self.num_rate_limited = 0
         self.num_blocked = 0
+        self.num_bad_request = 0
         # Admission: requests in flight per target before the gateway answers
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
@@ -379,9 +382,14 @@ class Gateway:
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
+        generation = request.method == "POST" and request.path in GENERATION_ROUTES
+        try:
+            req = parse_json(body) if generation else None
+        except ValueError:
+            return self._refused(counts, self._unreadable())
         strip_usage = False
-        if counts is not None and request.method == "POST":
-            body, strip_usage = ask_for_stream_usage(request.path, body)
+        if counts is not None and generation:
+            body, strip_usage = ask_for_stream_usage(request.path, req, body)
         session = request.headers.get(SESSION_HEADER) or None
         # The control plane's reads skip admission: the dashboard must still see
         # a saturated fleet answering. Its playground chats are real load: capped.
@@ -404,6 +412,15 @@ class Gateway:
             counts.requests += 1
             counts.errors += 1
         return response
+
+    def _unreadable(self) -> web.Response:
+        """The 400 for a generation request whose body is not JSON the gateway can
+        parse (nested too deep included): no backend could do useful work with it."""
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": "The request body is not valid JSON, or is nested "
+                                  "too deeply to read.",
+                       "type": "invalid_request_error"}}, status=400)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
         """The 429 for a request every replica is too full to take (it is already
@@ -658,7 +675,8 @@ class Gateway:
                          lambda t: int(self.fleet.healthy.get(t, False))),
             *single("panofabric_gateway_requests_total", "counter",
                     "Requests to the model API past auth, those then refused for a "
-                    "blocked key, a rate limit or capacity included (see rejected_total).",
+                    "blocked key, a rate limit, capacity or a body that could not be "
+                    "read included (see rejected_total).",
                     f"panofabric_gateway_requests_total {self.num_requests}"),
             *single("panofabric_gateway_retries_total", "counter",
                     "Requests retried on another replica.",
@@ -671,7 +689,9 @@ class Gateway:
                     f'panofabric_gateway_rejected_total{{reason="rate_limit"}} '
                     f"{self.num_rate_limited}",
                     f'panofabric_gateway_rejected_total{{reason="blocked"}} '
-                    f"{self.num_blocked}"),
+                    f"{self.num_blocked}",
+                    f'panofabric_gateway_rejected_total{{reason="bad_request"}} '
+                    f"{self.num_bad_request}"),
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
                     f"panofabric_gateway_draining {len(self.fleet.draining)}"),

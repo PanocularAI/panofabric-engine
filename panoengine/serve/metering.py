@@ -22,9 +22,11 @@
 # end. A stream that ends without a usage record (client disconnect, backend
 # crash) is counted as `incomplete`, with its tokens unknown.
 #
-# Nothing here raises on what it reads: a body nested past the JSON parser's depth
-# is treated as not JSON (passed through, unmetered for tokens), and a usage field
-# that is not a non-negative integer is skipped.
+# A generation request's body must be JSON the gateway can parse (parse_json): it
+# answers 400 otherwise, as no backend could do useful work with it and its usage
+# could not be asked for. Nothing here raises on what a BACKEND sends: a response
+# or event nested past the parser's depth has no usage, and a usage field that is
+# not a non-negative integer is skipped.
 
 from __future__ import annotations
 
@@ -33,9 +35,19 @@ import re
 import secrets
 from dataclasses import asdict, dataclass
 
-# What json.loads raises on input it cannot parse: ValueError for bad JSON,
-# RecursionError for JSON nested past the parser's depth.
-_UNPARSABLE = (ValueError, RecursionError)
+# The model API's generation routes: the ones whose requests the gateway parses
+# (to ask for stream usage, route by prefix) and whose answers it times.
+GENERATION_ROUTES = frozenset({"/v1/chat/completions", "/v1/completions",
+                               "/v1/messages", "/v1/responses"})
+
+
+def parse_json(body: bytes) -> object:
+    """`body` parsed. Raises ValueError for anything that is not JSON, nested past
+    the parser's depth included (json.loads raises RecursionError for that)."""
+    try:
+        return json.loads(body)
+    except RecursionError as err:
+        raise ValueError("JSON nested too deep") from err
 
 
 def _tokens(value: object) -> int:
@@ -96,36 +108,29 @@ _STREAM_USAGE_PATHS = frozenset({"/v1/chat/completions", "/v1/completions"})
 _CHUNK_OBJECTS = frozenset({"chat.completion.chunk", "text_completion"})
 
 
-def ask_for_stream_usage(path: str, body: bytes) -> tuple[bytes, bool]:
-    """For a streaming chat/completions request, make the backend send its final
-    usage event.
+def ask_for_stream_usage(path: str, req: object, body: bytes) -> tuple[bytes, bool]:
+    """For a streaming chat/completions request (`req`, its `body` parsed), make the
+    backend send its final usage event.
 
     Returns the body to forward and whether to strip that event: True exactly when
     the gateway asked on the client's behalf, since a client that never asked may not
     expect an event with an empty `choices` list. Any other route, and anything that
     isn't a streaming JSON object, passes through untouched."""
-    if path not in _STREAM_USAGE_PATHS:
-        return body, False
-    try:
-        req = json.loads(body)
-    except _UNPARSABLE:
-        return body, False
-    if not isinstance(req, dict) or not req.get("stream"):
+    if path not in _STREAM_USAGE_PATHS or not isinstance(req, dict) or not req.get("stream"):
         return body, False
     opts = req.get("stream_options")
     if not isinstance(opts, dict):
         opts = {}
     if opts.get("include_usage"):
         return body, False
-    req["stream_options"] = {**opts, "include_usage": True}
-    return json.dumps(req).encode(), True
+    return json.dumps({**req, "stream_options": {**opts, "include_usage": True}}).encode(), True
 
 
 def usage_from_json(body: bytes) -> dict | None:
     """The `usage` record of a non-streaming JSON response, if it has one."""
     try:
-        obj = json.loads(body)
-    except _UNPARSABLE:
+        obj = parse_json(body)
+    except ValueError:
         return None
     usage = obj.get("usage") if isinstance(obj, dict) else None
     return usage if isinstance(usage, dict) else None
@@ -180,8 +185,8 @@ class SseUsageFilter:
             if not line.startswith(b"data:"):
                 continue
             try:
-                obj = json.loads(line[5:].strip())
-            except _UNPARSABLE:
+                obj = parse_json(line[5:].strip())
+            except ValueError:
                 return False
             if not isinstance(obj, dict):
                 return False

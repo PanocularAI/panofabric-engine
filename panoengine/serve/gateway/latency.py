@@ -31,6 +31,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from panoengine.serve.metering import GENERATION_ROUTES
+
 Kind = Literal["stream", "whole"]
 KINDS: tuple[Kind, ...] = ("stream", "whole")
 
@@ -41,9 +43,9 @@ WINDOW_SAMPLES = 1024
 BUCKETS_S = (0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600)
 _LE = (*(f"{b:g}" for b in BUCKETS_S), "+Inf")
 
-# The generation routes. A first byte means a first token on these three only.
-_STREAM_ROUTES = frozenset({"/v1/chat/completions", "/v1/completions", "/v1/messages"})
-_WHOLE_ROUTES = _STREAM_ROUTES | {"/v1/responses"}
+# A first byte means a first token on these generation routes only.
+_STREAM_ROUTES = GENERATION_ROUTES - {"/v1/responses"}
+_WHOLE_ROUTES = GENERATION_ROUTES
 
 METRIC = "panofabric_gateway_latency_seconds"
 # The health fields per kind: what the time measures, then the percentile.

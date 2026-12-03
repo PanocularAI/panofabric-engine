@@ -20,6 +20,7 @@ from panoengine.serve.gateway import (
     SESSION_HEADER,
     Gateway,
     merge_metrics,
+    monotonic_only,
 )
 
 ADMIN = {"Authorization": "Bearer adm"}
@@ -235,6 +236,33 @@ def test_an_unreachable_replica_is_named_by_its_label_not_its_address():
         assert body == {"error": f"replica {gw.replica_label(gw.targets[0])} unavailable"}
 
     _run(scenario, [], dead=1)
+
+
+def test_a_failed_answer_is_kept_whole_when_it_arrives_in_parts():
+    async def slow_503(request):
+        resp = web.StreamResponse(status=503, headers={"Content-Type": "application/json"})
+        await resp.prepare(request)
+        await resp.write(b'{"error": ')
+        await asyncio.sleep(0.05)   # the rest of the body trails
+        await resp.write(b'"busy"}')
+        await resp.write_eof()
+        return resp
+
+    async def scenario(s, base, gw, fleet):
+        async with s.post(f"{base}/v1/chat/completions", json={}, headers=KEY) as r:
+            assert (r.status, await r.text()) == (503, '{"error": "busy"}')
+
+    async def main():
+        app = web.Application()
+        app.add_routes([web.post("/v1/chat/completions", slow_503)])
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            await _serve(scenario, [], extra=[f"http://127.0.0.1:{server.port}"])
+        finally:
+            await server.close()
+
+    asyncio.run(main())
 
 
 # ------------------------------------------------------------------- sticky -- #
@@ -560,6 +588,13 @@ def test_merge_metrics_adds_the_replica_label(sample, labelled):
 
 def test_merge_metrics_of_nothing_is_empty():
     assert merge_metrics([]) == ""
+
+
+def test_monotonic_only_keeps_a_kept_familys_help_and_no_other():
+    text = ("# HELP g a gauge\n# TYPE g gauge\ng 1\n"
+            "# HELP c a counter\n# TYPE c counter\nc_total 5\n"
+            "# HELP g2 another gauge\n# TYPE g2 gauge\ng2 3\n")
+    assert monotonic_only(text) == "# HELP c a counter\n# TYPE c counter\nc_total 5"
 
 
 def test_replica_labels_are_keyed_with_the_gateway_secret():

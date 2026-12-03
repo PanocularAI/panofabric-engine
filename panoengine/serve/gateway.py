@@ -121,8 +121,10 @@ _CONNECT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 _DRAIN_S = 120.0
 _RETRY_AFTER_S = 1
 _SCRAPE_TIMEOUT_S = 2.0
-# How much of a failed answer (a 502/503 body) is kept for the client.
+# How much of a failed answer (a 502/503 body) is kept for the client, and how
+# long reading it may take.
 _FAILED_BODY_LIMIT = 64 * 1024
+_FAILED_BODY_S = 2.0
 
 # The key id requests made with the admin token are metered under.
 ADMIN_KEY_ID = "_admin"
@@ -188,12 +190,15 @@ _MONOTONIC = frozenset({"counter", "histogram", "summary"})
 def monotonic_only(text: str) -> str:
     """`text` (Prometheus exposition) with only its counter, histogram and summary
     families: what may stand in for a replica that did not answer this scrape, so
-    fleet sums don't dip and spike; a gauge from then would be a lie."""
+    fleet sums don't dip and spike; a gauge from then would be a lie. A family's
+    HELP line comes before its TYPE, so the types are read first."""
+    lines = [(line, line.split(None, 3)) for line in text.splitlines()]
+    types = {bits[2]: bits[3].strip() for line, bits in lines
+             if line.startswith("#") and len(bits) >= 4 and bits[1] == "TYPE"}
     keep, out = False, []
-    for line in text.splitlines():
-        bits = line.split(None, 3)
-        if line.startswith("#") and len(bits) >= 4 and bits[1] == "TYPE":
-            keep = bits[3].strip() in _MONOTONIC
+    for line, bits in lines:
+        if line.startswith("#") and len(bits) >= 3 and bits[1] in ("HELP", "TYPE"):
+            keep = types.get(bits[2]) in _MONOTONIC
         if keep:
             out.append(line)
     return "\n".join(out)
@@ -251,6 +256,19 @@ def upstream_key_middleware(api_key: str):
         return await handler(request)
 
     return check
+
+
+async def _read_up_to(content: aiohttp.StreamReader, limit: int,
+                      timeout_s: float) -> bytes:
+    """Up to `limit` bytes of a body: whatever arrived within `timeout_s`."""
+    kept = bytearray()
+    try:
+        async with asyncio.timeout(timeout_s):
+            while len(kept) < limit and (chunk := await content.read(limit - len(kept))):
+                kept += chunk
+    except TimeoutError:
+        pass
+    return bytes(kept)
 
 
 @dataclass(frozen=True)
@@ -523,7 +541,8 @@ class Gateway:
                                and k.lower() != "content-encoding"}
                 if retries_left and upstream.status in _RETRY_STATUSES:
                     logger.warning("target %s answered %d", target, upstream.status)
-                    kept = await upstream.content.read(_FAILED_BODY_LIMIT)
+                    kept = await _read_up_to(upstream.content, _FAILED_BODY_LIMIT,
+                                             _FAILED_BODY_S)
                     return _Failed(upstream.status, out_headers, kept)
                 resp = web.StreamResponse(status=upstream.status,
                                           headers=out_headers)

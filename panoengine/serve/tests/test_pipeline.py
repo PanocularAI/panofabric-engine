@@ -174,3 +174,25 @@ def test_stage0_binds_the_host_serve_host_names():
     runner = srv._serve_in_background(web.Application())
     assert runner.addresses == [("127.0.0.1", port)]
     assert es.build_parser().parse_args(["--stage-dir", "x"]).serve_host == "0.0.0.0"
+
+
+def test_stage0_serve_failure_surfaces_its_cause_at_once():
+    """Regression: only an OSError reached `bound.set()`; any other setup error
+    killed the serving thread and stage 0 waited the full 60 s, then raised with
+    no cause."""
+    import time
+
+    from aiohttp import web
+
+    async def boom(_app):
+        raise ValueError("startup broke")
+
+    app = web.Application()
+    app.on_startup.append(boom)
+    srv = _bare_server()
+    srv.http_host, srv.http_port = "127.0.0.1", 0
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="could not serve") as err:
+        srv._serve_in_background(app)
+    assert time.monotonic() - t0 < 10
+    assert isinstance(err.value.__cause__, ValueError)

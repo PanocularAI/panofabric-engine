@@ -2502,7 +2502,7 @@ train = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", marker = "extra == 'serve'", specifier = ">=3.10" },
+    { name = "aiohttp", marker = "extra == 'serve'", specifier = ">=3.12" },
     { name = "huggingface-hub", marker = "extra == 'serve'" },
     { name = "numpy", marker = "extra == 'serve'" },
     { name = "panofabric-engine", extras = ["decentralized"], marker = "extra == 'train'" },

@@ -146,6 +146,42 @@ def test_a_blocked_key_gets_402_without_reaching_a_backend_and_is_metered():
     _run(scenario, auth_required=True, key_set=_with_blocked())
 
 
+def test_blocking_a_key_that_is_serving_refuses_its_next_request():
+    async def scenario(s, base, gw, seen):
+        assert (await _chat(s, base, "kb"))[0] == 200
+        async with s.put(f"{base}/gateway/keys", json=_with_blocked(), headers=ADMIN) as r:
+            assert r.status == 200
+        status, text = await _chat(s, base, "kb")
+        assert (status, json.loads(text)) == (402, _BUDGET)
+        assert len(seen) == 1
+
+    _run(scenario, auth_required=True, key_set=_with_blocked(blocked=None))
+
+
+@pytest.mark.parametrize(("method", "path", "key", "status"), [
+    ("POST", "/v1/chat/completions", "kb", 402),
+    ("POST", "/v1/chat/completions", "k1", 429),
+    ("GET", "/metrics", "kb", 402),
+    ("GET", "/gateway/health", "k1", 401),
+    ("GET", "/gateway/usage", "k1", 401),
+    ("PUT", "/gateway/keys", "k1", 401),
+    ("POST", "/gateway/targets", "k1", 401),
+])
+def test_refusals_hold_where_a_fresh_response_is_falsy(monkeypatch, method, path, key, status):
+    """Where aiohttp's StreamResponse has no __bool__, a fresh response is an empty
+    mapping and so falsy: no refusal may depend on a response's truth value."""
+    monkeypatch.delattr(web.StreamResponse, "__bool__")
+
+    async def scenario(s, base, gw, seen):
+        await _chat(s, base, "k1")  # spend the one request a minute
+        async with s.request(method, f"{base}{path}", json={"model": "served"},
+                             headers={"Authorization": f"Bearer {key}"}) as r:
+            assert r.status == status
+        assert len(seen) == 1
+
+    _run(scenario, auth_required=True, key_set=_with_blocked(1))
+
+
 def test_a_blocked_key_spends_none_of_its_rate_limit():
     """The block is checked before the rate limit: once lifted, the key still has
     its whole bucket."""

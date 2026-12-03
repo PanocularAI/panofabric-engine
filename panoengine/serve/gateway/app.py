@@ -313,6 +313,14 @@ class Gateway:
 
     # ----------------------- budget and rate limits ----------------------- #
 
+    def _refusal(self, entry: KeyEntry) -> web.Response | None:
+        """The answer for a key that may not send a request now, else None: blocked
+        (checked first, so a blocked key spends none of its rate limit), or over
+        its rate limit. Compared with None, never by truth value: where aiohttp's
+        StreamResponse has no __bool__, a fresh response is falsy."""
+        blocked = self._blocked(entry)
+        return blocked if blocked is not None else self._rate_limited(entry)
+
     def _blocked(self, entry: KeyEntry) -> web.Response | None:
         """A 402 when `entry`'s key is blocked for its workspace's budget; else None."""
         if entry.blocked is None:
@@ -354,9 +362,8 @@ class Gateway:
         # The control plane's own chats are the playground's: counted, but apart.
         meter_id = PLAYGROUND_KEY_ID if admin else key_id
         counts = self.meter.counts(meter_id, self.served_name) if metered else None
-        # A blocked key is refused before its rate limit is consulted, so it spends
-        # none of it. Counted like a capacity 429 below: in requests_total and the meter.
-        if refused := self._blocked(entry) or self._rate_limited(entry):
+        # Counted like a capacity 429 below: in requests_total and the meter.
+        if (refused := self._refusal(entry)) is not None:
             return self._refused(counts, refused)
         # Read the body first: from the pick below until _forward counts the
         # request in flight there must be no await, or a burst of requests would
@@ -544,7 +551,7 @@ class Gateway:
     async def handle_health(self, request: web.Request) -> web.Response:
         """Per-target detail (backend addresses) — the control plane's view. A
         draining target is listed until it is dropped."""
-        if denied := self._require_admin(request):
+        if (denied := self._require_admin(request)) is not None:
             return denied
         fleet = self.fleet
         fleet.finish_drains()
@@ -586,7 +593,7 @@ class Gateway:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
                                      status=401)
-        if refused := self._blocked(entry) or self._rate_limited(entry):
+        if (refused := self._refusal(entry)) is not None:
             return refused
         known = [*self.fleet.targets, *self.fleet.draining]
         live = [t for t in known if self.fleet.healthy.get(t)]
@@ -656,7 +663,7 @@ class Gateway:
         admin token — the plan-time targets are placeholders on cloud
         launches, where island addresses exist only after provisioning), and
         of the targets to drain (see Fleet.retarget)."""
-        if denied := self._require_admin(request):
+        if (denied := self._require_admin(request)) is not None:
             return denied
         body = await request.json()
         try:
@@ -670,7 +677,7 @@ class Gateway:
 
     async def handle_keys(self, request: web.Request) -> web.Response:
         """Control-plane push of the whole key set, replacing the previous one."""
-        if denied := self._require_admin(request):
+        if (denied := self._require_admin(request)) is not None:
             return denied
         try:
             self.auth.replace(await request.json())
@@ -680,7 +687,7 @@ class Gateway:
         return web.json_response({"set_hash": self.auth.set_hash})
 
     async def handle_usage(self, request: web.Request) -> web.Response:
-        if denied := self._require_admin(request):
+        if (denied := self._require_admin(request)) is not None:
             return denied
         return web.json_response(self.meter.snapshot())
 

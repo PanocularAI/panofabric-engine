@@ -48,6 +48,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -74,6 +75,11 @@ UPLOAD_WAIT_S = 1800.0
 # Free space an export needs, in multiples of the model's size in EXPORT_DTYPE: the
 # writer's per-rank shards (``sharded/``) and the merged files coexist until it ends.
 ROOM_FACTOR = 2
+# The timeout of an export's own collectives. The ranks wait in them while rank 0 alone
+# merges the whole model's files.
+# ponytail: a fixed bound, ample for a ~100B model (~200 GB in bf16) on ~50 MB/s
+# storage; derive it from the model size if larger exports run past it.
+GROUP_TIMEOUT = timedelta(hours=3)
 NON_FINITE = "the weights contain NaN/Inf values, so this step was not exported"
 
 Status = Literal["exporting", "ready", "failed", "removed"]
@@ -282,6 +288,33 @@ def _is_rank0() -> bool:
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
+def export_group():
+    """A new gloo group of every rank for one export's collectives, or None when the
+    trainer runs alone. Every rank makes it at the same point (an export), as
+    ``new_group`` requires, and a new one per export means a group a timeout broke is
+    never reused."""
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        return None
+    return dist.new_group(backend="gloo", timeout=GROUP_TIMEOUT)
+
+
+def _all(obj: object, group) -> list:
+    """``obj`` from every rank, in rank order: how the ranks agree on a phase."""
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        return [obj]
+    objs: list = [None] * dist.get_world_size(group)
+    dist.all_gather_object(objs, obj, group=group)
+    return objs
+
+
+def _first(errors: list) -> str | None:
+    return next((e for e in errors if e is not None), None)
+
+
 class Publisher:
     """Rank 0's half of an export: finish the directory, then publish it (Hub, then the
     local copy goes) or keep it (the latest ``keep`` on disk), reporting each outcome.
@@ -428,13 +461,19 @@ class ServingExport:
     Every rank writes its shards; rank 0 publishes (``Publisher``). A failed export is
     reported on its checkpoint and never stops training. ``finish`` exports the final
     state when the last step's save never happened (the data ran out first); the
-    trainer then waits for the uploads (``publisher.wait``). ``group`` (all ranks)
-    carries the export's collectives."""
+    trainer then waits for the uploads (``publisher.wait``). ``make_group`` makes the
+    process group of one export's collectives (``export_group``)."""
 
-    def __init__(self, settings: ExportSettings, publisher: Publisher, *, group=None) -> None:
+    def __init__(
+        self,
+        settings: ExportSettings,
+        publisher: Publisher,
+        *,
+        make_group: Callable[[], object] = export_group,
+    ) -> None:
         self.settings = settings
         self.publisher = publisher
-        self.group = group
+        self.make_group = make_group
         self._exported: int | None = None
 
     def install(self, engine) -> None:
@@ -456,62 +495,80 @@ class ServingExport:
         if step > 0 and step != self._exported:
             self.export(engine.checkpointer, step)
 
-    def _all(self, obj: object) -> list:
-        """``obj`` from every rank, in rank order: how the ranks agree on a phase."""
-        import torch.distributed as dist
-
-        if not dist.is_initialized():
-            return [obj]
-        objs: list = [None] * dist.get_world_size(self.group)
-        dist.all_gather_object(objs, obj, group=self.group)
-        return objs
-
     def export(self, checkpointer, step: int) -> None:
         """Write ``step``'s HF directory from the live model through ``checkpointer``.
 
-        Every phase ends with all ranks agreeing on how it went, so a failure on any
-        rank (no room, NaN/Inf weights, an OOM, a write error) skips the rest of the
-        export on every rank together and training goes on in step; rank 0 reports
-        the first error. The write itself (``write_hf``) spreads its failures."""
+        The export runs in phases (room, cast, ``to_hf``, write) and all ranks agree on
+        how each one went before the next, so a failure on any rank (no room, NaN/Inf
+        in its shard, an OOM) skips the rest on every rank together, before ``to_hf``'s
+        own collectives on the training group, and training goes on in step. The write
+        (``write_hf``) spreads its own failures. Rank 0 reports the first error. Nothing
+        here raises: if the ranks cannot even agree (the export's group failed), each
+        gives up on its own."""
         from torch.distributed.checkpoint import CheckpointException
         from torchtitan.components.checkpointer import MODEL
 
         self._exported = step
         rank0 = _is_rank0()
-        if rank0:
-            self.publisher.report(step, "exporting")
         tmp: Path | None = None
         error: str | None = None
-        state = checkpointer.states[MODEL].state_dict()
-        if rank0:  # decides where to write and whether it fits
-            try:
-                error = self.publisher.room_error(_nbytes(state))
-                tmp = None if error else self.publisher.workdir(step)
-            except Exception as e:  # agreed on below
-                error = _cause(e)
-        tmp, error = self._all((tmp, error))[0]
-        hf_state, adapter = None, getattr(checkpointer, "sd_adapter", None)
-        if error is None:
-            try:
-                if adapter is None:
-                    raise ValueError("the model has no Hugging Face state-dict adapter")
-                hf_state = adapter.to_hf(_cast(state))
-            except Exception as e:  # agreed on below
-                logger.exception("checkpoint export of step %d failed", step)
-                error = _cause(e)
-            error = next((e for e in self._all(error) if e is not None), None)
-        if error is None:
-            try:
-                write_hf(hf_state, tmp, adapter.fqn_to_index_mapping, self.group)
-            except (Exception, CheckpointException) as e:  # every rank raises alike
-                logger.exception("checkpoint export of step %d failed", step)
-                error = _cause(e)
+        group = cast = hf_state = adapter = None
+        try:
+            if rank0:
+                self.publisher.report(step, "exporting")
+            group = self.make_group()
+            state = checkpointer.states[MODEL].state_dict()
+            if rank0:  # decides where to write and whether it fits
+                try:
+                    error = self.publisher.room_error(_nbytes(state))
+                    tmp = None if error else self.publisher.workdir(step)
+                except Exception as e:  # agreed on below
+                    error = _cause(e)
+            tmp, error = _all((tmp, error), group)[0]
+            if error is None:
+                try:
+                    cast = _cast(state)  # raises on NaN/Inf in this rank's shard
+                except Exception as e:  # agreed on below
+                    logger.exception("checkpoint export of step %d failed", step)
+                    error = _cause(e)
+                error = _first(_all(error, group))
+            if error is None:
+                adapter = getattr(checkpointer, "sd_adapter", None)
+                try:
+                    if adapter is None:
+                        raise ValueError("the model has no Hugging Face state-dict adapter")
+                    hf_state = adapter.to_hf(cast)
+                except Exception as e:  # agreed on below
+                    logger.exception("checkpoint export of step %d failed", step)
+                    error = _cause(e)
+                error = _first(_all(error, group))
+            if error is None:
+                write_hf(hf_state, tmp, adapter.fqn_to_index_mapping, group)
+        except (Exception, CheckpointException) as e:  # boundary: never stops training
+            logger.exception("checkpoint export of step %d failed", step)
+            error = error or _cause(e)
+        finally:
+            _destroy(group)
         if not rank0:
             return
-        if error is None:
-            self.publisher.publish(step, tmp)
-        else:
-            self.publisher.fail(step, tmp, error)
+        try:
+            if error is None:
+                self.publisher.publish(step, tmp)
+            else:
+                self.publisher.fail(step, tmp, error)
+        except Exception:  # boundary: never stops training
+            logger.exception("publishing the step %d export failed", step)
+
+
+def _destroy(group) -> None:
+    import torch.distributed as dist
+
+    if group is None:
+        return
+    try:
+        dist.destroy_process_group(group)
+    except Exception:  # its connections go with the process anyway
+        logger.exception("closing an export's process group failed")
 
 
 def install_from_env(
@@ -525,12 +582,7 @@ def install_from_env(
         raise ValueError("PF_EXPORT_POLICY needs checkpointing on (--enable_checkpoint)")
     hub = HfHub(env.get("HF_TOKEN")) if settings.hub_repo else None
     publisher = Publisher(settings, hf_assets=Path(hf_assets_path or "."), hub=hub)
-    # The export's own collectives, on gloo: their timeout is not the training one,
-    # and rank 0 alone merges the written files while the others wait.
-    import torch.distributed as dist
-
-    group = dist.new_group(backend="gloo") if dist.is_initialized() else None
-    exporter = ServingExport(settings, publisher, group=group)
+    exporter = ServingExport(settings, publisher)
     exporter.install(engine)
     return exporter
 

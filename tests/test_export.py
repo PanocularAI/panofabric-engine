@@ -291,6 +291,49 @@ def test_export_needs_room_on_disk(tmp_path):
     assert _on_disk(tmp_path) == []
 
 
+def test_export_group_that_cannot_be_made_fails_the_export_not_training(tmp_path):
+    def make_group():
+        raise RuntimeError("the export's process group could not be made")
+
+    lines = Lines()
+    settings = ex.ExportSettings("final", tmp_path / "exports", None, 2)
+    publisher = ex.Publisher(settings, hf_assets=_base_repo(tmp_path), report=lines)
+    exporter = ex.ServingExport(settings, publisher, make_group=make_group)
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 2)
+    assert lines.rows == [
+        {"step": 2, "status": "exporting"},
+        {"step": 2, "status": "failed", "error": "the export's process group could not be made"},
+    ]
+    assert _on_disk(tmp_path) == []
+
+
+def test_each_export_gets_a_new_process_group(tmp_path):
+    made = []
+    settings = ex.ExportSettings("every_save", tmp_path / "exports", None, 2)
+    publisher = ex.Publisher(settings, hf_assets=_base_repo(tmp_path), report=Lines())
+    exporter = ex.ServingExport(settings, publisher, make_group=lambda: made.append(1))
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 4)  # saves at 2 and 4
+    assert len(made) == 2  # a group broken by one export is never reused
+
+
+def test_a_failure_after_the_export_is_in_place_does_not_stop_training(tmp_path):
+    class ClosedStdout(Lines):
+        def __call__(self, step, status, **fields):
+            super().__call__(step, status, **fields)
+            if status == "removed":
+                raise BrokenPipeError("stdout is closed")
+
+    lines = ClosedStdout()
+    settings = ex.ExportSettings("every_save", tmp_path / "exports", None, 1)
+    publisher = ex.Publisher(settings, hf_assets=_base_repo(tmp_path), report=lines)
+    exporter = ex.ServingExport(settings, publisher)
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 6)  # step 4's export removes step 2's, and reporting that fails
+    assert [s for s, status in lines.statuses if status == "ready"] == [2, 4, 6]
+
+
 def test_hub_export_commits_each_step_to_the_run_s_one_repo(tmp_path):
     hub = FakeHub()
     exporter, lines = _exporter(tmp_path, "every_save", hub=hub, hub_repo="ws-r1", keep=5)
@@ -416,11 +459,34 @@ def test_emit_writes_the_line_and_its_newline_at_once(monkeypatch):
 _FULL = torch.arange(12, dtype=torch.float32).reshape(6, 2)
 
 
-def _rank_export(rank: int, root: Path, fail_rank: int | None) -> None:
-    """One trainer rank of a two-rank gloo job exporting step 4 (spawned): each rank
-    holds half of ``weight`` and writes it, rank 0 merges the halves."""
-    from torch.distributed.device_mesh import init_device_mesh
+class ReplicatingAdapter(FakeAdapter):
+    """An adapter whose ``to_hf`` runs a collective on the training group, as a real
+    one does when it reshapes a sharded weight (gathers it whole first)."""
+
+    def to_hf(self, state):
+        from torch.distributed.tensor import Replicate
+
+        weight = state["weight"]
+        return {**state, "weight": weight.redistribute(weight.device_mesh, [Replicate()])}
+
+
+def _sharded_checkpointer(mesh, adapter, *, nan: bool = False) -> FakeCheckpointer:
     from torch.distributed.tensor import Shard, distribute_tensor
+
+    weight = distribute_tensor(_FULL, mesh, [Shard(0)])
+    if nan:
+        weight.to_local()[0, 0] = float("nan")  # in this rank's half only
+    checkpointer = FakeCheckpointer(adapter=adapter)
+    checkpointer.states["model"] = ShardedState({"weight": weight, "bias": torch.ones(2)})
+    return checkpointer
+
+
+def _rank_export(rank: int, root: Path, case: str) -> None:
+    """One trainer rank of a two-rank gloo job (spawned): each rank holds half of
+    ``weight``. It exports step 4 per ``case`` (``ok``; ``failN``: rank N fails in a
+    to_hf with no collective; ``nanN``: rank N's half holds a NaN), then step 6
+    cleanly."""
+    from torch.distributed.device_mesh import init_device_mesh
 
     dist.init_process_group(
         "gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2
@@ -429,12 +495,15 @@ def _rank_export(rank: int, root: Path, fail_rank: int | None) -> None:
         lines = Lines()
         settings = ex.ExportSettings("final", root / "exports", None, 2)
         publisher = ex.Publisher(settings, hf_assets=root / "base", report=lines)
-        exporter = ex.ServingExport(settings, publisher, group=dist.new_group(backend="gloo"))
-        fail = OSError(f"disk full on rank {rank}") if rank == fail_rank else None
-        weight = distribute_tensor(_FULL, init_device_mesh("cpu", (2,)), [Shard(0)])
-        checkpointer = FakeCheckpointer(adapter=FakeAdapter(fail=fail))
-        checkpointer.states["model"] = ShardedState({"weight": weight, "bias": torch.ones(2)})
-        exporter.export(checkpointer, 4)
+        exporter = ex.ServingExport(settings, publisher)
+        mesh = init_device_mesh("cpu", (2,))
+        if case.startswith("fail"):
+            fail = OSError(f"disk full on rank {rank}") if case == f"fail{rank}" else None
+            adapter = FakeAdapter(fail=fail)
+        else:
+            adapter = ReplicatingAdapter()
+        exporter.export(_sharded_checkpointer(mesh, adapter, nan=case == f"nan{rank}"), 4)
+        exporter.export(_sharded_checkpointer(mesh, ReplicatingAdapter()), 6)
         in_step = torch.ones(1)
         dist.all_reduce(in_step)  # training goes on: every rank is back in step
         (root / f"rank{rank}.json").write_text(json.dumps([lines.rows, in_step.item()]))
@@ -443,17 +512,18 @@ def _rank_export(rank: int, root: Path, fail_rank: int | None) -> None:
 
 
 @pytest.mark.parametrize(
-    ("fail_rank", "rank0_rows"),
+    ("case", "error"),
     [
-        (None, ["exporting", "ready"]),
-        (1, ["exporting", "failed"]),
-        (0, ["exporting", "failed"]),
+        ("ok", None),
+        ("fail1", "disk full on rank 1"),
+        ("fail0", "disk full on rank 0"),
+        ("nan1", ex.NON_FINITE),
     ],
 )
-def test_ranks_agree_on_each_phase_of_an_export(tmp_path, fail_rank, rank0_rows):
+def test_ranks_agree_on_each_phase_of_an_export(tmp_path, case, error):
     _base_repo(tmp_path)
     ctx = multiprocessing.get_context("spawn")
-    procs = [ctx.Process(target=_rank_export, args=(r, tmp_path, fail_rank)) for r in (0, 1)]
+    procs = [ctx.Process(target=_rank_export, args=(r, tmp_path, case)) for r in (0, 1)]
     for p in procs:
         p.start()
     try:
@@ -466,17 +536,18 @@ def test_ranks_agree_on_each_phase_of_an_export(tmp_path, fail_rank, rank0_rows)
     (rows0, sum0), (rows1, sum1) = (
         json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1)
     )
-    assert [r["status"] for r in rows0] == rank0_rows
     assert rows1 == []  # rank 0 alone reports
     assert sum0 == sum1 == 2.0
-    if fail_rank is not None:
-        assert rows0[-1]["error"] == f"disk full on rank {fail_rank}"
-        assert _on_disk(tmp_path) == []
-    else:
-        assert _on_disk(tmp_path) == ["step-4"]
-        [merged] = (tmp_path / "exports" / "step-4").glob("*.safetensors")
-        with safe_open(merged, "pt") as f:
-            assert torch.equal(f.get_tensor("weight"), _FULL.to(torch.bfloat16))
+    step4 = "ready" if error is None else "failed"
+    assert [(r["step"], r["status"]) for r in rows0] == [
+        (4, "exporting"), (4, step4), (6, "exporting"), (6, "ready"),
+    ]
+    if error is not None:
+        assert rows0[1]["error"] == error
+    assert _on_disk(tmp_path) == (["step-6"] if error else ["step-4", "step-6"])
+    [merged] = (tmp_path / "exports" / "step-6").glob("*.safetensors")
+    with safe_open(merged, "pt") as f:
+        assert torch.equal(f.get_tensor("weight"), _FULL.to(torch.bfloat16))
 
 
 # ----------------------------------------------------------- from a save on disk

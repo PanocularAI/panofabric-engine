@@ -39,8 +39,9 @@
 # THIS gateway, so a key used on three endpoints may make 3N a minute.
 #
 # Request ids: every /v1/* answer carries `X-Request-Id`, the client's own when it
-# sent a usable one (<= 128 visible ASCII characters), else a fresh one; the
-# backend gets the same id, so it ties a client's report to the backend's logs.
+# sent a usable one (<= 128 visible ASCII characters), else a fresh one. The backend
+# gets that id (a client's with a random suffix, as vLLM uses it as its engine
+# request id), so a support report leads to the backend's logs.
 #
 # Routing on a fleet: a request carrying `X-Session-ID` goes to the same replica
 # while that replica stays healthy and has room (rendezvous hashing over the
@@ -50,12 +51,12 @@
 # another target, at most twice. With `--max-inflight-per-target N` (or env
 # PANOFABRIC_GATEWAY_MAX_INFLIGHT) a request that finds every replica at N
 # in-flight gets 429 + Retry-After instead of queueing without bound (admin
-# reads are exempt, so the dashboard still sees a saturated fleet).
-# `POST /gateway/targets` may name targets to DRAIN: they take no new requests
-# and are dropped once their in-flight count reaches 0, or after 120 s. GET
-# /metrics is the FLEET's: every replica's vLLM metrics, each sample labelled
-# replica="<replica_label(target)>" (stable, no address), plus the gateway's own
-# routing counters.
+# READS are exempt, so the dashboard still sees a saturated fleet; playground
+# chats are not). `POST /gateway/targets` may name targets to DRAIN: they take no
+# new requests and are dropped once their in-flight count reaches 0, or after
+# 120 s. GET /metrics is the FLEET's: every replica's vLLM metrics, each sample
+# labelled replica="<replica_label(target)>" (stable, no address), plus the
+# gateway's own routing counters.
 #
 # Launched by the control plane as a CoordinatorPlan (same pattern as the RL
 # relay); runs standalone too:
@@ -283,13 +284,17 @@ class KeyRateLimiter:
         return (1.0 - tokens) / rate
 
 
-def request_id(request: web.Request) -> str:
-    """The client's X-Request-Id when it is usable, else a fresh one."""
+def request_ids(request: web.Request) -> tuple[str, str]:
+    """(the id the answer carries, the id the backend gets). The client's own
+    X-Request-Id when it is usable, else a fresh one. vLLM takes the header as its
+    engine request id, so a client's id reaches the backend with a random suffix:
+    two clients sending the same id at once must not collide there."""
     given = request.headers.get(REQUEST_ID_HEADER, "")
     if 0 < len(given) <= _MAX_REQUEST_ID and given.isascii() and given.isprintable() \
             and " " not in given:
-        return given
-    return secrets.token_hex(16)
+        return given, f"{given}-{secrets.token_hex(4)}"
+    fresh = secrets.token_hex(16)
+    return fresh, fresh
 
 
 def upstream_key_middleware(api_key: str):
@@ -494,7 +499,8 @@ class Gateway:
     # ---------------------------- proxying ---------------------------- #
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
-        request["request_id"] = request_id(request)  # stamped on the answer, see app()
+        # Stamped on the answer (see app()); the backend gets its own unique one.
+        request["request_id"], backend_id = request_ids(request)
         entry = self.entry_for(request)
         if entry is None:
             self.num_rejected += 1
@@ -526,8 +532,8 @@ class Gateway:
             body, strip_usage = ask_for_stream_usage(request.path, body)
         session = request.headers.get(SESSION_HEADER) or None
         # The control plane's reads skip admission: the dashboard must still see
-        # a saturated fleet answering.
-        cap = 0 if key_id == ADMIN_KEY_ID else self.max_inflight
+        # a saturated fleet answering. Its playground chats are real load: capped.
+        cap = 0 if admin and request.method == "GET" else self.max_inflight
         target = self.pick(session, cap=cap)
         self.num_requests += 1
         if counts is not None:
@@ -549,7 +555,7 @@ class Gateway:
                 | ({"authorization"} if self.upstream_key else set()))
         headers = {k: v for k, v in request.headers.items()
                    if k.lower() not in drop}
-        headers[REQUEST_ID_HEADER] = request["request_id"]
+        headers[REQUEST_ID_HEADER] = backend_id
         if self.upstream_key:
             headers["Authorization"] = f"Bearer {self.upstream_key}"
         upstream = _Upstream(headers, body, counts, strip_usage)

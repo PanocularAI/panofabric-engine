@@ -5,7 +5,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
+
 import pytest
+from aiohttp import web
 
 from panoengine.serve.gateway import (
     PLAYGROUND_KEY_ID,
@@ -14,6 +18,9 @@ from panoengine.serve.gateway import (
     parse_key_set,
 )
 from panoengine.serve.tests.test_gateway import ADMIN, _chat, _run, _usage
+from panoengine.serve.tests.test_gateway_routing import Backend, _until
+from panoengine.serve.tests.test_gateway_routing import _chat as _fleet_chat
+from panoengine.serve.tests.test_gateway_routing import _run as _run_fleet
 
 
 def _limited(rpm: int | None, *, key_id: str = "ik_1", raw: str = "k1") -> dict:
@@ -89,27 +96,54 @@ def test_a_pushed_limit_applies_to_the_next_request():
 # ------------------------------------------------------------ request id -- #
 
 
-def test_every_proxied_response_carries_a_request_id_the_backend_saw_too():
-    async def scenario(s, base, gw, seen):
-        async with s.post(f"{base}/v1/chat/completions", json={"model": "served"},
-                          headers={"Authorization": "Bearer k1"}) as r:
-            first = r.headers["X-Request-Id"]
-        async with s.post(f"{base}/v1/chat/completions", json={"model": "served"},
-                          headers={"Authorization": "Bearer k1"}) as r:
-            assert r.headers["X-Request-Id"] != first
+def _rid(headers: dict) -> str:
+    return next(v for k, v in headers.items() if k.lower() == "x-request-id")
+
+
+class _Recording(Backend):
+    """A fake replica that also records the X-Request-Id of each /v1 request."""
+
+    def __init__(self) -> None:
+        self.ids: list[str] = []
+        super().__init__("b")
+
+    def _app(self) -> web.Application:
+        app = super()._app()
+
+        @web.middleware
+        async def record(request, handler):
+            if request.path.startswith("/v1/"):
+                self.ids.append(request.headers.get("X-Request-Id", ""))
+            return await handler(request)
+
+        app.middlewares.append(record)
+        return app
+
+
+def test_a_request_id_the_gateway_assigns_is_the_one_the_backend_gets():
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        first = _rid((await _fleet_chat(s, base))[2])
+        second = _rid((await _fleet_chat(s, base))[2])
+        assert first != second
         assert len(first) >= 16
+        assert b.ids == [first, second]
 
-    _run(scenario, auth_required=True, key_set=_limited(None))
+    _run_fleet(scenario, lambda: [_Recording()])
 
 
-def test_a_clients_own_request_id_is_echoed():
-    async def scenario(s, base, gw, seen):
-        async with s.post(f"{base}/v1/chat/completions", json={"model": "served"},
-                          headers={"Authorization": "Bearer k1",
-                                   "X-Request-Id": "client-42"}) as r:
-            assert r.headers["X-Request-Id"] == "client-42"
+def test_a_clients_own_request_id_is_echoed_and_made_unique_for_the_backend():
+    """vLLM takes X-Request-Id as its engine request id: two clients sending the same
+    id at once must not collide in the shared backend."""
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        mine = {"Authorization": "Bearer k", "X-Request-Id": "client-42"}
+        replies = await asyncio.gather(*(_fleet_chat(s, base, headers=mine) for _ in range(2)))
+        assert [_rid(h) for _, _, h in replies] == ["client-42", "client-42"]
+        assert all(re.fullmatch(r"client-42-[0-9a-f]{8}", i) for i in b.ids)
+        assert len(set(b.ids)) == 2
 
-    _run(scenario, auth_required=True, key_set=_limited(None))
+    _run_fleet(scenario, lambda: [_Recording()])
 
 
 @pytest.mark.parametrize("bad", ["x" * 200, "has space", "new\tline"])
@@ -148,3 +182,20 @@ def test_the_control_planes_chats_are_metered_as_the_playground():
         assert ("_admin", "served") not in usage
 
     _run(scenario, auth_required=True, key_set=_limited(1))
+
+
+def test_playground_chats_take_a_place_in_a_full_fleet_like_any_other():
+    """Only the control plane's READS skip admission: a playground chat is real load."""
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.hold.clear()
+        pending = asyncio.ensure_future(_fleet_chat(s, base))
+        await _until(lambda: gw.inflight[b.url] == 1)
+        status, _, headers = await _fleet_chat(s, base, headers=ADMIN)
+        assert status == 429 and headers["Retry-After"] == "1"
+        async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+            assert r.status == 200
+        b.hold.set()
+        assert (await pending)[0] == 200
+
+    _run_fleet(scenario, lambda: [Backend("b")], max_inflight=1)

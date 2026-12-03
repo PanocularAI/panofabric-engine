@@ -99,8 +99,8 @@ def test_a_pushed_limit_applies_to_the_next_request():
 
 # ---------------------------------------------------------- budget block -- #
 
-_BUDGET = {"error": {"message": "This key's workspace is over its budget; a workspace "
-                                "owner can raise it.",
+_BUDGET = {"error": {"message": "This key's workspace is over its budget; it is accepted "
+                                "again once the budget is raised or renewed.",
                      "type": "budget_exceeded"}}
 
 

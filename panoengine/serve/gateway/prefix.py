@@ -28,7 +28,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 
 # Characters from each end of a leading message (from the start of a prompt) the
 # key covers, by default: about 500 tokens.
@@ -85,18 +84,10 @@ def _prompt_head(prompt: object, chars: int) -> str | None:
     return prompt[:chars] if isinstance(prompt, str) and prompt else None
 
 
-def prefix_key(path: str, body: bytes, *, chars: int) -> str | None:
-    """The routing key of a request to `path` with this JSON `body` (see the module
-    comment), or None when it has none."""
-    if path not in (_CHAT, _COMPLETIONS):
-        return None
-    # ponytail: a second parse of the body (metering parses it too); share one
-    # parse if large bodies ever show up in the gateway's CPU.
-    try:
-        req = json.loads(body)
-    except (ValueError, RecursionError):   # not JSON, or nested past the parser's depth
-        return None
-    if not isinstance(req, dict):
+def prefix_key(path: str, req: object, *, chars: int) -> str | None:
+    """The routing key of a request to `path` whose parsed JSON body is `req` (see
+    the module comment), or None when it has none."""
+    if path not in (_CHAT, _COMPLETIONS) or not isinstance(req, dict):
         return None
     head = (_chat_head(req.get("messages"), chars) if path == _CHAT
             else _prompt_head(req.get("prompt"), chars))

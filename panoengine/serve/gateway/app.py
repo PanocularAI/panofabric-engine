@@ -400,7 +400,7 @@ class Gateway:
         if counts is not None and generation:
             body, strip_usage = ask_for_stream_usage(request.path, req, body)
         session = request.headers.get(SESSION_HEADER) or None
-        prefix = None if session else self._prefix_key(request, body)   # a session wins
+        prefix = None if session else self._prefix_key(request.path, req)   # a session wins
         # The control plane's reads skip admission: the dashboard must still see
         # a saturated fleet answering. Its playground chats are real load: capped.
         cap = 0 if admin and request.method == "GET" else self.max_inflight
@@ -416,12 +416,12 @@ class Gateway:
             return await self._with_retries(request, target, upstream, session=session,
                                             cap=cap)
 
-    def _prefix_key(self, request: web.Request, body: bytes) -> str | None:
-        """`request`'s prefix-routing key (prefix.py) when prefix routing is on and
-        there is a replica to choose."""
+    def _prefix_key(self, path: str, req: object) -> str | None:
+        """The prefix-routing key (prefix.py) of a request to `path` whose parsed body
+        is `req`, when prefix routing is on and there is a replica to choose."""
         if not self.prefix_chars or len(self.fleet.targets) < 2:
             return None
-        return prefix_key(request.path, body, chars=self.prefix_chars)
+        return prefix_key(path, req, chars=self.prefix_chars)
 
     def _refused(self, counts: Counts | None, response: web.Response) -> web.Response:
         """`response`, for a request refused before reaching a backend: counted in

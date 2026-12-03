@@ -37,7 +37,7 @@ def _messages(*turns: str | list, system: str = SYSTEM) -> list[dict]:
 
 
 def _key(body: dict, path: str = CHAT, chars: int = PREFIX_CHARS) -> str | None:
-    return prefix_key(path, json.dumps(body).encode(), chars=chars)
+    return prefix_key(path, body, chars=chars)
 
 
 # --------------------------------------------------------------- the key -- #
@@ -91,7 +91,7 @@ def test_a_messages_images_are_part_of_its_key():
 
 
 def test_a_lone_surrogate_in_a_message_still_makes_a_key():
-    body = b'{"messages": [{"role": "user", "content": "\\ud800"}]}'
+    body = json.loads(b'{"messages": [{"role": "user", "content": "\\ud800"}]}')
     assert prefix_key(CHAT, body, chars=PREFIX_CHARS) is not None
 
 
@@ -103,17 +103,16 @@ def test_a_completions_key_is_its_prompts_head(prompt):
 
 
 @pytest.mark.parametrize(("path", "body"), [
-    ("/v1/embeddings", json.dumps({"input": "x"}).encode()),
-    (CHAT, json.dumps({"model": "m"}).encode()),
-    (CHAT, b"not json"),
-    (CHAT, b"[1, 2]"),
-    (CHAT, json.dumps({"messages": "hi"}).encode()),
-    (CHAT, json.dumps({"messages": ["hi"]}).encode()),
-    (CHAT, json.dumps({"messages": []}).encode()),
-    (CHAT, b"[" * 100_000 + b"]" * 100_000),
-    ("/v1/completions", json.dumps({"prompt": ["a", "b"]}).encode()),
-    ("/v1/completions", json.dumps({"prompt": [1, 2, 3]}).encode()),
-    ("/v1/completions", json.dumps({"prompt": ""}).encode()),
+    ("/v1/embeddings", {"input": "x"}),
+    (CHAT, {"model": "m"}),
+    (CHAT, None),
+    (CHAT, [1, 2]),
+    (CHAT, {"messages": "hi"}),
+    (CHAT, {"messages": ["hi"]}),
+    (CHAT, {"messages": []}),
+    ("/v1/completions", {"prompt": ["a", "b"]}),
+    ("/v1/completions", {"prompt": [1, 2, 3]}),
+    ("/v1/completions", {"prompt": ""}),
 ])
 def test_a_request_with_no_usable_prefix_has_no_key(path, body):
     assert prefix_key(path, body, chars=PREFIX_CHARS) is None

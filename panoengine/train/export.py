@@ -49,8 +49,7 @@ logger = logging.getLogger(__name__)
 
 POLICIES = ("final", "every_save")
 # The base-repo files a served directory needs besides the weights: the same list the
-# control plane fetches as a repo's tokenizer + config (spec/engine.py
-# HF_TOKENIZER_PATTERNS).
+# control plane fetches as a repo's tokenizer + config.
 BASE_FILES = (
     "config.json",
     "generation_config.json",

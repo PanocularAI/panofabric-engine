@@ -240,7 +240,7 @@ class Gateway:
         self.num_retries = 0
         self.num_overloaded = 0
         self.num_rate_limited = 0
-        self.num_budget_blocked = 0
+        self.num_blocked = 0
         # Admission: requests in flight per target before the gateway answers
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
@@ -322,15 +322,19 @@ class Gateway:
         return blocked if blocked is not None else self._rate_limited(entry)
 
     def _blocked(self, entry: KeyEntry) -> web.Response | None:
-        """A 402 when `entry`'s key is blocked for its workspace's budget; else None."""
+        """A 402 when `entry`'s key is blocked; else None."""
         if entry.blocked is None:
             return None
-        self.num_budget_blocked += 1
-        return web.json_response(
-            {"error": {"message": "This key's workspace is over its budget; a workspace "
-                                  "owner can raise it.",
-                       "type": "budget_exceeded"}},
-            status=402)
+        self.num_blocked += 1
+        if entry.blocked == "budget":
+            error = {"message": "This key's workspace is over its budget; a workspace "
+                                "owner can raise it.",
+                     "type": "budget_exceeded"}
+        else:   # a reason this gateway does not know: the key stays blocked
+            error = {"message": "This key is blocked for its workspace; a workspace "
+                                "owner can see why.",
+                     "type": "key_blocked"}
+        return web.json_response({"error": error}, status=402)
 
     def _rate_limited(self, entry: KeyEntry) -> web.Response | None:
         """A 429 when `entry`'s key is over its requests/min here; else None, and
@@ -638,7 +642,7 @@ class Gateway:
                          lambda t: int(self.fleet.healthy.get(t, False))),
             *single("panofabric_gateway_requests_total", "counter",
                     "Requests to the model API past auth, those then refused for a "
-                    "budget, a rate limit or capacity included (see rejected_total).",
+                    "blocked key, a rate limit or capacity included (see rejected_total).",
                     f"panofabric_gateway_requests_total {self.num_requests}"),
             *single("panofabric_gateway_retries_total", "counter",
                     "Requests retried on another replica.",
@@ -650,8 +654,8 @@ class Gateway:
                     f"{self.num_overloaded}",
                     f'panofabric_gateway_rejected_total{{reason="rate_limit"}} '
                     f"{self.num_rate_limited}",
-                    f'panofabric_gateway_rejected_total{{reason="budget"}} '
-                    f"{self.num_budget_blocked}"),
+                    f'panofabric_gateway_rejected_total{{reason="blocked"}} '
+                    f"{self.num_blocked}"),
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
                     f"panofabric_gateway_draining {len(self.fleet.draining)}"),

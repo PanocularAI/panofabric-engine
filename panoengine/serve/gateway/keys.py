@@ -20,10 +20,12 @@
 # request back. The bucket lives in THIS gateway, so a key used on three
 # endpoints may make 3N a minute.
 #
-# Budget: a key pushed with `"blocked": "budget"` (its workspace is over its
-# budget) gets 402 on every request, before its rate limit is consulted, and never
-# reaches a backend. It stays a known key: the next push without the mark lifts
-# the block.
+# Blocked keys: a key pushed with `"blocked": "<reason>"` gets 402 on every
+# request, before its rate limit is consulted, and never reaches a backend. The
+# reason "budget" (its workspace is over its budget) answers `budget_exceeded`; a
+# reason this gateway does not know still blocks the key (`key_blocked`), so a
+# newer control plane's reasons fail closed instead of refusing the whole set. It
+# stays a known key: the next push without the mark lifts the block.
 
 from __future__ import annotations
 
@@ -32,7 +34,6 @@ import hmac
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
 
 from aiohttp import web
 
@@ -53,7 +54,7 @@ class KeyEntry:
     key_id: str
     expires_at: float | None = None  # Unix seconds; None never expires
     rpm_limit: int | None = None     # requests a minute here; None: no limit
-    blocked: Literal["budget"] | None = None   # refused with 402; None: not blocked
+    blocked: str | None = None       # why it is refused with 402; None: not blocked
 
 
 def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
@@ -79,8 +80,8 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
         if rpm is not None and (type(rpm) is not int or rpm < 1):
             raise ValueError("rpm_limit must be a positive whole number or null")
         blocked = k.get("blocked")
-        if blocked not in (None, "budget"):
-            raise ValueError('blocked must be "budget" or null')
+        if blocked is not None and not isinstance(blocked, str):
+            raise ValueError('blocked must be a reason (a string, such as "budget") or null')
         keys[digest.lower()] = KeyEntry(key_id, expires, rpm, blocked)
     return str(body.get("set_hash") or ""), keys
 

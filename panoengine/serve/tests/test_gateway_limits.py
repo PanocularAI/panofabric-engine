@@ -105,15 +105,16 @@ _BUDGET = {"error": {"message": "This key's workspace is over its budget; a work
 
 
 def _with_blocked(rpm: int | None = None, *, blocked: object = "budget") -> dict:
-    """k1 (limited to `rpm`), and kb carrying `blocked`: over its workspace's budget."""
+    """k1 (limited to `rpm`), and kb carrying `blocked` (by default: over its
+    workspace's budget)."""
     doc = _limited(rpm)
     doc["keys"].append({"key_id": "ik_b", "sha256": key_digest("kb"), "expires_at": None,
                         "blocked": blocked})
     return doc
 
 
-@pytest.mark.parametrize("blocked", ["quota", "", True, 1])
-def test_a_key_set_with_an_unknown_block_is_refused(blocked):
+@pytest.mark.parametrize("blocked", [True, 1, ["budget"], {"reason": "budget"}])
+def test_a_key_set_with_a_block_that_is_not_a_string_is_refused(blocked):
     with pytest.raises(ValueError, match="blocked"):
         parse_key_set(_with_blocked(blocked=blocked))
 
@@ -123,9 +124,9 @@ def test_a_key_marked_null_is_not_blocked():
     assert keys[key_digest("kb")].blocked is None
 
 
-def test_a_push_with_an_unknown_block_is_refused_and_the_current_keys_kept():
+def test_a_push_with_a_malformed_block_is_refused_and_the_current_keys_kept():
     async def scenario(s, base, gw, seen):
-        async with s.put(f"{base}/gateway/keys", json=_with_blocked(blocked="quota"),
+        async with s.put(f"{base}/gateway/keys", json=_with_blocked(blocked=True),
                          headers=ADMIN) as r:
             assert r.status == 400
         assert (await _chat(s, base, "k1"))[0] == 200
@@ -144,6 +145,22 @@ def test_a_blocked_key_gets_402_without_reaching_a_backend_and_is_metered():
         assert (await _chat(s, base, "k1"))[0] == 200   # other keys are untouched
 
     _run(scenario, auth_required=True, key_set=_with_blocked())
+
+
+@pytest.mark.parametrize("reason", ["suspended", ""])
+def test_a_key_blocked_for_another_reason_gets_a_generic_402(reason):
+    """A reason this gateway does not know still blocks that key (fail closed), and
+    the rest of the set still lands."""
+    async def scenario(s, base, gw, seen):
+        status, text = await _chat(s, base, "kb")
+        assert status == 402
+        assert json.loads(text)["error"]["type"] == "key_blocked"
+        assert seen == []
+        row = (await _usage(s, base))[("ik_b", "served")]
+        assert (row["requests"], row["errors"]) == (1, 1)
+        assert (await _chat(s, base, "k1"))[0] == 200
+
+    _run(scenario, auth_required=True, key_set=_with_blocked(blocked=reason))
 
 
 def test_blocking_a_key_that_is_serving_refuses_its_next_request():
@@ -218,13 +235,13 @@ def test_a_blocked_keys_metrics_reads_are_refused_too():
     _run(scenario, auth_required=True, key_set=_with_blocked())
 
 
-def test_budget_refusals_count_in_requests_total_and_rejected_total():
+def test_blocked_requests_count_in_requests_total_and_rejected_total():
     async def scenario(s, base, gw, seen):
         assert (await _chat(s, base, "kb"))[0] == 402
         async with s.get(f"{base}/metrics", headers=ADMIN) as r:
             lines = (await r.text()).splitlines()
         assert "panofabric_gateway_requests_total 1" in lines
-        assert 'panofabric_gateway_rejected_total{reason="budget"} 1' in lines
+        assert 'panofabric_gateway_rejected_total{reason="blocked"} 1' in lines
 
     _run(scenario, auth_required=True, key_set=_with_blocked())
 

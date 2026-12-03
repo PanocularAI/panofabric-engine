@@ -19,6 +19,11 @@
 # take from the same bucket; a request then refused for capacity gives its
 # request back. The bucket lives in THIS gateway, so a key used on three
 # endpoints may make 3N a minute.
+#
+# Budget: a key pushed with `"blocked": "budget"` (its workspace is over its
+# budget) gets 402 on every request, before its rate limit is consulted, and never
+# reaches a backend. It stays a known key: the next push without the mark lifts
+# the block.
 
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ import hmac
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
 from aiohttp import web
 
@@ -47,11 +53,13 @@ class KeyEntry:
     key_id: str
     expires_at: float | None = None  # Unix seconds; None never expires
     rpm_limit: int | None = None     # requests a minute here; None: no limit
+    blocked: Literal["budget"] | None = None   # refused with 402; None: not blocked
 
 
 def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
     """(set_hash, digest -> entry) from the control plane's key-set document:
-    {"set_hash": str, "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?}]}.
+    {"set_hash": str,
+     "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?, "blocked"?}]}.
     Raises ValueError on anything else, so a malformed push never clears the keys."""
     if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
         raise ValueError('key set must be {"set_hash": ..., "keys": [...]}')
@@ -70,7 +78,10 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
         rpm = k.get("rpm_limit")
         if rpm is not None and (type(rpm) is not int or rpm < 1):
             raise ValueError("rpm_limit must be a positive whole number or null")
-        keys[digest.lower()] = KeyEntry(key_id, expires, rpm)
+        blocked = k.get("blocked")
+        if blocked not in (None, "budget"):
+            raise ValueError('blocked must be "budget" or null')
+        keys[digest.lower()] = KeyEntry(key_id, expires, rpm, blocked)
     return str(body.get("set_hash") or ""), keys
 
 

@@ -90,7 +90,12 @@ READ_TIMEOUT_S = 1800.0
 # (PUT /gateway/keys), usage counters (GET /gateway/usage), admin-only health.
 # 3 = draining targets, fleet /metrics, retries, sticky sessions, admission.
 # 4 = per-key rpm_limit, X-Request-Id on every /v1/* answer, `_playground` metering.
-GATEWAY_VERSION = 4
+# 5 = `capabilities` in /gateway/health, keys blocked for budget (402).
+GATEWAY_VERSION = 5
+# What this gateway does, by name, in /gateway/health: the control plane requires
+# the ones a run uses before it announces the endpoint.
+CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
+                "upstream-guard", "budget-block")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -235,6 +240,7 @@ class Gateway:
         self.num_retries = 0
         self.num_overloaded = 0
         self.num_rate_limited = 0
+        self.num_budget_blocked = 0
         # Admission: requests in flight per target before the gateway answers
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
@@ -305,7 +311,18 @@ class Gateway:
             if s is not None and not s.closed:
                 await s.close()
 
-    # --------------------------- rate limits --------------------------- #
+    # ----------------------- budget and rate limits ----------------------- #
+
+    def _blocked(self, entry: KeyEntry) -> web.Response | None:
+        """A 402 when `entry`'s key is blocked for its workspace's budget; else None."""
+        if entry.blocked is None:
+            return None
+        self.num_budget_blocked += 1
+        return web.json_response(
+            {"error": {"message": "This key's workspace is over its budget; a workspace "
+                                  "owner can raise it.",
+                       "type": "budget_exceeded"}},
+            status=402)
 
     def _rate_limited(self, entry: KeyEntry) -> web.Response | None:
         """A 429 when `entry`'s key is over its requests/min here; else None, and
@@ -337,9 +354,10 @@ class Gateway:
         # The control plane's own chats are the playground's: counted, but apart.
         meter_id = PLAYGROUND_KEY_ID if admin else key_id
         counts = self.meter.counts(meter_id, self.served_name) if metered else None
-        if limited := self._rate_limited(entry):
-            # Counted like a capacity 429 below: in requests_total and the meter.
-            return self._refused(counts, limited)
+        # A blocked key is refused before its rate limit is consulted, so it spends
+        # none of it. Counted like a capacity 429 below: in requests_total and the meter.
+        if refused := self._blocked(entry) or self._rate_limited(entry):
+            return self._refused(counts, refused)
         # Read the body first: from the pick below until _forward counts the
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
@@ -532,6 +550,7 @@ class Gateway:
         fleet.finish_drains()
         return web.json_response({
             "version": GATEWAY_VERSION,
+            "capabilities": list(CAPABILITIES),
             "instance": self.meter.instance,
             "key_set_hash": self.auth.set_hash,
             "targets": {t: {"healthy": fleet.healthy[t],
@@ -559,16 +578,16 @@ class Gateway:
         short timeout, so one that stopped answering cannot hold up the whole
         reply past the dashboard proxy's own timeout; for one that was not
         scraped or did not answer, the counters of its last good scrape stand in,
-        so fleet sums never dip. Same credentials as /v1/*, and a key holder's
-        reads take from its rate limit (each one scrapes every replica); never
-        metered."""
+        so fleet sums never dip. Same credentials as /v1/*: a blocked key is
+        refused, and a key holder's reads take from its rate limit (each one
+        scrapes every replica); never metered."""
         entry = self.auth.entry_for(request)
         if entry is None:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
                                      status=401)
-        if limited := self._rate_limited(entry):
-            return limited
+        if refused := self._blocked(entry) or self._rate_limited(entry):
+            return refused
         known = [*self.fleet.targets, *self.fleet.draining]
         live = [t for t in known if self.fleet.healthy.get(t)]
         texts = await asyncio.gather(*(self._scrape(t) for t in live))
@@ -612,7 +631,7 @@ class Gateway:
                          lambda t: int(self.fleet.healthy.get(t, False))),
             *single("panofabric_gateway_requests_total", "counter",
                     "Requests to the model API past auth, those then refused for a "
-                    "rate limit or capacity included (see rejected_total).",
+                    "budget, a rate limit or capacity included (see rejected_total).",
                     f"panofabric_gateway_requests_total {self.num_requests}"),
             *single("panofabric_gateway_retries_total", "counter",
                     "Requests retried on another replica.",
@@ -623,7 +642,9 @@ class Gateway:
                     f'panofabric_gateway_rejected_total{{reason="capacity"}} '
                     f"{self.num_overloaded}",
                     f'panofabric_gateway_rejected_total{{reason="rate_limit"}} '
-                    f"{self.num_rate_limited}"),
+                    f"{self.num_rate_limited}",
+                    f'panofabric_gateway_rejected_total{{reason="budget"}} '
+                    f"{self.num_budget_blocked}"),
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
                     f"panofabric_gateway_draining {len(self.fleet.draining)}"),

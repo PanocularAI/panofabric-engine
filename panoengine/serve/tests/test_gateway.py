@@ -243,6 +243,20 @@ def test_public_health_gives_no_backend_detail_and_admin_health_reports_version(
     _run(scenario, auth_required=True, key_set=_key_set(("ik_1", "k1")))
 
 
+
+def test_admin_health_names_the_gateways_capabilities():
+    """The control plane requires the capabilities a run uses before it announces the
+    endpoint: this list is that contract."""
+    async def scenario(s, base, gw, seen):
+        async with s.get(f"{base}/gateway/health", headers=ADMIN) as r:
+            body = await r.json()
+        assert body["version"] == 5
+        assert body["capabilities"] == ["keys-digest", "usage", "draining", "rate-limit",
+                                        "request-id", "upstream-guard", "budget-block"]
+
+    _run(scenario)
+
+
 # ----------------------------------------------------------------- usage -- #
 
 

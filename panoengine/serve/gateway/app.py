@@ -698,10 +698,10 @@ class Gateway:
         of the targets to drain (see Fleet.retarget)."""
         if (denied := self._require_admin(request)) is not None:
             return denied
-        body = await request.json()
         try:
+            body = await request.json()
             self.fleet.retarget(list(body["targets"]), list(body.get("draining") or []))
-        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
         logger.info("retargeted -> %s (draining: %s)", ", ".join(self.fleet.targets),
                     ", ".join(self.fleet.draining) or "none")
@@ -714,7 +714,7 @@ class Gateway:
             return denied
         try:
             self.auth.replace(await request.json())
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:   # RecursionError: JSON nested too deep
             return web.json_response({"error": str(exc)}, status=400)
         logger.info("key set %s: %d keys", self.auth.set_hash or "-", len(self.auth.keys))
         return web.json_response({"set_hash": self.auth.set_hash})

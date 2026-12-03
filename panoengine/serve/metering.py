@@ -21,6 +21,10 @@
 # usage events are merged, never summed, and the stream is counted once at its
 # end. A stream that ends without a usage record (client disconnect, backend
 # crash) is counted as `incomplete`, with its tokens unknown.
+#
+# Nothing here raises on what it reads: a body nested past the JSON parser's depth
+# is treated as not JSON (passed through, unmetered for tokens), and a usage field
+# that is not a non-negative integer is skipped.
 
 from __future__ import annotations
 
@@ -28,6 +32,17 @@ import json
 import re
 import secrets
 from dataclasses import asdict, dataclass
+
+# What json.loads raises on input it cannot parse: ValueError for bad JSON,
+# RecursionError for JSON nested past the parser's depth.
+_UNPARSABLE = (ValueError, RecursionError)
+
+
+def _tokens(value: object) -> int:
+    """A usage field's token count: a non-negative integer, else 0 (skipped)."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
 
 
 @dataclass
@@ -42,19 +57,17 @@ class Counts:
     incomplete: int = 0
 
     def add_usage(self, usage: dict) -> None:
-        """Add one response's usage record, in either API's field names."""
-        self.input_tokens += int(
-            usage.get("prompt_tokens") or usage.get("input_tokens") or 0
+        """Add one response's usage record, in either API's field names. It comes
+        from a backend mid-relay, so an odd field is skipped, never raised."""
+        self.input_tokens += _tokens(usage.get("prompt_tokens")) or _tokens(
+            usage.get("input_tokens")
         )
-        self.output_tokens += int(
-            usage.get("completion_tokens") or usage.get("output_tokens") or 0
+        self.output_tokens += _tokens(usage.get("completion_tokens")) or _tokens(
+            usage.get("output_tokens")
         )
-        details = (
-            usage.get("prompt_tokens_details")
-            or usage.get("input_tokens_details")
-            or {}
-        )
-        self.cached_tokens += int(details.get("cached_tokens") or 0)
+        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+        if isinstance(details, dict):
+            self.cached_tokens += _tokens(details.get("cached_tokens"))
 
 
 class UsageMeter:
@@ -95,7 +108,7 @@ def ask_for_stream_usage(path: str, body: bytes) -> tuple[bytes, bool]:
         return body, False
     try:
         req = json.loads(body)
-    except ValueError:
+    except _UNPARSABLE:
         return body, False
     if not isinstance(req, dict) or not req.get("stream"):
         return body, False
@@ -112,7 +125,7 @@ def usage_from_json(body: bytes) -> dict | None:
     """The `usage` record of a non-streaming JSON response, if it has one."""
     try:
         obj = json.loads(body)
-    except ValueError:
+    except _UNPARSABLE:
         return None
     usage = obj.get("usage") if isinstance(obj, dict) else None
     return usage if isinstance(usage, dict) else None
@@ -168,7 +181,7 @@ class SseUsageFilter:
                 continue
             try:
                 obj = json.loads(line[5:].strip())
-            except ValueError:
+            except _UNPARSABLE:
                 return False
             if not isinstance(obj, dict):
                 return False

@@ -38,6 +38,7 @@ import enum
 import json
 import re
 import secrets
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 # The model API's generation routes: the ones whose requests the gateway parses
@@ -178,15 +179,18 @@ class SseUsageFilter:
     """Passes a server-sent-events stream through event by event, keeping its final
     usage record (`usage`) and its chunks' running usage (`running`), and taking out
     what `strip` names: the usage-only final event, and the `usage` of each chunk
-    (that chunk is re-emitted as compact JSON without it). Every other event is
-    re-emitted byte for byte."""
+    (that chunk is re-emitted as compact JSON without it). With `price`, a
+    chat/completions stream's usage-only final event that reaches the client is
+    re-emitted with `usage.cost` = price(its usage). Every other event is re-emitted
+    byte for byte."""
 
     # ponytail: a stream that buffers _MAX_EVENT bytes without an event end is
     # passed through unparsed from then on and counted incomplete; token deltas
     # are tiny, so raise the cap only if a backend streams bigger events.
 
-    def __init__(self, *, strip: Strip) -> None:
+    def __init__(self, *, strip: Strip, price: Callable[[dict], float] | None = None) -> None:
         self._strip = strip
+        self._price = price
         self._buf = b""
         self._gave_up = False
         self.usage: dict | None = None  # merged across the stream's final usage events
@@ -248,8 +252,13 @@ class SseUsageFilter:
                 **(self.usage or {}),
                 **{k: v for k, v in usage.items() if v is not None},
             }
-            dropped = chunk and not obj.get("choices") and Strip.FINAL in self._strip
-            return None if dropped else event
+            final = chunk and not obj.get("choices")
+            if final and Strip.FINAL in self._strip:
+                return None
+            if final and self._price is not None:
+                priced = {**obj, "usage": {**usage, "cost": self._price(usage)}}
+                return event.replace(line, b"data: " + compact_json(priced), 1)
+            return event
         return event
 
     def _running_usage(self, event: bytes, line: bytes, chunk: dict, usage: dict) -> bytes:

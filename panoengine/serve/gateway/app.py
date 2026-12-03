@@ -43,6 +43,10 @@
 # Prefix routing (on unless `--prefix-routing off`): a request without a session
 # goes to the replica that holds its prompt prefix while that replica's load allows
 # (prefix.py for the key, fleet.py for the rule), so the backend's prefix cache hits.
+#
+# Cost: with prices (cost.py), a metered answer's usage record says what it cost. A
+# non-streaming JSON answer is then read whole before it is relayed, so its cost
+# header can go out first.
 
 from __future__ import annotations
 
@@ -60,6 +64,7 @@ from dataclasses import dataclass
 import aiohttp
 from aiohttp import web
 
+from panoengine.serve.gateway.cost import COST_HEADER, Prices, priced_body
 from panoengine.serve.gateway.fleet import (
     DRAIN_S,
     SESSION_HEADER,
@@ -103,12 +108,13 @@ READ_TIMEOUT_S = 1800.0
 # 3 = draining targets, fleet /metrics, retries, sticky sessions, admission.
 # 4 = per-key rpm_limit, X-Request-Id on every /v1/* answer, `_playground` metering.
 # 5 = `capabilities` in /gateway/health, keys blocked for budget (402).
-GATEWAY_VERSION = 5
+# 6 = per-token prices, cost on each answer (`cost`).
+GATEWAY_VERSION = 6
 # What this gateway does, by name, in /gateway/health: the control plane requires
-# the ones a run uses before it announces the endpoint. Features added since 5 are
-# announced here only, not by a version bump. `prefix-routing` is added when on.
+# the ones a run uses before it announces the endpoint. Features are announced here;
+# the version moves only with a new contract. `prefix-routing` is added when on.
 CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
-                "upstream-guard", "budget-block", "latency")
+                "upstream-guard", "budget-block", "latency", "cost")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -171,6 +177,7 @@ class _Upstream:
     counts: Counts | None   # None when the request is not metered
     strip: Strip   # the stream usage asked for on the client's behalf
     path: str   # the route: whether its answer is timed (see latency.py)
+    prices: Prices | None   # set when the answer reports its cost (metered only)
 
 
 @dataclass(frozen=True)
@@ -187,9 +194,10 @@ class _Failed:
 
 
 async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
-                        counts: Counts, *, strip: Strip) -> None:
-    """An event stream to the client, its usage record picked up on the way."""
-    sse = SseUsageFilter(strip=strip)
+                        counts: Counts, *, strip: Strip, prices: Prices | None) -> None:
+    """An event stream to the client, its usage record picked up on the way (and
+    priced, with `prices`)."""
+    sse = SseUsageFilter(strip=strip, price=prices.cost if prices else None)
     ended = False
     try:
         async for chunk in chunks:
@@ -227,6 +235,37 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
         counts.add_usage(usage)
 
 
+async def _read_whole(chunks: AsyncIterator[bytes]) -> tuple[bytes, bool]:
+    """(the body, whether it is whole): read until it ends, or until it is past the
+    tee's limit, when what was read so far is returned and the rest is not read."""
+    kept = bytearray()
+    async for chunk in chunks:
+        kept += chunk
+        if len(kept) > _TEE_LIMIT:
+            return bytes(kept), False
+    return bytes(kept), True
+
+
+async def _then(head: bytes, rest: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """`head`, then the rest of the body."""
+    yield head
+    async for chunk in rest:
+        yield chunk
+
+
+async def _priced(chunks: AsyncIterator[bytes], headers: dict[str, str],
+                  prices: Prices) -> AsyncIterator[bytes]:
+    """A JSON answer read whole, with its cost added to its usage record and to
+    `headers` (the answer's, not sent yet). One past the tee's limit goes on as it
+    came, without a cost: it is metered without usage too."""
+    body, whole = await _read_whole(chunks)
+    if whole:
+        body, cost = priced_body(body, prices)
+        if cost is not None:
+            headers[COST_HEADER] = cost
+    return _then(body, chunks)
+
+
 class Gateway:
     """One deployment's gateway: its keys (self.auth), its fleet (self.fleet), its
     usage meter and counters, and the HTTP handlers that use them. Counters are
@@ -239,7 +278,7 @@ class Gateway:
                  served_name: str = "", health_interval_s: float = 5.0,
                  max_inflight: int = 0, drain_s: float = DRAIN_S,
                  read_timeout_s: float = READ_TIMEOUT_S, prefix_chars: int = PREFIX_CHARS,
-                 clock: Callable[[], float] = time.monotonic):
+                 prices: Prices | None = None, clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
         if read_timeout_s <= 0:
@@ -267,6 +306,7 @@ class Gateway:
         self.prefix_chars = max(0, prefix_chars)
         self.capabilities = ((*CAPABILITIES, "prefix-routing") if self.prefix_chars
                              else CAPABILITIES)
+        self.prices = prices   # None: answers carry no cost
         self._clock = clock   # monotonic seconds: last bytes
         # Proxying, and probes + scrapes: separate pools (see _http).
         self._session: aiohttp.ClientSession | None = None
@@ -415,7 +455,7 @@ class Gateway:
         if target is None:
             return self._overloaded(entry, counts)
         upstream = _Upstream(self._upstream_headers(request, backend_id), body, counts,
-                             strip, request.path)
+                             strip, request.path, self.prices if counts is not None else None)
         with self.fleet.keyed(prefix):   # entered with no await since the pick
             return await self._with_retries(request, target, upstream, session=session,
                                             cap=cap)
@@ -527,12 +567,16 @@ class Gateway:
                         kept = await _read_up_to(upstream.content, _FAILED_BODY_LIMIT,
                                                  _FAILED_BODY_S)
                         return _Failed(upstream.status, out_headers, kept)
+                    kind = answer_kind(up.path, upstream.status, upstream.content_type)
+                    chunks = self._chunks(upstream, flight, kind)
+                    if up.prices is not None and upstream.content_type == "application/json":
+                        chunks = await _priced(chunks, out_headers, up.prices)
                     resp = web.StreamResponse(status=upstream.status,
                                               headers=out_headers)
                     await resp.prepare(request)
                     if counts is not None and upstream.status >= 400:
                         counts.errors += 1
-                    await self._relay(upstream, resp, up, flight)
+                    await self._relay(upstream, resp, up, chunks)
                     await resp.write_eof()
                     return resp
         except (aiohttp.ClientError, TimeoutError) as exc:
@@ -586,16 +630,16 @@ class Gateway:
             self.fleet.observe(flight, kind)
 
     async def _relay(self, upstream: aiohttp.ClientResponse, resp: web.StreamResponse,
-                     up: _Upstream, flight: InFlight) -> None:
-        """Copy the backend's body to the client, picking up its usage record."""
-        kind = answer_kind(up.path, upstream.status, upstream.content_type)
-        counts, chunks = up.counts, self._chunks(upstream, flight, kind)
+                     up: _Upstream, chunks: AsyncIterator[bytes]) -> None:
+        """Copy the backend's body (`chunks`) to the client, picking up its usage
+        record."""
+        counts = up.counts
         if counts is None:
             async for chunk in chunks:
                 await resp.write(chunk)
             return
         if upstream.content_type == "text/event-stream":
-            await _relay_stream(chunks, resp, counts, strip=up.strip)
+            await _relay_stream(chunks, resp, counts, strip=up.strip, prices=up.prices)
         else:
             await _relay_body(chunks, resp, counts, content_type=upstream.content_type)
 

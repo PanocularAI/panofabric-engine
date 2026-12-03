@@ -486,6 +486,24 @@ def test_train_step_bound_hook_order():
     ]
 
 
+class _ExportingTrainer:
+    """The trainer actor mesh's finish_export endpoint, as train() calls it."""
+
+    def __init__(self, calls):
+        self.finish_export = SimpleNamespace(call=self._call)
+        self._calls = calls
+
+    async def _call(self):
+        self._calls.append(("export",))
+
+
+def test_train_exports_the_final_state_before_post_training_validation():
+    host = _LoopHost(num_outer_steps=1, sync_every=2)
+    host.trainer = _ExportingTrainer(host.calls)
+    asyncio.run(host.train())
+    assert host.calls[-4:] == [("teardown",), ("export",), ("validate", 2), ("cleanup",)]
+
+
 _MONARCH_VERBS = frozenset(
     {"call", "call_one", "broadcast", "choose", "stream", "rref"}
 )

@@ -35,6 +35,7 @@ from torchft.manager import Manager
 from torchft.process_group import ProcessGroupGloo
 
 from panoengine.decentralized.relay import BackgroundPublisher
+from panoengine.train.export import install_from_env
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.rl.distributed.actors.trainer import TrainerActor
@@ -53,7 +54,29 @@ def _replies_with_full_copy() -> bool:
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
-class DiLoCoManagerTrainer(TrainerActor):
+class ServingExportTrainer(TrainerActor):
+    """torchtitan's RL trainer actor plus the serving-format checkpoint export the
+    control plane asks for (PF_EXPORT_*, see panoengine.train.export).
+
+    Every strategy's trainer actor derives from it -- SoloRLReplica spawns it in
+    place of the base TrainerActor -- so a single-trainer RL run exports its
+    trainer's model whatever the strategy: after the saves the policy names (the
+    preset's checkpointer interval) and, through ``finish_export`` at the end of
+    training, the state the run ended on (the RL loops never pass ``last_step``)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._serving_export = install_from_env(self.engine, kwargs.get("hf_assets_path"))
+
+    @concurrent_endpoint
+    async def finish_export(self) -> None:
+        """Export the state training ended on (unless already exported) and wait for
+        its upload; a no-op when the run exports nothing. Every rank takes part."""
+        if self._serving_export is not None:
+            self._serving_export.finish(self.engine)
+
+
+class DiLoCoManagerTrainer(ServingExportTrainer):
     """Trainer that syncs across replicas via torchft ``local_sgd.DiLoCo``.
 
     Each replica is a single-GPU trainer (TP=1, world_size=1): the model params
@@ -165,7 +188,7 @@ class DiLoCoManagerTrainer(TrainerActor):
             self._diloco_manager = None
 
 
-class HeLoCoPolicyTrainer(TrainerActor):
+class HeLoCoPolicyTrainer(ServingExportTrainer):
     """Trainer + full-parameter snapshot/restore for the HeLoCo sync.
 
     The base forward_backward_steps/optimizer_step are reused unchanged (stock token-level
@@ -275,7 +298,7 @@ class HeLoCoPolicyTrainer(TrainerActor):
         )
 
 
-class SnapshotPolicyTrainer(TrainerActor):
+class SnapshotPolicyTrainer(ServingExportTrainer):
     """Trainer + full-parameter snapshot/restore endpoints.
 
     Used by AsyncInferenceReplica, which asks it after every optimizer step to

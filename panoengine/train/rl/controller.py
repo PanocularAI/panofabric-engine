@@ -600,6 +600,12 @@ class RLControllerMixin:
             if stop_producers is not None:
                 await stop_producers()
             await self._train_teardown()
+            # The serving export of the state training ended on (a no-op unless
+            # the control plane asked for one; getattr: tests drive train() on
+            # fakes whose trainer has no such endpoint).
+            finish_export = getattr(getattr(self, "trainer", None), "finish_export", None)
+            if finish_export is not None:
+                await finish_export.call()
             logger.info("[replica %d] post-training validation", rid)
             post_acc = self._aggregate_validation(
                 await self._validate_fixed(global_step)

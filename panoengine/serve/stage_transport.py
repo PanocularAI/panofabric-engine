@@ -111,6 +111,7 @@ class StageLink:
         self._recv_lock = asyncio.Lock()
         self._sendq: asyncio.Queue = asyncio.Queue()
         self._pump: asyncio.Task | None = None
+        self.frames_in = 0   # whole frames received so far
 
     async def _pump_frames(self) -> None:
         loop = asyncio.get_event_loop()
@@ -156,18 +157,22 @@ class StageLink:
     async def recv(self, *, max_tensor_bytes: int = _MAX_TENSOR
                    ) -> tuple[str, list]:
         """One frame. `max_tensor_bytes` caps each tensor before its bytes are
-        read (0 for a header-only frame such as a hello)."""
+        read; 0 reads a header-only frame (such as a hello), and a frame that lists
+        any tensor is refused before its descriptors are looked at."""
         async with self._recv_lock:
             hlen = _LEN.unpack(await self._reader.readexactly(_LEN.size))[0]
             if hlen > _MAX_HEADER:
                 raise ValueError(f"header too large: {hlen}")
             header = json.loads(await self._reader.readexactly(hlen))
+            if max_tensor_bytes == 0 and header["tensors"]:
+                raise ValueError("a header-only frame lists tensors")
             tensors = []
             for meta in header["tensors"]:
                 if not 0 <= meta["nbytes"] <= max_tensor_bytes:
                     raise ValueError(f"tensor too large: {meta['nbytes']}")
                 payload = await self._reader.readexactly(meta["nbytes"])
                 tensors.append(_from_wire(meta, payload))
+            self.frames_in += 1
         return header["tag"], tensors
 
     async def close(self) -> None:
@@ -217,9 +222,13 @@ def _rate_limit_accept_errors(loop: asyncio.AbstractEventLoop,
     loop.set_exception_handler(handler)
 
 
-# Handshakes a listener runs at once. Past this a new connection is closed without
-# a word: a flood of silent connections must not exhaust the stage's descriptors.
+# Handshakes a listener runs at once, in all and from one source address: a flood
+# of silent connections must not exhaust the stage's descriptors. Past either cap,
+# the oldest of those connections that has not sent a whole frame yet is closed to
+# make room (a real dialer sends its hello at once), or, when every one has, the new
+# connection is closed without a word.
 MAX_PENDING_HANDSHAKES = 32
+MAX_PENDING_PER_SOURCE = 4
 
 
 class _RateLimitedLog:
@@ -246,7 +255,8 @@ class StageServer:
     connection runs its handshake in its own task: one that never speaks can't
     hold up the real neighbor, and one that fails is closed and forgotten
     instead of being handed out, or killing the stage that accepted it. At most
-    MAX_PENDING_HANDSHAKES run at once, and refusals are logged rate-limited."""
+    MAX_PENDING_HANDSHAKES run at once, MAX_PENDING_PER_SOURCE from one address,
+    and refusals are logged rate-limited."""
 
     def __init__(self, *, profile: LinkProfile | None = None,
                  handshake: Handshake | None = None):
@@ -254,7 +264,8 @@ class StageServer:
         self._handshake = handshake
         self._server = None
         self._accepted: asyncio.Queue = asyncio.Queue()
-        self._pending = 0
+        # in-flight handshakes, oldest first -> the address each came from
+        self._pending: dict[StageLink, str | None] = {}
         self._log = _RateLimitedLog()
 
     async def _on_connect(self, reader, writer):
@@ -263,12 +274,13 @@ class StageServer:
             await self._accepted.put(link)
             return
         peer = writer.get_extra_info("peername")
-        if self._pending >= MAX_PENDING_HANDSHAKES:
+        source = peer[0] if peer else None
+        if not self._make_room(source):
             self._log.warn("closed a connection from %s: %d link handshakes already "
-                           "in flight", peer, self._pending)
+                           "in flight", peer, len(self._pending))
             await link.close()
             return
-        self._pending += 1
+        self._pending[link] = source
         try:
             accepted = await self._handshake(link)
         except Exception as exc:  # a stranger's bytes: any failure = not a stage
@@ -277,11 +289,33 @@ class StageServer:
             self._log.warn("rejected hello from %s: %s", peer, reason)
             accepted = None
         finally:
-            self._pending -= 1
+            self._pending.pop(link, None)
         if accepted is None:
             await link.close()
         else:
             await self._accepted.put(accepted)
+
+    def _make_room(self, source: str | None) -> bool:
+        """Room for one more handshake from `source`. At a cap, close the oldest
+        connection that has not sent a whole frame yet (from that source when its
+        own cap is reached); False when every one has."""
+        same = [lk for lk, src in self._pending.items() if src == source]
+        if len(same) >= MAX_PENDING_PER_SOURCE:
+            pool = same
+        elif len(self._pending) >= MAX_PENDING_HANDSHAKES:
+            pool = list(self._pending)
+        else:
+            return True
+        silent = next((lk for lk in pool if lk.frames_in == 0), None)
+        if silent is None:
+            return False
+        del self._pending[silent]
+        silent._writer.close()   # its handshake fails and closes it
+        return True
+
+    def stop_accepting(self) -> None:
+        """Close the listening socket; connections already accepted stay up."""
+        self._server.close()
 
     async def accept(self, timeout: float = 30.0):
         """The next connection: a StageLink, or with a handshake, whatever it

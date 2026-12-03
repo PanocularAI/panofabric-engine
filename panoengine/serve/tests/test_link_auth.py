@@ -35,14 +35,15 @@ def _free_port() -> int:
         return sk.getsockname()[1]
 
 
-def _listen(port: int, *, want_ring: bool = False, ack: str = "mid"):
-    """A stage's listener running as at boot: (link, thread, errors, ring box)."""
+def _listen(port: int, *, want_ring: bool = False, ack: str = "mid", stage: int = 1):
+    """A stage's listener running as at boot: (link, thread, errors, ring box). By
+    default stage 1 of a longer splice; the last stage of 3 is stage 2."""
     link, errors, ring = es.SyncLink(), [], {}
 
     def run():
         try:
             link.listen_classify(port, ack, want_ring,
-                                 lambda lk, loop: ring.update(link=lk))
+                                 lambda lk, loop: ring.update(link=lk), stage=stage)
         except Exception as exc:   # the tests assert there were none
             errors.append(exc)
 
@@ -51,13 +52,13 @@ def _listen(port: int, *, want_ring: bool = False, ack: str = "mid"):
     return link, t, errors, ring
 
 
-def _dial(port: int, role: str = "up"):
-    """(SyncLink, ack or the exception), within 15 s."""
+def _dial(port: int, role: str = "up", stage: int = 0):
+    """(SyncLink, ack or the exception) of stage `stage`'s dial, within 15 s."""
     link, got = es.SyncLink(), []
 
     def run():
         try:
-            got.append(link.dial_hello("127.0.0.1", port, role))
+            got.append(link.dial_hello("127.0.0.1", port, role, stage=stage))
         except Exception as exc:
             got.append(exc)
 
@@ -70,8 +71,8 @@ def _dial(port: int, role: str = "up"):
 def test_a_tokened_up_and_ring_hello_are_both_classified(monkeypatch):
     monkeypatch.setenv(link_auth.LINK_TOKEN_ENV, TOKEN)
     port = _free_port()
-    _listener, thread, errors, ring = _listen(port, want_ring=True, ack="last")
-    up, ack = _dial(port, "up")
+    _listener, thread, errors, ring = _listen(port, want_ring=True, ack="last", stage=2)
+    up, ack = _dial(port, "up", stage=1)
     assert ack == "last"
     thread.join(timeout=10)
     _ring_dialer, ring_ack = _dial(port, "ring")
@@ -107,7 +108,7 @@ def test_a_rejected_hello_is_logged_by_peer_without_its_token(monkeypatch, caplo
 
     async def impostor():   # knows the protocol, not the token
         link = await st.dial("127.0.0.1", port, retry_s=10)
-        await link.send("hello2:up:00ff")
+        await link.send("hello2:up:0:" + "ab" * 16)
         await link.recv()                     # the listener's challenge
         await link.send("auth2:" + "0" * 64)
         with pytest.raises(asyncio.IncompleteReadError):
@@ -150,7 +151,7 @@ def test_a_port_squatter_learns_nothing_and_the_stage_fails_fast(monkeypatch):
     having sent only its nonce."""
     monkeypatch.setenv(link_auth.LINK_TOKEN_ENV, TOKEN)
     port, heard = _free_port(), []
-    _fake_downstream(port, "challenge2:mid:abcd:" + "0" * 64, heard)
+    _fake_downstream(port, "challenge2:mid:1:" + "ab" * 16 + ":" + "0" * 64, heard)
     t0 = time.monotonic()
     _, outcome = _dial(port)
     assert isinstance(outcome, link_auth.LinkAuthError)
@@ -210,25 +211,221 @@ def test_failed_accepts_are_logged_rate_limited(caplog):
     assert caplog.text.count("could not accept a connection") == 1
 
 
-def test_handshakes_in_flight_are_capped(monkeypatch):
-    """A flood of silent connections must not exhaust the stage's file descriptors:
-    past the cap a new connection is closed at once."""
-    monkeypatch.setattr(st, "MAX_PENDING_HANDSHAKES", 4)
-    port = _free_port()
-    _listen(port)
-    held = []
+def _connect_when_up(port: int, source: str = "127.0.0.1") -> socket.socket:
+    """A plain TCP client from `source`, retried while the listener binds."""
     deadline = time.monotonic() + 10
-    while not held:   # the listener binds in its own thread
+    while True:
         try:
-            held.append(socket.create_connection(("127.0.0.1", port), timeout=5))
+            return socket.create_connection(("127.0.0.1", port), timeout=5,
+                                            source_address=(source, 0))
         except OSError:
             assert time.monotonic() < deadline
             time.sleep(0.05)
-    for _ in range(3):
-        held.append(socket.create_connection(("127.0.0.1", port), timeout=5))
+
+
+def _hello_frame() -> bytes:
+    """A well-formed hello: the connection has spoken, and waits for its challenge."""
+    header = json.dumps({"tag": "hello2:up:0:" + "ab" * 16, "tensors": []}).encode()
+    return len(header).to_bytes(4, "big") + header
+
+
+@pytest.mark.parametrize("sources", [["127.0.0.1"] * 4, [f"127.0.0.{i}" for i in range(2, 6)]],
+                         ids=["one-source", "many-sources"])
+def test_past_a_cap_the_oldest_silent_connection_makes_room(monkeypatch, sources):
+    """A flood of silent connections must not exhaust the stage's descriptors, nor
+    keep the real dialer out: past the per-source or the overall cap, the OLDEST
+    connection that has said nothing is closed, not the new one."""
+    monkeypatch.setattr(st, "MAX_PENDING_HANDSHAKES", 4)
+    monkeypatch.setattr(link_auth, "FIRST_FRAME_TIMEOUT_S", 30.0)  # only room-making closes
+    port = _free_port()
+    _listen(port)
+    held = [_connect_when_up(port, src) for src in sources]
     time.sleep(0.2)
-    extra = socket.create_connection(("127.0.0.1", port), timeout=5)
+    newest = _connect_when_up(port, "127.0.0.6" if len(set(sources)) > 1 else sources[0])
+    held[0].settimeout(2)
+    assert held[0].recv(16) == b""        # the oldest silent one made room
+    newest.settimeout(0.3)
+    with pytest.raises(TimeoutError):      # the new one still waits for its hello
+        newest.recv(16)
+    for s in (*held, newest):
+        s.close()
+
+
+def test_past_the_cap_a_new_connection_is_closed_when_every_other_has_spoken(monkeypatch):
+    monkeypatch.setattr(link_auth, "HANDSHAKE_TIMEOUT_S", 30.0)
+    port = _free_port()
+    _listen(port)
+    held = [_connect_when_up(port) for _ in range(st.MAX_PENDING_PER_SOURCE)]
+    for s in held:
+        s.sendall(_hello_frame())
+    time.sleep(0.2)
+    extra = _connect_when_up(port)
     extra.settimeout(2)
-    assert extra.recv(16) == b""      # closed without a word
+    assert extra.recv(16) == b""          # closed without a word
     for s in (*held, extra):
         s.close()
+
+
+def _relay(to_port: int) -> int:
+    """Something at one stage's address that forwards every byte, both ways, to
+    another stage's listener. Returns its port."""
+    port, loop = _free_port(), asyncio.new_event_loop()
+
+    async def pump(reader, writer):
+        while data := await reader.read(65536):
+            writer.write(data)
+            await writer.drain()
+        writer.close()
+
+    async def on_conn(reader, writer):
+        up_reader, up_writer = await asyncio.open_connection("127.0.0.1", to_port)
+        await asyncio.gather(pump(reader, up_writer), pump(up_reader, writer))
+
+    def run():
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(asyncio.start_server(on_conn, "127.0.0.1", port))
+        loop.run_forever()
+
+    threading.Thread(target=run, daemon=True).start()
+    return port
+
+
+def test_a_hello_meant_for_another_stage_is_refused(monkeypatch):
+    """Regression: the MACs did not say which link a handshake was for, so in a
+    3-stage splice stage 0's hello to stage 1, forwarded to stage 2's listener,
+    passed on both sides."""
+    monkeypatch.setenv(link_auth.LINK_TOKEN_ENV, TOKEN)
+    port = _free_port()
+    _listener, thread, errors, _ = _listen(port, ack="last", stage=2)
+    _, outcome = _dial(_relay(port), stage=0)
+    assert isinstance(outcome, link_auth.LinkAuthError)
+    assert "stage 2" in str(outcome)
+    _, ack = _dial(port, stage=1)     # the real upstream neighbour
+    assert ack == "last"
+    thread.join(timeout=10)
+    assert errors == []
+
+
+def test_a_listener_adopts_one_up_link_and_refuses_another(monkeypatch):
+    """Regression: `ok2` went out before anything took a link off the queue, so a
+    second dialer was told it had a link that no one would ever use."""
+    monkeypatch.setenv(link_auth.LINK_TOKEN_ENV, TOKEN)
+    port = _free_port()
+    _listener, thread, errors, ring = _listen(port, want_ring=True, ack="last", stage=2)
+    _, ack = _dial(port, stage=1)
+    assert ack == "last"
+    thread.join(timeout=10)
+    _, second = _dial(port, stage=1)
+    assert isinstance(second, link_auth.LinkAuthError)
+    _, ring_ack = _dial(port, "ring")
+    assert ring_ack == "last"
+    deadline = time.monotonic() + 5
+    while "link" not in ring and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "link" in ring and errors == []
+    # every link this stage takes is adopted: the port no longer accepts
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+
+
+def test_a_real_dialer_gets_in_under_a_connection_flood(monkeypatch):
+    """Silent connections from one host, each reopened the moment the listener
+    closes it, must not keep the real upstream neighbour out."""
+    monkeypatch.setattr(link_auth, "HANDSHAKE_TIMEOUT_S", 10.0)   # the shipped wait
+    port = _free_port()
+    _listener, thread, errors, _ = _listen(port)
+    stop, opened = threading.Event(), [0]
+
+    async def silent_client():
+        while not stop.is_set():
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            except OSError:
+                await asyncio.sleep(0.01)
+                continue
+            opened[0] += 1
+            await reader.read(1)          # returns once the listener closed it
+            writer.close()
+
+    async def flood():
+        await asyncio.gather(*(silent_client() for _ in range(64)))
+
+    threading.Thread(target=lambda: asyncio.run(flood()), daemon=True).start()
+    deadline = time.monotonic() + 10
+    while opened[0] < 200:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    t0 = time.monotonic()
+    _, ack = _dial(port)
+    took = time.monotonic() - t0
+    stop.set()
+    assert ack == "mid"
+    assert took < 5
+    thread.join(timeout=10)
+    assert errors == []
+
+
+def test_a_non_ascii_mac_is_a_handshake_failure(monkeypatch):
+    monkeypatch.setenv(link_auth.LINK_TOKEN_ENV, TOKEN)
+    port = _free_port()
+    _fake_downstream(port, "challenge2:mid:1:" + "ab" * 16 + ":" + "é" * 64, [])
+    _, outcome = _dial(port)
+    assert isinstance(outcome, link_auth.LinkAuthError)
+
+
+def _raw_reply(header: bytes) -> bytes:
+    return len(header).to_bytes(4, "big") + header
+
+
+@pytest.mark.parametrize("reply", [
+    b"not json",
+    b"[]",
+    b"[" * 5000 + b"]" * 5000,
+    json.dumps({"tag": "challenge2:mid:x:y"}).encode(),
+    json.dumps({"tag": 7, "tensors": []}).encode(),
+    json.dumps({"tag": "challenge2:mid", "tensors": [
+        {"dtype": "float16", "shape": [0], "nbytes": 0}]}).encode(),
+], ids=["not-json", "not-an-object", "nested-too-deep", "no-tensors", "tag-not-text",
+        "tensors-in-a-handshake"])
+def test_a_malformed_reply_is_a_handshake_failure(monkeypatch, reply):
+    """Whatever answers at the neighbour's address, the dialer fails with a
+    LinkAuthError that says why, never a raw parse error."""
+    monkeypatch.setenv(link_auth.LINK_TOKEN_ENV, TOKEN)
+    port, loop = _free_port(), asyncio.new_event_loop()
+
+    async def on_conn(reader, writer):
+        await reader.read(4096)
+        writer.write(_raw_reply(reply))
+        await writer.drain()
+        await asyncio.sleep(1)
+        writer.close()
+
+    def run():
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(asyncio.start_server(on_conn, "127.0.0.1", port))
+        loop.run_forever()
+
+    threading.Thread(target=run, daemon=True).start()
+    _, outcome = _dial(port)
+    assert isinstance(outcome, link_auth.LinkAuthError)
+    assert str(outcome)
+
+
+def test_a_header_only_frame_carrying_tensors_is_refused_unparsed():
+    """A header-only read (a handshake frame) must not interpret a peer's tensor
+    descriptors at all: `_from_wire` would look its dtype up on torch."""
+    async def scenario():
+        reader = asyncio.StreamReader()
+        header = json.dumps({"tag": "hello2", "tensors": [
+            {"dtype": "no_such_dtype", "shape": [0], "nbytes": 0}]}).encode()
+        reader.feed_data(_raw_reply(header))
+        link = st.StageLink(reader, None)
+        with pytest.raises(ValueError, match="header-only"):
+            await link.recv(max_tensor_bytes=0)
+
+    asyncio.run(scenario())
+
+
+def test_mac_fields_are_unambiguous():
+    assert link_auth._mac("k", "a:b", "c") != link_auth._mac("k", "a", "b:c")
+    assert link_auth._mac("k", "a|b", "c") != link_auth._mac("k", "a", "b|c")

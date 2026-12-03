@@ -36,6 +36,8 @@ from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
 from torchtitan.hf_datasets.text_datasets import DATASETS
 from torchtitan.protocols.module import Module
 
+from panoengine.train.export import install_from_env
+
 __all__ = ["EngineTrainer", "apply_cli_knobs", "fault_tolerant"]
 
 
@@ -75,7 +77,18 @@ class EngineTrainer(FaultTolerantTrainer):
         ``seq_len`` (a text sequence); ResNet sets 1 (one image)."""
 
     def __init__(self, config: Config):
-        super().__init__(apply_cli_knobs(config))
+        config = apply_cli_knobs(config)
+        super().__init__(config)
+        # Serving-format exports, when the control plane asked for them (PF_EXPORT_*).
+        self._serving_export = install_from_env(self.engine, config.hf_assets_path)
+
+    def train(self):
+        super().train()
+        # Data that runs out before the last step skips the last-step save, and with
+        # it the export a `final` run exists for: export the state it ended on.
+        if self._serving_export is not None:
+            self._serving_export.finish(self.engine)
+            self._serving_export.publisher.wait()
 
 
 def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:

@@ -6,8 +6,10 @@ listener survives (and caps) what is not a stage."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import random
 import socket
 import threading
 import time
@@ -251,18 +253,52 @@ def test_past_a_cap_the_oldest_silent_connection_makes_room(monkeypatch, sources
         s.close()
 
 
-def test_past_the_cap_a_new_connection_is_closed_when_every_other_has_spoken(monkeypatch):
-    monkeypatch.setattr(link_auth, "HANDSHAKE_TIMEOUT_S", 30.0)
-    port = _free_port()
-    _listen(port)
-    held = [_connect_when_up(port) for _ in range(st.MAX_PENDING_PER_SOURCE)]
+def _spoken(port: int, n: int) -> list[socket.socket]:
+    """`n` connections that each sent a well-formed hello and then say nothing."""
+    held = [_connect_when_up(port) for _ in range(n)]
     for s in held:
         s.sendall(_hello_frame())
     time.sleep(0.2)
+    return held
+
+
+def test_past_the_cap_a_new_connection_waits_until_the_oldest_quiet_one_makes_room(
+        monkeypatch):
+    """Every pending connection from the address has spoken: the new one is not
+    refused (a client that is refused could just reconnect and take the next free
+    slot first) but waits its turn, and the oldest connection that has gone quiet
+    makes room."""
+    monkeypatch.setattr(link_auth, "CHALLENGE_TIMEOUT_S", 30.0)   # only room-making closes
+    port = _free_port()
+    _listen(port)
+    held = _spoken(port, st.MAX_PENDING_PER_SOURCE)
+    waiting = _connect_when_up(port)
+    waiting.settimeout(0.5)
+    with pytest.raises(TimeoutError):     # still open: waiting, not refused
+        waiting.recv(16)
+    held[0].settimeout(st.STALLED_S + 2)
+    assert held[0].recv(1 << 16)          # its challenge
+    assert held[0].recv(16) == b""        # then closed to make room
+    held[1].settimeout(0.2)
+    held[1].recv(1 << 16)                 # its challenge; it is still open
+    with pytest.raises(TimeoutError):
+        held[1].recv(16)
+    for s in (*held, waiting):
+        s.close()
+
+
+def test_a_new_connection_is_closed_at_once_when_too_many_already_wait(monkeypatch):
+    monkeypatch.setattr(link_auth, "CHALLENGE_TIMEOUT_S", 30.0)
+    monkeypatch.setattr(st, "MAX_PARKED_PER_SOURCE", 1)
+    port = _free_port()
+    _listen(port)
+    held = _spoken(port, st.MAX_PENDING_PER_SOURCE)
+    waiting = _connect_when_up(port)
+    time.sleep(0.2)
     extra = _connect_when_up(port)
-    extra.settimeout(2)
+    extra.settimeout(1)
     assert extra.recv(16) == b""          # closed without a word
-    for s in (*held, extra):
+    for s in (*held, waiting, extra):
         s.close()
 
 
@@ -441,6 +477,50 @@ def test_a_listener_refuses_a_proven_handshake_for_another_link(
         assert asyncio.run(_handshake_by_hand(port, role, stage)) is None
         time.sleep(0.1)
     assert f"does not end at stage {listener}" in caplog.text
+
+
+def test_a_real_dialer_gets_in_past_stalled_hellos_from_its_own_address(monkeypatch):
+    """Connections from the dialer's own address that send a well-formed hello (it
+    needs no token) and then never answer the challenge, each refreshed at a random
+    moment, must not keep the real upstream neighbour out: it answers its challenge
+    one round trip after it."""
+    monkeypatch.setattr(link_auth, "HANDSHAKE_TIMEOUT_S", 10.0)   # the shipped wait
+    monkeypatch.setattr(es, "_LINK_TIMEOUT_S", 30)
+    port = _free_port()
+    _listener, thread, errors, _ = _listen(port)
+    stop, opened, rng = threading.Event(), [0], random.Random(0)
+
+    async def stalling_client():
+        while not stop.is_set():
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            except OSError:
+                await asyncio.sleep(0.01)
+                continue
+            opened[0] += 1
+            writer.write(_hello_frame())
+            with contextlib.suppress(TimeoutError, OSError):   # OSError: made room
+                await asyncio.wait_for(reader.read(1 << 16), 0.5)    # the challenge
+                await asyncio.wait_for(reader.read(1), rng.uniform(1, 9))   # hold
+            writer.close()
+
+    async def flood():
+        await asyncio.gather(*(stalling_client() for _ in range(8)))
+
+    threading.Thread(target=lambda: asyncio.run(flood()), daemon=True).start()
+    deadline = time.monotonic() + 10
+    while opened[0] < 8:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    time.sleep(1)   # every slot from this address is held by a stalled hello
+    t0 = time.monotonic()
+    _, ack = _dial(port)
+    took = time.monotonic() - t0
+    stop.set()
+    assert ack == "mid"
+    assert took < 5
+    thread.join(timeout=10)
+    assert errors == []
 
 
 def test_a_non_ascii_mac_is_a_handshake_failure(monkeypatch):

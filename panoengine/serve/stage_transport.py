@@ -31,8 +31,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import struct
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -111,7 +113,8 @@ class StageLink:
         self._recv_lock = asyncio.Lock()
         self._sendq: asyncio.Queue = asyncio.Queue()
         self._pump: asyncio.Task | None = None
-        self.frames_in = 0   # whole frames received so far
+        # loop time the last whole frame arrived; None before the first
+        self.last_frame_at: float | None = None
 
     async def _pump_frames(self) -> None:
         loop = asyncio.get_event_loop()
@@ -172,7 +175,7 @@ class StageLink:
                     raise ValueError(f"tensor too large: {meta['nbytes']}")
                 payload = await self._reader.readexactly(meta["nbytes"])
                 tensors.append(_from_wire(meta, payload))
-            self.frames_in += 1
+            self.last_frame_at = asyncio.get_running_loop().time()
         return header["tag"], tensors
 
     async def close(self) -> None:
@@ -223,12 +226,23 @@ def _rate_limit_accept_errors(loop: asyncio.AbstractEventLoop,
 
 
 # Handshakes a listener runs at once, in all and from one source address: a flood
-# of silent connections must not exhaust the stage's descriptors. Past either cap,
-# the oldest of those connections that has not sent a whole frame yet is closed to
-# make room (a real dialer sends its hello at once), or, when every one has, the new
-# connection is closed without a word.
+# of connections must not exhaust the stage's descriptors. Past either cap, the
+# oldest of those connections that has not sent a whole frame yet is closed to make
+# room at once (a real dialer sends its hello at once). Otherwise the new connection
+# waits its turn, its hello unread, behind earlier ones from its address, until a
+# handshake ends or the oldest goes quiet for STALLED_S (a real dialer answers each
+# handshake frame one round trip later, so this assumes a round trip well under
+# STALLED_S) and is closed to make room. Waiting first come, first served means a
+# client cannot get ahead by reconnecting the moment it is closed. At most
+# MAX_PARKED_PER_SOURCE wait per address (MAX_PARKED in all), for up to PARK_S; past
+# that a new connection is closed without a word.
 MAX_PENDING_HANDSHAKES = 32
 MAX_PENDING_PER_SOURCE = 4
+STALLED_S = 1.5
+MAX_PARKED = 64
+MAX_PARKED_PER_SOURCE = 16
+PARK_S = 5.0
+_PARK_POLL_S = 0.02
 
 
 class _RateLimitedLog:
@@ -255,8 +269,9 @@ class StageServer:
     connection runs its handshake in its own task: one that never speaks can't
     hold up the real neighbor, and one that fails is closed and forgotten
     instead of being handed out, or killing the stage that accepted it. At most
-    MAX_PENDING_HANDSHAKES run at once, MAX_PENDING_PER_SOURCE from one address,
-    and refusals are logged rate-limited."""
+    MAX_PENDING_HANDSHAKES run at once, MAX_PENDING_PER_SOURCE from one address
+    (see there for who waits and who makes room), and refusals are logged
+    rate-limited."""
 
     def __init__(self, *, profile: LinkProfile | None = None,
                  handshake: Handshake | None = None):
@@ -266,6 +281,8 @@ class StageServer:
         self._accepted: asyncio.Queue = asyncio.Queue()
         # in-flight handshakes, oldest first -> the address each came from
         self._pending: dict[StageLink, str | None] = {}
+        # connections waiting for room, first come first served, per address
+        self._parked: dict[str | None, deque] = {}
         self._log = _RateLimitedLog()
 
     async def _on_connect(self, reader, writer):
@@ -275,7 +292,7 @@ class StageServer:
             return
         peer = writer.get_extra_info("peername")
         source = peer[0] if peer else None
-        if not self._make_room(source):
+        if not await self._admit(source):
             self._log.warn("closed a connection from %s: %d link handshakes already "
                            "in flight", peer, len(self._pending))
             await link.close()
@@ -295,10 +312,35 @@ class StageServer:
         else:
             await self._accepted.put(accepted)
 
-    def _make_room(self, source: str | None) -> bool:
+    async def _admit(self, source: str | None) -> bool:
+        """Room for one more handshake from `source`, at once or once its turn comes
+        (see MAX_PENDING_HANDSHAKES); False when it may not wait, or waited PARK_S."""
+        queue = self._parked.get(source)
+        if not queue and self._make_room(source, quiet_s=math.inf):
+            return True
+        if (sum(len(q) for q in self._parked.values()) >= MAX_PARKED
+                or (queue is not None and len(queue) >= MAX_PARKED_PER_SOURCE)):
+            return False
+        queue = self._parked.setdefault(source, deque())
+        me = object()
+        queue.append(me)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + PARK_S
+        try:
+            while loop.time() < deadline:
+                await asyncio.sleep(_PARK_POLL_S)
+                if queue[0] is me and self._make_room(source, quiet_s=STALLED_S):
+                    return True
+            return False
+        finally:
+            queue.remove(me)
+            if not queue:
+                del self._parked[source]
+
+    def _make_room(self, source: str | None, *, quiet_s: float) -> bool:
         """Room for one more handshake from `source`. At a cap, close the oldest
-        connection that has not sent a whole frame yet (from that source when its
-        own cap is reached); False when every one has."""
+        connection (from that source when its own cap is reached) that has sent no
+        whole frame yet, or none for `quiet_s`; False when there is none."""
         same = [lk for lk, src in self._pending.items() if src == source]
         if len(same) >= MAX_PENDING_PER_SOURCE:
             pool = same
@@ -306,11 +348,13 @@ class StageServer:
             pool = list(self._pending)
         else:
             return True
-        silent = next((lk for lk in pool if lk.frames_in == 0), None)
-        if silent is None:
+        now = asyncio.get_running_loop().time()
+        idle = next((lk for lk in pool if lk.last_frame_at is None
+                     or now - lk.last_frame_at > quiet_s), None)
+        if idle is None:
             return False
-        del self._pending[silent]
-        silent._writer.close()   # its handshake fails and closes it
+        del self._pending[idle]
+        idle._writer.close()   # its handshake fails and closes it
         return True
 
     def stop_accepting(self) -> None:

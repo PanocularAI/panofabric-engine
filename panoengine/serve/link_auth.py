@@ -38,9 +38,13 @@ import secrets
 # same literal: change both or neither.
 LINK_TOKEN_ENV = "PANOFABRIC_SPLICE_LINK_TOKEN"
 # How long a listener waits for a new connection's hello: a real dialer sends it at
-# once, and a connection that says nothing holds a handshake slot until then.
+# once, and a connection that says nothing holds a handshake slot until then. Assumes
+# a one-way latency well under 2 s (the WAN simulator's --latency-ms must stay below).
 FIRST_FRAME_TIMEOUT_S = 2.0
-# How long either side waits for the other's next handshake frame after that.
+# How long a listener waits for the answer to its challenge: a real dialer sends it
+# one round trip later.
+CHALLENGE_TIMEOUT_S = 3.0
+# How long a dialer waits for the listener's next handshake frame.
 HANDSHAKE_TIMEOUT_S = 10.0
 ROLES = ("up", "ring")
 ACKS = ("last", "mid")
@@ -160,7 +164,7 @@ async def accept(link, token: str, *, stage: int, ack: str, open_roles: set[str]
     fields = (role, their_stage, str(stage), ack)
     await link.send(
         f"challenge2:{ack}:{stage}:{nonce}:{_mac(token, 'L', *fields, their_nonce, nonce)}")
-    kind, _, their_mac = (await _recv_header(link, HANDSHAKE_TIMEOUT_S)).partition(":")
+    kind, _, their_mac = (await _recv_header(link, CHALLENGE_TIMEOUT_S)).partition(":")
     if kind != "auth2" or not _same_mac(their_mac, _mac(token, "D", *fields, nonce, their_nonce)):
         raise LinkRejected("bad role/token")
     if not link_ends(role, int(their_stage), stage, ack):

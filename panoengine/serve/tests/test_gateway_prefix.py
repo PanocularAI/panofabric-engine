@@ -50,29 +50,44 @@ def test_later_turns_of_a_conversation_share_its_key():
     assert first is not None and first == later
 
 
-def test_conversations_that_share_only_a_long_system_prompt_differ():
+def test_conversations_that_share_a_long_system_prompt_differ_by_their_first_question():
     """The cut is per message: a system prompt longer than it still leaves the
-    first question in the key."""
+    first user message in the key."""
     long_system = "x" * (3 * PREFIX_CHARS)
     one = _key({"messages": _messages("What is a cat?", system=long_system)})
     two = _key({"messages": _messages("What is a dog?", system=long_system)})
     assert one != two
 
 
-def test_each_message_counts_only_up_to_the_cut():
-    head = "same opening " * 10
-    one = _key({"messages": _messages(head + "and then this")}, chars=len(head))
-    two = _key({"messages": _messages(head + "but then that")}, chars=len(head))
-    assert one == two
+def test_each_message_counts_by_its_head_and_its_tail():
+    head, tail = "same opening " * 10, " same ending!" * 10   # 130 characters each
+    one = _key({"messages": _messages(head + "X" * 50 + tail)}, chars=len(head))
+    two = _key({"messages": _messages(head + "Y" * 50 + tail)}, chars=len(head))
+    assert one == two   # only the middle differs
     assert _key({"messages": _messages("a")}) != _key({"messages": _messages("b")})
 
 
-def test_a_multimodal_messages_text_parts_make_its_key():
-    parts = [{"type": "text", "text": "Describe this."},
-             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
-    other_image = [parts[0], {"type": "image_url", "image_url": {"url": "data:,BBBB"}}]
-    assert _key({"messages": _messages(parts)}) == _key({"messages": _messages(other_image)})
-    assert _key({"messages": _messages(parts)}) != _key({"messages": _messages("Other.")})
+def test_a_first_message_that_opens_with_a_long_shared_template_is_keyed_by_its_end():
+    """A shared template or retrieved context longer than the cut, then the
+    question: conversations differ, and each one keeps its key over its turns."""
+    template = "Context: the store opens at nine. " * 200
+    cats = _key({"messages": _messages(template + "Q: what is a cat?")})
+    dogs = _key({"messages": _messages(template + "Q: what is a dog?")})
+    cats_later = _key({"messages": _messages(template + "Q: what is a cat?", "A pet.", "More?")})
+    assert cats != dogs
+    assert cats == cats_later
+
+
+def test_a_messages_images_are_part_of_its_key():
+    def image(url: str) -> list[dict]:
+        return [{"type": "image_url", "image_url": {"url": url}}]
+
+    one, other = "data:image/png;base64," + "A" * 9000, "data:image/png;base64," + "B" * 9000
+    assert _key({"messages": _messages(image(one))}) != _key({"messages": _messages(image(other))})
+    assert _key({"messages": _messages(image(one))}) == _key(
+        {"messages": _messages(image(one), "A cat.", "Sure?")})
+    described = [{"type": "text", "text": "Describe this."}, *image(one)]
+    assert _key({"messages": _messages(described)}) != _key({"messages": _messages(image(one))})
 
 
 def test_a_lone_surrogate_in_a_message_still_makes_a_key():
@@ -139,6 +154,20 @@ def test_a_full_home_is_passed_over_for_the_least_loaded():
     assert gw.fleet.prefix_misses == 1
 
 
+def test_a_key_with_a_request_in_flight_is_routed_least_loaded_until_it_ends():
+    """A conversation sends its next turn only after the last one's answer: a key
+    with a request already in flight is a prefix many clients share, which every
+    replica caches after one request, so it gains nothing from one home."""
+    gw = _fleet()
+    home = gw.fleet.pick(prefix="p")
+    with gw.fleet.keyed("p"):
+        gw.inflight[home] = 1   # that request, in flight on its home
+        assert gw.fleet.pick(prefix="p") != home
+        gw.inflight[home] = 0
+    assert gw.fleet.pick(prefix="p") == home
+    assert (gw.fleet.prefix_hits, gw.fleet.prefix_misses) == (2, 1)
+
+
 def test_an_unhealthy_home_hands_its_prefix_to_the_next_replica_and_back():
     gw = _fleet()
     home = gw.fleet.pick(prefix="p")
@@ -179,6 +208,86 @@ def test_every_turn_of_a_conversation_lands_on_one_replica():
                   for n in (1, 3, 5)}
         assert len(served) == 1
         assert await _prefix_counts(s, base) == (3, 0)
+
+    _run(scenario, _three)
+
+
+def _held_burst(fleet: list[Backend]):
+    """Hold every backend; on exit release them (so a failure ends fast)."""
+    class Held:
+        def __enter__(self):
+            for b in fleet:
+                b.hold.clear()
+
+        def __exit__(self, *exc):
+            for b in fleet:
+                b.hold.set()
+
+    return Held()
+
+
+@pytest.mark.parametrize("shape", ["few-shot chat", "completions preamble"])
+def test_concurrent_requests_sharing_one_key_spread_evenly(shape):
+    """Shapes whose requests all share one key (examples before the question, a
+    shared prompt preamble): six at once on three replicas go two to each, not
+    piled on the key's home."""
+    examples = ["2+2?", "4", "3+3?", "6"]
+
+    def body(i: int) -> tuple[str, dict]:
+        if shape == "few-shot chat":
+            return CHAT, {"messages": _messages(*examples, f"{i}+{i}?")}
+        return "/v1/completions", {"prompt": "Translate to French. " * 200 + f"item {i}"}
+
+    async def scenario(s, base, gw, fleet):
+        async def send(i: int) -> int:
+            path, b = body(i)
+            async with s.post(f"{base}{path}", json=b, headers=KEY) as r:
+                return r.status
+
+        with _held_burst(fleet):
+            calls = [asyncio.ensure_future(send(i)) for i in range(6)]
+            await _until(lambda: sum(b.seen for b in fleet) == 6)
+        assert {await c for c in calls} == {200}
+        assert [b.seen for b in fleet] == [2, 2, 2]
+
+    _run(scenario, _three)
+
+
+def test_conversations_opening_with_one_long_template_spread_and_each_sticks():
+    async def scenario(s, base, gw, fleet):
+        template = "Context: the store opens at nine. " * 200
+        homes = []
+        for i in range(12):
+            opening = template + f"Q: question {i}?"
+            first = await _send(s, base, {"messages": _messages(opening)})
+            assert await _send(s, base, {"messages": _messages(opening, "A.", "And?")}) == first
+            homes.append(first)
+        assert len(set(homes)) > 1
+
+    _run(scenario, _three)
+
+
+def test_conversations_that_open_with_only_an_image_spread():
+    async def scenario(s, base, gw, fleet):
+        homes = {await _send(s, base, {"messages": _messages(
+            [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{i:04d}"}}])})
+            for i in range(12)}
+        assert len(homes) > 1
+
+    _run(scenario, _three)
+
+
+def test_a_retry_is_not_routed_by_prefix_nor_counted():
+    """Its home just failed: the retry goes least-loaded, and the request counts
+    once, as the hit its first pick was."""
+    async def scenario(s, base, gw, fleet):
+        body = {"messages": _messages("What is a cat?")}
+        served = await _send(s, base, body)
+        home = next(b for b in fleet if b.name == served)
+        home.status = 503
+        assert await _send(s, base, body) != home.name
+        assert gw.num_retries == 1
+        assert await _prefix_counts(s, base) == (2, 0)
 
     _run(scenario, _three)
 

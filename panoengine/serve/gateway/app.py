@@ -404,7 +404,9 @@ class Gateway:
             return self._overloaded(entry, counts)
         upstream = _Upstream(self._upstream_headers(request, backend_id), body, counts,
                              strip_usage, request.path)
-        return await self._with_retries(request, target, upstream, session=session, cap=cap)
+        with self.fleet.keyed(prefix):   # entered with no await since the pick
+            return await self._with_retries(request, target, upstream, session=session,
+                                            cap=cap)
 
     def _prefix_key(self, request: web.Request, body: bytes) -> str | None:
         """`request`'s prefix-routing key (prefix.py) when prefix routing is on and

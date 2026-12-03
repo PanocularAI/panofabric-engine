@@ -16,9 +16,16 @@
 # targets, so a fleet change moves only the sessions of the replica that left).
 # A request with a prompt-prefix key (prefix.py) goes to its prefix's home: the
 # key's rendezvous winner among the healthy routable targets, whatever their load,
-# so its prefix cache hits. The home takes it while it has room and at most
-# PREFIX_SLACK more requests in flight than the least-loaded target that has room;
-# otherwise, and for every other request, the least-loaded one takes it, taking
+# so its prefix cache hits. The home takes it when
+#   - no other request with the same key is in flight: a conversation sends its
+#     next turn only after the last one's answer, so a key with a request in flight
+#     is a prefix several clients share (examples before the question, a shared
+#     preamble), which every replica caches after one request; it gains nothing
+#     from one home and would pile up there;
+#   - and the home has room and at most PREFIX_SLACK more requests in flight than
+#     the least-loaded target that has room (at pick time: in-flight counts, not
+#     the work each request is).
+# Otherwise, and for every other request, the least-loaded one takes it, taking
 # turns when equally loaded. A retry is never sent by prefix (its home just failed).
 # `POST /gateway/targets` may name targets to DRAIN: they take no new requests and
 # are dropped once their in-flight count reaches 0, or after 120 s (what is still
@@ -29,7 +36,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import aiohttp
@@ -91,6 +100,7 @@ class Fleet:
         # Picks by prefix that went to the prefix's home, and those that did not.
         self.prefix_hits = 0
         self.prefix_misses = 0
+        self._keyed: Counter[str] = Counter()   # requests in flight per prefix key
         # Requests in flight per target, and its failed health probes in a row.
         self._requests: dict[str, set[InFlight]] = {}
         self._misses: dict[str, int] = {}
@@ -171,15 +181,35 @@ class Fleet:
         return self._least_loaded(room)
 
     def _by_prefix(self, prefix: str, room: list[str]) -> str:
-        """The prefix's home when it is in `room` and within PREFIX_SLACK of the
-        least-loaded there; else the least-loaded (see the module comment)."""
+        """The prefix's home when its key has nothing in flight and the home is in
+        `room` within PREFIX_SLACK of the least-loaded there; else the least-loaded
+        (see the module comment). A hit when the pick is the home."""
         home = max(self._room(frozenset(), 0), key=lambda t: _rendezvous(prefix, t))
         low = min(self.inflight[t] for t in room)
-        if home in room and self.inflight[home] <= low + PREFIX_SLACK:
+        if (not self._keyed[prefix] and home in room
+                and self.inflight[home] <= low + PREFIX_SLACK):
+            pick = home
+        else:
+            pick = self._least_loaded(room)
+        if pick == home:
             self.prefix_hits += 1
-            return home
-        self.prefix_misses += 1
-        return self._least_loaded(room)
+        else:
+            self.prefix_misses += 1
+        return pick
+
+    @contextmanager
+    def keyed(self, prefix: str | None) -> Iterator[None]:
+        """A request routed with key `prefix` is in flight inside this block (for
+        the next pick of the same key, see the module comment)."""
+        if prefix:
+            self._keyed[prefix] += 1
+        try:
+            yield
+        finally:
+            if prefix:
+                self._keyed[prefix] -= 1
+                if not self._keyed[prefix]:
+                    del self._keyed[prefix]
 
     def _least_loaded(self, room: list[str]) -> str:
         """The least-loaded target in `room`, taking turns among equally loaded ones."""

@@ -126,6 +126,43 @@ def test_a_stream_is_asked_for_its_final_and_running_usage(opts, strip):
         **(opts or {}), "include_usage": True, "continuous_usage_stats": True}
 
 
+@pytest.mark.parametrize(("opts", "strip"), [
+    # vLLM reads these strings and numbers as false: the client asked for nothing
+    ({"include_usage": "false", "continuous_usage_stats": "false"},
+     Strip.FINAL | Strip.RUNNING),
+    ({"include_usage": 0, "continuous_usage_stats": 0}, Strip.FINAL | Strip.RUNNING),
+    ({"include_usage": None, "continuous_usage_stats": None}, Strip.FINAL | Strip.RUNNING),
+    # only an exact true counts as asked
+    ({"include_usage": 1, "continuous_usage_stats": 1}, Strip.FINAL | Strip.RUNNING),
+    ({"include_usage": "true", "continuous_usage_stats": "true"},
+     Strip.FINAL | Strip.RUNNING),
+    ({"include_usage": True, "continuous_usage_stats": "true"}, Strip.RUNNING),
+])
+def test_only_an_exact_true_counts_as_the_client_asking(opts, strip):
+    """Anything else is rewritten to true, so the backend always sends the usage
+    the gateway meters by, and taken out again for the client."""
+    req = {"stream": True, "stream_options": opts}
+    body, got = ask_for_stream_usage(CHAT, req, json.dumps(req).encode())
+    assert got == strip
+    assert json.loads(body)["stream_options"] == {"include_usage": True,
+                                                  "continuous_usage_stats": True}
+
+
+def test_a_client_that_says_no_in_words_is_still_metered():
+    stub = Stub(tokens=5)
+    opts = {"include_usage": "false", "continuous_usage_stats": "false"}
+
+    async def scenario(s, base, gw, fleet):
+        async with s.post(f"{base}{CHAT}", json={"stream": True, "stream_options": opts},
+                          headers=KEY) as r:
+            assert await r.read() == _today(5)
+        counts = _counts(gw)
+        assert (counts["input_tokens"], counts["output_tokens"], counts["incomplete"]) == (
+            PROMPT, 5, 0)
+
+    _with(stub, scenario)
+
+
 def test_a_client_that_asked_for_both_itself_is_left_alone():
     req = {"stream": True,
            "stream_options": {"include_usage": True, "continuous_usage_stats": True}}

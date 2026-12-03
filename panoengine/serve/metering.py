@@ -129,15 +129,17 @@ def ask_for_stream_usage(path: str, req: object, body: bytes) -> tuple[bytes, St
     Returns the body to forward and what to strip: what the client would not have
     got on its own, since a client that never asked may not expect an event with an
     empty `choices` list or a `usage` in every chunk. (vLLM sends running usage only
-    together with the final usage.) Any other route, and anything that isn't a
-    streaming JSON object, passes through untouched."""
+    together with the final usage.) Only an exact `true` counts as the client
+    asking: vLLM reads strings such as "false" as false, so anything else is
+    rewritten to true and stripped again. Any other route, and anything that isn't
+    a streaming JSON object, passes through untouched."""
     if path not in _STREAM_USAGE_PATHS or not isinstance(req, dict) or not req.get("stream"):
         return body, Strip.NONE
     opts = req.get("stream_options")
     if not isinstance(opts, dict):
         opts = {}
-    final = bool(opts.get("include_usage"))
-    if final and opts.get("continuous_usage_stats"):
+    final = opts.get("include_usage") is True
+    if final and opts.get("continuous_usage_stats") is True:
         return body, Strip.NONE
     strip = Strip.RUNNING | (Strip.NONE if final else Strip.FINAL)
     asked = {**opts, "include_usage": True, "continuous_usage_stats": True}
@@ -247,6 +249,9 @@ class SseUsageFilter:
             _tokens(usage.get("prompt_tokens")), _tokens(usage.get("completion_tokens")))
         if Strip.RUNNING not in self._strip:
             return event
+        # ponytail: a chunk with running usage is parsed and, stripped, re-serialised:
+        # about 5.6 us a chunk, some 11% of the relay loop at 20k chunks/s; cut the
+        # usage out of the bytes instead if the gateway's CPU ever shows it.
         rest = {k: v for k, v in chunk.items() if k != "usage"}
         compact = json.dumps(rest, separators=(",", ":"), ensure_ascii=False)
         return event.replace(line, b"data: " + compact.encode("utf-8", "surrogatepass"), 1)

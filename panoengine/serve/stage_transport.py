@@ -194,8 +194,50 @@ async def listen(host: str, port: int, *,
     stage, also stage 0's ring-return dial). With `handshake`, accept() hands
     out only connections that pass it."""
     server = StageServer(profile=profile, handshake=handshake)
+    _rate_limit_accept_errors(asyncio.get_running_loop(), server._log)
     server._server = await asyncio.start_server(server._on_connect, host, port)
     return server
+
+
+def _rate_limit_accept_errors(loop: asyncio.AbstractEventLoop,
+                              log: "_RateLimitedLog") -> None:
+    """asyncio reports every failed accept (EMFILE under a connection flood) with a
+    traceback: tens of thousands of lines. Rate-limit those; the rest go on to the
+    loop's previous handler."""
+    previous = loop.get_exception_handler()
+
+    def handler(loop_, context):
+        if "socket.accept() out of system resource" in str(context.get("message")):
+            log.warn("could not accept a connection: %s", context.get("exception"))
+        elif previous is not None:
+            previous(loop_, context)
+        else:
+            loop_.default_exception_handler(context)
+
+    loop.set_exception_handler(handler)
+
+
+# Handshakes a listener runs at once. Past this a new connection is closed without
+# a word: a flood of silent connections must not exhaust the stage's descriptors.
+MAX_PENDING_HANDSHAKES = 32
+
+
+class _RateLimitedLog:
+    """At most one warning per `every_s`; the rest are counted into the next one."""
+
+    def __init__(self, every_s: float = 10.0):
+        self.every_s = every_s
+        self._last = float("-inf")
+        self._quiet = 0
+
+    def warn(self, msg: str, *args) -> None:
+        now = asyncio.get_event_loop().time()
+        if now - self._last < self.every_s:
+            self._quiet += 1
+            return
+        more = f" (+{self._quiet} more not logged)" if self._quiet else ""
+        logger.warning(msg + more, *args)
+        self._last, self._quiet = now, 0
 
 
 class StageServer:
@@ -203,7 +245,8 @@ class StageServer:
     the node (on a cloud launch it is open in the security group), so each
     connection runs its handshake in its own task: one that never speaks can't
     hold up the real neighbor, and one that fails is closed and forgotten
-    instead of being handed out, or killing the stage that accepted it."""
+    instead of being handed out, or killing the stage that accepted it. At most
+    MAX_PENDING_HANDSHAKES run at once, and refusals are logged rate-limited."""
 
     def __init__(self, *, profile: LinkProfile | None = None,
                  handshake: Handshake | None = None):
@@ -211,19 +254,30 @@ class StageServer:
         self._handshake = handshake
         self._server = None
         self._accepted: asyncio.Queue = asyncio.Queue()
+        self._pending = 0
+        self._log = _RateLimitedLog()
 
     async def _on_connect(self, reader, writer):
         link = StageLink(reader, writer, profile=self._profile)
         if self._handshake is None:
             await self._accepted.put(link)
             return
+        peer = writer.get_extra_info("peername")
+        if self._pending >= MAX_PENDING_HANDSHAKES:
+            self._log.warn("closed a connection from %s: %d link handshakes already "
+                           "in flight", peer, self._pending)
+            await link.close()
+            return
+        self._pending += 1
         try:
             accepted = await self._handshake(link)
         except Exception as exc:  # a stranger's bytes: any failure = not a stage
-            logger.warning("dropped a connection from %s that is not a pipeline "
-                           "stage (%s)", writer.get_extra_info("peername"),
-                           type(exc).__name__)
+            # the reason, never the frame (it may carry a token)
+            reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+            self._log.warn("rejected hello from %s: %s", peer, reason)
             accepted = None
+        finally:
+            self._pending -= 1
         if accepted is None:
             await link.close()
         else:

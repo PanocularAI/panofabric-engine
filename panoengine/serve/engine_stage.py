@@ -45,12 +45,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import hmac
 import json
 import os
 import threading
 from pathlib import Path
 
+from . import link_auth
 from . import stage_transport as tp
 
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -66,38 +66,9 @@ os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 # provisions, and the whole run with it.
 _LINK_TIMEOUT_S = float(os.environ.get("PANOFABRIC_LINK_TIMEOUT_S", "3600"))
 
-# How long an accepted connection gets to send its hello. A real neighbor sends
-# it at once; this only bounds what a stray connection can hold open.
-_HELLO_TIMEOUT_S = 10.0
-
-
-def _link_token() -> str:
-    """The run's link token (PANOFABRIC_SPLICE_LINK_TOKEN, minted by the control
-    plane and given to every stage of the run): a dialer's hello must carry it,
-    so only a stage of THIS run can become a neighbor. Empty = not checked."""
-    return os.environ.get("PANOFABRIC_SPLICE_LINK_TOKEN", "")
-
-
-def _hello_tag(role: str) -> str:
-    token = _link_token()
-    return f"hello:{role}:{token}" if token else f"hello:{role}"
-
-
-async def _hello(link: "tp.StageLink", ack: str):
-    """The listener's half of the stage handshake: (role, link) for a dialer
-    whose hello names a role ("up" | "ring") and carries the run's link token,
-    else None. Anything else on the port — a scanner, a health probe, a stage
-    of another run — is dropped by the server, and the stage keeps waiting
-    for its real neighbor."""
-    tag, _ = await asyncio.wait_for(link.recv(max_tensor_bytes=0),
-                                    _HELLO_TIMEOUT_S)
-    kind, _, rest = tag.partition(":")
-    role, _, token = rest.partition(":")
-    if (kind != "hello" or role not in ("up", "ring")
-            or not hmac.compare_digest(token.encode(), _link_token().encode())):
-        return None
-    await link.send(f"hello-ack:{ack}")
-    return role, link
+# How long a dialer waits between attempts when the listener closed before its
+# challenge (at its handshake cap, or not up yet).
+_REDIAL_S = 1.0
 
 
 # "step: N" progress lines: every step for the first N (the supervisor's
@@ -131,13 +102,26 @@ class SyncLink:
         """Dial out, introduce this connection's role ("up": the normal
         i -> i+1 link; "ring": stage 0's return link to the last stage), and
         return the listener's ack role ("last" | "mid") — how stage 0 learns
-        whether its downstream neighbor IS the last stage."""
+        whether its downstream neighbor IS the last stage. Both sides prove the
+        run's link token first (link_auth); a refusal raises LinkAuthError with
+        its cause instead of waiting out the boot window."""
+        token = link_auth.link_token()
+
         async def _dh():
-            link = await tp.dial(host, port, profile=profile,
-                                 retry_s=_LINK_TIMEOUT_S)
-            await link.send(_hello_tag(role))
-            tag, _ = await link.recv()
-            return link, tag.split(":", 1)[1]
+            deadline = asyncio.get_running_loop().time() + _LINK_TIMEOUT_S
+            while True:
+                link = await tp.dial(host, port, profile=profile,
+                                     retry_s=_LINK_TIMEOUT_S)
+                try:
+                    return link, await link_auth.dial(link, role, token)
+                except link_auth.LinkClosedEarly:
+                    await link.close()   # at its cap, or still starting
+                    if asyncio.get_running_loop().time() > deadline:
+                        raise
+                    await asyncio.sleep(_REDIAL_S)
+                except BaseException:
+                    await link.close()
+                    raise
         self._link, ack = self._run(_dh())
         return ack
 
@@ -152,17 +136,20 @@ class SyncLink:
         and stage 0 blocks on the ring hello-ack, so the ring is classified
         here before any step can run."""
         async def _accept_one(server):
-            # (role, link) of the next dialer that completed the hello; the
-            # server drops every other connection on its own (_hello)
+            # (role, link) of the next dialer that proved the run's token; the
+            # server drops every other connection on its own (link_auth.accept)
             return await server.accept(timeout=_LINK_TIMEOUT_S)
 
         ring_seen = False
+        token = link_auth.link_token()
+
+        async def _classify(link):
+            return await link_auth.accept(link, ack, token), link
 
         async def _la():
             nonlocal ring_seen
-            self._server = await tp.listen(
-                "0.0.0.0", port, profile=profile,
-                handshake=lambda link: _hello(link, ack))
+            self._server = await tp.listen("0.0.0.0", port, profile=profile,
+                                           handshake=_classify)
             while True:
                 role, link = await _accept_one(self._server)
                 if role == "up":
@@ -328,6 +315,10 @@ class EngineStage:
         # accept AFTER dialing our own downstream so a chain boots tail-first
         if self.rank != 0:
             return          # transport is rank 0's job; ranks sync via bcast
+        print("stage link auth: " + (
+            "on (the run's link token)" if link_auth.link_token() else
+            f"OFF ({link_auth.LINK_TOKEN_ENV} is unset: any peer that speaks the "
+            "handshake can join)"), flush=True)
         if next_addr:
             host, port = next_addr.rsplit(":", 1)
             self.down = SyncLink()

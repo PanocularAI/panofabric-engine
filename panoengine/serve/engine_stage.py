@@ -91,6 +91,9 @@ class SyncLink:
         self._loop = loop
         self._link: tp.StageLink | None = None
         self._server: tp.StageServer | None = None
+        # set once listen_classify has bound listen_port (port 0 takes a free one)
+        self.listening = threading.Event()
+        self.listen_port: int | None = None
 
     # Generous: a stage blocks here across a hot-swap's shard fetch (a
     # multi-GB WAN download inside the step barrier), not just a token hop.
@@ -157,6 +160,8 @@ class SyncLink:
             nonlocal ring_seen
             self._server = await tp.listen("0.0.0.0", port, profile=profile,
                                            handshake=_classify)
+            self.listen_port = self._server.port
+            self.listening.set()
             while True:
                 role, link = await _adopted()
                 if role == "up":

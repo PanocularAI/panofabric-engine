@@ -30,9 +30,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import struct
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
 
 _LEN = struct.Struct(">I")
 
@@ -149,7 +153,10 @@ class StageLink:
         self._sendq.put_nowait(
             (due, [_LEN.pack(len(hbytes)), hbytes, *payloads]))
 
-    async def recv(self) -> tuple[str, list]:
+    async def recv(self, *, max_tensor_bytes: int = _MAX_TENSOR
+                   ) -> tuple[str, list]:
+        """One frame. `max_tensor_bytes` caps each tensor before its bytes are
+        read (0 for a header-only frame such as a hello)."""
         async with self._recv_lock:
             hlen = _LEN.unpack(await self._reader.readexactly(_LEN.size))[0]
             if hlen > _MAX_HEADER:
@@ -157,7 +164,7 @@ class StageLink:
             header = json.loads(await self._reader.readexactly(hlen))
             tensors = []
             for meta in header["tensors"]:
-                if not 0 <= meta["nbytes"] <= _MAX_TENSOR:
+                if not 0 <= meta["nbytes"] <= max_tensor_bytes:
                     raise ValueError(f"tensor too large: {meta['nbytes']}")
                 payload = await self._reader.readexactly(meta["nbytes"])
                 tensors.append(_from_wire(meta, payload))
@@ -175,26 +182,56 @@ class StageLink:
             pass
 
 
+# Checks a freshly accepted connection: returns what accept() hands out, or
+# None (or raises) for a connection that is not a peer stage.
+Handshake = Callable[[StageLink], Awaitable[object]]
+
+
 async def listen(host: str, port: int, *,
-                 profile: LinkProfile | None = None) -> "StageServer":
+                 profile: LinkProfile | None = None,
+                 handshake: Handshake | None = None) -> "StageServer":
     """Downstream side: accept dial-ins (the upstream neighbor; on the last
-    stage, also stage 0's ring-return dial)."""
-    server = StageServer(profile=profile)
+    stage, also stage 0's ring-return dial). With `handshake`, accept() hands
+    out only connections that pass it."""
+    server = StageServer(profile=profile, handshake=handshake)
     server._server = await asyncio.start_server(server._on_connect, host, port)
     return server
 
 
 class StageServer:
-    def __init__(self, *, profile: LinkProfile | None = None):
+    """The listening side. A stage's port is reachable by anyone who can reach
+    the node (on a cloud launch it is open in the security group), so each
+    connection runs its handshake in its own task: one that never speaks can't
+    hold up the real neighbor, and one that fails is closed and forgotten
+    instead of being handed out, or killing the stage that accepted it."""
+
+    def __init__(self, *, profile: LinkProfile | None = None,
+                 handshake: Handshake | None = None):
         self._profile = profile
+        self._handshake = handshake
         self._server = None
-        self._accepted: asyncio.Queue[StageLink] = asyncio.Queue()
+        self._accepted: asyncio.Queue = asyncio.Queue()
 
     async def _on_connect(self, reader, writer):
-        await self._accepted.put(
-            StageLink(reader, writer, profile=self._profile))
+        link = StageLink(reader, writer, profile=self._profile)
+        if self._handshake is None:
+            await self._accepted.put(link)
+            return
+        try:
+            accepted = await self._handshake(link)
+        except Exception as exc:  # a stranger's bytes: any failure = not a stage
+            logger.warning("dropped a connection from %s that is not a pipeline "
+                           "stage (%s)", writer.get_extra_info("peername"),
+                           type(exc).__name__)
+            accepted = None
+        if accepted is None:
+            await link.close()
+        else:
+            await self._accepted.put(accepted)
 
-    async def accept(self, timeout: float = 30.0) -> StageLink:
+    async def accept(self, timeout: float = 30.0):
+        """The next connection: a StageLink, or with a handshake, whatever it
+        returned for the next one that passed."""
         return await asyncio.wait_for(self._accepted.get(), timeout)
 
     @property

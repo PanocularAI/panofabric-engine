@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import os
 import threading
@@ -64,6 +65,40 @@ os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 # too-short accept window kills the tail stage before its upstream ever
 # provisions, and the whole run with it.
 _LINK_TIMEOUT_S = float(os.environ.get("PANOFABRIC_LINK_TIMEOUT_S", "3600"))
+
+# How long an accepted connection gets to send its hello. A real neighbor sends
+# it at once; this only bounds what a stray connection can hold open.
+_HELLO_TIMEOUT_S = 10.0
+
+
+def _link_token() -> str:
+    """The run's link token (PANOFABRIC_SPLICE_LINK_TOKEN, minted by the control
+    plane and given to every stage of the run): a dialer's hello must carry it,
+    so only a stage of THIS run can become a neighbor. Empty = not checked."""
+    return os.environ.get("PANOFABRIC_SPLICE_LINK_TOKEN", "")
+
+
+def _hello_tag(role: str) -> str:
+    token = _link_token()
+    return f"hello:{role}:{token}" if token else f"hello:{role}"
+
+
+async def _hello(link: "tp.StageLink", ack: str):
+    """The listener's half of the stage handshake: (role, link) for a dialer
+    whose hello names a role ("up" | "ring") and carries the run's link token,
+    else None. Anything else on the port — a scanner, a health probe, a stage
+    of another run — is dropped by the server, and the stage keeps waiting
+    for its real neighbor."""
+    tag, _ = await asyncio.wait_for(link.recv(max_tensor_bytes=0),
+                                    _HELLO_TIMEOUT_S)
+    kind, _, rest = tag.partition(":")
+    role, _, token = rest.partition(":")
+    if (kind != "hello" or role not in ("up", "ring")
+            or not hmac.compare_digest(token.encode(), _link_token().encode())):
+        return None
+    await link.send(f"hello-ack:{ack}")
+    return role, link
+
 
 # "step: N" progress lines: every step for the first N (the supervisor's
 # start_steps readiness gate needs a few), then every Nth.
@@ -100,7 +135,7 @@ class SyncLink:
         async def _dh():
             link = await tp.dial(host, port, profile=profile,
                                  retry_s=_LINK_TIMEOUT_S)
-            await link.send(f"hello:{role}")
+            await link.send(_hello_tag(role))
             tag, _ = await link.recv()
             return link, tag.split(":", 1)[1]
         self._link, ack = self._run(_dh())
@@ -117,17 +152,17 @@ class SyncLink:
         and stage 0 blocks on the ring hello-ack, so the ring is classified
         here before any step can run."""
         async def _accept_one(server):
-            link = await server.accept(timeout=_LINK_TIMEOUT_S)
-            tag, _ = await link.recv()
-            role = tag.split(":", 1)[1]
-            await link.send(f"hello-ack:{ack}")
-            return role, link
+            # (role, link) of the next dialer that completed the hello; the
+            # server drops every other connection on its own (_hello)
+            return await server.accept(timeout=_LINK_TIMEOUT_S)
 
         ring_seen = False
 
         async def _la():
             nonlocal ring_seen
-            self._server = await tp.listen("0.0.0.0", port, profile=profile)
+            self._server = await tp.listen(
+                "0.0.0.0", port, profile=profile,
+                handshake=lambda link: _hello(link, ack))
             while True:
                 role, link = await _accept_one(self._server)
                 if role == "up":

@@ -167,9 +167,18 @@ def test_finish_dir_refuses_a_base_without_config(tmp_path):
         ex.finish_dir(out, tmp_path)
 
 
-def test_hf_hub_needs_a_token():
+def test_hf_hub_without_a_token_fails_the_upload_not_the_trainer(tmp_path):
+    hub = ex.HfHub(None)  # building it at trainer start must not raise
     with pytest.raises(PermissionError, match="Hugging Face token"):
-        ex.HfHub(None)
+        hub.upload(tmp_path, "r-step1")
+
+
+def test_missing_token_fails_the_hub_export_and_training_goes_on(tmp_path):
+    exporter, lines = _exporter(tmp_path, "final", hub=ex.HfHub(None), hub_repo="ws-r1")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 2)
+    assert lines.rows[-1]["status"] == "failed"
+    assert "no Hugging Face token" in lines.rows[-1]["error"]
 
 
 def test_emit_prints_one_parseable_line(capsys):

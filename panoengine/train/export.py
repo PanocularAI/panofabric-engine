@@ -102,28 +102,30 @@ class HubClient(Protocol):
 
 
 class HfHub:
-    """``HubClient`` on huggingface_hub, authenticated by ``HF_TOKEN``."""
+    """``HubClient`` on huggingface_hub, authenticated by ``HF_TOKEN``. A missing or
+    read-only token fails the upload (so the checkpoint), never the trainer's start."""
 
     def __init__(self, token: str | None) -> None:
-        if not token:
+        self._token = token
+
+    def upload(self, folder: Path, name: str) -> str:
+        if not self._token:
             raise PermissionError(
-                "no Hugging Face token: add one with write access in Settings to export "
-                "checkpoints to Hugging Face"
+                "no Hugging Face token reached the training machine: add one with write "
+                "access in Settings to export checkpoints to Hugging Face"
             )
         from huggingface_hub import HfApi
 
-        self._api = HfApi(token=token)
-
-    def upload(self, folder: Path, name: str) -> str:
-        me = self._api.whoami()
+        api = HfApi(token=self._token)
+        me = api.whoami()
         if me.get("auth", {}).get("accessToken", {}).get("role") == "read":
             raise PermissionError(
                 "the workspace's Hugging Face token is read-only; exporting a checkpoint "
                 "needs a token with write access"
             )
         repo = f"{me['name']}/{name}"
-        self._api.create_repo(repo, private=True, exist_ok=True)
-        info = self._api.upload_folder(
+        api.create_repo(repo, private=True, exist_ok=True)
+        info = api.upload_folder(
             folder_path=str(folder), repo_id=repo, commit_message="PanoFabric checkpoint export"
         )
         return f"{repo}@{info.oid}"

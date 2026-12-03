@@ -392,22 +392,21 @@ def test_hello_protocol_classifies_up_and_ring_links():
     def on_ring(link, loop):
         ring_box["link"] = SyncLink.adopt(link, loop)
 
-    with socket.socket() as sk:
-        sk.bind(("127.0.0.1", 0))
-        port = sk.getsockname()[1]
     listener = threading.Thread(
         target=lambda: last_up.listen_classify(
-            port, "last", want_ring=True, on_ring=on_ring),
+            0, "last", want_ring=True, on_ring=on_ring, stage=2),
         daemon=True)
     listener.start()
+    assert last_up.listening.wait(10)
+    port = last_up.listen_port
 
     mid_down = SyncLink()                     # stage 1 dials its next hop
-    assert mid_down.dial_hello("127.0.0.1", port, "up") == "last"
+    assert mid_down.dial_hello("127.0.0.1", port, "up", stage=1) == "last"
     listener.join(timeout=30)
     assert not listener.is_alive()
 
     ring = SyncLink()                         # stage 0 closes the ring
-    assert ring.dial_hello("127.0.0.1", port, "ring") == "last"
+    assert ring.dial_hello("127.0.0.1", port, "ring", stage=0) == "last"
     deadline = time.monotonic() + 10
     while "link" not in ring_box and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -431,15 +430,8 @@ def test_hello_protocol_classifies_up_and_ring_links():
 
 
 def _connect(port: int) -> socket.socket:
-    """A plain TCP client, retried until the listener is up."""
-    deadline = time.monotonic() + 10
-    while True:
-        try:
-            return socket.create_connection(("127.0.0.1", port), timeout=5)
-        except OSError:
-            if time.monotonic() > deadline:
-                raise
-            time.sleep(0.05)
+    """A plain TCP client (the listener is up: _listen_in_thread waited for it)."""
+    return socket.create_connection(("127.0.0.1", port), timeout=5)
 
 
 def _close_at_once(port):          # a port scanner's SYN/ACK/FIN
@@ -464,27 +456,23 @@ def _oversized_hello(port):        # a frame header promising a 1 GiB payload
     return s
 
 
-def _listen_in_thread(port: int):
-    """A middle stage's listener running as it does at boot; (link, thread, errors)."""
+def _listen_in_thread():
+    """A middle stage's listener running as it does at boot, on a port the OS picks:
+    (port, link, thread, errors), once it is listening."""
     from panoengine.serve.engine_stage import SyncLink
 
     link, errors = SyncLink(), []
 
     def run():
         try:
-            link.listen_classify(port, "mid", False, lambda *_: None)
+            link.listen_classify(0, "mid", False, lambda *_: None, stage=1)
         except Exception as exc:       # the test asserts there were none
             errors.append(exc)
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    return link, thread, errors
-
-
-def _free_port() -> int:
-    with socket.socket() as sk:
-        sk.bind(("127.0.0.1", 0))
-        return sk.getsockname()[1]
+    assert link.listening.wait(10), errors
+    return link.listen_port, link, thread, errors
 
 
 def _dial_up(port: int):
@@ -494,7 +482,7 @@ def _dial_up(port: int):
 
     upstream, got = SyncLink(), []
     t = threading.Thread(
-        target=lambda: got.append(upstream.dial_hello("127.0.0.1", port, "up")),
+        target=lambda: got.append(upstream.dial_hello("127.0.0.1", port, "up", stage=0)),
         daemon=True)
     t.start()
     t.join(timeout=15)
@@ -512,8 +500,7 @@ def test_a_stray_connection_never_kills_a_listening_stage(monkeypatch, stranger)
     from panoengine.serve import engine_stage as es
 
     monkeypatch.setattr(es, "_LINK_TIMEOUT_S", 5)   # bounds the pre-fix hang
-    port = _free_port()
-    listener, thread, errors = _listen_in_thread(port)
+    port, listener, thread, errors = _listen_in_thread()
     left_open = stranger(port)
 
     upstream, ack = _dial_up(port)
@@ -533,8 +520,7 @@ def test_a_hello_without_the_runs_link_token_is_dropped(monkeypatch):
 
     monkeypatch.setattr(es, "_LINK_TIMEOUT_S", 5)
     monkeypatch.setenv("PANOFABRIC_SPLICE_LINK_TOKEN", "this-runs-token")
-    port = _free_port()
-    listener, thread, errors = _listen_in_thread(port)
+    port, listener, thread, errors = _listen_in_thread()
 
     async def impostor():
         link = await st.dial("127.0.0.1", port, retry_s=10)
@@ -766,7 +752,7 @@ def test_boot_waits_are_governed_by_link_timeout(monkeypatch):
     ln = es.SyncLink()
     t0 = time.monotonic()
     with pytest.raises(Exception):     # TimeoutError via run_coroutine_threadsafe
-        ln.listen_classify(0, "mid", False, lambda *_: None)
+        ln.listen_classify(0, "mid", False, lambda *_: None, stage=1)
     assert time.monotonic() - t0 < 5
 
     # Dial against a dead port: the retry window must give up in ~0.5s.
@@ -776,5 +762,5 @@ def test_boot_waits_are_governed_by_link_timeout(monkeypatch):
     dl = es.SyncLink()
     t0 = time.monotonic()
     with pytest.raises(Exception):     # ConnectionError once retry_s expires
-        dl.dial_hello("127.0.0.1", dead_port, "up")
+        dl.dial_hello("127.0.0.1", dead_port, "up", stage=0)
     assert time.monotonic() - t0 < 5

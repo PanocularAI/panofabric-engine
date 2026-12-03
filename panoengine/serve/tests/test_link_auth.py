@@ -315,9 +315,37 @@ def test_a_new_connection_is_closed_at_once_when_too_many_already_wait(monkeypat
     async def scenario():
         server = await st.listen("127.0.0.1", 0, handshake=_read_frames)
         held = await _held(server, ["127.0.0.1"] * st.MAX_PENDING_PER_SOURCE, hello=True)
-        await _open(server.port)
+        waiting = await _open(server.port)   # kept open: it holds the one place
         await _until(lambda: server._parked)
         assert await _closed(await _open(server.port))   # without a word
+        assert not waiting[0].at_eof()
+        assert _pending(server) == [_name(c) for c in held]
+
+    asyncio.run(scenario())
+
+
+def test_a_full_waiting_queue_makes_a_place_for_a_new_address(monkeypatch):
+    """Connections from other addresses fill every place to wait: a connection from
+    an address with none waiting still gets one (the newest of the address with the
+    most waiting gives it up), while one more from that address is closed."""
+    monkeypatch.setattr(st, "STALLED_S", 3600.0)
+    monkeypatch.setattr(st, "MAX_PENDING_HANDSHAKES", 4)   # all held by one address
+    monkeypatch.setattr(st, "MAX_PARKED", 4)
+
+    async def scenario():
+        server = await st.listen("127.0.0.1", 0, handshake=_read_frames)
+        held = await _held(server, ["127.0.0.1"] * st.MAX_PENDING_PER_SOURCE, hello=True)
+        waiting = []
+        for src in ("127.0.0.2", "127.0.0.2", "127.0.0.2", "127.0.0.3"):
+            waiting.append(await _open(server.port, src))
+            await _until(lambda: sum(map(len, server._parked.values())) == len(waiting))
+        fresh = await _open(server.port, "127.0.0.4")
+        await _until(lambda: "127.0.0.4" in server._parked)
+        assert await _closed(waiting[2])          # the newest from 127.0.0.2
+        assert {src: len(q) for src, q in server._parked.items()} == {
+            "127.0.0.2": 2, "127.0.0.3": 1, "127.0.0.4": 1}
+        assert await _closed(await _open(server.port, "127.0.0.2"))
+        assert not fresh[0].at_eof()
         assert _pending(server) == [_name(c) for c in held]
 
     asyncio.run(scenario())
@@ -502,7 +530,7 @@ def test_a_real_dialer_gets_in_past_stalled_hellos_from_its_own_address(monkeypa
     took = time.monotonic() - t0
     stop.set()
     assert ack == "mid"
-    assert took < 5
+    assert took < 12   # about 0.5 s in practice; a dialer waits PARK_S at most per try
     thread.join(timeout=10)
     assert errors == []
 

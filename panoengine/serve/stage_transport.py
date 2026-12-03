@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -234,8 +235,10 @@ def _rate_limit_accept_errors(loop: asyncio.AbstractEventLoop,
 # handshake frame one round trip later, so this assumes a round trip well under
 # STALLED_S) and is closed to make room. Waiting first come, first served means a
 # client cannot get ahead by reconnecting the moment it is closed. At most
-# MAX_PARKED_PER_SOURCE wait per address (MAX_PARKED in all), for up to PARK_S; past
-# that a new connection is closed without a word.
+# MAX_PARKED_PER_SOURCE wait per address, for up to PARK_S; past that a new
+# connection is closed without a word. When MAX_PARKED wait in all, the address with
+# the most waiting gives up its newest place to an address with fewer, so a new
+# address always gets one.
 MAX_PENDING_HANDSHAKES = 32
 MAX_PENDING_PER_SOURCE = 4
 STALLED_S = 1.5
@@ -318,24 +321,42 @@ class StageServer:
         queue = self._parked.get(source)
         if not queue and self._make_room(source, quiet_s=math.inf):
             return True
+        if queue is not None and len(queue) >= MAX_PARKED_PER_SOURCE:
+            return False
         if (sum(len(q) for q in self._parked.values()) >= MAX_PARKED
-                or (queue is not None and len(queue) >= MAX_PARKED_PER_SOURCE)):
+                and not self._give_up_a_place(source)):
             return False
         queue = self._parked.setdefault(source, deque())
-        me = object()
-        queue.append(me)
+        dropped = asyncio.Event()   # set when this place is given up to another address
+        queue.append(dropped)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + PARK_S
         try:
             while loop.time() < deadline:
                 await asyncio.sleep(_PARK_POLL_S)
-                if queue[0] is me and self._make_room(source, quiet_s=STALLED_S):
+                if dropped.is_set():
+                    return False
+                if queue[0] is dropped and self._make_room(source, quiet_s=STALLED_S):
                     return True
             return False
         finally:
-            queue.remove(me)
-            if not queue:
+            with contextlib.suppress(ValueError):   # gone already if given up
+                queue.remove(dropped)
+            if not queue and self._parked.get(source) is queue:
                 del self._parked[source]
+
+    def _give_up_a_place(self, source: str | None) -> bool:
+        """Every place to wait is taken: the newest waiting connection of the address
+        with the most waiting gives its place to `source`, if that address has more
+        waiting than `source` does."""
+        most = max(self._parked, key=lambda src: len(self._parked[src]))
+        if len(self._parked[most]) <= len(self._parked.get(source, ())):
+            return False
+        queue = self._parked[most]
+        queue.pop().set()
+        if not queue:
+            del self._parked[most]
+        return True
 
     def _make_room(self, source: str | None, *, quiet_s: float) -> bool:
         """Room for one more handshake from `source`. At a cap, close the oldest

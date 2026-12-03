@@ -35,6 +35,7 @@ from torchft.manager import Manager
 from torchft.process_group import ProcessGroupGloo
 
 from panoengine.decentralized.relay import BackgroundPublisher
+from panoengine.train.export import install_from_env
 from torchtitan.components.checkpointer.utils import canonical_fqn
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.rl.distributed.actors.trainer import TrainerActor
@@ -53,7 +54,53 @@ def _replies_with_full_copy() -> bool:
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
-class DiLoCoManagerTrainer(TrainerActor):
+# How long an RL trainer waits at the end for its Hub uploads. The trainer AND every
+# generator still hold their GPUs while it waits, so it is far tighter than a pretrain
+# trainer's UPLOAD_WAIT_S; past it the upload is reported failed and the run ends.
+# ponytail: a fixed bound, ample for a ~9B model (18 GB) on a cloud uplink; release the
+# generators' GPUs before the wait if larger models need longer.
+FINAL_UPLOAD_WAIT_S = 600.0
+
+
+class ServingExportTrainer(TrainerActor):
+    """torchtitan's RL trainer actor plus the serving-format checkpoint export the
+    control plane asks for (PF_EXPORT_*, see panoengine.train.export).
+
+    Every strategy's trainer actor derives from it -- SoloRLReplica spawns it in
+    place of the base TrainerActor -- so every trainer has the endpoints train()
+    calls. Only a trainer that syncs with no one (rl_solo, the async-inference
+    learner) is asked to export by the control plane: after the saves the policy
+    names (the preset's checkpointer interval) and, through ``finish_export`` at the
+    end of training, the state the run ended on (the RL loops never pass
+    ``last_step``). A synced trainer's own weights aren't the run's model."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._serving_export = install_from_env(self.engine, kwargs.get("hf_assets_path"))
+
+    @concurrent_endpoint
+    async def finish_export(self) -> None:
+        """Export the state training ended on (unless already exported) and wait for
+        its upload; a no-op when the run exports nothing. Every rank takes part."""
+        if self._serving_export is not None:
+            self._serving_export.finish(self.engine)
+            await self._wait_for_uploads()
+
+    @concurrent_endpoint
+    async def stop_export(self, reason: str) -> None:
+        """Training stopped early (``reason``): say its last state is not exported, and
+        wait for the uploads already started; a no-op when the run exports nothing."""
+        if self._serving_export is not None:
+            self._serving_export.stop_early(self.engine, reason)
+            await self._wait_for_uploads()
+
+    async def _wait_for_uploads(self) -> None:
+        # A thread join of up to FINAL_UPLOAD_WAIT_S: off the event loop, which other
+        # endpoint calls share.
+        await asyncio.to_thread(self._serving_export.publisher.wait, FINAL_UPLOAD_WAIT_S)
+
+
+class DiLoCoManagerTrainer(ServingExportTrainer):
     """Trainer that syncs across replicas via torchft ``local_sgd.DiLoCo``.
 
     Each replica is a single-GPU trainer (TP=1, world_size=1): the model params
@@ -165,7 +212,7 @@ class DiLoCoManagerTrainer(TrainerActor):
             self._diloco_manager = None
 
 
-class HeLoCoPolicyTrainer(TrainerActor):
+class HeLoCoPolicyTrainer(ServingExportTrainer):
     """Trainer + full-parameter snapshot/restore for the HeLoCo sync.
 
     The base forward_backward_steps/optimizer_step are reused unchanged (stock token-level
@@ -275,7 +322,7 @@ class HeLoCoPolicyTrainer(TrainerActor):
         )
 
 
-class SnapshotPolicyTrainer(TrainerActor):
+class SnapshotPolicyTrainer(ServingExportTrainer):
     """Trainer + full-parameter snapshot/restore endpoints.
 
     Used by AsyncInferenceReplica, which asks it after every optimizer step to

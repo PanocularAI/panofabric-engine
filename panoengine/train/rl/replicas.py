@@ -31,6 +31,7 @@ import torch
 from panoengine.train.rl.actors import (
     DiLoCoManagerTrainer,
     HeLoCoPolicyTrainer,
+    ServingExportTrainer,
     SnapshotPolicyTrainer,
 )
 from panoengine.train.rl.controller import (
@@ -60,7 +61,8 @@ class SoloRLReplica(RLControllerMixin, RLTrainer):
     lighthouse, no parameter server, and no whole-model copy through the
     controller at window boundaries -- at 9B that copy alone is ~36 GB per
     trainer rank, every window. A window is only the validation/logging
-    cadence here. The base TrainerActor is spawned unchanged.
+    cadence here. The trainer actor is the base one plus the serving export
+    (ServingExportTrainer).
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -85,6 +87,21 @@ class SoloRLReplica(RLControllerMixin, RLTrainer):
                     "train_seconds (time-bound run); got num_outer_steps="
                     f"{self.num_outer_steps}, train_seconds={self.train_seconds}"
                 )
+
+
+    async def setup_async(self, *, trainer_mesh, generator_meshes):
+        """The inherited Controller.setup_async resolves the trainer actor class
+        from rl.controller's globals at spawn time: point it at
+        ServingExportTrainer for the spawn (the same scoped swap the DiLoCo and
+        HeLoCo replicas use for their trainers)."""
+        orig = _rl_controller_mod.TrainerActor
+        _rl_controller_mod.TrainerActor = ServingExportTrainer
+        try:
+            await super().setup_async(
+                trainer_mesh=trainer_mesh, generator_meshes=generator_meshes
+            )
+        finally:
+            _rl_controller_mod.TrainerActor = orig
 
 
 class DiLoCoRLReplica(RLControllerMixin, RLTrainer):

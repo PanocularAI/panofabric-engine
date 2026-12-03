@@ -495,6 +495,14 @@ class ServingExport:
         if step > 0 and step != self._exported:
             self.export(engine.checkpointer, step)
 
+    def stop_early(self, engine, reason: str) -> None:
+        """Training stopped before its end (``reason``, shown to the user), and the state
+        it stopped on is not to be exported: its step's checkpoint says so, unless that
+        step was exported already (its outcome, ready or failed, is reported)."""
+        step = engine.num_completed_steps
+        if _is_rank0() and step > 0 and step != self._exported:
+            self.publisher.report(step, "failed", error=reason)
+
     def export(self, checkpointer, step: int) -> None:
         """Write ``step``'s HF directory from the live model through ``checkpointer``.
 

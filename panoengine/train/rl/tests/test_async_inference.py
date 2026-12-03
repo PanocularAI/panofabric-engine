@@ -1038,6 +1038,7 @@ def test_train_end_to_end_pure_learner_on_fakes():
                 lambda: _return(SimpleNamespace(policy_version=next(versions)))
             ),
             publish_to_relay=_ep(publish_to_relay),
+            finish_export=_ep(_noop),
         )
         r._get_rank_0_value = lambda x: x
         r.trainer_dp_degree = 1

@@ -227,6 +227,14 @@ class RLTrainer(Controller):
         return optim_output, fwd_bwd["loss/mean"]
 
 
+# Why an RL run that stopped on a diverged loss has no export of its last state (shown
+# to the user on that step's checkpoint).
+STOPPED_ON_DIVERGENCE = (
+    "training stopped early because the loss diverged, so the state it stopped on "
+    "was not exported"
+)
+
+
 class RLControllerMixin:
     """The shared controller loop for RLTrainer-based coordinators.
 
@@ -490,6 +498,7 @@ class RLControllerMixin:
             global_step = 0
             outer = 0
             sync_failures = 0
+            diverged = False
             deadline = (
                 time.monotonic() + cfg.train_seconds
                 if cfg.train_seconds > 0
@@ -504,7 +513,7 @@ class RLControllerMixin:
                 )
                 if diverged:
                     logger.error("[replica %d] loss diverged; stopping", rid)
-                    return
+                    break
 
                 # A failed outer sync must not kill the run. torchft's contract
                 # is "drop the push, keep training on the current params,
@@ -599,7 +608,16 @@ class RLControllerMixin:
             stop_producers = getattr(self, "_stop_producers_if_started", None)
             if stop_producers is not None:
                 await stop_producers()
+            if diverged:
+                # The state it stopped on is not to be served: its checkpoint says
+                # so, unless that step's export already ran (a no-op unless the
+                # control plane asked for exports). Producers are idle by now.
+                await self.trainer.stop_export.call(STOPPED_ON_DIVERGENCE)
+                return
             await self._train_teardown()
+            # The serving export of the state training ended on (a no-op unless the
+            # control plane asked for one): every strategy's trainer actor has it.
+            await self.trainer.finish_export.call()
             logger.info("[replica %d] post-training validation", rid)
             post_acc = self._aggregate_validation(
                 await self._validate_fixed(global_step)

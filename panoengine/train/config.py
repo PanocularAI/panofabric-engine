@@ -80,7 +80,14 @@ class EngineTrainer(FaultTolerantTrainer):
         config = apply_cli_knobs(config)
         super().__init__(config)
         # Serving-format exports, when the control plane asked for them (PF_EXPORT_*).
-        install_from_env(self.engine, config.hf_assets_path)
+        self._serving_export = install_from_env(self.engine, config.hf_assets_path)
+
+    def train(self):
+        super().train()
+        # Data that runs out before the last step skips the last-step save, and with
+        # it the export a `final` run exists for: export the state it ended on.
+        if self._serving_export is not None:
+            self._serving_export.finish(self.engine)
 
 
 def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:

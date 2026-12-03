@@ -1,6 +1,7 @@
 """Serving-format checkpoint export (panoengine.train.export), on CPU."""
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -67,11 +68,11 @@ class FakeHub:
         self.fail = fail
         self.uploads = []
 
-    def upload(self, folder, name):
+    def upload(self, folder, repo, *, message):
         if self.fail:
             raise PermissionError("token is read-only")
-        self.uploads.append((folder.name, name))
-        return f"me/{name}@abc123"
+        self.uploads.append((folder.name, repo, message))
+        return f"me/{repo}@{len(self.uploads):040d}"
 
 
 def _train(engine, steps):
@@ -80,10 +81,11 @@ def _train(engine, steps):
         engine.save_checkpoint(last_step=step == steps)
 
 
-def _exporter(tmp_path, policy, **kw):
+def _exporter(tmp_path, policy, *, hub=None, hub_repo=None, keep=2):
     lines = Lines()
-    settings = ex.ExportSettings(policy, tmp_path / "exports", kw.pop("hub_repo", None))
-    return ex.ServingExport(settings, hf_assets=_base_repo(tmp_path), report=lines, **kw), lines
+    settings = ex.ExportSettings(policy, tmp_path / "exports", hub_repo, keep)
+    publisher = ex.Publisher(settings, hf_assets=_base_repo(tmp_path), hub=hub, report=lines)
+    return ex.ServingExport(settings, publisher), lines
 
 
 @pytest.mark.parametrize(
@@ -95,16 +97,23 @@ def _exporter(tmp_path, policy, **kw):
             {"PF_EXPORT_POLICY": "every_save", "PF_EXPORT_DIR": "out", "PF_EXPORT_HUB_REPO": "r"},
             ex.ExportSettings("every_save", Path("out"), "r"),
         ),
-        ({"PF_EXPORT_POLICY": "final", "PF_EXPORT_DIR": "out"}, ex.ExportSettings("final", Path("out"))),
+        (
+            {"PF_EXPORT_POLICY": "final", "PF_EXPORT_DIR": "out", "PF_EXPORT_KEEP": "5"},
+            ex.ExportSettings("final", Path("out"), None, 5),
+        ),
     ],
 )
 def test_settings_read_from_the_environment(env, expected):
     assert ex.ExportSettings.from_env(env) == expected
 
 
-def test_settings_refuse_an_unknown_policy():
-    with pytest.raises(ValueError, match="PF_EXPORT_POLICY"):
-        ex.ExportSettings.from_env({"PF_EXPORT_POLICY": "sometimes", "PF_EXPORT_DIR": "x"})
+@pytest.mark.parametrize(
+    ("env", "match"),
+    [({"PF_EXPORT_POLICY": "sometimes"}, "PF_EXPORT_POLICY"), ({"PF_EXPORT_KEEP": "0"}, "keep")],
+)
+def test_settings_refuse_bad_values(env, match):
+    with pytest.raises(ValueError, match=match):
+        ex.ExportSettings.from_env({"PF_EXPORT_POLICY": "final", "PF_EXPORT_DIR": "x", **env})
 
 
 def test_final_policy_exports_only_the_last_step(tmp_path):
@@ -117,11 +126,37 @@ def test_final_policy_exports_only_the_last_step(tmp_path):
 
 
 def test_every_save_policy_exports_each_save(tmp_path):
-    exporter, lines = _exporter(tmp_path, "every_save")
+    exporter, lines = _exporter(tmp_path, "every_save", keep=5)
     engine = FakeEngine(FakeCheckpointer())
     exporter.install(engine)
     _train(engine, 5)
     assert [s for s, status in lines.statuses if status == "ready"] == [2, 4, 5]
+
+
+def test_exports_kept_on_disk_are_bounded(tmp_path):
+    exporter, lines = _exporter(tmp_path, "every_save", keep=2)
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 7)  # saves at 2, 4, 6, 7
+    assert [s for s, status in lines.statuses if status == "removed"] == [2, 4]
+    assert sorted(p.name for p in (tmp_path / "exports").iterdir()) == ["step-6", "step-7"]
+
+
+def test_final_exports_the_state_training_ended_on_when_data_ran_out(tmp_path):
+    exporter, lines = _exporter(tmp_path, "final")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    for step in (1, 2, 3):  # the data ran out after step 3 of 10: no last-step save
+        engine.num_completed_steps = step
+        engine.save_checkpoint(last_step=False)
+    exporter.finish(engine)
+    assert lines.statuses == [(3, "exporting"), (3, "ready")]
+
+
+def test_finish_does_not_export_twice(tmp_path):
+    exporter, lines = _exporter(tmp_path, "final")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 2)
+    exporter.finish(engine)
+    assert lines.statuses == [(2, "exporting"), (2, "ready")]
 
 
 def test_ready_directory_is_servable(tmp_path):
@@ -142,13 +177,40 @@ def test_failed_export_is_reported_and_training_goes_on(tmp_path):
     assert lines.rows[-1] == {"step": 4, "status": "failed", "error": "disk full"}
 
 
-def test_hub_export_reports_the_published_revision(tmp_path):
+def test_hub_export_commits_each_step_to_the_run_s_one_repo(tmp_path):
     hub = FakeHub()
-    exporter, lines = _exporter(tmp_path, "final", hub=hub, hub_repo="ws-r1")
+    exporter, lines = _exporter(tmp_path, "every_save", hub=hub, hub_repo="ws-r1")
     exporter.install(engine := FakeEngine(FakeCheckpointer()))
-    _train(engine, 3)  # the last step waits for the upload
-    assert hub.uploads == [("step-3", "ws-r1-step3")]
-    assert lines.rows[-1]["hub"] == "me/ws-r1-step3@abc123"
+    _train(engine, 4)  # the last step waits for the uploads
+    assert hub.uploads == [("step-2", "ws-r1", "step 2"), ("step-4", "ws-r1", "step 4")]
+    assert lines.rows[-1]["hub"] == f"me/ws-r1@{2:040d}"
+
+
+def test_published_export_leaves_no_local_copy(tmp_path):
+    exporter, _ = _exporter(tmp_path, "final", hub=FakeHub(), hub_repo="ws-r1")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 2)
+    assert list((tmp_path / "exports").iterdir()) == []
+
+
+def test_waiting_for_uploads_is_bounded(tmp_path):
+    release = threading.Event()
+
+    class StuckHub(FakeHub):
+        def upload(self, folder, repo, *, message):
+            release.wait(5)
+            return super().upload(folder, repo, message=message)
+
+    exporter, lines = _exporter(tmp_path, "final", hub=StuckHub(), hub_repo="ws-r1")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    engine.num_completed_steps = 1
+    engine.save_checkpoint(last_step=False)
+    exporter.export(engine.checkpointer, 1)
+    exporter.publisher.wait(timeout=0.05)
+    release.set()
+    assert lines.rows[-1] == {
+        "step": 1, "status": "failed", "error": "the upload did not finish within 0s",
+    }
 
 
 def test_hub_failure_fails_the_checkpoint(tmp_path):
@@ -170,7 +232,7 @@ def test_finish_dir_refuses_a_base_without_config(tmp_path):
 def test_hf_hub_without_a_token_fails_the_upload_not_the_trainer(tmp_path):
     hub = ex.HfHub(None)  # building it at trainer start must not raise
     with pytest.raises(PermissionError, match="Hugging Face token"):
-        hub.upload(tmp_path, "r-step1")
+        hub.upload(tmp_path, "r", message="step 1")
 
 
 def test_missing_token_fails_the_hub_export_and_training_goes_on(tmp_path):
@@ -223,10 +285,22 @@ def test_saved_steps_skips_incomplete_saves(tmp_path):
     assert ex.saved_steps(tmp_path) == [3, 6]
 
 
-_CLI = [
+_TRAINER = [
     "--module", "models.qwen3", "--config", "qwen3_0_6b",
-    "--checkpoint_folder", "checkpoint/r1/replica-0", "--out_root", "exports",
+    "--enable_checkpoint", "--checkpointer.folder=checkpoint/r1/replica-0",
 ]
+_CLI = ["--out_root", "exports", "--", *_TRAINER]
+
+
+def test_cli_rebuilds_the_run_s_own_config():
+    cfg = ex.trainer_config([*_TRAINER, "--hf_assets_path=/base", "--seq_len=128"])
+    assert (cfg.checkpointer.folder, cfg.hf_assets_path) == ("checkpoint/r1/replica-0", "/base")
+    assert cfg.training.max_context_length == 128
+
+
+def test_cli_needs_the_trainer_args():
+    with pytest.raises(SystemExit):
+        ex.main(["--out_root", "x"])
 
 
 def test_cli_without_saves_fails_on_stderr(tmp_path, monkeypatch, capsys):
@@ -242,7 +316,7 @@ def test_cli_reports_a_step_that_was_not_saved(tmp_path, monkeypatch):
     (tmp_path / "outputs/checkpoint/r1/replica-0/step-3").mkdir(parents=True)
     (tmp_path / "outputs/checkpoint/r1/replica-0/step-3/.metadata").write_text("")
     lines = Lines()
-    assert ex.main([*_CLI, "--step", "5"], report=lines) == 1
+    assert ex.main(["--step", "5", *_CLI], report=lines) == 1
     assert lines.rows == [
         {"step": 5, "status": "failed", "error": "step 5 was not saved (saved steps: [3])"}
     ]

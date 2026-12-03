@@ -605,6 +605,7 @@ class SpliceServer:
     (temperature forced to 0) so the splice stays deterministic."""
 
     def __init__(self, stage: EngineStage, http_port: int | None, *,
+                 http_host: str = "0.0.0.0",
                  admin_token: str = "", api_key: str = "",
                  max_model_len: int = 8192,
                  model_name: str = "cross-site-pipeline", waves: int = 0):
@@ -612,6 +613,9 @@ class SpliceServer:
         self.stage = stage
         self.eng = stage.llm.llm_engine
         self.http_port = http_port
+        # 127.0.0.1 behind a co-located gateway (panoengine.serve.gateway runs this
+        # stage as its child): then only that gateway can reach /v1/* at all.
+        self.http_host = http_host
         # waves >= 1: interleaved mode — requests are partitioned into
         # `waves` groups; each group steps independently so a stage computes
         # wave j while wave i's frames are on the wire, instead of the whole
@@ -762,23 +766,26 @@ class SpliceServer:
                 except (ConnectionResetError, asyncio.CancelledError):
                     server.abort(rid)     # stop decoding on every stage
                     raise
-            text = ""
-            while True:
-                delta, fin, n_out = await loop.run_in_executor(None, out_q.get)
-                text += delta
-                if fin:
-                    return web.json_response({
-                        "object": "chat.completion",
-                        "model": self.model_name,
-                        "choices": [{"index": 0, "finish_reason": "stop",
-                                     "message": {"role": "assistant",
-                                                 "content": text}}],
-                        "usage": usage()})
+            got = await server._collect(
+                rid, out_q,
+                lambda: request.transport is None or request.transport.is_closing())
+            if got is None:
+                return web.Response(status=499)  # nobody is listening any more
+            text, n_out = got
+            return web.json_response({
+                "object": "chat.completion",
+                "model": self.model_name,
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant",
+                                         "content": text}}],
+                "usage": usage()})
 
         async def reload_weights(request):
             # Replacing the served model is privileged: gate it on the
-            # launch's admin token (the serving port binds 0.0.0.0 and the
-            # fleet gateway proxies every path through to stage 0).
+            # launch's admin token. Stage 0's port is public unless --serve-host
+            # binds it to loopback (behind a co-located gateway, which replaces
+            # every client bearer with its upstream key, so reloads can't come
+            # through it).
             auth = request.headers.get("Authorization", "")
             if (not server.admin_token
                     or auth != f"Bearer {server.admin_token}"):
@@ -806,17 +813,58 @@ class SpliceServer:
                         web.post("/admin/reload", reload_weights),
                         web.get("/v1/models", models),
                         web.get("/health", lambda r: web.Response(text="ok"))])
+        self._serve_in_background(app)
+
+    async def _collect(self, rid: str, out_q, client_gone):
+        """Stage 0, non-streaming: the whole completion as (text, tokens out), or
+        None once the client has gone. An abandoned request is aborted, as the
+        streaming path does, or every stage would decode it to max_tokens."""
+        loop = asyncio.get_running_loop()
+        text = ""
+        try:
+            while True:
+                delta, fin, n_out = await loop.run_in_executor(None, out_q.get)
+                text += delta
+                if fin:
+                    return text, n_out
+                if client_gone():
+                    self.abort(rid)
+                    return None
+        except asyncio.CancelledError:
+            self.abort(rid)
+            raise
+
+    def _serve_in_background(self, app):
+        """Serve `app` on http_host:http_port from a daemon thread's event loop;
+        return its runner once the site is bound."""
+        from aiohttp import web
+
         loop = asyncio.new_event_loop()
+        bound = threading.Event()
+        box: dict = {}
 
         def _serve():
             asyncio.set_event_loop(loop)
-            runner = web.AppRunner(app)
-            loop.run_until_complete(runner.setup())
-            site = web.TCPSite(runner, "0.0.0.0", self.http_port)
-            loop.run_until_complete(site.start())
-            loop.run_forever()
+            try:
+                runner = web.AppRunner(app)
+                loop.run_until_complete(runner.setup())
+                site = web.TCPSite(runner, self.http_host, self.http_port)
+                loop.run_until_complete(site.start())
+                box["runner"] = runner
+            except Exception as exc:  # noqa: BLE001 - any setup error is raised below as the cause
+                box["error"] = exc    # e.g. the port is taken
+            finally:
+                bound.set()
+            if "runner" in box:
+                loop.run_forever()
 
         threading.Thread(target=_serve, daemon=True).start()
+        bound.wait(timeout=60)
+        if "runner" not in box:
+            raise RuntimeError(
+                f"stage 0 could not serve on {self.http_host}:{self.http_port}"
+            ) from box.get("error")
+        return box["runner"]
 
     def _admit(self, admits: list[dict], *, ignore_eos: bool = False) -> None:
         for a in admits:
@@ -1213,7 +1261,22 @@ class SpliceServer:
                 self._step_wave(w) if self.waves else self.eng.step()
 
 
-def main() -> None:
+def splice_server(stage: EngineStage, args: argparse.Namespace) -> SpliceServer:
+    """A serving splice's per-stage server, from the command line (secrets from the
+    env: argv is visible in `ps`)."""
+    return SpliceServer(stage, args.serve_port,
+                        http_host=args.serve_host,
+                        admin_token=os.environ.get("PANOFABRIC_RELOAD_ADMIN_TOKEN",
+                                                   args.admin_token),
+                        api_key=os.environ.get("VLLM_API_KEY", ""),
+                        max_model_len=args.max_model_len,
+                        model_name=(args.served_model_name or args.ensure_from
+                                    or "cross-site-pipeline"),
+                        waves=args.waves)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The engine stage's command line."""
     p = argparse.ArgumentParser(description="vLLM pipeline engine stage")
     p.add_argument("--stage-dir", required=True)
     p.add_argument("--listen-port", type=int, default=None)
@@ -1261,12 +1324,20 @@ def main() -> None:
                    help="SERVING splice: stage 0 exposes an OpenAI-compatible "
                         "server on this port (no --prompt needed); other "
                         "stages follow the broadcast control frames")
+    p.add_argument("--serve-host", default="0.0.0.0",
+                   help="address stage 0's OpenAI server binds; 127.0.0.1 "
+                        "behind a co-located gateway")
     p.add_argument("--waves", type=int, default=0,
                    help="serving splice: interleave requests across this "
                         "many independent wave groups so stages compute one "
                         "wave while another's frames ride the WAN (aggregate "
                         "throughput ~x waves; per-sequence speed unchanged). "
                         "0 = legacy lockstep. Must MATCH on every stage.")
+    return p
+
+
+def main() -> None:
+    p = build_parser()
     args = p.parse_args()
 
     stage_dir = Path(args.stage_dir)
@@ -1294,17 +1365,7 @@ def main() -> None:
     if args.serve_port is not None or (not args.prompt and not args.prompts
                                        and not stage.is_first):
         # serving splice: every stage runs the manual lockstep loop forever
-        server = SpliceServer(stage, args.serve_port,
-                              admin_token=(
-                                  os.environ.get(
-                                      "PANOFABRIC_RELOAD_ADMIN_TOKEN",
-                                      args.admin_token)),
-                              api_key=os.environ.get("VLLM_API_KEY", ""),
-                              max_model_len=args.max_model_len,
-                              model_name=(args.served_model_name
-                                          or args.ensure_from
-                                          or "cross-site-pipeline"),
-                              waves=args.waves)
+        server = splice_server(stage, args)
         if stage.rank != 0:
             # TP peers of any stage: no HTTP bind, no transport — mirror
             # rank 0's ctl frames (the crash in the wild: every rank ran

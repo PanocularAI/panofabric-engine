@@ -95,10 +95,11 @@ logger = logging.getLogger(__name__)
 _HOP_HEADERS = {"host", "content-length", "transfer-encoding", "connection",
                 "keep-alive", "te", "upgrade", "proxy-authorization"}
 
-# Max silence from a backend mid-response before the proxy gives up. Generous:
-# a spliced pipeline's inter-token gap is seconds at WAN latency, and the first
-# token can trail a long prefill.
-_SOCK_READ_S = 300.0
+# A backend may be silent for as long as a generation takes (vLLM, and the splice's
+# stage 0, send a non-streaming answer only once the whole generation is done), so
+# no read timeout applies. A backend that is wedged instead fails its health
+# probes: after this many in a row, the requests in flight to it are ended.
+_DEAD_AFTER_PROBES = 3
 
 # Bumped when the control plane can rely on a new admin route. 2 = digest keys
 # (PUT /gateway/keys), usage counters (GET /gateway/usage), admin-only health.
@@ -320,6 +321,9 @@ class Gateway:
         # Draining target -> when it is dropped whatever is still in flight.
         self.draining: dict[str, float] = {}
         self._turn = 0   # rotates picks among equally loaded targets
+        # Requests in flight per target, and its failed health probes in a row.
+        self._requests: dict[str, set[asyncio.Task]] = {}
+        self._misses: dict[str, int] = {}
         # Each replica's last good /metrics text (see handle_metrics).
         self._last_metrics: dict[str, str] = {}
         self.retarget(targets)
@@ -494,15 +498,16 @@ class Gateway:
         url = f"{target}{request.path_qs}"
         counts = up.counts
         self.inflight[target] = self.inflight.get(target, 0) + 1
+        task = asyncio.current_task()
+        if task is not None:
+            self._requests.setdefault(target, set()).add(task)
         resp: web.StreamResponse | None = None
         try:
             async with self._http().request(
                 request.method, url, headers=up.headers, data=up.body,
-                # sock_read bounds a backend that accepts and then goes
-                # silent (a wedged engine — the splice's own failure mode):
-                # without it the request and its inflight slot pin forever.
-                timeout=aiohttp.ClientTimeout(total=None, connect=10,
-                                              sock_read=_SOCK_READ_S),
+                # No read timeout (a long generation is silent until done): a
+                # wedged backend is caught by its health probes instead.
+                timeout=aiohttp.ClientTimeout(total=None, connect=10),
             ) as upstream:
                 out_headers = {k: v for k, v in upstream.headers.items()
                                if k.lower() not in _HOP_HEADERS
@@ -545,6 +550,8 @@ class Gateway:
             # (the scheduler re-points the fleet after every recovery, which
             # is exactly when requests to a dead island are in flight), so
             # decrement defensively and never resurrect a removed key.
+            if task is not None:
+                self._requests.get(target, set()).discard(task)
             if target in self.inflight:
                 self.inflight[target] = max(0, self.inflight[target] - 1)
                 self._finish_drains()
@@ -743,6 +750,20 @@ class Gateway:
             if up != self.healthy[t]:
                 logger.info("target %s -> %s", t, "up" if up else "down")
             self.healthy[t] = up
+            self._misses[t] = 0 if up else self._misses.get(t, 0) + 1
+            if self._misses[t] == _DEAD_AFTER_PROBES:
+                self._end_requests(t)
+
+    def _end_requests(self, target: str) -> None:
+        """Give up on what is in flight to a target that failed its health probes
+        _DEAD_AFTER_PROBES times in a row: a wedged backend keeps connections
+        open and would pin those requests, and their in-flight slots, forever."""
+        hung = self._requests.pop(target, set())
+        if hung:
+            logger.warning("target %s stopped answering: ending %d request(s) in flight",
+                           target, len(hung))
+        for task in hung:
+            task.cancel()
 
     async def health_loop(self) -> None:
         while True:

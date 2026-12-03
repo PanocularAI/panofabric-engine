@@ -36,12 +36,13 @@ class Backend:
         self.metrics = metrics
         self.hold = asyncio.Event()
         self.hold.set()
+        self.health_status = 200
         self.seen = 0
         self.server = TestServer(self._app())
 
     def _app(self) -> web.Application:
         async def health(request):
-            return web.Response(status=200)
+            return web.Response(status=self.health_status)
 
         async def chat(request):
             self.seen += 1
@@ -328,6 +329,47 @@ def test_a_burst_takes_only_the_slots_there_are():
         assert b.seen == 2
 
     _run(scenario, lambda: [Backend("b")], max_inflight=2)
+
+
+# ------------------------------------------------------------- slow or dead -- #
+
+
+def test_a_long_silent_generation_on_a_healthy_backend_is_not_cut_off():
+    """vLLM sends a non-streaming answer only once the whole generation is done:
+    silence from a backend whose health holds is no reason to give up on it."""
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.hold.clear()
+        call = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: b.seen == 1)
+        for _ in range(3):
+            await gw.probe_once()   # it stays healthy while it works
+        b.hold.set()
+        assert (await call)[0] == 200
+
+    _run(scenario, lambda: [Backend("b")])
+
+
+def test_requests_hung_on_a_backend_that_stops_answering_its_health_are_ended():
+    """A wedged engine that keeps its connections open would otherwise pin every
+    request (and its in-flight slot) forever: after 3 failed probes in a row the
+    gateway gives up on what is in flight there."""
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.hold.clear()
+        call = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: b.seen == 1)
+        b.health_status = 503
+        for _ in range(2):
+            await gw.probe_once()
+        assert not call.done()   # one or two bad probes may be a blip
+        await gw.probe_once()
+        with pytest.raises(aiohttp.ClientError):
+            await asyncio.wait_for(call, 5)
+        assert gw.inflight[b.url] == 0
+        b.hold.set()
+
+    _run(scenario, lambda: [Backend("b")])
 
 
 # ----------------------------------------------------------------- draining -- #

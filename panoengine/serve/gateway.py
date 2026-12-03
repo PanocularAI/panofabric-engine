@@ -40,8 +40,10 @@
 #
 # Rate limits: a key pushed with `rpm_limit` N gets a token bucket of N requests
 # a minute (a full minute's worth at once, then one every 60/N s); past it the
-# request gets 429 + Retry-After without reaching a backend. The bucket lives in
-# THIS gateway, so a key used on three endpoints may make 3N a minute.
+# request gets 429 + Retry-After without reaching a backend. GET /metrics reads
+# take from the same bucket; a request then refused for capacity gives its
+# request back. The bucket lives in THIS gateway, so a key used on three
+# endpoints may make 3N a minute.
 #
 # Request ids: every /v1/* answer carries `X-Request-Id`, the client's own when it
 # sent a usable one (<= 128 visible ASCII characters), else a fresh one. The backend
@@ -295,6 +297,13 @@ class KeyRateLimiter:
         self._buckets[key_id] = (rpm, tokens, now)
         return (1.0 - tokens) / rate
 
+    def refund(self, key_id: str) -> None:
+        """Give back the request wait() just took (it was refused before any
+        work), never past a full bucket."""
+        if (held := self._buckets.get(key_id)) is not None:
+            rpm, tokens, at = held
+            self._buckets[key_id] = (rpm, min(float(rpm), tokens + 1.0), at)
+
 
 def request_ids(request: web.Request) -> tuple[str, str]:
     """(the id the answer carries, the id the backend gets). The client's own
@@ -409,7 +418,7 @@ class Gateway:
         self.served_name = served_name or "default"
         self.health_interval_s = health_interval_s
         self.meter = UsageMeter()
-        self.rate = KeyRateLimiter()
+        self.rate = KeyRateLimiter(clock)
         self.num_requests = 0
         self.num_rejected = 0
         self.num_retries = 0
@@ -569,10 +578,19 @@ class Gateway:
             return None
         return entry
 
-    def key_id_for(self, request: web.Request) -> str | None:
-        """The key id a request is served under, or None to reject it."""
-        entry = self.entry_for(request)
-        return entry.key_id if entry is not None else None
+    def _rate_limited(self, entry: KeyEntry) -> web.Response | None:
+        """A 429 when `entry`'s key is over its requests/min here; else None, and
+        one of its requests is taken."""
+        if entry.rpm_limit is None:
+            return None
+        wait = self.rate.wait(entry.key_id, entry.rpm_limit)
+        if not wait:
+            return None
+        self.num_rate_limited += 1
+        return web.json_response(
+            {"error": f"rate limit: this key may make {entry.rpm_limit} requests "
+                      "a minute here; retry shortly"},
+            status=429, headers={"Retry-After": str(max(1, math.ceil(wait)))})
 
     # ---------------------------- proxying ---------------------------- #
 
@@ -590,17 +608,13 @@ class Gateway:
         # The control plane's own chats are the playground's: counted, but apart.
         meter_id = PLAYGROUND_KEY_ID if admin else key_id
         counts = self.meter.counts(meter_id, self.served_name) if metered else None
-        if entry.rpm_limit is not None:
-            wait = self.rate.wait(key_id, entry.rpm_limit)
-            if wait:
-                self.num_rate_limited += 1
-                if counts is not None:
-                    counts.requests += 1
-                    counts.errors += 1
-                return web.json_response(
-                    {"error": f"rate limit: this key may make {entry.rpm_limit} requests "
-                              "a minute here; retry shortly"},
-                    status=429, headers={"Retry-After": str(max(1, math.ceil(wait)))})
+        if limited := self._rate_limited(entry):
+            # Counted like a capacity 429 below: in requests_total and the meter.
+            self.num_requests += 1
+            if counts is not None:
+                counts.requests += 1
+                counts.errors += 1
+            return limited
         # Read the body first: from the pick below until _forward counts the
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
@@ -618,6 +632,8 @@ class Gateway:
             counts.requests += 1
         if target is None:
             self.num_overloaded += 1
+            if entry.rpm_limit is not None:
+                self.rate.refund(key_id)   # refused before any work: no request spent
             if counts is not None:
                 counts.errors += 1
             return web.json_response(
@@ -825,11 +841,16 @@ class Gateway:
         short timeout, so one that stopped answering cannot hold up the whole
         reply past the dashboard proxy's own timeout; for one that was not
         scraped or did not answer, the counters of its last good scrape stand in,
-        so fleet sums never dip. Same credentials as /v1/*; never metered."""
-        if self.key_id_for(request) is None:
+        so fleet sums never dip. Same credentials as /v1/*, and a key holder's
+        reads take from its rate limit (each one scrapes every replica); never
+        metered."""
+        entry = self.entry_for(request)
+        if entry is None:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
                                      status=401)
+        if limited := self._rate_limited(entry):
+            return limited
         known = [*self.targets, *self.draining]
         live = [t for t in known if self.healthy.get(t)]
         texts = await asyncio.gather(*(self._scrape(t) for t in live))
@@ -872,7 +893,8 @@ class Gateway:
                          "1 when the replica's last health probe passed.",
                          lambda t: int(self.healthy.get(t, False))),
             *single("panofabric_gateway_requests_total", "counter",
-                    "Requests the gateway accepted.",
+                    "Requests to the model API past auth, those then refused for a "
+                    "rate limit or capacity included (see rejected_total).",
                     f"panofabric_gateway_requests_total {self.num_requests}"),
             *single("panofabric_gateway_retries_total", "counter",
                     "Requests retried on another replica.",

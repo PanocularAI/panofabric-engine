@@ -8,8 +8,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 
+import aiohttp
 import pytest
 
 from panoengine.serve.gateway import Gateway
@@ -287,6 +289,34 @@ def test_a_retry_is_not_routed_by_prefix_nor_counted():
         assert await _send(s, base, body) != home.name
         assert gw.num_retries == 1
         assert await _prefix_counts(s, base) == (2, 0)
+
+    _run(scenario, _three)
+
+
+@pytest.mark.parametrize("outcome", ["answered", "backend error", "client hung up"])
+def test_a_finished_request_leaves_its_key_free_for_the_next(outcome):
+    """However a request ends, its key no longer counts as in flight: the next
+    request with that key goes to its home again (a hit)."""
+    async def scenario(s, base, gw, fleet):
+        body = {"messages": _messages("What is a cat?")}
+        served = await _send(s, base, body)
+        home = next(b for b in fleet if b.name == served)
+        if outcome == "backend error":
+            home.status = 500
+            async with s.post(f"{base}{CHAT}", json=body, headers=KEY) as r:
+                assert r.status == 500
+            home.status = 200
+        elif outcome == "client hung up":
+            home.hold.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                async with s.post(f"{base}{CHAT}", json=body, headers=KEY,
+                                  timeout=aiohttp.ClientTimeout(total=0.2)) as r:
+                    await r.read()
+            home.hold.set()
+            await _until(lambda: gw.inflight[home.url] == 0)
+        hits, misses = await _prefix_counts(s, base)
+        assert await _send(s, base, body) == home.name
+        assert await _prefix_counts(s, base) == (hits + 1, misses)
 
     _run(scenario, _three)
 

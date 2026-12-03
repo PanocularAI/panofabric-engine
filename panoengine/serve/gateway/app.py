@@ -67,12 +67,10 @@ from aiohttp import web
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,
-    OPEN_KEY_ID,
     PLAYGROUND_KEY_ID,
     KeyEntry,
     KeyRateLimiter,
-    key_digest,
-    parse_key_set,
+    KeyRing,
 )
 from panoengine.serve.metering import (
     Counts,
@@ -213,17 +211,8 @@ class Gateway:
             raise ValueError("gateway needs at least one target")
         if read_timeout_s <= 0:
             raise ValueError("read timeout must be positive")
-        # Legacy plaintext keys live apart from the pushed set: no push replaces them.
-        self.legacy_keys: dict[str, KeyEntry] = {
-            key_digest(k): KeyEntry("legacy") for k in (api_keys or [])}
-        self.keys: dict[str, KeyEntry] = {}
-        self.key_set_hash = ""
-        if key_set is not None:
-            self.key_set_hash, self.keys = parse_key_set(key_set)
-        # Sticky: once any key was loaded, revoking the last one must not open
-        # the endpoint to everyone (see handle_keys).
-        self.auth_required = auth_required or bool(self.keys or self.legacy_keys)
-        self.admin_token = admin_token
+        self.auth = KeyRing(api_keys=api_keys or [], key_set=key_set,
+                            auth_required=auth_required, admin_token=admin_token)
         # Keys replica labels: see replica_label.
         self._label_key = admin_token.encode() or secrets.token_bytes(32)
         self.upstream_key = upstream_key
@@ -365,30 +354,7 @@ class Gateway:
         pool = [t for t in pool if self.healthy[t]] or pool
         return [t for t in pool if not cap or self.inflight[t] < cap]
 
-    # ------------------------------ auth ----------------------------- #
-
-    def _is_admin(self, request: web.Request) -> bool:
-        auth = request.headers.get("Authorization", "")
-        return bool(self.admin_token) and hmac.compare_digest(
-            auth.encode(), f"Bearer {self.admin_token}".encode())
-
-    def entry_for(self, request: web.Request) -> KeyEntry | None:
-        """The key a request is served under, or None to reject it. The admin token
-        and an open endpoint's callers are served as pseudo-keys with no limit."""
-        if self._is_admin(request):
-            return KeyEntry(ADMIN_KEY_ID)
-        if not self.auth_required:
-            return KeyEntry(OPEN_KEY_ID)
-        auth = request.headers.get("Authorization", "")
-        if not auth.startswith("Bearer ") or len(auth) == len("Bearer "):
-            return None
-        digest = key_digest(auth[len("Bearer "):])
-        entry = self.keys.get(digest) or self.legacy_keys.get(digest)
-        if entry is None:
-            return None
-        if entry.expires_at is not None and entry.expires_at <= time.time():
-            return None
-        return entry
+    # --------------------------- rate limits --------------------------- #
 
     def _rate_limited(self, entry: KeyEntry) -> web.Response | None:
         """A 429 when `entry`'s key is over its requests/min here; else None, and
@@ -409,7 +375,7 @@ class Gateway:
     async def handle(self, request: web.Request) -> web.StreamResponse:
         # Stamped on the answer (see app()); the backend gets its own unique one.
         request["request_id"], backend_id = request_ids(request)
-        entry = self.entry_for(request)
+        entry = self.auth.entry_for(request)
         if entry is None:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
@@ -613,7 +579,7 @@ class Gateway:
     # ---------------------------- admin ------------------------------ #
 
     def _require_admin(self, request: web.Request) -> web.Response | None:
-        if not self._is_admin(request):
+        if not self.auth.is_admin(request):
             return web.json_response({"error": "admin token required"},
                                      status=401)
         return None
@@ -627,7 +593,7 @@ class Gateway:
         return web.json_response({
             "version": GATEWAY_VERSION,
             "instance": self.meter.instance,
-            "key_set_hash": self.key_set_hash,
+            "key_set_hash": self.auth.set_hash,
             "targets": {t: {"healthy": self.healthy[t],
                             "inflight": self.inflight[t],
                             "draining": t in self.draining}
@@ -656,7 +622,7 @@ class Gateway:
         so fleet sums never dip. Same credentials as /v1/*, and a key holder's
         reads take from its rate limit (each one scrapes every replica); never
         metered."""
-        entry = self.entry_for(request)
+        entry = self.auth.entry_for(request)
         if entry is None:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
@@ -746,12 +712,11 @@ class Gateway:
         if denied := self._require_admin(request):
             return denied
         try:
-            self.key_set_hash, self.keys = parse_key_set(await request.json())
+            self.auth.replace(await request.json())
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        self.auth_required = self.auth_required or bool(self.keys)
-        logger.info("key set %s: %d keys", self.key_set_hash or "-", len(self.keys))
-        return web.json_response({"set_hash": self.key_set_hash})
+        logger.info("key set %s: %d keys", self.auth.set_hash or "-", len(self.auth.keys))
+        return web.json_response({"set_hash": self.auth.set_hash})
 
     async def handle_usage(self, request: web.Request) -> web.Response:
         if denied := self._require_admin(request):

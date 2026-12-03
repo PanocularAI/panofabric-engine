@@ -105,6 +105,54 @@ class KeyRateLimiter:
             self._buckets[key_id] = (rpm, min(float(rpm), tokens + 1.0), at)
 
 
+
+class KeyRing:
+    """The keys one gateway accepts (see the module comment): the pushed set by
+    digest, the legacy plaintext keys apart from it, and the admin token."""
+
+    def __init__(self, *, api_keys: list[str], key_set: dict | None,
+                 auth_required: bool, admin_token: str) -> None:
+        # Legacy plaintext keys live apart from the pushed set: no push replaces them.
+        self.legacy_keys: dict[str, KeyEntry] = {
+            key_digest(k): KeyEntry("legacy") for k in api_keys}
+        self.keys: dict[str, KeyEntry] = {}
+        self.set_hash = ""
+        if key_set is not None:
+            self.set_hash, self.keys = parse_key_set(key_set)
+        # Sticky: once any key was loaded, revoking the last one must not open
+        # the endpoint to everyone (see replace).
+        self.auth_required = auth_required or bool(self.keys or self.legacy_keys)
+        self.admin_token = admin_token
+
+    def replace(self, body: object) -> None:
+        """A pushed key-set document in place of the current set; a malformed one
+        raises ValueError and changes nothing."""
+        self.set_hash, self.keys = parse_key_set(body)
+        self.auth_required = self.auth_required or bool(self.keys)
+
+    def is_admin(self, request: web.Request) -> bool:
+        auth = request.headers.get("Authorization", "")
+        return bool(self.admin_token) and hmac.compare_digest(
+            auth.encode(), f"Bearer {self.admin_token}".encode())
+
+    def entry_for(self, request: web.Request) -> KeyEntry | None:
+        """The key a request is served under, or None to reject it. The admin token
+        and an open endpoint's callers are served as pseudo-keys with no limit."""
+        if self.is_admin(request):
+            return KeyEntry(ADMIN_KEY_ID)
+        if not self.auth_required:
+            return KeyEntry(OPEN_KEY_ID)
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or len(auth) == len("Bearer "):
+            return None
+        digest = key_digest(auth[len("Bearer "):])
+        entry = self.keys.get(digest) or self.legacy_keys.get(digest)
+        if entry is None:
+            return None
+        if entry.expires_at is not None and entry.expires_at <= time.time():
+            return None
+        return entry
+
 def upstream_key_middleware(api_key: str):
     """For a backend that sits behind this gateway but binds a public port (the
     splice's stage 0): /v1/* answers only the gateway's upstream key, the same

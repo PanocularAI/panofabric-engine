@@ -62,6 +62,24 @@ def _tokens(value: object) -> int:
     return 0
 
 
+def usage_tokens(usage: dict) -> tuple[int, int, int]:
+    """(prompt, completion, cached prompt) tokens of one response's usage record, in
+    either API's field names. It comes from a backend mid-relay, so an odd field
+    counts 0, never raises."""
+    prompt = _tokens(usage.get("prompt_tokens")) or _tokens(usage.get("input_tokens"))
+    completion = _tokens(usage.get("completion_tokens")) or _tokens(usage.get("output_tokens"))
+    details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+    cached = _tokens(details.get("cached_tokens")) if isinstance(details, dict) else 0
+    return prompt, completion, cached
+
+
+def compact_json(obj: object) -> bytes:
+    """`obj` as the compact JSON a rewritten answer or event carries (a lone
+    surrogate a backend escaped in its JSON is passed on as it came)."""
+    text = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    return text.encode("utf-8", "surrogatepass")
+
+
 @dataclass
 class Counts:
     """One (key, model) row of cumulative counters."""
@@ -74,17 +92,11 @@ class Counts:
     incomplete: int = 0
 
     def add_usage(self, usage: dict) -> None:
-        """Add one response's usage record, in either API's field names. It comes
-        from a backend mid-relay, so an odd field is skipped, never raised."""
-        self.input_tokens += _tokens(usage.get("prompt_tokens")) or _tokens(
-            usage.get("input_tokens")
-        )
-        self.output_tokens += _tokens(usage.get("completion_tokens")) or _tokens(
-            usage.get("output_tokens")
-        )
-        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
-        if isinstance(details, dict):
-            self.cached_tokens += _tokens(details.get("cached_tokens"))
+        """Add one response's usage record (see usage_tokens)."""
+        prompt, completion, cached = usage_tokens(usage)
+        self.input_tokens += prompt
+        self.output_tokens += completion
+        self.cached_tokens += cached
 
 
 class UsageMeter:
@@ -253,5 +265,4 @@ class SseUsageFilter:
         # about 5.6 us a chunk, some 11% of the relay loop at 20k chunks/s; cut the
         # usage out of the bytes instead if the gateway's CPU ever shows it.
         rest = {k: v for k, v in chunk.items() if k != "usage"}
-        compact = json.dumps(rest, separators=(",", ":"), ensure_ascii=False)
-        return event.replace(line, b"data: " + compact.encode("utf-8", "surrogatepass"), 1)
+        return event.replace(line, b"data: " + compact_json(rest), 1)

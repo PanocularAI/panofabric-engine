@@ -30,7 +30,17 @@
 # Usage: every forwarded request is metered per (key, served model) — see
 # metering.py — and the control plane pulls the counters from GET /gateway/usage.
 # The admin token (the control plane's own credential) may also call /v1/*: its
-# GETs (the dashboard's model/metrics panels) are not metered.
+# GETs (the dashboard's model/metrics panels) are not metered, and anything else
+# it sends is the dashboard / CLI playground, metered under `_playground`.
+#
+# Rate limits: a key pushed with `rpm_limit` N gets a token bucket of N requests
+# a minute (a full minute's worth at once, then one every 60/N s); past it the
+# request gets 429 + Retry-After without reaching a backend. The bucket lives in
+# THIS gateway, so a key used on three endpoints may make 3N a minute.
+#
+# Request ids: every /v1/* answer carries `X-Request-Id`, the client's own when it
+# sent a usable one (<= 128 visible ASCII characters), else a fresh one; the
+# backend gets the same id, so it ties a client's report to the backend's logs.
 #
 # Routing on a fleet: a request carrying `X-Session-ID` goes to the same replica
 # while that replica stays healthy and has room (rendezvous hashing over the
@@ -73,10 +83,13 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
+import secrets
 import signal
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import aiohttp
@@ -104,7 +117,8 @@ _DEAD_AFTER_PROBES = 3
 # Bumped when the control plane can rely on a new admin route. 2 = digest keys
 # (PUT /gateway/keys), usage counters (GET /gateway/usage), admin-only health.
 # 3 = draining targets, fleet /metrics, retries, sticky sessions, admission.
-GATEWAY_VERSION = 3
+# 4 = per-key rpm_limit, X-Request-Id on every /v1/* answer, `_playground` metering.
+GATEWAY_VERSION = 4
 
 # Fleet routing (see the module comment).
 SESSION_HEADER = "X-Session-ID"
@@ -119,8 +133,12 @@ _SCRAPE_TIMEOUT_S = 2.0
 # How much of a failed answer (a 502/503 body) is kept for the client.
 _FAILED_BODY_LIMIT = 64 * 1024   # under the dashboard proxy's 4 s
 
-# The key id requests made with the admin token are metered under.
+# The key id requests made with the admin token are authenticated as; its reads are
+# not metered, and its chats (the playground) are metered under PLAYGROUND_KEY_ID.
 ADMIN_KEY_ID = "_admin"
+PLAYGROUND_KEY_ID = "_playground"
+REQUEST_ID_HEADER = "X-Request-Id"
+_MAX_REQUEST_ID = 128
 # Requests to an endpoint that serves open (no keys, auth not required).
 OPEN_KEY_ID = ""
 
@@ -152,12 +170,13 @@ def _rendezvous(session: str, target: str) -> bytes:
 class KeyEntry:
     key_id: str
     expires_at: float | None = None  # Unix seconds; None never expires
+    rpm_limit: int | None = None     # requests a minute here; None: no limit
 
 
 def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
     """(set_hash, digest -> entry) from the control plane's key-set document:
-    {"set_hash": str, "keys": [{"key_id", "sha256", "expires_at"?}]}. Raises
-    ValueError on anything else, so a malformed push never clears the keys."""
+    {"set_hash": str, "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?}]}.
+    Raises ValueError on anything else, so a malformed push never clears the keys."""
     if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
         raise ValueError('key set must be {"set_hash": ..., "keys": [...]}')
     keys: dict[str, KeyEntry] = {}
@@ -172,7 +191,10 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
         expires = k.get("expires_at")
         if expires is not None and not isinstance(expires, (int, float)):
             raise ValueError("expires_at must be Unix seconds or null")
-        keys[digest.lower()] = KeyEntry(key_id, expires)
+        rpm = k.get("rpm_limit")
+        if rpm is not None and (type(rpm) is not int or rpm < 1):
+            raise ValueError("rpm_limit must be a positive whole number or null")
+        keys[digest.lower()] = KeyEntry(key_id, expires, rpm)
     return str(body.get("set_hash") or ""), keys
 
 
@@ -235,6 +257,39 @@ def merge_metrics(parts: list[tuple[str, str]]) -> str:
             samples.setdefault(fam, []).append(labelled)
     out = [line for fam in headers for line in (*headers[fam], *samples[fam])]
     return "\n".join(out) + "\n" if out else ""
+
+
+class KeyRateLimiter:
+    """A token bucket per key: `rpm` requests at once, refilled at rpm/60 a second.
+    A key whose limit changes starts a fresh, full bucket. Used only from the event
+    loop, so no lock."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._buckets: dict[str, tuple[int, float, float]] = {}  # rpm, tokens, at
+
+    def wait(self, key_id: str, rpm: int) -> float:
+        """0.0 and a request is taken, or the seconds until `key_id` may send one."""
+        now = self._clock()
+        held_rpm, tokens, at = self._buckets.get(key_id, (rpm, float(rpm), now))
+        if held_rpm != rpm:
+            tokens = float(rpm)
+        rate = rpm / 60.0
+        tokens = min(float(rpm), tokens + (now - at) * rate)
+        if tokens >= 1.0:
+            self._buckets[key_id] = (rpm, tokens - 1.0, now)
+            return 0.0
+        self._buckets[key_id] = (rpm, tokens, now)
+        return (1.0 - tokens) / rate
+
+
+def request_id(request: web.Request) -> str:
+    """The client's X-Request-Id when it is usable, else a fresh one."""
+    given = request.headers.get(REQUEST_ID_HEADER, "")
+    if 0 < len(given) <= _MAX_REQUEST_ID and given.isascii() and given.isprintable() \
+            and " " not in given:
+        return given
+    return secrets.token_hex(16)
 
 
 def upstream_key_middleware(api_key: str):
@@ -305,10 +360,12 @@ class Gateway:
         self.served_name = served_name or "default"
         self.health_interval_s = health_interval_s
         self.meter = UsageMeter()
+        self.rate = KeyRateLimiter()
         self.num_requests = 0
         self.num_rejected = 0
         self.num_retries = 0
         self.num_overloaded = 0
+        self.num_rate_limited = 0
         # Admission: requests in flight per target before the gateway answers
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
@@ -411,12 +468,13 @@ class Gateway:
         return bool(self.admin_token) and hmac.compare_digest(
             auth.encode(), f"Bearer {self.admin_token}".encode())
 
-    def key_id_for(self, request: web.Request) -> str | None:
-        """The key id a request is served (and metered) under, or None to reject it."""
+    def entry_for(self, request: web.Request) -> KeyEntry | None:
+        """The key a request is served under, or None to reject it. The admin token
+        and an open endpoint's callers are served as pseudo-keys with no limit."""
         if self._is_admin(request):
-            return ADMIN_KEY_ID
+            return KeyEntry(ADMIN_KEY_ID)
         if not self.auth_required:
-            return OPEN_KEY_ID
+            return KeyEntry(OPEN_KEY_ID)
         auth = request.headers.get("Authorization", "")
         if not auth.startswith("Bearer ") or len(auth) == len("Bearer "):
             return None
@@ -426,18 +484,39 @@ class Gateway:
             return None
         if entry.expires_at is not None and entry.expires_at <= time.time():
             return None
-        return entry.key_id
+        return entry
+
+    def key_id_for(self, request: web.Request) -> str | None:
+        """The key id a request is served under, or None to reject it."""
+        entry = self.entry_for(request)
+        return entry.key_id if entry is not None else None
 
     # ---------------------------- proxying ---------------------------- #
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
-        key_id = self.key_id_for(request)
-        if key_id is None:
+        request["request_id"] = request_id(request)  # stamped on the answer, see app()
+        entry = self.entry_for(request)
+        if entry is None:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
                                      status=401)
-        metered = not (key_id == ADMIN_KEY_ID and request.method == "GET")
-        counts = self.meter.counts(key_id, self.served_name) if metered else None
+        key_id = entry.key_id
+        admin = key_id == ADMIN_KEY_ID
+        metered = not (admin and request.method == "GET")
+        # The control plane's own chats are the playground's: counted, but apart.
+        meter_id = PLAYGROUND_KEY_ID if admin else key_id
+        counts = self.meter.counts(meter_id, self.served_name) if metered else None
+        if entry.rpm_limit is not None:
+            wait = self.rate.wait(key_id, entry.rpm_limit)
+            if wait:
+                self.num_rate_limited += 1
+                if counts is not None:
+                    counts.requests += 1
+                    counts.errors += 1
+                return web.json_response(
+                    {"error": f"rate limit: this key may make {entry.rpm_limit} requests "
+                              "a minute here; retry shortly"},
+                    status=429, headers={"Retry-After": str(max(1, math.ceil(wait)))})
         # Read the body first: from the pick below until _forward counts the
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
@@ -466,9 +545,11 @@ class Gateway:
         # THROUGH this gateway, since on a cloud launch its own port is public.
         # Drop every casing of the inbound header, or aiohttp would forward the
         # client's alongside ours.
-        drop = _HOP_HEADERS | ({"authorization"} if self.upstream_key else set())
+        drop = (_HOP_HEADERS | {REQUEST_ID_HEADER.lower()}
+                | ({"authorization"} if self.upstream_key else set()))
         headers = {k: v for k, v in request.headers.items()
                    if k.lower() not in drop}
+        headers[REQUEST_ID_HEADER] = request["request_id"]
         if self.upstream_key:
             headers["Authorization"] = f"Bearer {self.upstream_key}"
         upstream = _Upstream(headers, body, counts, strip_usage)
@@ -620,6 +701,7 @@ class Gateway:
             "rejected": self.num_rejected,
             "retries": self.num_retries,
             "overloaded": self.num_overloaded,
+            "rate_limited": self.num_rate_limited,
             "max_inflight_per_target": self.max_inflight,
         })
 
@@ -691,7 +773,9 @@ class Gateway:
                     "Requests refused before reaching a replica.",
                     f'panofabric_gateway_rejected_total{{reason="auth"}} {self.num_rejected}',
                     f'panofabric_gateway_rejected_total{{reason="capacity"}} '
-                    f"{self.num_overloaded}"),
+                    f"{self.num_overloaded}",
+                    f'panofabric_gateway_rejected_total{{reason="rate_limit"}} '
+                    f"{self.num_rate_limited}"),
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
                     f"panofabric_gateway_draining {len(self.draining)}"),
@@ -794,8 +878,16 @@ class Gateway:
             if self._session is not None and not self._session.closed:
                 await self._session.close()
 
+        async def _stamp_request_id(request: web.Request,
+                                    response: web.StreamResponse) -> None:
+            # Every /v1/* answer, proxied or refused, carries the id: set here, just
+            # before its headers go out, it overrides whatever the backend sent.
+            if "request_id" in request:
+                response.headers[REQUEST_ID_HEADER] = request["request_id"]
+
         app.on_startup.append(_start_prober)
         app.on_cleanup.append(_stop_prober)
+        app.on_response_prepare.append(_stamp_request_id)
         return app
 
 

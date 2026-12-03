@@ -14,7 +14,13 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from panoengine.serve.gateway import GATEWAY_VERSION, SESSION_HEADER, Gateway, merge_metrics
+from panoengine.serve.gateway import (
+    GATEWAY_VERSION,
+    SESSION_HEADER,
+    Gateway,
+    merge_metrics,
+    replica_label,
+)
 
 ADMIN = {"Authorization": "Bearer adm"}
 KEY = {"Authorization": "Bearer k"}
@@ -412,13 +418,15 @@ def test_fleet_metrics_label_every_replica_and_add_the_routers_own():
             assert r.status == 200
             text = await r.text()
         lines = text.splitlines()
+        a, b = (replica_label(x.url) for x in fleet)
         assert lines.count("# TYPE vllm:num_requests_running gauge") == 1
-        assert 'vllm:num_requests_running{replica="0",model_name="m"} 2.0' in lines
-        assert 'vllm:num_requests_running{replica="1",model_name="m"} 2.0' in lines
+        assert f'vllm:num_requests_running{{replica="{a}",model_name="m"}} 2.0' in lines
+        assert f'vllm:num_requests_running{{replica="{b}",model_name="m"}} 2.0' in lines
         # a histogram's series stay under their family's header
         hist = lines.index("# TYPE vllm:e2e_request_latency_seconds histogram")
-        assert lines[hist + 1].startswith('vllm:e2e_request_latency_seconds_bucket{replica="0"')
-        assert 'panofabric_gateway_inflight{replica="1"} 0' in lines
+        assert lines[hist + 1].startswith(
+            f'vllm:e2e_request_latency_seconds_bucket{{replica="{a}"')
+        assert f'panofabric_gateway_inflight{{replica="{b}"}} 0' in lines
         assert 'panofabric_gateway_rejected_total{reason="capacity"} 0' in lines
         assert "127.0.0.1" not in text   # no backend addresses
         async with s.get(f"{base}/metrics") as r:
@@ -432,8 +440,10 @@ def test_a_replica_whose_metrics_fail_is_left_out():
     async def scenario(s, base, gw, fleet):
         async with s.get(f"{base}/metrics", headers=ADMIN) as r:
             text = await r.text()
-        assert 'vllm:num_requests_running{replica="1",model_name="m"} 2.0' in text
-        assert 'replica="0",model_name' not in text
+        (b,) = fleet
+        label = replica_label(b.url)
+        assert f'vllm:num_requests_running{{replica="{label}",model_name="m"}} 2.0' in text
+        assert text.count(',model_name="m"} 2.0') == 1   # nothing for the dead one
 
     _run(scenario, lambda: [Backend("b", metrics=VLLM_METRICS)], dead=1)
 
@@ -448,10 +458,42 @@ def test_an_unhealthy_replica_is_not_scraped():
         async with s.get(f"{base}/metrics", headers=ADMIN) as r:
             text = await r.text()
         assert "never read" not in text
-        assert 'vllm:num_requests_running{replica="1",model_name="m"} 2.0' in text
+        label = replica_label(up.url)
+        assert f'vllm:num_requests_running{{replica="{label}",model_name="m"}} 2.0' in text
 
     _run(scenario, lambda: [Backend("down", metrics=VLLM_METRICS),
                             Backend("up", metrics=VLLM_METRICS)])
+
+
+def test_a_replicas_label_survives_a_fleet_change():
+    """A label is the target's own, not its place in the list: a scale-down that
+    shifts the list must not hand one replica's series to another."""
+    async def scenario(s, base, gw, fleet):
+        first, second = fleet
+        await _push(s, base, [second.url])
+        async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+            text = await r.text()
+        assert f'replica="{replica_label(second.url)}",model_name' in text
+        assert replica_label(first.url) != replica_label(second.url)
+
+    _run(scenario, lambda: [Backend("a", metrics=VLLM_METRICS),
+                            Backend("b", metrics=VLLM_METRICS)])
+
+
+def test_a_replica_that_stops_answering_keeps_its_counters_not_its_gauges():
+    """Summed fleet counters must not dip and spike when one replica flaps."""
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        series = f'vllm:e2e_request_latency_seconds_count{{replica="{replica_label(b.url)}",'
+        async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+            assert series in await r.text()
+        gw.healthy[b.url] = False
+        async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+            text = await r.text()
+        assert series in text
+        assert "vllm:num_requests_running{" not in text   # a gauge would be stale
+
+    _run(scenario, lambda: [Backend("b", metrics=VLLM_METRICS)])
 
 
 @pytest.mark.parametrize(("sample", "labelled"), [

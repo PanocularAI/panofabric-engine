@@ -35,15 +35,17 @@
 # Routing on a fleet: a request carrying `X-Session-ID` goes to the same replica
 # while that replica stays healthy and has room (rendezvous hashing over the
 # routable targets, so a fleet change moves only the sessions of the replica that
-# left); others go to the least-loaded one. A connect error, or a 502/503 before
-# any byte reached the client, is retried on another target, at most twice. With
-# `--max-inflight-per-target N` a request that finds every replica at N in-flight
-# gets 429 + Retry-After instead of queueing without bound (admin reads are
-# exempt, so the dashboard still sees a saturated fleet). `POST /gateway/targets`
-# may name targets to DRAIN: they take no new requests and are dropped once their
-# in-flight count reaches 0, or after 120 s. GET /metrics is the FLEET's: every
-# replica's vLLM metrics, each sample labelled replica="<index>", plus the
-# gateway's own routing counters.
+# left); others go to the least-loaded one, taking turns when equally loaded. A
+# connect error, or a 502/503 before any byte reached the client, is retried on
+# another target, at most twice. With `--max-inflight-per-target N` (or env
+# PANOFABRIC_GATEWAY_MAX_INFLIGHT) a request that finds every replica at N
+# in-flight gets 429 + Retry-After instead of queueing without bound (admin
+# reads are exempt, so the dashboard still sees a saturated fleet).
+# `POST /gateway/targets` may name targets to DRAIN: they take no new requests
+# and are dropped once their in-flight count reaches 0, or after 120 s. GET
+# /metrics is the FLEET's: every replica's vLLM metrics, each sample labelled
+# replica="<replica_label(target)>" (stable, no address), plus the gateway's own
+# routing counters.
 #
 # Launched by the control plane as a CoordinatorPlan (same pattern as the RL
 # relay); runs standalone too:
@@ -173,6 +175,31 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
     return str(body.get("set_hash") or ""), keys
 
 
+def replica_label(target: str) -> str:
+    """A target's `replica` label in the fleet's metrics: its own (a scale-down
+    that shifts the target list must not hand one replica's series to another)
+    and no backend address (any key holder may read /metrics)."""
+    return hashlib.sha256(target.encode()).hexdigest()[:8]
+
+
+# Metric families whose value only grows: a stale copy is still right.
+_MONOTONIC = frozenset({"counter", "histogram", "summary"})
+
+
+def monotonic_only(text: str) -> str:
+    """`text` (Prometheus exposition) with only its counter, histogram and summary
+    families: what may stand in for a replica that did not answer this scrape, so
+    fleet sums don't dip and spike; a gauge from then would be a lie."""
+    keep, out = False, []
+    for line in text.splitlines():
+        bits = line.split(None, 3)
+        if line.startswith("#") and len(bits) >= 4 and bits[1] == "TYPE":
+            keep = bits[3].strip() in _MONOTONIC
+        if keep:
+            out.append(line)
+    return "\n".join(out)
+
+
 def merge_metrics(parts: list[tuple[str, str]]) -> str:
     """One Prometheus text exposition from several replicas' (label, text): each
     metric family's HELP/TYPE once, followed by every replica's samples with a
@@ -293,6 +320,8 @@ class Gateway:
         # Draining target -> when it is dropped whatever is still in flight.
         self.draining: dict[str, float] = {}
         self._turn = 0   # rotates picks among equally loaded targets
+        # Each replica's last good /metrics text (see handle_metrics).
+        self._last_metrics: dict[str, str] = {}
         self.retarget(targets)
 
     def retarget(self, targets: list[str],
@@ -594,22 +623,27 @@ class Gateway:
         return web.json_response({"healthy_targets": up}, status=200 if up else 503)
 
     async def handle_metrics(self, request: web.Request) -> web.Response:
-        """The fleet's Prometheus metrics: every healthy routable replica's own,
-        each sample labelled replica="<index>" (its place in the target list,
-        never its address), then the gateway's routing counters. Only healthy
-        replicas are scraped, with a short timeout, so one that stopped
-        answering cannot hold up the whole reply past the dashboard proxy's own
-        timeout. Same credentials as /v1/*; never metered."""
+        """The fleet's Prometheus metrics: every replica's own (draining ones
+        included), each sample labelled replica="<replica_label(target)>", then
+        the gateway's routing counters. Only healthy replicas are scraped, with a
+        short timeout, so one that stopped answering cannot hold up the whole
+        reply past the dashboard proxy's own timeout; for one that was not
+        scraped or did not answer, the counters of its last good scrape stand in,
+        so fleet sums never dip. Same credentials as /v1/*; never metered."""
         if self.key_id_for(request) is None:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
                                      status=401)
-        targets = list(self.targets)
-        live = [(i, t) for i, t in enumerate(targets) if self.healthy.get(t)]
-        texts = await asyncio.gather(*(self._scrape(t) for _i, t in live))
-        merged = merge_metrics([(str(i), text) for (i, _t), text in zip(live, texts)
-                                if text is not None])
-        return web.Response(text=merged + self._router_metrics(targets),
+        known = [*self.targets, *self.draining]
+        live = [t for t in known if self.healthy.get(t)]
+        texts = await asyncio.gather(*(self._scrape(t) for t in live))
+        fresh = {t: text for t, text in zip(live, texts) if text is not None}
+        self._last_metrics = {t: self._last_metrics[t] for t in known
+                              if t in self._last_metrics} | fresh
+        parts = [(replica_label(t), fresh[t]) if t in fresh
+                 else (replica_label(t), monotonic_only(self._last_metrics[t]))
+                 for t in known if t in self._last_metrics]
+        return web.Response(text=merge_metrics(parts) + self._router_metrics(known),
                             content_type="text/plain")
 
     async def _scrape(self, target: str) -> str | None:
@@ -625,10 +659,10 @@ class Gateway:
             return None
 
     def _router_metrics(self, targets: list[str]) -> str:
-        """The gateway's own counters, per replica index where it has one."""
+        """The gateway's own counters, per replica where they have one."""
         def per_replica(name: str, kind: str, help_: str, value) -> list[str]:
             return [f"# HELP {name} {help_}", f"# TYPE {name} {kind}",
-                    *(f'{name}{{replica="{i}"}} {value(t)}' for i, t in enumerate(targets))]
+                    *(f'{name}{{replica="{replica_label(t)}"}} {value(t)}' for t in targets)]
 
         def single(name: str, kind: str, help_: str, *samples: str) -> list[str]:
             return [f"# HELP {name} {help_}", f"# TYPE {name} {kind}", *samples]

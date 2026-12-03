@@ -50,6 +50,7 @@ import os
 import threading
 from pathlib import Path
 
+from . import link_auth
 from . import stage_transport as tp
 
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
@@ -64,6 +65,11 @@ os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 # too-short accept window kills the tail stage before its upstream ever
 # provisions, and the whole run with it.
 _LINK_TIMEOUT_S = float(os.environ.get("PANOFABRIC_LINK_TIMEOUT_S", "3600"))
+
+# How long a dialer waits between attempts when the listener closed before its
+# challenge (at its handshake cap, or not up yet).
+_REDIAL_S = 1.0
+
 
 # "step: N" progress lines: every step for the first N (the supervisor's
 # start_steps readiness gate needs a few), then every Nth.
@@ -85,6 +91,9 @@ class SyncLink:
         self._loop = loop
         self._link: tp.StageLink | None = None
         self._server: tp.StageServer | None = None
+        # set once listen_classify has bound listen_port (port 0 takes a free one)
+        self.listening = threading.Event()
+        self.listen_port: int | None = None
 
     # Generous: a stage blocks here across a hot-swap's shard fetch (a
     # multi-GB WAN download inside the step barrier), not just a token hop.
@@ -92,44 +101,69 @@ class SyncLink:
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout)
 
     def dial_hello(self, host: str, port: int, role: str,
-                   profile: "tp.LinkProfile | None" = None) -> str:
-        """Dial out, introduce this connection's role ("up": the normal
-        i -> i+1 link; "ring": stage 0's return link to the last stage), and
-        return the listener's ack role ("last" | "mid") — how stage 0 learns
-        whether its downstream neighbor IS the last stage."""
+                   profile: "tp.LinkProfile | None" = None, *, stage: int) -> str:
+        """Dial out as stage `stage`, introduce this connection's role ("up": the
+        normal i -> i+1 link; "ring": stage 0's return link to the last stage),
+        and return the listener's ack role ("last" | "mid") — how stage 0 learns
+        whether its downstream neighbor IS the last stage. Both sides prove the
+        run's link token first, and that the link ends at the stage it should
+        (link_auth); a refusal raises LinkAuthError with its cause instead of
+        waiting out the boot window."""
+        token = link_auth.link_token()
+
         async def _dh():
-            link = await tp.dial(host, port, profile=profile,
-                                 retry_s=_LINK_TIMEOUT_S)
-            await link.send(f"hello:{role}")
-            tag, _ = await link.recv()
-            return link, tag.split(":", 1)[1]
+            deadline = asyncio.get_running_loop().time() + _LINK_TIMEOUT_S
+            while True:
+                link = await tp.dial(host, port, profile=profile,
+                                     retry_s=_LINK_TIMEOUT_S)
+                try:
+                    return link, await link_auth.dial(link, role, token, stage)
+                except link_auth.LinkClosedEarly:
+                    await link.close()   # at its cap, or still starting
+                    if asyncio.get_running_loop().time() > deadline:
+                        raise
+                    await asyncio.sleep(_REDIAL_S)
+                except BaseException:
+                    await link.close()
+                    raise
         self._link, ack = self._run(_dh())
         return ack
 
     def listen_classify(self, port: int, ack: str, want_ring: bool,
                         on_ring, profile: "tp.LinkProfile | None" = None,
-                        ) -> None:
-        """Accept dial-ins and classify each by its hello role. Returns once
-        the "up" link (the upstream neighbor — every non-first stage gets
-        exactly one) is connected; on the LAST stage a background acceptor
-        keeps running for stage 0's ring dial, delivered via on_ring(link,
-        loop). Boot-order-safe: ring-before-up and up-before-ring both work,
-        and stage 0 blocks on the ring hello-ack, so the ring is classified
-        here before any step can run."""
-        async def _accept_one(server):
-            link = await server.accept(timeout=_LINK_TIMEOUT_S)
-            tag, _ = await link.recv()
-            role = tag.split(":", 1)[1]
-            await link.send(f"hello-ack:{ack}")
+                        *, stage: int) -> None:
+        """Listen as stage `stage` and adopt exactly the links it takes: one "up"
+        (from stage-1) and, on the LAST stage of a 3+-stage splice (want_ring),
+        one "ring" (stage 0's). Every other dialer is refused before its handshake
+        completes, and once all are adopted the port stops accepting. Returns
+        once the up link is connected; a ring not adopted by then is delivered
+        later via on_ring(link, loop). Boot-order-safe: ring-before-up and
+        up-before-ring both work, and stage 0 blocks on the ring handshake, so
+        the ring is adopted here before any step can run."""
+        token = link_auth.link_token()
+        open_roles = {"up", "ring"} if want_ring else {"up"}
+        ring_seen = False
+
+        async def _classify(link):
+            role = await link_auth.accept(link, token, stage=stage, ack=ack,
+                                          open_roles=open_roles)
+            if not open_roles:
+                self._server.stop_accepting()   # this stage has all its links
             return role, link
 
-        ring_seen = False
+        async def _adopted():
+            # (role, link) of the next dialer that proved the run's token for a
+            # link this stage still takes; the server drops every other one
+            return await self._server.accept(timeout=_LINK_TIMEOUT_S)
 
         async def _la():
             nonlocal ring_seen
-            self._server = await tp.listen("0.0.0.0", port, profile=profile)
+            self._server = await tp.listen("0.0.0.0", port, profile=profile,
+                                           handshake=_classify)
+            self.listen_port = self._server.port
+            self.listening.set()
             while True:
-                role, link = await _accept_one(self._server)
+                role, link = await _adopted()
                 if role == "up":
                     return link
                 ring_seen = True
@@ -137,11 +171,10 @@ class SyncLink:
 
         async def _ring_bg():
             try:
-                role, link = await _accept_one(self._server)
+                _, link = await _adopted()     # only the ring is still open
             except asyncio.TimeoutError:
                 return       # no ring dial ever came (defensive; see below)
-            if role == "ring":
-                on_ring(link, self._loop)
+            on_ring(link, self._loop)
 
         self._link = self._run(_la())
         if want_ring and not ring_seen:
@@ -293,10 +326,15 @@ class EngineStage:
         # accept AFTER dialing our own downstream so a chain boots tail-first
         if self.rank != 0:
             return          # transport is rank 0's job; ranks sync via bcast
+        print("stage link auth: " + (
+            "on (the run's link token)" if link_auth.link_token() else
+            f"OFF ({link_auth.LINK_TOKEN_ENV} is unset: any peer that speaks the "
+            "handshake can join)"), flush=True)
+        me = self.info["stage"]
         if next_addr:
             host, port = next_addr.rsplit(":", 1)
             self.down = SyncLink()
-            ack = self.down.dial_hello(host, int(port), "up", profile)
+            ack = self.down.dial_hello(host, int(port), "up", profile, stage=me)
             self.next_is_last = ack == "last"
         if self.is_first and self.down is not None and not self.next_is_last:
             # N >= 3: close the ring by dialing the LAST stage directly (its
@@ -311,17 +349,18 @@ class EngineStage:
                     "directly instead of relaying hop-by-hop upstream")
             rhost, rport = ring_addr.rsplit(":", 1)
             self.ring = SyncLink()
-            self.ring.dial_hello(rhost, int(rport), "ring", profile)
+            self.ring.dial_hello(rhost, int(rport), "ring", profile, stage=me)
 
         def _on_ring(link, loop):
             self.ring = SyncLink.adopt(link, loop)
 
         if not self.is_first:
             self.up = SyncLink()
+            # a 2-stage splice has no ring: its down/up pair is the ring
             self.up.listen_classify(listen_port,
                                     "last" if self.is_last else "mid",
-                                    want_ring=self.is_last, on_ring=_on_ring,
-                                    profile=profile)
+                                    want_ring=self.is_last and me >= 2,
+                                    on_ring=_on_ring, profile=profile, stage=me)
 
     def install_hooks(self) -> None:
         import torch

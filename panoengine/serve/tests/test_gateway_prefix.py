@@ -13,7 +13,7 @@ import json
 import pytest
 
 from panoengine.serve.gateway import Gateway
-from panoengine.serve.gateway.cli import prefix_routing_chars
+from panoengine.serve.gateway.cli import launch_from
 from panoengine.serve.gateway.fleet import PREFIX_SLACK
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
 from panoengine.serve.tests.test_gateway_routing import (
@@ -387,14 +387,34 @@ def test_a_burst_sharing_a_prefix_takes_only_the_slots_there_are():
 # ------------------------------------------------------------------- config -- #
 
 
-@pytest.mark.parametrize(("mode", "chars", "expected"), [
-    ("on", 2048, 2048), ("on", 1, 1), ("off", 2048, 0), ("off", 0, 0),
+TARGETS = ["--targets", "http://a,http://b"]
+MODE_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING"
+CHARS_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS"
+
+
+@pytest.mark.parametrize(("argv", "env", "expected"), [
+    ([], {}, PREFIX_CHARS),
+    (["--prefix-routing", "off"], {}, 0),
+    (["--prefix-routing-chars", "100"], {}, 100),
+    (["--prefix-routing", "on"], {MODE_ENV: "off"}, 0),   # the environment wins
+    (["--prefix-routing", "off"], {MODE_ENV: "on"}, PREFIX_CHARS),
+    (["--prefix-routing-chars", "100"], {CHARS_ENV: "50"}, 50),
+    ([], {MODE_ENV: "off", CHARS_ENV: "lots"}, 0),   # off: the length is not read
+    (["--prefix-routing", "off", "--prefix-routing-chars", "0"], {}, 0),
 ])
-def test_the_command_line_turns_prefix_routing_on_or_off(mode, chars, expected):
-    assert prefix_routing_chars(mode, chars) == expected
+def test_the_command_line_sets_prefix_routing_with_the_environment_first(argv, env, expected):
+    assert launch_from([*TARGETS, *argv], env).gateway.prefix_chars == expected
 
 
-@pytest.mark.parametrize(("mode", "chars"), [("yes", 2048), ("", 2048), ("on", 0)])
-def test_a_bad_prefix_routing_setting_is_refused(mode, chars):
-    with pytest.raises(ValueError, match="prefix routing"):
-        prefix_routing_chars(mode, chars)
+@pytest.mark.parametrize(("argv", "env", "named"), [
+    (["--prefix-routing", "yes"], {}, "--prefix-routing"),
+    ([], {MODE_ENV: "yes"}, MODE_ENV),
+    (["--prefix-routing-chars", "0"], {}, "--prefix-routing-chars"),
+    ([], {CHARS_ENV: "lots"}, CHARS_ENV),
+    ([], {CHARS_ENV: "-3"}, CHARS_ENV),
+])
+def test_a_bad_prefix_routing_setting_exits_2_naming_it(argv, env, named, capsys):
+    with pytest.raises(SystemExit) as exit_:
+        launch_from([*TARGETS, *argv], env)
+    assert exit_.value.code == 2
+    assert named in capsys.readouterr().err

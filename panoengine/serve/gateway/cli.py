@@ -25,16 +25,30 @@ from panoengine.serve.gateway.prefix import PREFIX_CHARS
 logger = logging.getLogger(__name__)
 
 
-def prefix_routing_chars(mode: str, chars: int) -> int:
-    """The gateway's prefix_chars for `--prefix-routing MODE` and
-    `--prefix-routing-chars CHARS`: CHARS when on, 0 when off. Raises ValueError for
-    anything else, so a typo fails the launch instead of routing differently."""
+_MODE_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING"
+_CHARS_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS"
+
+
+def _prefix_chars(p: argparse.ArgumentParser, args: argparse.Namespace,
+                  env: Mapping[str, str]) -> int:
+    """The gateway's prefix_chars: the length when prefix routing is on, 0 when off
+    (the length is not read then). The environment wins over the flags; a bad value
+    exits naming where it came from, so a typo fails the launch instead of routing
+    differently."""
+    mode, where = ((env[_MODE_ENV], _MODE_ENV) if env.get(_MODE_ENV)
+                   else (args.prefix_routing, "--prefix-routing"))
     if mode not in ("on", "off"):
-        raise ValueError(f"prefix routing must be on or off, not {mode!r}")
+        p.error(f"{where} must be on or off, not {mode!r}")
     if mode == "off":
         return 0
+    raw, where = ((env[_CHARS_ENV], _CHARS_ENV) if env.get(_CHARS_ENV)
+                  else (str(args.prefix_routing_chars), "--prefix-routing-chars"))
+    try:
+        chars = int(raw)
+    except ValueError:
+        chars = 0
     if chars < 1:
-        raise ValueError(f"prefix routing needs at least 1 character, not {chars}")
+        p.error(f"{where} must be a number of characters, 1 or more, not {raw!r}")
     return chars
 
 
@@ -91,9 +105,9 @@ def _parser() -> argparse.ArgumentParser:
                         "replica while its load allows, so its prefix cache hits; off: "
                         "least-loaded only (env PANOFABRIC_GATEWAY_PREFIX_ROUTING)")
     p.add_argument("--prefix-routing-chars", type=int, default=PREFIX_CHARS,
-                   help="characters of each leading message (or of a completions "
-                        "prompt) that make a request's prefix (env "
-                        "PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS)")
+                   help="characters from each end of a leading message (from the "
+                        "start of a completions prompt) that make a request's prefix "
+                        "(env PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS)")
     return p
 
 
@@ -105,13 +119,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
     args = p.parse_args(gateway_argv)
     if backend == []:
         p.error("nothing after `--`: give the backend command to run")
-    try:
-        prefix_chars = prefix_routing_chars(
-            env.get("PANOFABRIC_GATEWAY_PREFIX_ROUTING") or args.prefix_routing,
-            int(env.get("PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS")
-                or args.prefix_routing_chars))
-    except ValueError as exc:
-        p.error(str(exc))
+    prefix_chars = _prefix_chars(p, args, env)
     # Secrets come from the environment (argv is visible in `ps` and lands in
     # cloud job scripts/logs); the flags stay for standalone use.
     api_keys = env.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)

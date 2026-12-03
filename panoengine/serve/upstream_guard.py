@@ -6,9 +6,11 @@
 # With VLLM_API_KEY set, every HTTP route and websocket requires
 # `Authorization: Bearer <VLLM_API_KEY>` (the gateway's upstream key), not only
 # the API prefixes vLLM checks itself: the server mounts other routes that serve
-# the same generation, and its port may be reachable from outside. GET /health
-# stays open for the gateway's health probe. Without VLLM_API_KEY everything
-# passes unchanged. A refused request never reaches the app.
+# the same generation, and its port may be reachable from outside. GET /health,
+# GET /metrics and GET /version stay open: read-only, they generate nothing, and
+# the gateway's health probe and the control plane's per-replica panels read
+# them without the key. Without VLLM_API_KEY everything passes unchanged. A
+# refused request never reaches the app.
 
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
+_OPEN_GETS = frozenset({"/health", "/metrics", "/version"})
 _DENIED = json.dumps({"error": "invalid or missing API key"}).encode()
 _POLICY_VIOLATION = 1008   # websocket close code
 
@@ -38,7 +41,7 @@ class UpstreamKeyGuard:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (not self._expected or scope["type"] not in ("http", "websocket")
-                or self._is_probe(scope) or self._has_key(scope)):
+                or self._is_open(scope) or self._has_key(scope)):
             await self.app(scope, receive, send)
             return
         if scope["type"] == "websocket":   # closing before accept refuses the handshake
@@ -50,9 +53,9 @@ class UpstreamKeyGuard:
         await send({"type": "http.response.body", "body": _DENIED})
 
     @staticmethod
-    def _is_probe(scope: Scope) -> bool:
+    def _is_open(scope: Scope) -> bool:
         return (scope["type"] == "http" and scope.get("method") == "GET"
-                and scope.get("path") == "/health")
+                and scope.get("path") in _OPEN_GETS)
 
     def _has_key(self, scope: Scope) -> bool:
         auth = next((v for k, v in scope.get("headers", ()) if k.lower() == b"authorization"),

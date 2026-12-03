@@ -1,0 +1,231 @@
+# Copyright (c) Panocular AI.
+#
+# The targets a gateway routes to (a replica fleet): which are routable or
+# draining, their health and the requests in flight to each, and which one takes
+# a request.
+#
+# Health: each target's /health is polled in the background, over a connection
+# pool of its own (so probes never wait behind live requests); unhealthy targets
+# are skipped (and everything is eligible again if every target looks down, so a
+# cold-starting deployment still converges instead of 503ing forever). A target
+# that failed 3 probes in a row loses the requests that have heard nothing from it
+# for 15 s (each gets a 502).
+#
+# Routing: a request carrying `X-Session-ID` goes to the same replica while that
+# replica stays healthy and has room (rendezvous hashing over the routable
+# targets, so a fleet change moves only the sessions of the replica that left);
+# others go to the least-loaded one, taking turns when equally loaded.
+# `POST /gateway/targets` may name targets to DRAIN: they take no new requests and
+# are dropped once their in-flight count reaches 0, or after 120 s (what is still
+# in flight then is ended, as it is for a target a push leaves out).
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import aiohttp
+
+logger = logging.getLogger(__name__)
+
+# A backend that is wedged fails its health probes: once it failed this many in a
+# row, each probe it fails ends the requests that have had no byte from it for
+# _STALLED_S (a stream still flowing is left alone: its replica may just be busy).
+_DEAD_AFTER_PROBES = 3
+_STALLED_S = 15.0
+PROBE_TIMEOUT_S = 4.0
+
+SESSION_HEADER = "X-Session-ID"
+DRAIN_S = 120.0
+
+def _rendezvous(session: str, target: str) -> bytes:
+    """A session's score for a target (highest random weight hashing): the
+    session sticks to its top-scoring target, and when targets come or go only
+    the sessions whose winner changed move."""
+    return hashlib.sha256(f"{session}\0{target}".encode()).digest()
+
+
+@dataclass(eq=False)
+class InFlight:
+    """One request in flight to a target: the deadline that ends it early (see
+    Fleet._end_requests), and when its backend last sent it a byte."""
+
+    deadline: asyncio.Timeout
+    last_byte: float
+
+
+class Fleet:
+    """The targets one gateway routes to (see the module comment). Mutated only from
+    the single aiohttp event loop (no awaits between read and write), so no locks."""
+
+    def __init__(self, targets: list[str], *, drain_s: float, health_interval_s: float,
+                 clock: Callable[[], float],
+                 probe_http: Callable[[], aiohttp.ClientSession]) -> None:
+        self.drain_s = drain_s
+        self.health_interval_s = health_interval_s
+        self._clock = clock   # monotonic seconds: drain deadlines, last bytes
+        self._probe_http = probe_http   # the gateway's session for probes
+        self.targets: list[str] = []
+        # Every known target, routable or draining: in-flight count, health.
+        self.inflight: dict[str, int] = {}
+        self.healthy: dict[str, bool] = {}
+        # Draining target -> when it is dropped whatever is still in flight.
+        self.draining: dict[str, float] = {}
+        self._turn = 0   # rotates picks among equally loaded targets
+        # Requests in flight per target, and its failed health probes in a row.
+        self._requests: dict[str, set[InFlight]] = {}
+        self._misses: dict[str, int] = {}
+        self.retarget(targets)
+
+    def retarget(self, targets: list[str],
+                 draining: tuple[str, ...] | list[str] = ()) -> None:
+        """Atomically replace the backend set — the control plane pushes the
+        REAL island addresses here once they're provisioned (plan-time
+        targets are loopback placeholders on cloud launches) and re-points
+        after a recovery moves an island to a new node. State for kept
+        targets survives; new ones start unproven (health loop promotes).
+
+        A known target named in `draining` takes no new requests and is
+        dropped once its in-flight count reaches 0, or after drain_s. The
+        gateway owns a drain from then on: a later push that leaves it out does
+        not cut it short (pushes come from every fleet change, and one may land
+        mid-drain), and only listing it in `targets` again brings it back. Any
+        other target left out is dropped at once."""
+        clean = [t.rstrip("/") for t in targets]
+        if not clean:
+            raise ValueError("gateway needs at least one target")
+        drain = {d.rstrip("/") for d in draining} - set(clean)
+        deadline = self._clock() + self.drain_s
+        self.draining = {
+            t: self.draining.get(t, deadline)
+            for t in [*self.draining, *drain]
+            if t not in clean and t in self.inflight
+        }
+        known = [*clean, *self.draining]
+        gone = [t for t in self.inflight if t not in known]
+        self.inflight = {t: self.inflight.get(t, 0) for t in known}
+        self.healthy = {t: self.healthy.get(t, False) for t in known}
+        self.targets = clean
+        for t in gone:
+            self._forget(t)
+        self.finish_drains()
+
+    def finish_drains(self) -> None:
+        """Drop every draining target that has nothing in flight or ran out of time."""
+        now = self._clock()
+        for t, deadline in list(self.draining.items()):
+            if self.inflight.get(t, 0) and now < deadline:
+                continue
+            del self.draining[t]
+            self.inflight.pop(t, None)
+            self.healthy.pop(t, None)
+            self._forget(t)
+            logger.info("target %s drained", t)
+
+    def _forget(self, target: str) -> None:
+        """What is left of a dropped target: its requests can only hang now."""
+        self._misses.pop(target, None)
+        self._end_requests(target, silent_s=0.0)
+
+    # ---------------------------- routing ---------------------------- #
+
+    def pick(self, session: str | None = None, *, exclude: frozenset[str] = frozenset(),
+             cap: int = 0) -> str | None:
+        """The target for a request: among the healthy routable targets not in
+        `exclude` (all of them if none is healthy — cold start, or every target
+        flapped — so we forward and let the real error surface instead of
+        synthesizing 503s), the ones under `cap` in-flight (0 = no cap); of
+        those, a session's rendezvous-hash winner, else the least-loaded, taking
+        turns among equally loaded ones (an idle fleet would otherwise send
+        every request to its first replica). None when nothing is left to try
+        or every candidate is full."""
+        room = self._room(exclude, cap)
+        if not room:
+            return None
+        if session:
+            return max(room, key=lambda t: _rendezvous(session, t))
+        low = min(self.inflight[t] for t in room)
+        ties = [t for t in room if self.inflight[t] == low]
+        self._turn += 1
+        return ties[self._turn % len(ties)]
+
+    def _room(self, exclude: frozenset[str], cap: int) -> list[str]:
+        """The targets pick() chooses from (see there); no side effects."""
+        pool = [t for t in self.targets if t not in exclude]
+        pool = [t for t in pool if self.healthy[t]] or pool
+        return [t for t in pool if not cap or self.inflight[t] < cap]
+
+    # ------------------------ requests in flight ------------------------ #
+
+    def begin(self, target: str) -> InFlight:
+        """A request to `target` is in flight from now: counted against its cap."""
+        self.inflight[target] = self.inflight.get(target, 0) + 1
+        return InFlight(asyncio.timeout(None), self._clock())
+
+    def track(self, target: str, flight: InFlight) -> None:
+        """List `flight` so _end_requests can end it: only once its deadline is
+        live (entered)."""
+        self._requests.setdefault(target, set()).add(flight)
+
+    def end(self, target: str, flight: InFlight) -> None:
+        """`flight` is over, however it ended. A retarget mid-request drops this
+        target from the counters (the scheduler re-points the fleet after every
+        recovery, which is exactly when requests to a dead island are in flight),
+        so decrement defensively and never resurrect a removed key."""
+        self._requests.get(target, set()).discard(flight)
+        if target in self.inflight:
+            self.inflight[target] = max(0, self.inflight[target] - 1)
+            self.finish_drains()
+
+    # ---------------------------- health ----------------------------- #
+
+    async def probe_once(self) -> None:
+        # Draining targets too: one that dies must not hold its last requests.
+        for t in [*self.targets, *self.draining]:
+            try:
+                async with self._probe_http().get(
+                    f"{t}/health", timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S)
+                ) as resp:
+                    up = resp.status == 200
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                up = False
+            # a retarget during the await may have dropped this target:
+            # don't resurrect it, and don't abort the rest of the pass
+            if t not in self.healthy:
+                continue
+            if up != self.healthy[t]:
+                logger.info("target %s -> %s", t, "up" if up else "down")
+            self.healthy[t] = up
+            self._misses[t] = 0 if up else self._misses.get(t, 0) + 1
+            # Every failed probe from the third on: a request sent to a target
+            # that stays dead must not hang either.
+            if self._misses[t] >= _DEAD_AFTER_PROBES:
+                self._end_requests(t, silent_s=_STALLED_S)
+
+    def _end_requests(self, target: str, *, silent_s: float) -> None:
+        """End what is in flight to `target` and has had no byte from it for
+        `silent_s` (each gets a 502, see Gateway._forward): a wedged backend keeps its
+        connections open and would pin those requests, and their in-flight
+        slots, forever. A dropped target's requests all go (silent_s=0)."""
+        flights = self._requests.get(target, set())
+        now = self._clock()
+        stalled = {f for f in flights if now - f.last_byte >= silent_s}
+        if not stalled:
+            return
+        flights -= stalled   # each is ended once
+        logger.warning("target %s: ending %d request(s) in flight", target, len(stalled))
+        when = asyncio.get_running_loop().time()
+        for f in stalled:
+            f.deadline.reschedule(when)
+
+    async def health_loop(self) -> None:
+        while True:
+            try:
+                await self.probe_once()
+                self.finish_drains()   # a drain whose time ran out
+            except Exception:   # never let the prober die
+                logger.exception("health probe failed")
+            await asyncio.sleep(self.health_interval_s)

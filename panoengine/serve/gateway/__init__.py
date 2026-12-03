@@ -6,6 +6,7 @@
 # (see cli.py). Modules, by concern:
 #   app.py            the aiohttp app: request handling, forwarding, admin routes
 #   keys.py           who may call: key set by digest, pseudo-keys, rate limits
+#   fleet.py          where requests go: targets, health, draining, picking
 #   fleet_metrics.py  the fleet's merged Prometheus metrics
 #   colocated.py      co-located mode: the backend runs as the gateway's child
 #   cli.py            the command line
@@ -14,12 +15,12 @@
 from panoengine.serve.gateway.app import (
     GATEWAY_VERSION,
     REQUEST_ID_HEADER,
-    SESSION_HEADER,
     Gateway,
     request_ids,
 )
 from panoengine.serve.gateway.cli import main
 from panoengine.serve.gateway.colocated import split_backend_argv
+from panoengine.serve.gateway.fleet import SESSION_HEADER
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,

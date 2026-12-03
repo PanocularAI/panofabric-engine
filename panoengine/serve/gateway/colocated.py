@@ -23,7 +23,8 @@ import signal
 import aiohttp
 from aiohttp import web
 
-from panoengine.serve.gateway.app import PROBE_TIMEOUT_S, Gateway, bind
+from panoengine.serve.gateway.app import Gateway, bind
+from panoengine.serve.gateway.fleet import PROBE_TIMEOUT_S
 
 logger = logging.getLogger(__name__)
 

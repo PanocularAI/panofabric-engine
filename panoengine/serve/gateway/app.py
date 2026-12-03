@@ -700,7 +700,8 @@ class Gateway:
             lines += single(
                 "panofabric_gateway_prefix_routing_total", "counter",
                 "Requests routed by prompt prefix: a hit went to the replica that holds "
-                "the prefix, a miss to another one (that replica was too busy or full).",
+                "the prefix, a miss to another one (that replica was too busy or full, "
+                "or the key already had a request in flight).",
                 f'panofabric_gateway_prefix_routing_total{{result="hit"}} '
                 f"{self.fleet.prefix_hits}",
                 f'panofabric_gateway_prefix_routing_total{{result="miss"}} '

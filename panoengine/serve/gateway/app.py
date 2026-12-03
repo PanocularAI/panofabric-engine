@@ -70,7 +70,7 @@ from panoengine.serve.gateway.keys import (
     KeyRateLimiter,
     KeyRing,
 )
-from panoengine.serve.gateway.latency import Kind
+from panoengine.serve.gateway.latency import Kind, answer_kind
 from panoengine.serve.metering import (
     Counts,
     SseUsageFilter,
@@ -154,14 +154,6 @@ async def _read_up_to(content: aiohttp.StreamReader, limit: int,
     return bytes(kept)
 
 
-def _latency_kind(upstream: aiohttp.ClientResponse) -> Kind | None:
-    """How an answer is timed (see latency.py): a POST answered 2xx, streamed or
-    whole; anything else is not."""
-    if upstream.method != "POST" or not 200 <= upstream.status < 300:
-        return None
-    return "stream" if upstream.content_type == "text/event-stream" else "whole"
-
-
 @dataclass(frozen=True)
 class _Upstream:
     """What one client request sends to whichever target serves it."""
@@ -170,6 +162,7 @@ class _Upstream:
     body: bytes
     counts: Counts | None   # None when the request is not metered
     strip_usage: bool
+    path: str   # the route: whether its answer is timed (see latency.py)
 
 
 @dataclass(frozen=True)
@@ -400,7 +393,7 @@ class Gateway:
         if target is None:
             return self._overloaded(entry, counts)
         upstream = _Upstream(self._upstream_headers(request, backend_id), body, counts,
-                             strip_usage)
+                             strip_usage, request.path)
         return await self._with_retries(request, target, upstream, session=session, cap=cap)
 
     def _refused(self, counts: Counts | None, response: web.Response) -> web.Response:
@@ -537,31 +530,26 @@ class Gateway:
     def _unavailable(self, target: str) -> str:
         return f"replica {self.replica_label(target)} unavailable"
 
-    async def _chunks(self, upstream: aiohttp.ClientResponse,
-                      flight: InFlight) -> AsyncIterator[bytes]:
+    async def _chunks(self, upstream: aiohttp.ClientResponse, flight: InFlight,
+                      kind: Kind | None) -> AsyncIterator[bytes]:
         """The backend's body as it arrives, noting when (see Fleet._end_requests),
-        and the answer's time (see latency.py): a streamed one's at its first byte, a
-        whole one's once its last byte is relayed (not if the relay fails first)."""
-        kind = _latency_kind(upstream)
+        and the answer's time when it is timed as `kind` (see latency.py): a
+        streamed one's at its first byte, a whole one's once its last byte is
+        relayed (not if the relay fails first)."""
         async for chunk in upstream.content.iter_any():
             flight.last_byte = self._clock()
             if kind == "stream":
-                self._sample(flight, kind)
+                self.fleet.observe(flight, kind)
                 kind = None   # timed at its first byte only
             yield chunk
         if kind == "whole":
-            self._sample(flight, kind)
-
-    def _sample(self, flight: InFlight, kind: Kind) -> None:
-        """`flight`'s answer took until its latest byte, unless its target was
-        dropped meanwhile: never resurrect one."""
-        if flight.target in self.fleet.inflight:
-            self.fleet.latency.record(flight.target, kind, flight.last_byte - flight.started)
+            self.fleet.observe(flight, kind)
 
     async def _relay(self, upstream: aiohttp.ClientResponse, resp: web.StreamResponse,
                      up: _Upstream, flight: InFlight) -> None:
         """Copy the backend's body to the client, picking up its usage record."""
-        counts, chunks = up.counts, self._chunks(upstream, flight)
+        kind = answer_kind(up.path, upstream.status, upstream.content_type)
+        counts, chunks = up.counts, self._chunks(upstream, flight, kind)
         if counts is None:
             async for chunk in chunks:
                 await resp.write(chunk)

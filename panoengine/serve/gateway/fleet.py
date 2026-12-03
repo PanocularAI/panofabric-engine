@@ -29,7 +29,7 @@ from dataclasses import dataclass
 
 import aiohttp
 
-from panoengine.serve.gateway.latency import Latency
+from panoengine.serve.gateway.latency import Kind, Latency
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +172,13 @@ class Fleet:
         self.inflight[target] = self.inflight.get(target, 0) + 1
         now = self._clock()
         return InFlight(target, asyncio.timeout(None), started=now, last_byte=now)
+
+    def observe(self, flight: InFlight, kind: Kind) -> None:
+        """`flight`'s answer took until its latest byte (see latency.py), unless its
+        target was dropped meanwhile: a late answer must not leave a sample behind
+        for when that target is added again."""
+        if flight.target in self.inflight:
+            self.latency.record(flight.target, kind, flight.last_byte - flight.started)
 
     def track(self, target: str, flight: InFlight) -> None:
         """List `flight` so _end_requests can end it: only once its deadline is

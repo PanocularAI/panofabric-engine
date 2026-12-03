@@ -23,7 +23,7 @@ from panoengine.serve.gateway import (
     key_digest,
     upstream_key_middleware,
 )
-from panoengine.serve.metering import Counts, SseUsageFilter, ask_for_stream_usage
+from panoengine.serve.metering import Counts, SseUsageFilter, Strip, ask_for_stream_usage
 
 ADMIN = {"Authorization": "Bearer adm"}
 USAGE = {"prompt_tokens": 7, "completion_tokens": 3,
@@ -281,7 +281,8 @@ def test_stream_usage_is_metered_without_the_client_seeing_the_extra_event():
     async def scenario(s, base, gw, seen):
         status, text = await _chat(s, base, "k1", stream=True)
         assert status == 200
-        assert seen[-1]["stream_options"] == {"include_usage": True}  # asked for it
+        assert seen[-1]["stream_options"] == {"include_usage": True,   # asked for it
+                                              "continuous_usage_stats": True}
         assert '"usage": {' not in text  # ...and dropped it
         assert text.endswith("data: [DONE]\n\n")
         row = (await _usage(s, base))[("ik_1", "served")]
@@ -376,13 +377,13 @@ def test_usage_snapshot_is_cumulative_with_a_stable_instance():
 
 
 def test_stream_ending_without_usage_is_incomplete():
-    sse = SseUsageFilter(strip=True)
+    sse = SseUsageFilter(strip=Strip.FINAL)
     out = sse.feed(b'data: {"choices": [{"delta": {"content": "x"}}]}\n\n')
     assert out.startswith(b"data:") and sse.usage is None
 
 
 def test_sse_filter_handles_an_event_split_across_chunks():
-    sse = SseUsageFilter(strip=True)
+    sse = SseUsageFilter(strip=Strip.FINAL)
     event = f"data: {json.dumps(_usage_chunk())}\n\n".encode()
     assert sse.feed(event[:10]) == b""
     assert sse.feed(event[10:]) == b""  # usage-only event dropped
@@ -390,7 +391,7 @@ def test_sse_filter_handles_an_event_split_across_chunks():
 
 
 def test_sse_filter_splits_crlf_framed_events():
-    sse = SseUsageFilter(strip=True)
+    sse = SseUsageFilter(strip=Strip.FINAL)
     first = b'data: {"choices": [{"delta": {"content": "x"}}]}\r\n\r\n'
     usage = f"data: {json.dumps(_usage_chunk())}\r\n\r\n".encode()
     assert sse.feed(first + usage) == first
@@ -398,7 +399,7 @@ def test_sse_filter_splits_crlf_framed_events():
 
 
 def test_sse_filter_gives_up_on_an_event_past_the_cap():
-    sse = SseUsageFilter(strip=True)
+    sse = SseUsageFilter(strip=Strip.FINAL)
     sse.feed(f"data: {json.dumps(_usage_chunk())}\n\n".encode())
     blob = b"data: " + b"x" * (1024 * 1024)
     assert sse.feed(blob) == blob
@@ -406,7 +407,7 @@ def test_sse_filter_gives_up_on_an_event_past_the_cap():
 
 
 def test_sse_filter_never_drops_a_non_openai_usage_event():
-    sse = SseUsageFilter(strip=True)
+    sse = SseUsageFilter(strip=Strip.FINAL)
     event = (b'event: message_delta\ndata: {"type": "message_delta", "delta": {},'
              b' "usage": {"output_tokens": 15}}\n\n')
     assert sse.feed(event) == event
@@ -426,7 +427,7 @@ def test_sse_filter_never_drops_a_non_openai_usage_event():
     ],
 )
 def test_sse_filter_merges_one_streams_usage_events(events):
-    sse = SseUsageFilter(strip=True)
+    sse = SseUsageFilter(strip=Strip.FINAL)
     for event in events:
         sse.feed(f"data: {json.dumps(event)}\n\n".encode())
     counts = Counts()
@@ -444,21 +445,23 @@ def test_add_usage_reads_input_output_token_names():
 @pytest.mark.parametrize(
     ("path", "body", "strip"),
     [
-        ("/v1/chat/completions", b'{"stream": false}', False),
+        ("/v1/chat/completions", b'{"stream": false}', Strip.NONE),
         ("/v1/chat/completions",
-         b'{"stream": true, "stream_options": {"include_usage": true}}', False),
-        ("/v1/chat/completions", b"[1]", False),
-        ("/v1/chat/completions", b'{"stream": true}', True),
-        ("/v1/completions", b'{"stream": true}', True),
-        ("/v1/messages", b'{"stream": true}', False),
-        ("/v1/responses", b'{"stream": true}', False),
+         b'{"stream": true, "stream_options": {"include_usage": true}}', Strip.RUNNING),
+        ("/v1/chat/completions", b'{"stream": true, "stream_options": '
+         b'{"include_usage": true, "continuous_usage_stats": true}}', Strip.NONE),
+        ("/v1/chat/completions", b"[1]", Strip.NONE),
+        ("/v1/chat/completions", b'{"stream": true}', Strip.FINAL | Strip.RUNNING),
+        ("/v1/completions", b'{"stream": true}', Strip.FINAL | Strip.RUNNING),
+        ("/v1/messages", b'{"stream": true}', Strip.NONE),
+        ("/v1/responses", b'{"stream": true}', Strip.NONE),
     ],
 )
 def test_ask_for_stream_usage_only_rewrites_openai_streams_that_did_not_ask(
         path, body, strip):
     out, stripped = ask_for_stream_usage(path, json.loads(body), body)
-    assert stripped is strip
-    assert (out != body) is strip
+    assert stripped == strip
+    assert (out != body) is bool(strip)
 
 
 # ------------------------------------------- backend behind the gateway -- #

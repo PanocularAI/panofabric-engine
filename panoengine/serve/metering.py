@@ -15,12 +15,16 @@
 # response carries it in its JSON body. A chat/completions stream carries it only
 # when the client asked (`stream_options.include_usage`), so the gateway asks on
 # the client's behalf and drops that extra final event before the client sees it.
+# It also asks for each chunk's running usage (`continuous_usage_stats`, vLLM's:
+# per choice, the prompt and the completion tokens so far), and takes it out of the
+# chunks again unless the client asked for it itself.
 # Other streams carry it on their own, nested in `response.usage` (Responses'
 # `response.completed`) or `message.usage` (Anthropic's `message_start`), and an
 # Anthropic stream repeats it CUMULATIVELY in `message_delta`: so one stream's
 # usage events are merged, never summed, and the stream is counted once at its
-# end. A stream that ends without a usage record (client disconnect, backend
-# crash) is counted as `incomplete`, with its tokens unknown.
+# end. A stream that ends without its final usage record (client disconnect,
+# backend crash) is counted as `incomplete`, with the tokens its chunks' running
+# usage counted until then (none from a backend that sends no running usage).
 #
 # A generation request's body must be JSON the gateway can parse (parse_json): it
 # answers 400 otherwise, as no backend could do useful work with it and its usage
@@ -30,6 +34,7 @@
 
 from __future__ import annotations
 
+import enum
 import json
 import re
 import secrets
@@ -108,22 +113,35 @@ _STREAM_USAGE_PATHS = frozenset({"/v1/chat/completions", "/v1/completions"})
 _CHUNK_OBJECTS = frozenset({"chat.completion.chunk", "text_completion"})
 
 
-def ask_for_stream_usage(path: str, req: object, body: bytes) -> tuple[bytes, bool]:
-    """For a streaming chat/completions request (`req`, its `body` parsed), make the
-    backend send its final usage event.
+class Strip(enum.Flag):
+    """The usage the gateway asked a stream for on the client's behalf, to take out
+    before the client sees it."""
 
-    Returns the body to forward and whether to strip that event: True exactly when
-    the gateway asked on the client's behalf, since a client that never asked may not
-    expect an event with an empty `choices` list. Any other route, and anything that
-    isn't a streaming JSON object, passes through untouched."""
+    NONE = 0
+    FINAL = enum.auto()     # the usage-only final event (include_usage)
+    RUNNING = enum.auto()   # each chunk's running usage (continuous_usage_stats)
+
+
+def ask_for_stream_usage(path: str, req: object, body: bytes) -> tuple[bytes, Strip]:
+    """For a streaming chat/completions request (`req`, its `body` parsed), make the
+    backend send its final usage event and each chunk's running usage.
+
+    Returns the body to forward and what to strip: what the client would not have
+    got on its own, since a client that never asked may not expect an event with an
+    empty `choices` list or a `usage` in every chunk. (vLLM sends running usage only
+    together with the final usage.) Any other route, and anything that isn't a
+    streaming JSON object, passes through untouched."""
     if path not in _STREAM_USAGE_PATHS or not isinstance(req, dict) or not req.get("stream"):
-        return body, False
+        return body, Strip.NONE
     opts = req.get("stream_options")
     if not isinstance(opts, dict):
         opts = {}
-    if opts.get("include_usage"):
-        return body, False
-    return json.dumps({**req, "stream_options": {**opts, "include_usage": True}}).encode(), True
+    final = bool(opts.get("include_usage"))
+    if final and opts.get("continuous_usage_stats"):
+        return body, Strip.NONE
+    strip = Strip.RUNNING | (Strip.NONE if final else Strip.FINAL)
+    asked = {**opts, "include_usage": True, "continuous_usage_stats": True}
+    return json.dumps({**req, "stream_options": asked}).encode(), strip
 
 
 def usage_from_json(body: bytes) -> dict | None:
@@ -143,19 +161,32 @@ _MAX_EVENT = 1024 * 1024
 
 
 class SseUsageFilter:
-    """Passes a server-sent-events stream through event by event, keeping the usage
-    record and, with `strip`, dropping the usage-only event the client didn't ask
-    for. Every other event is re-emitted byte for byte."""
+    """Passes a server-sent-events stream through event by event, keeping its final
+    usage record (`usage`) and its chunks' running usage (`running`), and taking out
+    what `strip` names: the usage-only final event, and the `usage` of each chunk
+    (that chunk is re-emitted as compact JSON without it). Every other event is
+    re-emitted byte for byte."""
 
     # ponytail: a stream that buffers _MAX_EVENT bytes without an event end is
     # passed through unparsed from then on and counted incomplete; token deltas
     # are tiny, so raise the cap only if a backend streams bigger events.
 
-    def __init__(self, *, strip: bool) -> None:
+    def __init__(self, *, strip: Strip) -> None:
         self._strip = strip
         self._buf = b""
         self._gave_up = False
-        self.usage: dict | None = None  # merged across the stream's usage events
+        self.usage: dict | None = None  # merged across the stream's final usage events
+        # choice index -> (prompt, completion) tokens so far, from running usage
+        self._running: dict[int, tuple[int, int]] = {}
+
+    @property
+    def running(self) -> dict | None:
+        """What the chunks' running usage counted so far, or None without any: the
+        completion tokens summed over the choices, the prompt tokens once."""
+        if not self._running:
+            return None
+        return {"prompt_tokens": max(p for p, _ in self._running.values()),
+                "completion_tokens": sum(c for _, c in self._running.values())}
 
     def feed(self, chunk: bytes) -> bytes:
         if self._gave_up:
@@ -164,9 +195,8 @@ class SseUsageFilter:
         out: list[bytes] = []
         while end := _EVENT_END.search(self._buf):
             event, self._buf = self._buf[: end.end()], self._buf[end.end() :]
-            if self._scan(event) and self._strip:
-                continue
-            out.append(event)
+            if (kept := self._scan(event)) is not None:
+                out.append(kept)
         if len(self._buf) > _MAX_EVENT:
             self._gave_up, self.usage = True, None
             out.append(self.flush())
@@ -176,30 +206,47 @@ class SseUsageFilter:
         rest, self._buf = self._buf, b""
         return rest
 
-    def _scan(self, event: bytes) -> bool:
-        """Merge the event's usage, if it has any; True when it is a chat or
-        completions chunk carrying nothing else (no choices), so safe to drop."""
+    def _scan(self, event: bytes) -> bytes | None:
+        """Pick up the event's usage, if it has any, and return the event as the
+        client gets it (see the class docstring); None drops it."""
         if b'"usage"' not in event:
-            return False
+            return event
         for line in event.splitlines():
             if not line.startswith(b"data:"):
                 continue
             try:
                 obj = parse_json(line[5:].strip())
             except ValueError:
-                return False
+                return event
             if not isinstance(obj, dict):
-                return False
-            usage = obj.get("usage")
+                return event
+            chunk = obj.get("object") in _CHUNK_OBJECTS
+            usage, choices = obj.get("usage"), obj.get("choices")
+            if chunk and isinstance(choices, list) and choices and isinstance(usage, dict):
+                return self._running_usage(event, line, obj, usage)
             if not isinstance(usage, dict):
                 inner = obj.get("response") or obj.get("message")
                 usage = inner.get("usage") if isinstance(inner, dict) else None
             if not isinstance(usage, dict):
-                return False
+                return event
             # latest non-null value per field: Anthropic repeats cumulative counts
             self.usage = {
                 **(self.usage or {}),
                 **{k: v for k, v in usage.items() if v is not None},
             }
-            return obj.get("object") in _CHUNK_OBJECTS and not obj.get("choices")
-        return False
+            dropped = chunk and not obj.get("choices") and Strip.FINAL in self._strip
+            return None if dropped else event
+        return event
+
+    def _running_usage(self, event: bytes, line: bytes, chunk: dict, usage: dict) -> bytes:
+        """Keep a chunk's running usage (per choice: it counts that choice's
+        completion so far) and return the chunk as the client gets it."""
+        first = chunk["choices"][0]
+        index = first.get("index") if isinstance(first, dict) else None
+        self._running[index if isinstance(index, int) else 0] = (
+            _tokens(usage.get("prompt_tokens")), _tokens(usage.get("completion_tokens")))
+        if Strip.RUNNING not in self._strip:
+            return event
+        rest = {k: v for k, v in chunk.items() if k != "usage"}
+        compact = json.dumps(rest, separators=(",", ":"), ensure_ascii=False)
+        return event.replace(line, b"data: " + compact.encode("utf-8", "surrogatepass"), 1)

@@ -105,7 +105,6 @@ class KeyRateLimiter:
             self._buckets[key_id] = (rpm, min(float(rpm), tokens + 1.0), at)
 
 
-
 class KeyRing:
     """The keys one gateway accepts (see the module comment): the pushed set by
     digest, the legacy plaintext keys apart from it, and the admin token."""
@@ -152,6 +151,7 @@ class KeyRing:
         if entry.expires_at is not None and entry.expires_at <= time.time():
             return None
         return entry
+
 
 def upstream_key_middleware(api_key: str):
     """For a backend that sits behind this gateway but binds a public port (the

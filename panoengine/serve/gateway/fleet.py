@@ -41,6 +41,7 @@ PROBE_TIMEOUT_S = 4.0
 SESSION_HEADER = "X-Session-ID"
 DRAIN_S = 120.0
 
+
 def _rendezvous(session: str, target: str) -> bytes:
     """A session's score for a target (highest random weight hashing): the
     session sticks to its top-scoring target, and when targets come or go only

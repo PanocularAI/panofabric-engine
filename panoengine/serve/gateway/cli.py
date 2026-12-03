@@ -29,7 +29,8 @@ async def _serve(host: str, port: int, gw: Gateway) -> None:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    p = argparse.ArgumentParser(description="distributed-inference gateway")
+    p = argparse.ArgumentParser(prog="python -m panoengine.serve.gateway",
+                                description="distributed-inference gateway")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8800)
     p.add_argument("--targets", required=True,

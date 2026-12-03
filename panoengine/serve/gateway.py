@@ -112,7 +112,7 @@ _RETRY_STATUSES = frozenset({502, 503})
 _CONNECT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 _DRAIN_S = 120.0
 _RETRY_AFTER_S = 1
-_SCRAPE_TIMEOUT_S = 4.0
+_SCRAPE_TIMEOUT_S = 2.0   # under the dashboard proxy's 4 s
 
 # The key id requests made with the admin token are metered under.
 ADMIN_KEY_ID = "_admin"
@@ -576,17 +576,20 @@ class Gateway:
         return web.json_response({"healthy_targets": up}, status=200 if up else 503)
 
     async def handle_metrics(self, request: web.Request) -> web.Response:
-        """The fleet's Prometheus metrics: every routable replica's own, each
-        sample labelled replica="<index>" (its place in the target list, never
-        its address), then the gateway's routing counters. A replica that does
-        not answer is left out. Same credentials as /v1/*; never metered."""
+        """The fleet's Prometheus metrics: every healthy routable replica's own,
+        each sample labelled replica="<index>" (its place in the target list,
+        never its address), then the gateway's routing counters. Only healthy
+        replicas are scraped, with a short timeout, so one that stopped
+        answering cannot hold up the whole reply past the dashboard proxy's own
+        timeout. Same credentials as /v1/*; never metered."""
         if self.key_id_for(request) is None:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
                                      status=401)
         targets = list(self.targets)
-        texts = await asyncio.gather(*(self._scrape(t) for t in targets))
-        merged = merge_metrics([(str(i), text) for i, text in enumerate(texts)
+        live = [(i, t) for i, t in enumerate(targets) if self.healthy.get(t)]
+        texts = await asyncio.gather(*(self._scrape(t) for _i, t in live))
+        merged = merge_metrics([(str(i), text) for (i, _t), text in zip(live, texts)
                                 if text is not None])
         return web.Response(text=merged + self._router_metrics(targets),
                             content_type="text/plain")

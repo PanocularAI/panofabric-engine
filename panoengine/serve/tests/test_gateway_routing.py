@@ -383,6 +383,22 @@ def test_a_replica_whose_metrics_fail_is_left_out():
     _run(scenario, lambda: [Backend("b", metrics=VLLM_METRICS)], dead=1)
 
 
+def test_an_unhealthy_replica_is_not_scraped():
+    """A replica the health probe gave up on may be blackholed: scraping it would
+    hold the whole reply past the dashboard proxy's timeout."""
+    async def scenario(s, base, gw, fleet):
+        down, up = fleet
+        gw.healthy[down.url] = False
+        down.metrics = "never read"
+        async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+            text = await r.text()
+        assert "never read" not in text
+        assert 'vllm:num_requests_running{replica="1",model_name="m"} 2.0' in text
+
+    _run(scenario, lambda: [Backend("down", metrics=VLLM_METRICS),
+                            Backend("up", metrics=VLLM_METRICS)])
+
+
 @pytest.mark.parametrize(("sample", "labelled"), [
     ("x 1", 'x{replica="7"} 1'),
     ("x{} 1", 'x{replica="7"} 1'),

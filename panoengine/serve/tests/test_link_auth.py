@@ -507,3 +507,47 @@ def test_a_header_only_frame_carrying_tensors_is_refused_unparsed():
 def test_mac_fields_are_unambiguous():
     assert link_auth._mac("k", "a:b", "c") != link_auth._mac("k", "a", "b:c")
     assert link_auth._mac("k", "a|b", "c") != link_auth._mac("k", "a", "b|c")
+
+
+def _bare_stage(index: int, stages: int) -> es.EngineStage:
+    """An EngineStage with only what `connect` reads (no engine, no GPU)."""
+    stage = es.EngineStage.__new__(es.EngineStage)
+    stage.rank, stage.info = 0, {"stage": index}
+    stage.is_first, stage.is_last = index == 0, index == stages - 1
+    stage.up = stage.down = stage.ring = None
+    stage.next_is_last = False
+    return stage
+
+
+@pytest.mark.parametrize("n", [2, 3, 4])
+def test_a_splice_wires_each_stage_to_its_neighbours(monkeypatch, n):
+    """Every stage's `connect`, as at boot: each link ends where it should, and frames
+    cross it (a 2-stage splice has no ring)."""
+    import torch
+
+    monkeypatch.setenv(link_auth.LINK_TOKEN_ENV, TOKEN)
+    ports = [_free_port() for _ in range(n)]
+    stages = [_bare_stage(i, n) for i in range(n)]
+    threads = []
+    for i, stage in enumerate(stages):
+        kwargs = {"listen_port": ports[i] if i else None,
+                  "next_addr": f"127.0.0.1:{ports[i + 1]}" if i < n - 1 else None,
+                  "ring_addr": f"127.0.0.1:{ports[-1]}" if i == 0 and n >= 3 else None}
+        threads.append(threading.Thread(target=stage.connect, kwargs=kwargs, daemon=True))
+        threads[-1].start()
+    for t in threads:
+        t.join(timeout=20)
+    assert not any(t.is_alive() for t in threads)
+    first, last = stages[0], stages[-1]
+    assert first.next_is_last is (n == 2)
+    for here, there in zip(stages, stages[1:]):
+        here.down.send("hr", torch.ones(2))
+        assert torch.equal(there.up.recv("hr")[0], torch.ones(2))
+    if n == 2:
+        assert first.ring is None and last.ring is None
+        return
+    deadline = time.monotonic() + 5
+    while last.ring is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    last.ring.send("tok", torch.tensor([7]))
+    assert torch.equal(first.ring.recv("tok")[0], torch.tensor([7]))

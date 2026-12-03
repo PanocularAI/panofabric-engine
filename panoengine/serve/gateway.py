@@ -112,7 +112,9 @@ _RETRY_STATUSES = frozenset({502, 503})
 _CONNECT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 _DRAIN_S = 120.0
 _RETRY_AFTER_S = 1
-_SCRAPE_TIMEOUT_S = 2.0   # under the dashboard proxy's 4 s
+_SCRAPE_TIMEOUT_S = 2.0
+# How much of a failed answer (a 502/503 body) is kept for the client.
+_FAILED_BODY_LIMIT = 64 * 1024   # under the dashboard proxy's 4 s
 
 # The key id requests made with the admin token are metered under.
 ADMIN_KEY_ID = "_admin"
@@ -233,6 +235,19 @@ class _Upstream:
     body: bytes
     counts: Counts | None   # None when the request is not metered
     strip_usage: bool
+
+
+@dataclass(frozen=True)
+class _Failed:
+    """A target's answer before any byte reached the client, kept in case no other
+    target can take the request."""
+
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+    def response(self) -> web.Response:
+        return web.Response(status=self.status, headers=self.headers, body=self.body)
 
 
 class Gateway:
@@ -427,25 +442,26 @@ class Gateway:
         tried: set[str] = set()
         while True:
             tried.add(target)
-            retry = (len(tried) <= _MAX_RETRIES
-                     and bool(self._room(frozenset(tried), cap)))
-            resp = await self._forward(request, target, upstream, may_retry=retry)
-            if resp is not None:
+            resp = await self._forward(request, target, upstream,
+                                       may_retry=len(tried) <= _MAX_RETRIES)
+            if not isinstance(resp, _Failed):
                 return resp
-            self.num_retries += 1
+            # Picked only now: the fleet may have filled up while that attempt ran.
             nxt = self.pick(session, exclude=frozenset(tried), cap=cap)
-            if nxt is None:   # the fleet changed while that attempt failed
+            if nxt is None:   # nothing left to try: relay that failure as it came
                 if counts is not None:
                     counts.errors += 1
-                return web.json_response({"error": "no replica available"}, status=502)
+                return resp.response()
+            self.num_retries += 1
             logger.warning("retrying on %s after %s failed", nxt, target)
             target = nxt
 
     async def _forward(self, request: web.Request, target: str, up: _Upstream, *,
-                       may_retry: bool) -> web.StreamResponse | None:
-        """Send the request to one target and relay its answer. None means the
-        target failed before answering anything (a connect error, or a 502/503
-        status) and `may_retry` allowed trying another one."""
+                       may_retry: bool) -> web.StreamResponse | _Failed:
+        """Send the request to one target and relay its answer. A _Failed means
+        the target failed before answering anything (a connect error, or a
+        502/503 status) and `may_retry` allowed trying another one: it holds that
+        answer, for the client if nothing else can take the request."""
         url = f"{target}{request.path_qs}"
         counts = up.counts
         self.inflight[target] = self.inflight.get(target, 0) + 1
@@ -459,12 +475,13 @@ class Gateway:
                 timeout=aiohttp.ClientTimeout(total=None, connect=10,
                                               sock_read=_SOCK_READ_S),
             ) as upstream:
-                if may_retry and upstream.status in _RETRY_STATUSES:
-                    logger.warning("target %s answered %d", target, upstream.status)
-                    return None
                 out_headers = {k: v for k, v in upstream.headers.items()
                                if k.lower() not in _HOP_HEADERS
                                and k.lower() != "content-encoding"}
+                if may_retry and upstream.status in _RETRY_STATUSES:
+                    logger.warning("target %s answered %d", target, upstream.status)
+                    kept = await upstream.content.read(_FAILED_BODY_LIMIT)
+                    return _Failed(upstream.status, out_headers, kept)
                 resp = web.StreamResponse(status=upstream.status,
                                           headers=out_headers)
                 await resp.prepare(request)
@@ -483,7 +500,8 @@ class Gateway:
                 self.healthy[target] = False   # re-probed by the health loop
             logger.warning("target %s failed mid-request: %s", target, exc)
             if resp is None and may_retry and isinstance(exc, _CONNECT_ERRORS):
-                return None
+                body = json.dumps({"error": f"upstream {target} unavailable"}).encode()
+                return _Failed(502, {"Content-Type": "application/json"}, body)
             if counts is not None and (resp is None or resp.status < 400):
                 counts.errors += 1   # a >= 400 status was counted already
             if resp is not None:

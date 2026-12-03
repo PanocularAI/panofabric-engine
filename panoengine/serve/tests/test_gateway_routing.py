@@ -67,26 +67,34 @@ def _run(scenario: Scenario, backends: list[Backend] | Callable[[], list[Backend
 
     async def main() -> None:
         fleet = backends() if callable(backends) else backends
-        for b in fleet:
-            await b.server.start_server()
-        targets = [f"http://127.0.0.1:{9 + i}" for i in range(dead)] + [b.url for b in fleet]
-        gw = Gateway(targets, api_keys=["k"], admin_token="adm", served_name="m",
-                     health_interval_s=3600, **gateway_kw)
-        runner = web.AppRunner(gw.app())
-        await runner.setup()
-        runner.app["prober"].cancel()   # health is the scenario's to set
-        for t in targets:
-            gw.healthy[t] = True
-        await web.TCPSite(runner, "127.0.0.1", 0).start()
-        try:
-            async with aiohttp.ClientSession() as s:
-                await scenario(s, f"http://127.0.0.1:{runner.addresses[0][1]}", gw, fleet)
-        finally:
-            await runner.cleanup()
-            for b in fleet:
-                await b.server.close()
+        dead_targets = [f"http://127.0.0.1:{9 + i}" for i in range(dead)]
+        await _serve(scenario, fleet, extra=dead_targets, **gateway_kw)
 
     asyncio.run(main())
+
+
+async def _serve(scenario: Scenario, fleet: list[Backend], *, extra: list[str],
+                 **gateway_kw) -> None:
+    """The body of _run, for a scenario that brings its own event loop: `extra`
+    targets (listed first) are not Backends."""
+    for b in fleet:
+        await b.server.start_server()
+    targets = [*extra, *(b.url for b in fleet)]
+    gw = Gateway(targets, api_keys=["k"], admin_token="adm", served_name="m",
+                 health_interval_s=3600, **gateway_kw)
+    runner = web.AppRunner(gw.app())
+    await runner.setup()
+    runner.app["prober"].cancel()   # health is the scenario's to set
+    for t in targets:
+        gw.healthy[t] = True
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    try:
+        async with aiohttp.ClientSession() as s:
+            await scenario(s, f"http://127.0.0.1:{runner.addresses[0][1]}", gw, fleet)
+    finally:
+        await runner.cleanup()
+        for b in fleet:
+            await b.server.close()
 
 
 async def _chat(s: aiohttp.ClientSession, base: str, *, session: str | None = None,
@@ -162,6 +170,53 @@ def test_other_errors_are_not_retried():
         assert (sum(b.seen for b in fleet), gw.num_retries) == (1, 0)
 
     _run(scenario, lambda: [Backend(f"b{i}", status=500) for i in range(2)])
+
+
+def test_a_failed_attempt_with_no_target_left_relays_the_backends_own_answer():
+    """The other target filled up while the first attempt failed: the client gets
+    that failure as the backend sent it, not a made-up 502, and no retry counts."""
+    async def scenario(s, base, gw, fleet):
+        down, up = fleet
+        down.hold.clear()
+        up.hold.clear()
+        gw.healthy[up.url] = False   # the first request goes to `down`...
+        first = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: down.seen == 1)
+        gw.healthy[up.url] = True    # ...and a second one fills `up` meanwhile
+        second = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: up.seen == 1)
+        down.hold.set()
+        status, body, _ = await first
+        assert (status, body) == (503, {"error": "down"})
+        assert gw.num_retries == 0
+        up.hold.set()
+        assert (await second)[0] == 200
+
+    _run(scenario, lambda: [Backend("down", status=503), Backend("up")], max_inflight=1)
+
+
+def test_a_backend_that_drops_the_connection_before_answering_is_not_retried():
+    """It may have run the completion: only a refused connect is retried."""
+    async def scenario(s, base, gw, fleet):
+        (ok,) = fleet
+        gw.inflight[ok.url] = 1   # least-loaded picks the dropping backend first
+        status, _, _ = await _chat(s, base)
+        assert status == 502
+        assert (ok.seen, gw.num_retries) == (0, 0)
+
+    async def drop(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.close()
+
+    async def main():
+        server = await asyncio.start_server(drop, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            await _serve(scenario, [Backend("ok")], extra=[f"http://127.0.0.1:{port}"])
+        finally:
+            server.close()
+
+    asyncio.run(main())
 
 
 # ------------------------------------------------------------------- sticky -- #

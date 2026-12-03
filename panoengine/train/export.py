@@ -195,13 +195,13 @@ def _step_of(d: Path) -> int | None:
 
 
 def prune(out_root: Path, keep: int, *, latest: int) -> list[int]:
-    """Bound the exports kept under ``out_root`` to ``keep``: step ``latest`` (the one
-    just written, however old) and the newest others stay. Returns the steps removed.
-    Only finished exports (``step-N``) count; one still being written does not."""
-    others = sorted(
-        s for d in out_root.glob("step-*") if (s := _step_of(d)) is not None and s != latest
-    )
-    gone = others[: max(0, len(others) - (keep - 1))]
+    """Bound the exports kept under ``out_root``: the ``keep`` newest by step stay, and
+    so does step ``latest`` (the one just written, however old); an export newer than
+    it is never removed (an older step exported on demand must not push out a newer
+    one, which an endpoint may be serving). Returns the steps removed. Only finished
+    exports (``step-N``) count; one still being written does not."""
+    steps = sorted(s for d in out_root.glob("step-*") if (s := _step_of(d)) is not None)
+    gone = [s for s in steps[:-keep] if s < latest]
     for s in gone:
         shutil.rmtree(out_root / f"step-{s}", ignore_errors=True)
     return gone

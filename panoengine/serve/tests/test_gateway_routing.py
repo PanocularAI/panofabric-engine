@@ -29,7 +29,8 @@ KEY = {"Authorization": "Bearer k"}
 
 class Backend:
     """A fake replica: answers chat with its name (or `status`), holds a request
-    while `hold` is clear, and serves `metrics` on /metrics."""
+    while `hold` is clear, and serves `metrics` on /metrics. /v1/completions
+    streams one event, a second once `tick` is set, and ends once `hold` is."""
 
     def __init__(self, name: str, *, status: int = 200, metrics: str = "") -> None:
         self.name = name
@@ -37,6 +38,8 @@ class Backend:
         self.metrics = metrics
         self.hold = asyncio.Event()
         self.hold.set()
+        self.tick = asyncio.Event()
+        self.tick.set()
         self.health_status = 200
         self.seen = 0
         self.server = TestServer(self._app())
@@ -55,9 +58,22 @@ class Backend:
         async def metrics(request):
             return web.Response(text=self.metrics)
 
+        async def stream(request):
+            self.seen += 1
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            await resp.write(b"data: 1\n\n")
+            await self.tick.wait()
+            await resp.write(b"data: 2\n\n")
+            await self.hold.wait()
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+
         app = web.Application()
         app.add_routes([web.get("/health", health), web.get("/metrics", metrics),
-                        web.post("/v1/chat/completions", chat)])
+                        web.post("/v1/chat/completions", chat),
+                        web.post("/v1/completions", stream)])
         return app
 
     @property
@@ -123,6 +139,16 @@ async def _push(s: aiohttp.ClientSession, base: str, targets: list[str],
 async def _health(s: aiohttp.ClientSession, base: str) -> dict:
     async with s.get(f"{base}/gateway/health", headers=ADMIN) as r:
         return await r.json()
+
+
+class Clock:
+    """The gateway's clock, moved by hand."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
 
 
 async def _until(pred: Callable[[], bool]) -> None:
@@ -392,23 +418,121 @@ def test_a_long_silent_generation_on_a_healthy_backend_is_not_cut_off():
 def test_requests_hung_on_a_backend_that_stops_answering_its_health_are_ended():
     """A wedged engine that keeps its connections open would otherwise pin every
     request (and its in-flight slot) forever: after 3 failed probes in a row the
-    gateway gives up on what is in flight there."""
+    gateway gives up on what has heard nothing from it for a while, and tells
+    the client so."""
+    clock = Clock()
+
     async def scenario(s, base, gw, fleet):
         (b,) = fleet
         b.hold.clear()
         call = asyncio.ensure_future(_chat(s, base))
         await _until(lambda: b.seen == 1)
         b.health_status = 503
+        clock.now = 60.0
         for _ in range(2):
             await gw.probe_once()
+        await asyncio.sleep(0.05)
         assert not call.done()   # one or two bad probes may be a blip
         await gw.probe_once()
-        with pytest.raises(aiohttp.ClientError):
-            await asyncio.wait_for(call, 5)
+        status, body, _ = await asyncio.wait_for(call, 5)
+        assert (status, body) == (502, {"error": f"replica {gw.replica_label(b.url)} unavailable"})
         assert gw.inflight[b.url] == 0
+        snap = gw.meter.snapshot()["counters"][0]
+        assert (snap["requests"], snap["errors"], snap["incomplete"]) == (1, 1, 0)
         b.hold.set()
 
-    _run(scenario, lambda: [Backend("b")])
+    _run(scenario, lambda: [Backend("b")], clock=clock)
+
+
+def test_a_request_sent_to_a_target_that_stays_dead_is_ended_too():
+    """The third failed probe is not the only one that ends requests: one sent
+    later to a target that never came back must not hang either."""
+    clock = Clock()
+
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.hold.clear()
+        b.health_status = 503
+        for _ in range(3):
+            await gw.probe_once()
+        late = asyncio.ensure_future(_chat(s, base))   # the only target: still tried
+        await _until(lambda: b.seen == 1)
+        await gw.probe_once()
+        await asyncio.sleep(0.05)
+        assert not late.done()   # just sent: not silent for long yet
+        clock.now = 60.0
+        await gw.probe_once()
+        assert (await asyncio.wait_for(late, 5))[0] == 502
+        b.hold.set()
+
+    _run(scenario, lambda: [Backend("b")], clock=clock)
+
+
+def test_a_stream_still_receiving_survives_failed_probes_while_a_silent_request_ends():
+    """A replica whose health answers slowly under load must not lose the streams
+    it is still sending: only what heard nothing for a while is ended."""
+    clock = Clock()
+
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.hold.clear()
+        b.tick.clear()
+        silent = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: b.seen == 1)
+        async with s.post(f"{base}/v1/completions", json={"stream": True},
+                          headers=KEY) as r:
+            assert await r.content.readline() == b"data: 1\n"
+            clock.now = 60.0
+            b.tick.set()   # the stream makes progress at t=60; `silent` does not
+            while await r.content.readline() != b"data: 2\n":
+                pass
+            b.health_status = 503
+            for _ in range(3):
+                await gw.probe_once()
+            assert (await asyncio.wait_for(silent, 5))[0] == 502
+            b.hold.set()
+            assert r.status == 200
+            assert b"[DONE]" in await r.read()
+
+    _run(scenario, lambda: [Backend("b")], clock=clock)
+
+
+def test_a_hung_backend_whose_health_still_passes_times_out_with_504():
+    """A backend can hang while its /health keeps answering (a pipeline's first
+    stage answers it for the whole pipeline): the read timeout ends the request."""
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.hold.clear()
+        status, body, _ = await _chat(s, base)
+        assert (status, body) == (504, {"error": f"replica {gw.replica_label(b.url)} "
+                                                 "sent nothing for 0.2 s"})
+        assert gw.inflight[b.url] == 0
+        snap = gw.meter.snapshot()["counters"][0]
+        assert (snap["requests"], snap["errors"]) == (1, 1)
+        b.hold.set()
+
+    _run(scenario, lambda: [Backend("b")], read_timeout_s=0.2)
+
+
+def test_health_probes_pass_with_more_than_100_requests_in_flight():
+    """Probes must not wait behind live requests for a pooled connection, and
+    requests must not wait behind each other: a busy healthy fleet stays healthy
+    and every request reaches a backend at once."""
+    async def scenario(s, base, gw, fleet):
+        for b in fleet:
+            b.hold.clear()
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0)) as many:
+            calls = [asyncio.ensure_future(_chat(many, base)) for _ in range(105)]
+            await _until(lambda: sum(b.seen for b in fleet) >= 100)
+            await asyncio.wait_for(gw.probe_once(), 2)
+            assert all(gw.healthy.values())
+            await _until(lambda: sum(b.seen for b in fleet) == 105)
+            for b in fleet:
+                b.hold.set()
+            assert {(await c)[0] for c in calls} == {200}
+        assert gw.num_retries == 0
+
+    _run(scenario, lambda: [Backend("a"), Backend("b")])
 
 
 # ----------------------------------------------------------------- draining -- #
@@ -449,7 +573,9 @@ def test_an_idle_draining_target_goes_at_once():
     _run(scenario, lambda: [Backend("old"), Backend("new")])
 
 
-def test_a_drain_is_dropped_when_its_time_runs_out():
+def test_a_drain_that_runs_out_of_time_drops_the_target_and_ends_its_requests():
+    clock = Clock()
+
     async def scenario(s, base, gw, fleet):
         old, new = fleet
         gw.inflight[new.url] = 1
@@ -457,12 +583,70 @@ def test_a_drain_is_dropped_when_its_time_runs_out():
         slow = asyncio.ensure_future(_chat(s, base))
         await _until(lambda: old.seen == 1)
         await _push(s, base, [new.url], draining=[old.url])
-        assert old.url not in (await _health(s, base))["targets"]   # drain_s = 0
-        old.hold.set()
-        await slow
+        clock.now = 119.0
+        assert old.url in (await _health(s, base))["targets"]
+        clock.now = 120.0
+        assert old.url not in (await _health(s, base))["targets"]
+        assert (await asyncio.wait_for(slow, 5))[0] == 502
         assert old.url not in gw.inflight   # the late finish resurrects nothing
+        old.hold.set()
 
-    _run(scenario, lambda: [Backend("old"), Backend("new")], drain_s=0.0)
+    _run(scenario, lambda: [Backend("old"), Backend("new")], clock=clock)
+
+
+def test_requests_to_a_target_a_push_drops_are_ended():
+    async def scenario(s, base, gw, fleet):
+        old, new = fleet
+        gw.inflight[new.url] = 1
+        old.hold.clear()
+        slow = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: old.seen == 1)
+        await _push(s, base, [new.url])
+        assert (await asyncio.wait_for(slow, 5))[0] == 502
+        assert old.url not in gw.inflight
+        old.hold.set()
+
+    _run(scenario, lambda: [Backend("old"), Backend("new")])
+
+
+def test_a_stream_cut_when_its_target_is_dropped_counts_as_an_error_and_incomplete():
+    async def scenario(s, base, gw, fleet):
+        old, new = fleet
+        gw.inflight[new.url] = 1
+        old.tick.clear()
+        async with s.post(f"{base}/v1/completions", json={"stream": True},
+                          headers=KEY) as r:
+            assert await r.content.readline() == b"data: 1\n"
+            await _push(s, base, [new.url])
+            assert b"[DONE]" not in await r.read()
+        snap = gw.meter.snapshot()["counters"][0]
+        assert (snap["requests"], snap["errors"], snap["incomplete"]) == (1, 1, 1)
+        old.tick.set()
+
+    _run(scenario, lambda: [Backend("old"), Backend("new")])
+
+
+def test_a_draining_target_is_still_probed():
+    """A draining replica that dies must not hold its last requests (and the
+    drain) until the drain runs out of time."""
+    clock = Clock()
+
+    async def scenario(s, base, gw, fleet):
+        old, new = fleet
+        gw.inflight[new.url] = 1
+        old.hold.clear()
+        slow = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: old.seen == 1)
+        await _push(s, base, [new.url], draining=[old.url])
+        old.health_status = 503
+        clock.now = 60.0
+        for _ in range(3):
+            await gw.probe_once()
+        assert (await asyncio.wait_for(slow, 5))[0] == 502
+        assert old.url not in (await _health(s, base))["targets"]
+        old.hold.set()
+
+    _run(scenario, lambda: [Backend("old"), Backend("new")], clock=clock)
 
 
 def test_listing_a_draining_target_again_brings_it_back():

@@ -21,10 +21,15 @@
 # client's (the control plane starts them with VLLM_API_KEY set to it), so a
 # replica whose port is publicly reachable — as it is on any cloud launch —
 # cannot be used to skip the check above. Health: each target's /health is
-# polled in the background; unhealthy targets are skipped (and everything is
+# polled in the background, over a connection pool of its own (so probes never
+# wait behind live requests); unhealthy targets are skipped (and everything is
 # eligible again if every target looks down, so a cold-starting deployment
-# still converges instead of 503ing forever). GET /health is the public liveness
-# probe (healthy-target count only); GET /gateway/health has the per-target
+# still converges instead of 503ing forever). A target that failed 3 probes in a
+# row loses the requests that have heard nothing from it for 15 s (each gets a
+# 502); a request whose backend sends nothing at all for --read-timeout-s (env
+# PANOFABRIC_GATEWAY_READ_TIMEOUT_S, default 1800 s: a non-streaming answer comes
+# only once the whole generation is done) gets a 504. GET /health is the public
+# liveness probe (healthy-target count only); GET /gateway/health has the per-target
 # detail, including backend addresses, so it takes the admin token.
 #
 # Usage: every forwarded request is metered per (key, served model) — see
@@ -42,7 +47,8 @@
 # in-flight gets 429 + Retry-After instead of queueing without bound (admin
 # reads are exempt, so the dashboard still sees a saturated fleet).
 # `POST /gateway/targets` may name targets to DRAIN: they take no new requests
-# and are dropped once their in-flight count reaches 0, or after 120 s. GET
+# and are dropped once their in-flight count reaches 0, or after 120 s (what is
+# still in flight then is ended, as it is for a target a push leaves out). GET
 # /metrics is the FLEET's: every replica's vLLM metrics, each sample labelled
 # replica="<Gateway.replica_label(target)>", plus the gateway's own routing
 # counters. A replica label is an HMAC of the target's address keyed with the
@@ -81,7 +87,7 @@ import secrets
 import signal
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 
 import aiohttp
@@ -102,9 +108,14 @@ _HOP_HEADERS = {"host", "content-length", "transfer-encoding", "connection",
 
 # A backend may be silent for as long as a generation takes (vLLM, and the splice's
 # stage 0, send a non-streaming answer only once the whole generation is done), so
-# no read timeout applies. A backend that is wedged instead fails its health
-# probes: after this many in a row, the requests in flight to it are ended.
+# the read timeout (between two bytes from the backend) is generous. A backend
+# that is wedged fails its health probes sooner: once it failed this many in a
+# row, each probe it fails ends the requests that have had no byte from it for
+# _STALLED_S (a stream still flowing is left alone: its replica may just be busy).
+_READ_TIMEOUT_S = 1800.0
 _DEAD_AFTER_PROBES = 3
+_STALLED_S = 15.0
+_PROBE_TIMEOUT_S = 4.0
 
 # Bumped when the control plane can rely on a new admin route. 2 = digest keys
 # (PUT /gateway/keys), usage counters (GET /gateway/usage), admin-only health.
@@ -258,6 +269,10 @@ def upstream_key_middleware(api_key: str):
     return check
 
 
+def _uncapped_session() -> aiohttp.ClientSession:
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0))
+
+
 async def _read_up_to(content: aiohttp.StreamReader, limit: int,
                       timeout_s: float) -> bytes:
     """Up to `limit` bytes of a body: whatever arrived within `timeout_s`."""
@@ -269,6 +284,15 @@ async def _read_up_to(content: aiohttp.StreamReader, limit: int,
     except TimeoutError:
         pass
     return bytes(kept)
+
+
+@dataclass(eq=False)
+class _InFlight:
+    """One request in flight to a target: the deadline that ends it early (see
+    Gateway._end_requests), and when its backend last sent it a byte."""
+
+    deadline: asyncio.Timeout
+    last_byte: float
 
 
 @dataclass(frozen=True)
@@ -304,9 +328,12 @@ class Gateway:
                  admin_token: str = "", upstream_key: str = "",
                  served_name: str = "", health_interval_s: float = 5.0,
                  max_inflight: int = 0, drain_s: float = _DRAIN_S,
+                 read_timeout_s: float = _READ_TIMEOUT_S,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
+        if read_timeout_s <= 0:
+            raise ValueError("read timeout must be positive")
         # Legacy plaintext keys live apart from the pushed set: no push replaces them.
         self.legacy_keys: dict[str, KeyEntry] = {
             key_digest(k): KeyEntry("legacy") for k in (api_keys or [])}
@@ -332,8 +359,11 @@ class Gateway:
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
         self.drain_s = drain_s
-        self._clock = clock   # monotonic seconds: drain deadlines
+        self.read_timeout_s = read_timeout_s
+        self._clock = clock   # monotonic seconds: drain deadlines, last bytes
+        # Proxying, and probes + scrapes: separate pools (see _http).
         self._session: aiohttp.ClientSession | None = None
+        self._probe_session: aiohttp.ClientSession | None = None
         self.targets: list[str] = []
         # Every known target, routable or draining: in-flight count, health.
         self.inflight: dict[str, int] = {}
@@ -342,7 +372,7 @@ class Gateway:
         self.draining: dict[str, float] = {}
         self._turn = 0   # rotates picks among equally loaded targets
         # Requests in flight per target, and its failed health probes in a row.
-        self._requests: dict[str, set[asyncio.Task]] = {}
+        self._requests: dict[str, set[_InFlight]] = {}
         self._misses: dict[str, int] = {}
         # Each replica's last good /metrics text (see handle_metrics).
         self._last_metrics: dict[str, str] = {}
@@ -373,9 +403,12 @@ class Gateway:
             if t not in clean and t in self.inflight
         }
         known = [*clean, *self.draining]
+        gone = [t for t in self.inflight if t not in known]
         self.inflight = {t: self.inflight.get(t, 0) for t in known}
         self.healthy = {t: self.healthy.get(t, False) for t in known}
         self.targets = clean
+        for t in gone:
+            self._forget(t)
         self._finish_drains()
 
     def _finish_drains(self) -> None:
@@ -387,7 +420,13 @@ class Gateway:
             del self.draining[t]
             self.inflight.pop(t, None)
             self.healthy.pop(t, None)
+            self._forget(t)
             logger.info("target %s drained", t)
+
+    def _forget(self, target: str) -> None:
+        """What is left of a dropped target: its requests can only hang now."""
+        self._misses.pop(target, None)
+        self._end_requests(target, silent_s=0.0)
 
     def replica_label(self, target: str) -> str:
         """A target's `replica` label in the fleet's metrics and in client-facing
@@ -397,11 +436,25 @@ class Gateway:
         return hmac.new(self._label_key, target.encode(), hashlib.sha256).hexdigest()[:8]
 
     def _http(self) -> aiohttp.ClientSession:
-        """One long-lived session (connection pool / keep-alive to the
-        backends); a per-request session costs a TCP handshake per request."""
+        """The proxy's long-lived session (keep-alive to the backends; a
+        per-request session costs a TCP handshake per request). No cap on its
+        connections: admission (max_inflight) is the cap, and a pool limit would
+        queue requests behind each other, and anything sharing it behind them."""
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = _uncapped_session()
         return self._session
+
+    def _probe_http(self) -> aiohttp.ClientSession:
+        """Health probes' and metrics scrapes' own session, so a busy fleet's
+        requests never hold them up."""
+        if self._probe_session is None or self._probe_session.closed:
+            self._probe_session = _uncapped_session()
+        return self._probe_session
+
+    async def close(self) -> None:
+        for s in (self._session, self._probe_session):
+            if s is not None and not s.closed:
+                await s.close()
 
     # ---------------------------- routing ---------------------------- #
 
@@ -525,34 +578,38 @@ class Gateway:
         url = f"{target}{request.path_qs}"
         counts = up.counts
         self.inflight[target] = self.inflight.get(target, 0) + 1
-        task = asyncio.current_task()
-        if task is not None:
-            self._requests.setdefault(target, set()).add(task)
+        flight = _InFlight(asyncio.timeout(None), self._clock())
         resp: web.StreamResponse | None = None
         try:
-            async with self._http().request(
-                request.method, url, headers=up.headers, data=up.body,
-                # No read timeout (a long generation is silent until done): a
-                # wedged backend is caught by its health probes instead.
-                timeout=aiohttp.ClientTimeout(total=None, connect=10),
-            ) as upstream:
-                out_headers = {k: v for k, v in upstream.headers.items()
-                               if k.lower() not in _HOP_HEADERS
-                               and k.lower() != "content-encoding"}
-                if retries_left and upstream.status in _RETRY_STATUSES:
-                    logger.warning("target %s answered %d", target, upstream.status)
-                    kept = await _read_up_to(upstream.content, _FAILED_BODY_LIMIT,
-                                             _FAILED_BODY_S)
-                    return _Failed(upstream.status, out_headers, kept)
-                resp = web.StreamResponse(status=upstream.status,
-                                          headers=out_headers)
-                await resp.prepare(request)
-                if counts is not None and upstream.status >= 400:
-                    counts.errors += 1
-                await self._relay(upstream, resp, counts, strip_usage=up.strip_usage)
-                await resp.write_eof()
-                return resp
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            async with flight.deadline:
+                # Listed only while its deadline is live: _end_requests moves it.
+                self._requests.setdefault(target, set()).add(flight)
+                async with self._http().request(
+                    request.method, url, headers=up.headers, data=up.body,
+                    # sock_read: between two bytes, so only a backend that sends
+                    # nothing at all for that long times out. connect: DNS and TCP
+                    # (the pool has no cap, so nothing waits for a free connection).
+                    timeout=aiohttp.ClientTimeout(total=None, connect=10,
+                                                  sock_read=self.read_timeout_s),
+                ) as upstream:
+                    flight.last_byte = self._clock()
+                    out_headers = {k: v for k, v in upstream.headers.items()
+                                   if k.lower() not in _HOP_HEADERS
+                                   and k.lower() != "content-encoding"}
+                    if retries_left and upstream.status in _RETRY_STATUSES:
+                        logger.warning("target %s answered %d", target, upstream.status)
+                        kept = await _read_up_to(upstream.content, _FAILED_BODY_LIMIT,
+                                                 _FAILED_BODY_S)
+                        return _Failed(upstream.status, out_headers, kept)
+                    resp = web.StreamResponse(status=upstream.status,
+                                              headers=out_headers)
+                    await resp.prepare(request)
+                    if counts is not None and upstream.status >= 400:
+                        counts.errors += 1
+                    await self._relay(upstream, resp, up, flight)
+                    await resp.write_eof()
+                    return resp
+        except (aiohttp.ClientError, TimeoutError) as exc:
             if resp is not None and (request.transport is None
                                      or request.transport.is_closing()):
                 # The CLIENT hung up mid-response (aiohttp raises a failed
@@ -560,8 +617,13 @@ class Gateway:
                 return resp
             if target in self.healthy:   # never resurrect a dropped target
                 self.healthy[target] = False   # re-probed by the health loop
-            logger.warning("target %s failed mid-request: %s", target, exc)
-            if resp is None and retries_left and isinstance(exc, _CONNECT_ERRORS):
+            # Every timeout is a TimeoutError: which one fired decides the answer.
+            ended = flight.deadline.expired()   # by _end_requests
+            read_timeout = not ended and isinstance(exc, aiohttp.SocketTimeoutError)
+            logger.warning("target %s failed mid-request: %s", target,
+                           "ended" if ended else exc)
+            if (resp is None and retries_left and not ended
+                    and isinstance(exc, _CONNECT_ERRORS)):
                 body = json.dumps({"error": self._unavailable(target)}).encode()
                 return _Failed(502, {"Content-Type": "application/json"}, body)
             if counts is not None and (resp is None or resp.status < 400):
@@ -571,14 +633,17 @@ class Gateway:
                 # longer be sent — close the stream and let the client see a
                 # truncated response rather than raising inside aiohttp.
                 return resp
+            if read_timeout:
+                return web.json_response(
+                    {"error": f"replica {self.replica_label(target)} sent nothing "
+                              f"for {self.read_timeout_s:g} s"}, status=504)
             return web.json_response({"error": self._unavailable(target)}, status=502)
         finally:
             # A retarget mid-request drops this target from the counters
             # (the scheduler re-points the fleet after every recovery, which
             # is exactly when requests to a dead island are in flight), so
             # decrement defensively and never resurrect a removed key.
-            if task is not None:
-                self._requests.get(target, set()).discard(task)
+            self._requests.get(target, set()).discard(flight)
             if target in self.inflight:
                 self.inflight[target] = max(0, self.inflight[target] - 1)
                 self._finish_drains()
@@ -586,18 +651,26 @@ class Gateway:
     def _unavailable(self, target: str) -> str:
         return f"replica {self.replica_label(target)} unavailable"
 
-    async def _relay(self, upstream: aiohttp.ClientResponse,
-                     resp: web.StreamResponse, counts, *, strip_usage: bool) -> None:
+    async def _chunks(self, upstream: aiohttp.ClientResponse,
+                      flight: _InFlight) -> AsyncIterator[bytes]:
+        """The backend's body as it arrives, noting when (see _end_requests)."""
+        async for chunk in upstream.content.iter_any():
+            flight.last_byte = self._clock()
+            yield chunk
+
+    async def _relay(self, upstream: aiohttp.ClientResponse, resp: web.StreamResponse,
+                     up: _Upstream, flight: _InFlight) -> None:
         """Copy the backend's body to the client, picking up its usage record."""
+        counts, chunks = up.counts, self._chunks(upstream, flight)
         if counts is None:
-            async for chunk in upstream.content.iter_any():
+            async for chunk in chunks:
                 await resp.write(chunk)
             return
         if upstream.content_type == "text/event-stream":
-            sse = SseUsageFilter(strip=strip_usage)
+            sse = SseUsageFilter(strip=up.strip_usage)
             ended = False
             try:
-                async for chunk in upstream.content.iter_any():
+                async for chunk in chunks:
                     if out := sse.feed(chunk):
                         await resp.write(out)
                 if rest := sse.flush():
@@ -614,7 +687,7 @@ class Gateway:
         # Only a JSON body can hold a usage record; a body over the limit is
         # dropped from the tee for good, never patched together from what's left.
         kept = bytearray() if upstream.content_type == "application/json" else None
-        async for chunk in upstream.content.iter_any():
+        async for chunk in chunks:
             await resp.write(chunk)
             if kept is not None:
                 if len(kept) + len(chunk) <= _TEE_LIMIT:
@@ -687,7 +760,7 @@ class Gateway:
         headers = ({"Authorization": f"Bearer {self.upstream_key}"}
                    if self.upstream_key else {})
         try:
-            async with self._http().get(
+            async with self._probe_http().get(
                 f"{target}/metrics", headers=headers,
                 timeout=aiohttp.ClientTimeout(total=_SCRAPE_TIMEOUT_S),
             ) as resp:
@@ -766,10 +839,11 @@ class Gateway:
     # ---------------------------- health ----------------------------- #
 
     async def probe_once(self) -> None:
-        for t in list(self.targets):
+        # Draining targets too: one that dies must not hold its last requests.
+        for t in [*self.targets, *self.draining]:
             try:
-                async with self._http().get(
-                    f"{t}/health", timeout=aiohttp.ClientTimeout(total=4)
+                async with self._probe_http().get(
+                    f"{t}/health", timeout=aiohttp.ClientTimeout(total=_PROBE_TIMEOUT_S)
                 ) as resp:
                     up = resp.status == 200
             except (aiohttp.ClientError, asyncio.TimeoutError):
@@ -782,19 +856,26 @@ class Gateway:
                 logger.info("target %s -> %s", t, "up" if up else "down")
             self.healthy[t] = up
             self._misses[t] = 0 if up else self._misses.get(t, 0) + 1
-            if self._misses[t] == _DEAD_AFTER_PROBES:
-                self._end_requests(t)
+            # Every failed probe from the third on: a request sent to a target
+            # that stays dead must not hang either.
+            if self._misses[t] >= _DEAD_AFTER_PROBES:
+                self._end_requests(t, silent_s=_STALLED_S)
 
-    def _end_requests(self, target: str) -> None:
-        """Give up on what is in flight to a target that failed its health probes
-        _DEAD_AFTER_PROBES times in a row: a wedged backend keeps connections
-        open and would pin those requests, and their in-flight slots, forever."""
-        hung = self._requests.pop(target, set())
-        if hung:
-            logger.warning("target %s stopped answering: ending %d request(s) in flight",
-                           target, len(hung))
-        for task in hung:
-            task.cancel()
+    def _end_requests(self, target: str, *, silent_s: float) -> None:
+        """End what is in flight to `target` and has had no byte from it for
+        `silent_s` (each gets a 502, see _forward): a wedged backend keeps its
+        connections open and would pin those requests, and their in-flight
+        slots, forever. A dropped target's requests all go (silent_s=0)."""
+        flights = self._requests.get(target, set())
+        now = self._clock()
+        stalled = {f for f in flights if now - f.last_byte >= silent_s}
+        if not stalled:
+            return
+        flights -= stalled   # each is ended once
+        logger.warning("target %s: ending %d request(s) in flight", target, len(stalled))
+        when = asyncio.get_running_loop().time()
+        for f in stalled:
+            f.deadline.reschedule(when)
 
     async def health_loop(self) -> None:
         while True:
@@ -822,8 +903,7 @@ class Gateway:
 
         async def _stop_prober(app_):
             app_["prober"].cancel()
-            if self._session is not None and not self._session.closed:
-                await self._session.close()
+            await self.close()
 
         app.on_startup.append(_start_prober)
         app.on_cleanup.append(_stop_prober)
@@ -859,8 +939,8 @@ async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
     can take long, and the control plane's own launch deadline covers it."""
     while True:
         try:
-            async with gw._http().get(
-                f"{target}/health", timeout=aiohttp.ClientTimeout(total=4)
+            async with gw._probe_http().get(
+                f"{target}/health", timeout=aiohttp.ClientTimeout(total=_PROBE_TIMEOUT_S)
             ) as resp:
                 if 200 <= resp.status < 300:
                     return
@@ -917,8 +997,7 @@ async def _serve_with_backend(host: str, port: int, gw: Gateway, backend: list[s
                 await exited
         if runner is not None:
             await runner.cleanup()
-        if gw._session is not None and not gw._session.closed:
-            await gw._session.close()
+        await gw.close()
 
 
 def main() -> None:
@@ -943,6 +1022,11 @@ def main() -> None:
                    help="answer 429 + Retry-After when every replica already has "
                         "this many requests in flight (0 = no cap; env "
                         "PANOFABRIC_GATEWAY_MAX_INFLIGHT)")
+    p.add_argument("--read-timeout-s", type=float, default=_READ_TIMEOUT_S,
+                   help="give up on a backend that sends nothing for this long, "
+                        "answering 504 (env PANOFABRIC_GATEWAY_READ_TIMEOUT_S); a "
+                        "non-streaming answer comes only once the whole generation "
+                        "is done, so keep it generous")
     p.add_argument("--upstream-key", default="",
                    help="bearer sent to the BACKENDS in place of the client's "
                         "(they are launched with VLLM_API_KEY set to it), so a "
@@ -970,6 +1054,8 @@ def main() -> None:
         served_name=args.served_name,
         max_inflight=int(os.environ.get("PANOFABRIC_GATEWAY_MAX_INFLIGHT")
                          or args.max_inflight_per_target),
+        read_timeout_s=float(os.environ.get("PANOFABRIC_GATEWAY_READ_TIMEOUT_S")
+                             or args.read_timeout_s),
     )
     if backend:
         sys.exit(asyncio.run(_serve_with_backend(args.host, args.port, gw, backend)))

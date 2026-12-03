@@ -514,9 +514,11 @@ class ServingExport:
         error: str | None = None
         group = cast = hf_state = adapter = None
         try:
+            # Every rank makes the group first: a rank that failed before it (a broken
+            # stdout on rank 0's report, say) would leave the others in its rendezvous.
+            group = self.make_group()
             if rank0:
                 self.publisher.report(step, "exporting")
-            group = self.make_group()
             state = checkpointer.states[MODEL].state_dict()
             if rank0:  # decides where to write and whether it fits
                 try:

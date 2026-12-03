@@ -154,6 +154,10 @@ class Fleet:
             return None
         if session:
             return max(room, key=lambda t: _rendezvous(session, t))
+        return self._least_loaded(room)
+
+    def _least_loaded(self, room: list[str]) -> str:
+        """The least-loaded target in `room`, taking turns among equally loaded ones."""
         low = min(self.inflight[t] for t in room)
         ties = [t for t in room if self.inflight[t] == low]
         self._turn += 1

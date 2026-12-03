@@ -327,8 +327,8 @@ class Gateway:
             return None
         self.num_blocked += 1
         if entry.blocked == "budget":
-            error = {"message": "This key's workspace is over its budget; a workspace "
-                                "owner can raise it.",
+            error = {"message": "This key's workspace is over its budget; it is accepted "
+                                "again once the budget is raised or renewed.",
                      "type": "budget_exceeded"}
         else:   # a reason this gateway does not know: the key stays blocked
             error = {"message": "This key is blocked for its workspace; a workspace "

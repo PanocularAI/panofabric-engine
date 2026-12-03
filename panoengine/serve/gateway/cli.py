@@ -15,6 +15,8 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
 from panoengine.serve.gateway.colocated import serve_with_backend, split_backend_argv
@@ -41,8 +43,18 @@ async def _serve(host: str, port: int, gw: Gateway) -> None:
     await asyncio.Event().wait()
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+@dataclass(frozen=True)
+class Launch:
+    """What a command line asks for: where to listen, the gateway, and the backend
+    command to run co-located (None when there is none)."""
+
+    host: str
+    port: int
+    gateway: Gateway
+    backend: list[str] | None
+
+
+def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m panoengine.serve.gateway",
                                 description="distributed-inference gateway")
     p.add_argument("--host", default="0.0.0.0")
@@ -82,44 +94,58 @@ def main() -> None:
                    help="characters of each leading message (or of a completions "
                         "prompt) that make a request's prefix (env "
                         "PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS)")
-    gateway_argv, backend = split_backend_argv(sys.argv[1:])
+    return p
+
+
+def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
+    """The launch `argv` (without the program name) and the environment `env` ask
+    for; exits 2 with a message on a bad setting, as argparse does."""
+    p = _parser()
+    gateway_argv, backend = split_backend_argv(argv)
     args = p.parse_args(gateway_argv)
     if backend == []:
         p.error("nothing after `--`: give the backend command to run")
     try:
         prefix_chars = prefix_routing_chars(
-            os.environ.get("PANOFABRIC_GATEWAY_PREFIX_ROUTING") or args.prefix_routing,
-            int(os.environ.get("PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS")
+            env.get("PANOFABRIC_GATEWAY_PREFIX_ROUTING") or args.prefix_routing,
+            int(env.get("PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS")
                 or args.prefix_routing_chars))
     except ValueError as exc:
         p.error(str(exc))
     # Secrets come from the environment (argv is visible in `ps` and lands in
     # cloud job scripts/logs); the flags stay for standalone use.
-    api_keys = os.environ.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
-    admin_token = os.environ.get("PANOFABRIC_GATEWAY_ADMIN_TOKEN",
+    api_keys = env.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
+    admin_token = env.get("PANOFABRIC_GATEWAY_ADMIN_TOKEN",
                                  args.admin_token)
-    key_set_env = os.environ.get("PANOFABRIC_GATEWAY_KEY_SET", "")
+    key_set_env = env.get("PANOFABRIC_GATEWAY_KEY_SET", "")
     gw = Gateway(
         [t for t in args.targets.split(",") if t.strip()],
         api_keys=[k for k in api_keys.split(",") if k.strip()],
         key_set=json.loads(key_set_env) if key_set_env else None,
         auth_required=(args.auth_required
-                       or os.environ.get("PANOFABRIC_GATEWAY_AUTH_REQUIRED") == "1"),
+                       or env.get("PANOFABRIC_GATEWAY_AUTH_REQUIRED") == "1"),
         admin_token=admin_token,
-        upstream_key=os.environ.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY",
+        upstream_key=env.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY",
                                     args.upstream_key),
         served_name=args.served_name,
-        max_inflight=int(os.environ.get("PANOFABRIC_GATEWAY_MAX_INFLIGHT")
+        max_inflight=int(env.get("PANOFABRIC_GATEWAY_MAX_INFLIGHT")
                          or args.max_inflight_per_target),
-        read_timeout_s=float(os.environ.get("PANOFABRIC_GATEWAY_READ_TIMEOUT_S")
+        read_timeout_s=float(env.get("PANOFABRIC_GATEWAY_READ_TIMEOUT_S")
                              or args.read_timeout_s),
         prefix_chars=prefix_chars,
     )
-    if backend:
-        sys.exit(asyncio.run(serve_with_backend(args.host, args.port, gw, backend)))
+    return Launch(args.host, args.port, gw, backend)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    launch = launch_from(sys.argv[1:], os.environ)
+    if launch.backend:
+        sys.exit(asyncio.run(serve_with_backend(launch.host, launch.port, launch.gateway,
+                                                launch.backend)))
     started = time.monotonic()
     try:
-        asyncio.run(_serve(args.host, args.port, gw))
+        asyncio.run(_serve(launch.host, launch.port, launch.gateway))
     except KeyboardInterrupt:
         logger.info("gateway shutting down after %.0fs",
                     time.monotonic() - started)

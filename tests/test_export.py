@@ -61,6 +61,16 @@ class FakeCheckpointer:
         self.sd_adapter = adapter if adapter is not None else FakeAdapter()
 
 
+class ShardedState:
+    """A model state sharded over the ranks (FSDP-style), as ``states[MODEL]``."""
+
+    def __init__(self, state):
+        self.state = state
+
+    def state_dict(self):
+        return self.state
+
+
 class FakeEngine:
     def __init__(self, checkpointer):
         self.checkpointer = checkpointer
@@ -403,8 +413,15 @@ def test_emit_writes_the_line_and_its_newline_at_once(monkeypatch):
 # ----------------------------------------------------------- several ranks
 
 
+_FULL = torch.arange(12, dtype=torch.float32).reshape(6, 2)
+
+
 def _rank_export(rank: int, root: Path, fail_rank: int | None) -> None:
-    """One trainer rank of a two-rank gloo job exporting step 4 (spawned)."""
+    """One trainer rank of a two-rank gloo job exporting step 4 (spawned): each rank
+    holds half of ``weight`` and writes it, rank 0 merges the halves."""
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Shard, distribute_tensor
+
     dist.init_process_group(
         "gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2
     )
@@ -414,7 +431,10 @@ def _rank_export(rank: int, root: Path, fail_rank: int | None) -> None:
         publisher = ex.Publisher(settings, hf_assets=root / "base", report=lines)
         exporter = ex.ServingExport(settings, publisher, group=dist.new_group(backend="gloo"))
         fail = OSError(f"disk full on rank {rank}") if rank == fail_rank else None
-        exporter.export(FakeCheckpointer(adapter=FakeAdapter(fail=fail)), 4)
+        weight = distribute_tensor(_FULL, init_device_mesh("cpu", (2,)), [Shard(0)])
+        checkpointer = FakeCheckpointer(adapter=FakeAdapter(fail=fail))
+        checkpointer.states["model"] = ShardedState({"weight": weight, "bias": torch.ones(2)})
+        exporter.export(checkpointer, 4)
         in_step = torch.ones(1)
         dist.all_reduce(in_step)  # training goes on: every rank is back in step
         (root / f"rank{rank}.json").write_text(json.dumps([lines.rows, in_step.item()]))
@@ -454,6 +474,9 @@ def test_ranks_agree_on_each_phase_of_an_export(tmp_path, fail_rank, rank0_rows)
         assert _on_disk(tmp_path) == []
     else:
         assert _on_disk(tmp_path) == ["step-4"]
+        [merged] = (tmp_path / "exports" / "step-4").glob("*.safetensors")
+        with safe_open(merged, "pt") as f:
+            assert torch.equal(f.get_tensor("weight"), _FULL.to(torch.bfloat16))
 
 
 # ----------------------------------------------------------- from a save on disk
@@ -533,6 +556,15 @@ def _saved(tmp_path: Path, *steps: int) -> Path:
         (folder / f"step-{step}").mkdir(parents=True)
         (folder / f"step-{step}" / ".metadata").write_text("")
     return folder
+
+
+@pytest.mark.parametrize(("env", "keep"), [({}, 2), ({"PF_EXPORT_KEEP": "5"}, 5)])
+def test_cli_keeps_as_many_as_the_trainer_by_default(monkeypatch, env, keep):
+    monkeypatch.delenv("PF_EXPORT_KEEP", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    args, _ = ex._parse(_CLI)
+    assert args.keep == keep
 
 
 def test_cli_reports_a_step_that_was_not_saved(tmp_path, monkeypatch):

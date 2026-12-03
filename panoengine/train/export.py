@@ -374,17 +374,20 @@ class Publisher:
     def _drop_waiting_beyond_keep(self) -> None:
         """Make room in the upload queue for one more: fail the oldest exports still
         waiting for their turn (their upload never started) beyond ``keep - 1``."""
-        with self._lock:
+        with self._lock:  # one hold: a dropped upload can no longer start (_upload)
             waiting = [
                 (step, tmp)
                 for step, tmp, _ in self._uploads
                 if step not in self._started and step not in self._settled
             ]
-        for step, tmp in waiting[: max(0, len(waiting) + 1 - self.settings.keep)]:
-            if self._settle(
-                step, "failed", error="a newer export replaced it before its upload started"
-            ):
-                shutil.rmtree(tmp, ignore_errors=True)
+            dropped = waiting[: max(0, len(waiting) + 1 - self.settings.keep)]
+            for step, _ in dropped:
+                self._settled.add(step)
+                self.report(
+                    step, "failed", error="a newer export replaced it before its upload started"
+                )
+        for _, tmp in dropped:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def _upload(self, step: int, tmp: Path, size: int, prior: threading.Thread | None) -> None:
         if prior is not None:
@@ -487,7 +490,7 @@ class ServingExport:
             except Exception as e:  # agreed on below
                 error = _cause(e)
         tmp, error = self._all((tmp, error))[0]
-        hf_state, adapter = None, checkpointer.sd_adapter
+        hf_state, adapter = None, getattr(checkpointer, "sd_adapter", None)
         if error is None:
             try:
                 if adapter is None:
@@ -594,7 +597,10 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     p.add_argument("--out_root", required=True, type=Path, help="exports land in <out_root>/step-N")
     p.add_argument("--hub_repo", help="commit it to this private Hugging Face repo instead")
     p.add_argument(
-        "--keep", type=int, default=2, help="exports kept on disk (the trainer's PF_EXPORT_KEEP)"
+        "--keep",
+        type=int,
+        default=os.environ.get("PF_EXPORT_KEEP", "2"),
+        help="exports kept on disk (default: the trainer's PF_EXPORT_KEEP, else 2)",
     )
     args = p.parse_args(own)
     if args.step is not None and args.step < 0:

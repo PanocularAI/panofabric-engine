@@ -77,6 +77,7 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import aiohttp
@@ -117,7 +118,7 @@ _DRAIN_S = 120.0
 _RETRY_AFTER_S = 1
 _SCRAPE_TIMEOUT_S = 2.0
 # How much of a failed answer (a 502/503 body) is kept for the client.
-_FAILED_BODY_LIMIT = 64 * 1024   # under the dashboard proxy's 4 s
+_FAILED_BODY_LIMIT = 64 * 1024
 
 # The key id requests made with the admin token are metered under.
 ADMIN_KEY_ID = "_admin"
@@ -287,7 +288,8 @@ class Gateway:
                  key_set: dict | None = None, auth_required: bool = False,
                  admin_token: str = "", upstream_key: str = "",
                  served_name: str = "", health_interval_s: float = 5.0,
-                 max_inflight: int = 0, drain_s: float = _DRAIN_S):
+                 max_inflight: int = 0, drain_s: float = _DRAIN_S,
+                 clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
         # Legacy plaintext keys live apart from the pushed set: no push replaces them.
@@ -313,6 +315,7 @@ class Gateway:
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
         self.drain_s = drain_s
+        self._clock = clock   # monotonic seconds: drain deadlines
         self._session: aiohttp.ClientSession | None = None
         self.targets: list[str] = []
         # Every known target, routable or draining: in-flight count, health.
@@ -346,7 +349,7 @@ class Gateway:
         if not clean:
             raise ValueError("gateway needs at least one target")
         drain = {d.rstrip("/") for d in draining} - set(clean)
-        deadline = time.monotonic() + self.drain_s
+        deadline = self._clock() + self.drain_s
         self.draining = {
             t: self.draining.get(t, deadline)
             for t in [*self.draining, *drain]
@@ -360,7 +363,7 @@ class Gateway:
 
     def _finish_drains(self) -> None:
         """Drop every draining target that has nothing in flight or ran out of time."""
-        now = time.monotonic()
+        now = self._clock()
         for t, deadline in list(self.draining.items()):
             if self.inflight.get(t, 0) and now < deadline:
                 continue
@@ -476,7 +479,7 @@ class Gateway:
         while True:
             tried.add(target)
             resp = await self._forward(request, target, upstream,
-                                       may_retry=len(tried) <= _MAX_RETRIES)
+                                       retries_left=_MAX_RETRIES + 1 - len(tried))
             if not isinstance(resp, _Failed):
                 return resp
             # Picked only now: the fleet may have filled up while that attempt ran.
@@ -490,10 +493,10 @@ class Gateway:
             target = nxt
 
     async def _forward(self, request: web.Request, target: str, up: _Upstream, *,
-                       may_retry: bool) -> web.StreamResponse | _Failed:
+                       retries_left: int) -> web.StreamResponse | _Failed:
         """Send the request to one target and relay its answer. A _Failed means
         the target failed before answering anything (a connect error, or a
-        502/503 status) and `may_retry` allowed trying another one: it holds that
+        502/503 status) with `retries_left` to try another one: it holds that
         answer, for the client if nothing else can take the request."""
         url = f"{target}{request.path_qs}"
         counts = up.counts
@@ -512,7 +515,7 @@ class Gateway:
                 out_headers = {k: v for k, v in upstream.headers.items()
                                if k.lower() not in _HOP_HEADERS
                                and k.lower() != "content-encoding"}
-                if may_retry and upstream.status in _RETRY_STATUSES:
+                if retries_left and upstream.status in _RETRY_STATUSES:
                     logger.warning("target %s answered %d", target, upstream.status)
                     kept = await upstream.content.read(_FAILED_BODY_LIMIT)
                     return _Failed(upstream.status, out_headers, kept)
@@ -533,7 +536,7 @@ class Gateway:
             if target in self.healthy:   # never resurrect a dropped target
                 self.healthy[target] = False   # re-probed by the health loop
             logger.warning("target %s failed mid-request: %s", target, exc)
-            if resp is None and may_retry and isinstance(exc, _CONNECT_ERRORS):
+            if resp is None and retries_left and isinstance(exc, _CONNECT_ERRORS):
                 body = json.dumps({"error": f"upstream {target} unavailable"}).encode()
                 return _Failed(502, {"Content-Type": "application/json"}, body)
             if counts is not None and (resp is None or resp.status < 400):

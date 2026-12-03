@@ -167,6 +167,44 @@ class _Failed:
         return web.Response(status=self.status, headers=self.headers, body=self.body)
 
 
+async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
+                        counts: Counts, *, strip_usage: bool) -> None:
+    """An event stream to the client, its usage record picked up on the way."""
+    sse = SseUsageFilter(strip=strip_usage)
+    ended = False
+    try:
+        async for chunk in chunks:
+            if out := sse.feed(chunk):
+                await resp.write(out)
+        if rest := sse.flush():
+            await resp.write(rest)
+        ended = True
+    finally:
+        # A cut-off stream's tokens are unknown even when it already
+        # carried some usage (Anthropic's message_start does).
+        if ended and sse.usage is not None:
+            counts.add_usage(sse.usage)
+        else:
+            counts.incomplete += 1
+
+
+async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
+                      counts: Counts, *, content_type: str) -> None:
+    """A whole body to the client, its usage record read from it at the end."""
+    # Only a JSON body can hold a usage record; a body over the limit is
+    # dropped from the tee for good, never patched together from what's left.
+    kept = bytearray() if content_type == "application/json" else None
+    async for chunk in chunks:
+        await resp.write(chunk)
+        if kept is not None:
+            if len(kept) + len(chunk) <= _TEE_LIMIT:
+                kept += chunk
+            else:
+                kept = None
+    if kept and (usage := usage_from_json(bytes(kept))):
+        counts.add_usage(usage)
+
+
 class Gateway:
     """One deployment's gateway: its keys (self.auth), its fleet (self.fleet), its
     usage meter and counters, and the HTTP handlers that use them. Counters are
@@ -301,11 +339,7 @@ class Gateway:
         counts = self.meter.counts(meter_id, self.served_name) if metered else None
         if limited := self._rate_limited(entry):
             # Counted like a capacity 429 below: in requests_total and the meter.
-            self.num_requests += 1
-            if counts is not None:
-                counts.requests += 1
-                counts.errors += 1
-            return limited
+            return self._refused(counts, limited)
         # Read the body first: from the pick below until _forward counts the
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
@@ -322,15 +356,35 @@ class Gateway:
         if counts is not None:
             counts.requests += 1
         if target is None:
-            self.num_overloaded += 1
-            if entry.rpm_limit is not None:
-                self.rate.refund(key_id)   # refused before any work: no request spent
-            if counts is not None:
-                counts.errors += 1
-            return web.json_response(
-                {"error": "every replica is at capacity; retry shortly"},
-                status=429, headers={"Retry-After": str(_RETRY_AFTER_S)})
-        # The client's own bearer stops HERE (it was just checked above); with
+            return self._overloaded(entry, counts)
+        upstream = _Upstream(self._upstream_headers(request, backend_id), body, counts,
+                             strip_usage)
+        return await self._with_retries(request, target, upstream, session=session, cap=cap)
+
+    def _refused(self, counts: Counts | None, response: web.Response) -> web.Response:
+        """`response`, for a request refused before reaching a backend: counted in
+        requests_total and, when metered, as a request and an error of its key."""
+        self.num_requests += 1
+        if counts is not None:
+            counts.requests += 1
+            counts.errors += 1
+        return response
+
+    def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
+        """The 429 for a request every replica is too full to take (it is already
+        counted as a request)."""
+        self.num_overloaded += 1
+        if entry.rpm_limit is not None:
+            self.rate.refund(entry.key_id)   # refused before any work: no request spent
+        if counts is not None:
+            counts.errors += 1
+        return web.json_response(
+            {"error": "every replica is at capacity; retry shortly"},
+            status=429, headers={"Retry-After": str(_RETRY_AFTER_S)})
+
+    def _upstream_headers(self, request: web.Request, backend_id: str) -> dict[str, str]:
+        """The headers a backend gets for `request`."""
+        # The client's own bearer stops HERE (it was just checked); with
         # an upstream key the backend gets the internal one it was launched
         # with instead — that key is what makes a replica reachable only
         # THROUGH this gateway, since on a cloud launch its own port is public.
@@ -343,7 +397,13 @@ class Gateway:
         headers[REQUEST_ID_HEADER] = backend_id
         if self.upstream_key:
             headers["Authorization"] = f"Bearer {self.upstream_key}"
-        upstream = _Upstream(headers, body, counts, strip_usage)
+        return headers
+
+    async def _with_retries(self, request: web.Request, target: str, upstream: _Upstream,
+                            *, session: str | None, cap: int) -> web.StreamResponse:
+        """Forward to `target`, then to another one while a failed attempt may be
+        retried (see the module comment)."""
+        counts = upstream.counts
         tried: set[str] = set()
         while True:
             tried.add(target)
@@ -451,35 +511,9 @@ class Gateway:
                 await resp.write(chunk)
             return
         if upstream.content_type == "text/event-stream":
-            sse = SseUsageFilter(strip=up.strip_usage)
-            ended = False
-            try:
-                async for chunk in chunks:
-                    if out := sse.feed(chunk):
-                        await resp.write(out)
-                if rest := sse.flush():
-                    await resp.write(rest)
-                ended = True
-            finally:
-                # A cut-off stream's tokens are unknown even when it already
-                # carried some usage (Anthropic's message_start does).
-                if ended and sse.usage is not None:
-                    counts.add_usage(sse.usage)
-                else:
-                    counts.incomplete += 1
-            return
-        # Only a JSON body can hold a usage record; a body over the limit is
-        # dropped from the tee for good, never patched together from what's left.
-        kept = bytearray() if upstream.content_type == "application/json" else None
-        async for chunk in chunks:
-            await resp.write(chunk)
-            if kept is not None:
-                if len(kept) + len(chunk) <= _TEE_LIMIT:
-                    kept += chunk
-                else:
-                    kept = None
-        if kept and (usage := usage_from_json(bytes(kept))):
-            counts.add_usage(usage)
+            await _relay_stream(chunks, resp, counts, strip_usage=up.strip_usage)
+        else:
+            await _relay_body(chunks, resp, counts, content_type=upstream.content_type)
 
     # ---------------------------- admin ------------------------------ #
 

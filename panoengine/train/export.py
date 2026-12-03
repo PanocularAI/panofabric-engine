@@ -18,16 +18,21 @@ the trainer never writes. Two ways in, one result:
   them) on CPU, loads the DCP step into it and writes the same directory. The control
   plane runs it to export a step after the fact.
 
-Either way the directory is finished the same way (base config and tokenizer copied in)
-and either published to the run's ONE private Hugging Face repo, one commit per step
-(the local copy then goes), or kept on disk, the latest ``PF_EXPORT_KEEP`` of them.
+Either way the directory is written under a temporary name in the export root and
+finished the same way (base config and tokenizer copied in), then either published to
+the run's ONE private Hugging Face repo, one commit per step (the local copy then goes,
+also when the upload fails: the save it came from can be exported again), or moved to
+``step-N`` and kept on disk, the latest ``PF_EXPORT_KEEP`` of them. So a ``step-N``
+directory is always a complete export, and a failed one leaves nothing behind. Weights
+holding NaN/Inf are never exported.
+
 Each outcome is ONE stdout line the control plane parses, as it does PFMETRICS::
 
     PFCHECKPOINT {"step": 6, "status": "ready", "path": "/abs/step-6", "size_bytes": ...}
 
-Statuses: ``exporting``, ``ready`` (with ``path``, and ``hub`` = ``owner/repo@commit``
-when published), ``failed`` (with ``error``), ``removed`` (a kept-on-disk export
-dropped to bound the disk).
+Statuses: ``exporting``, ``ready`` (with ``path`` when kept on disk, ``hub`` =
+``owner/repo@commit`` when published), ``failed`` (with ``error``), ``removed`` (a
+kept-on-disk export dropped to bound the disk).
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -65,6 +71,10 @@ EXPORT_DTYPE = "bfloat16"
 # How long the trainer waits at its end for Hub uploads still running. Past it the job
 # exits anyway (the upload threads are daemons) and the checkpoint is reported failed.
 UPLOAD_WAIT_S = 1800.0
+# Free space an export needs, in multiples of the model's size in EXPORT_DTYPE: the
+# writer's per-rank shards (``sharded/``) and the merged files coexist until it ends.
+ROOM_FACTOR = 2
+NON_FINITE = "the weights contain NaN/Inf values, so this step was not exported"
 
 Status = Literal["exporting", "ready", "failed", "removed"]
 Emit = Callable[..., None]
@@ -73,13 +83,20 @@ Emit = Callable[..., None]
 def _cause(e: BaseException) -> str:
     """An error as the user reads it: its message. The control plane hides anything
     shaped like a traceback (``SomeError: ...``), and the messages raised here are
-    written to be shown."""
+    written to be shown. A distributed checkpoint's failure (whose text IS a
+    traceback) reads as the lowest failing rank's own error."""
+    failures = getattr(e, "failures", None)  # torch's CheckpointException
+    if isinstance(failures, dict) and failures:
+        e = failures[min(failures)][0]
     return str(e) or type(e).__name__
 
 
 def emit(step: int, status: Status, **fields: object) -> None:
-    """Print the PFCHECKPOINT line the control plane records the export from."""
-    print("PFCHECKPOINT " + json.dumps({"step": step, "status": status, **fields}), flush=True)
+    """Print the PFCHECKPOINT line the control plane records the export from, in ONE
+    write: other threads log to stdout too, and must not land inside it."""
+    line = "PFCHECKPOINT " + json.dumps({"step": step, "status": status, **fields})
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
 
 
 @dataclass(frozen=True)
@@ -146,6 +163,10 @@ class HfHub:
         return f"{repo_id}@{info.oid}"
 
 
+def _dir_size(d: Path) -> int:
+    return sum(f.stat().st_size for f in d.iterdir() if f.is_file())
+
+
 def finish_dir(out: Path, hf_assets: Path) -> int:
     """Make ``out`` (HF weights just written) a servable model directory: copy in the
     base repo's config and tokenizer, drop the writer's ``sharded/`` staging copy, and
@@ -159,7 +180,7 @@ def finish_dir(out: Path, hf_assets: Path) -> int:
         )
     for f in copied:
         shutil.copy2(f, out / f.name)
-    return sum(f.stat().st_size for f in out.iterdir() if f.is_file())
+    return _dir_size(out)
 
 
 def _step_of(d: Path) -> int | None:
@@ -167,24 +188,92 @@ def _step_of(d: Path) -> int | None:
     return int(tail) if d.name.startswith("step-") and tail.isdigit() else None
 
 
-def prune(out_root: Path, keep: int) -> list[int]:
-    """Delete all but the latest ``keep`` exported steps under ``out_root``; returns the
-    steps removed."""
-    steps = sorted(s for d in out_root.glob("step-*") if (s := _step_of(d)) is not None)
-    gone = steps[:-keep]
+def prune(out_root: Path, keep: int, *, latest: int) -> list[int]:
+    """Bound the exports kept under ``out_root`` to ``keep``: step ``latest`` (the one
+    just written, however old) and the newest others stay. Returns the steps removed.
+    Only finished exports (``step-N``) count; one still being written does not."""
+    others = sorted(
+        s for d in out_root.glob("step-*") if (s := _step_of(d)) is not None and s != latest
+    )
+    gone = others[: max(0, len(others) - (keep - 1))]
     for s in gone:
         shutil.rmtree(out_root / f"step-{s}", ignore_errors=True)
     return gone
 
 
+def _place(tmp: Path, final: Path) -> Path:
+    """Move a finished export into place in one rename. If a complete export of the
+    step got there first (an after-the-fact export racing the trainer's), it stands
+    and ``tmp`` goes: both hold the same save's weights."""
+    try:
+        tmp.rename(final)
+    except OSError:
+        if not final.is_dir():
+            raise
+        shutil.rmtree(tmp, ignore_errors=True)
+    return final
+
+
 def _cast(state_dict: dict) -> dict:
+    """``state_dict`` with its floating tensors in EXPORT_DTYPE. Raises ValueError when
+    one holds NaN/Inf (a diverged step): those weights must not be served."""
     import torch
+    from torch.distributed.tensor import DTensor
 
     dtype = getattr(torch, EXPORT_DTYPE)
-    return {
-        k: v.to(dtype) if isinstance(v, torch.Tensor) and v.is_floating_point() else v
-        for k, v in state_dict.items()
-    }
+    out = {}
+    for k, v in state_dict.items():
+        if isinstance(v, torch.Tensor) and v.is_floating_point():
+            v = v.to(dtype)
+            # This rank's own shard, no collective: the ranks agree afterwards.
+            local = v.to_local() if isinstance(v, DTensor) else v
+            if not torch.isfinite(local).all():
+                raise ValueError(NON_FINITE)
+        out[k] = v
+    return out
+
+
+def _nbytes(state_dict: dict) -> int:
+    """The size of ``state_dict``'s floating tensors in EXPORT_DTYPE (a DTensor counts
+    whole).
+
+    ponytail: under pipeline parallelism this is rank 0's stages only; sum every
+    stage's if PP exports run short of disk."""
+    import torch
+
+    itemsize = getattr(torch, EXPORT_DTYPE).itemsize
+    return sum(
+        v.numel() * itemsize
+        for v in state_dict.values()
+        if isinstance(v, torch.Tensor) and v.is_floating_point()
+    )
+
+
+def write_hf(
+    hf_state: dict, out: Path, fqn_to_index_mapping: dict[str, int] | None, group=None
+) -> None:
+    """Write ``hf_state`` (Hugging Face names) as safetensors files in ``out``: every
+    rank writes its shards to ``out/sharded``, and rank 0 merges them into ``out``
+    inside ``dcp.save``, so a failure on any rank, the merge's included, raises on
+    every rank (as a CheckpointException). ``group`` carries the save's collectives.
+
+    ponytail: rank 0 merges every file alone; merge on every rank (torch's
+    consolidate_safetensors_files_on_every_rank) if large exports get slow, once its
+    per-rank failures can be agreed on before its gather."""
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint import HuggingFaceStorageWriter
+
+    dcp.save(
+        hf_state,
+        storage_writer=HuggingFaceStorageWriter(
+            path=str(out),
+            save_distributed=True,
+            fqn_to_index_mapping=fqn_to_index_mapping,
+            enable_consolidation=True,
+            thread_count_consolidation=5,
+        ),
+        process_group=group,
+    )
 
 
 def _is_rank0() -> bool:
@@ -199,7 +288,9 @@ class Publisher:
 
     Hub uploads run one at a time on daemon threads, so a slow upload neither stalls
     rank 0 past the other ranks' collective timeouts nor keeps the job alive: ``wait``
-    gives them a bounded time at the end and reports the ones still going."""
+    gives them a bounded time at the end and reports the ones still going. At most
+    ``keep`` exports wait on disk for their upload; past that the oldest waiting one is
+    dropped. Every upload's outcome is reported exactly once."""
 
     def __init__(
         self,
@@ -213,45 +304,118 @@ class Publisher:
         self.hf_assets = hf_assets
         self.hub = hub
         self.report = report
-        self._uploads: list[tuple[int, threading.Thread]] = []
+        self._uploads: list[tuple[int, Path, threading.Thread]] = []
+        self._lock = threading.Lock()
+        self._started: set[int] = set()  # uploads past their turn in the queue
+        self._settled: set[int] = set()  # uploads whose outcome is reported
 
-    def publish(self, step: int, out: Path) -> None:
-        size = finish_dir(out, self.hf_assets)
+    @property
+    def root(self) -> Path:
+        return self.settings.out_root.resolve()
+
+    def room_error(self, nbytes: int) -> str | None:
+        """Why an export of ``nbytes`` would not fit under the export root, if so."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(self.root).free
+        if free >= ROOM_FACTOR * nbytes:
+            return None
+        return (
+            f"not enough disk space for the export: it needs about "
+            f"{ROOM_FACTOR * nbytes / 1e9:.1f} GB free under {self.root}, which has "
+            f"{free / 1e9:.1f} GB"
+        )
+
+    def workdir(self, step: int) -> Path:
+        """A new directory to write ``step``'s export in: never ``step-N`` itself, so a
+        failed or unfinished one is never taken for an export, nor counts toward
+        ``keep``."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(dir=self.root, prefix=f".step-{step}-"))
+
+    def fail(self, step: int, tmp: Path | None, error: str) -> None:
+        """Report ``step``'s export failed and remove what it wrote."""
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.report(step, "failed", error=error)
+
+    def publish(self, step: int, tmp: Path) -> None:
+        """Finish ``tmp`` (``step``'s weights, just written) and publish or keep it. It
+        is consumed either way: moved into place, uploaded then removed, or removed."""
+        try:
+            size = finish_dir(tmp, self.hf_assets)
+            if self.hub is None:
+                out = _place(tmp, self.root / f"step-{step}")
+        except Exception as e:  # boundary: reported on the checkpoint
+            logger.exception("finishing the step %d export failed", step)
+            self.fail(step, tmp, _cause(e))
+            return
         if self.hub is None:
-            self.report(step, "ready", path=str(out), size_bytes=size)
-            for gone in prune(self.settings.out_root.resolve(), self.settings.keep):
+            self.report(step, "ready", path=str(out), size_bytes=_dir_size(out))
+            for gone in prune(self.root, self.settings.keep, latest=step):
                 self.report(gone, "removed")
             return
-        prior = self._uploads[-1][1] if self._uploads else None
+        self._drop_waiting_beyond_keep()
+        prior = self._uploads[-1][2] if self._uploads else None
         thread = threading.Thread(
-            target=self._upload, args=(step, out, size, prior), daemon=True, name="pf-upload"
+            target=self._upload, args=(step, tmp, size, prior), daemon=True, name="pf-upload"
         )
-        self._uploads.append((step, thread))
+        self._uploads.append((step, tmp, thread))
         thread.start()
 
-    def _upload(self, step: int, out: Path, size: int, prior: threading.Thread | None) -> None:
+    def _settle(self, step: int, status: Status, **fields: object) -> bool:
+        """Report an upload's outcome unless it already has one; whether it did."""
+        with self._lock:
+            if step in self._settled:
+                return False
+            self._settled.add(step)
+            self.report(step, status, **fields)
+            return True
+
+    def _drop_waiting_beyond_keep(self) -> None:
+        """Make room in the upload queue for one more: fail the oldest exports still
+        waiting for their turn (their upload never started) beyond ``keep - 1``."""
+        with self._lock:
+            waiting = [
+                (step, tmp)
+                for step, tmp, _ in self._uploads
+                if step not in self._started and step not in self._settled
+            ]
+        for step, tmp in waiting[: max(0, len(waiting) + 1 - self.settings.keep)]:
+            if self._settle(
+                step, "failed", error="a newer export replaced it before its upload started"
+            ):
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def _upload(self, step: int, tmp: Path, size: int, prior: threading.Thread | None) -> None:
         if prior is not None:
             prior.join()  # one commit at a time, in step order
         assert self.hub is not None and self.settings.hub_repo is not None
         try:
-            ref = self.hub.upload(out, self.settings.hub_repo, message=f"step {step}")
+            with self._lock:
+                if step in self._settled:  # dropped from the queue, or timed out
+                    return
+                self._started.add(step)
+            ref = self.hub.upload(tmp, self.settings.hub_repo, message=f"step {step}")
         except Exception as e:  # noqa: BLE001  thread boundary: reported on the checkpoint
             logger.exception("publishing the step %d export failed", step)
-            self.report(step, "failed", error=_cause(e))
-            return
-        self.report(step, "ready", path=str(out), size_bytes=size, hub=ref)
-        shutil.rmtree(out, ignore_errors=True)  # the Hub holds it now
+            self._settle(step, "failed", error=_cause(e))
+        else:
+            self._settle(step, "ready", size_bytes=size, hub=ref)
+        finally:
+            # Published, or failed: the save it came from can be exported again.
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def wait(self, timeout: float = UPLOAD_WAIT_S) -> None:
         """Give the uploads started so far ``timeout`` seconds in all; report the ones
-        still running as failed (their daemon threads die with the process)."""
+        still running as failed and remove their directories (their daemon threads die
+        with the process; one finishing later reports nothing)."""
         deadline = time.monotonic() + timeout
-        for step, thread in self._uploads:
+        for step, tmp, thread in self._uploads:
             thread.join(max(0.0, deadline - time.monotonic()))
-            if thread.is_alive():
-                self.report(
-                    step, "failed", error=f"the upload did not finish within {timeout:.0f}s"
-                )
+            if thread.is_alive() and self._settle(
+                step, "failed", error=f"the upload did not finish within {timeout:.0f}s"
+            ):
+                shutil.rmtree(tmp, ignore_errors=True)
         self._uploads.clear()
 
 
@@ -260,11 +424,14 @@ class ServingExport:
 
     Every rank writes its shards; rank 0 publishes (``Publisher``). A failed export is
     reported on its checkpoint and never stops training. ``finish`` exports the final
-    state when the last step's save never happened (the data ran out first)."""
+    state when the last step's save never happened (the data ran out first); the
+    trainer then waits for the uploads (``publisher.wait``). ``group`` (all ranks)
+    carries the export's collectives."""
 
-    def __init__(self, settings: ExportSettings, publisher: Publisher) -> None:
+    def __init__(self, settings: ExportSettings, publisher: Publisher, *, group=None) -> None:
         self.settings = settings
         self.publisher = publisher
+        self.group = group
         self._exported: int | None = None
 
     def install(self, engine) -> None:
@@ -276,8 +443,6 @@ class ServingExport:
             saved = save(last_step=last_step)
             if saved and (last_step or self.settings.policy == "every_save"):
                 self.export(engine.checkpointer, engine.num_completed_steps)
-            if last_step:
-                self.publisher.wait()
             return saved
 
         engine.save_checkpoint = save_then_export
@@ -298,28 +463,62 @@ class ServingExport:
             self.publisher.report(engine.num_completed_steps, "failed", error=reason)
         self.publisher.wait(wait_s)
 
+    def _all(self, obj: object) -> list:
+        """``obj`` from every rank, in rank order: how the ranks agree on a phase."""
+        import torch.distributed as dist
+
+        if not dist.is_initialized():
+            return [obj]
+        objs: list = [None] * dist.get_world_size(self.group)
+        dist.all_gather_object(objs, obj, group=self.group)
+        return objs
+
     def export(self, checkpointer, step: int) -> None:
-        """Write ``step``'s HF directory from the live model through ``checkpointer``."""
-        from torchtitan.components.checkpointer import MODEL, AsyncMode
+        """Write ``step``'s HF directory from the live model through ``checkpointer``.
+
+        Every phase ends with all ranks agreeing on how it went, so a failure on any
+        rank (no room, NaN/Inf weights, an OOM, a write error) skips the rest of the
+        export on every rank together and training goes on in step; rank 0 reports
+        the first error. The write itself (``write_hf``) spreads its failures."""
+        from torch.distributed.checkpoint import CheckpointException
+        from torchtitan.components.checkpointer import MODEL
 
         self._exported = step
-        out = self.settings.out_root.resolve() / f"step-{step}"
         rank0 = _is_rank0()
         if rank0:
             self.publisher.report(step, "exporting")
-        try:
-            state = _cast(checkpointer.states[MODEL].state_dict())
-            # Ends in a barrier on every rank (the HF writer's consolidation), so rank 0
-            # finishes the directory only once every shard is in it.
-            checkpointer.dcp_save(
-                state, checkpoint_id=str(out), async_mode=AsyncMode.DISABLED, to_hf=True
-            )
-            if rank0:
-                self.publisher.publish(step, out)
-        except Exception as e:  # noqa: BLE001  boundary: an export failure is the checkpoint's, not the run's
-            logger.exception("checkpoint export of step %d failed", step)
-            if rank0:
-                self.publisher.report(step, "failed", error=_cause(e))
+        tmp: Path | None = None
+        error: str | None = None
+        state = checkpointer.states[MODEL].state_dict()
+        if rank0:  # decides where to write and whether it fits
+            try:
+                error = self.publisher.room_error(_nbytes(state))
+                tmp = None if error else self.publisher.workdir(step)
+            except Exception as e:  # agreed on below
+                error = _cause(e)
+        tmp, error = self._all((tmp, error))[0]
+        hf_state, adapter = None, checkpointer.sd_adapter
+        if error is None:
+            try:
+                if adapter is None:
+                    raise ValueError("the model has no Hugging Face state-dict adapter")
+                hf_state = adapter.to_hf(_cast(state))
+            except Exception as e:  # agreed on below
+                logger.exception("checkpoint export of step %d failed", step)
+                error = _cause(e)
+            error = next((e for e in self._all(error) if e is not None), None)
+        if error is None:
+            try:
+                write_hf(hf_state, tmp, adapter.fqn_to_index_mapping, self.group)
+            except (Exception, CheckpointException) as e:  # every rank raises alike
+                logger.exception("checkpoint export of step %d failed", step)
+                error = _cause(e)
+        if not rank0:
+            return
+        if error is None:
+            self.publisher.publish(step, tmp)
+        else:
+            self.publisher.fail(step, tmp, error)
 
 
 def install_from_env(
@@ -333,7 +532,12 @@ def install_from_env(
         raise ValueError("PF_EXPORT_POLICY needs checkpointing on (--enable_checkpoint)")
     hub = HfHub(env.get("HF_TOKEN")) if settings.hub_repo else None
     publisher = Publisher(settings, hf_assets=Path(hf_assets_path or "."), hub=hub)
-    exporter = ServingExport(settings, publisher)
+    # The export's own collectives, on gloo: their timeout is not the training one,
+    # and rank 0 alone merges the written files while the others wait.
+    import torch.distributed as dist
+
+    group = dist.new_group(backend="gloo") if dist.is_initialized() else None
+    exporter = ServingExport(settings, publisher, group=group)
     exporter.install(engine)
     return exporter
 
@@ -350,12 +554,12 @@ def saved_steps(folder: Path) -> list[int]:
     )
 
 
-def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) -> int:
+def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) -> None:
     """Load ``step_dir``'s model weights into ``model_config``'s model (built on CPU) and
-    write ``out`` as a servable directory. Returns its size in bytes."""
+    write them to ``out`` as Hugging Face safetensors (``Publisher.publish`` finishes
+    the directory)."""
     import torch
     import torch.distributed.checkpoint as dcp
-    from torch.distributed.checkpoint import HuggingFaceStorageWriter
     from torchtitan.components.checkpointer import ModelWrapper
 
     with torch.device("cpu"):
@@ -367,18 +571,7 @@ def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) ->
     state = ModelWrapper(model)._get_state_dict()
     with torch.inference_mode():
         dcp.load(state, checkpoint_id=str(step_dir))
-        hf_state = _cast(adapter.to_hf(state))
-        out.mkdir(parents=True, exist_ok=True)
-        dcp.save(
-            hf_state,
-            storage_writer=HuggingFaceStorageWriter(
-                path=str(out),
-                save_distributed=True,
-                fqn_to_index_mapping=adapter.fqn_to_index_mapping,
-                enable_consolidation=True,
-            ),
-        )
-    return finish_dir(out, hf_assets)
+        write_hf(_cast(adapter.to_hf(state)), out, adapter.fqn_to_index_mapping)
 
 
 def trainer_config(trainer_args: list[str]):
@@ -390,7 +583,13 @@ def trainer_config(trainer_args: list[str]):
 
     from panoengine.train.config import apply_cli_knobs
 
-    return apply_cli_knobs(ConfigManager().parse_args(trainer_args))
+    try:
+        config = ConfigManager().parse_args(trainer_args)
+    except SystemExit as e:  # the parser exits on a bad flag, having printed why
+        raise ValueError(
+            "the run's trainer arguments did not parse; the export's log says why"
+        ) from e
+    return apply_cli_knobs(config)
 
 
 def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
@@ -398,21 +597,42 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     own, trainer = argv[:cut], argv[cut + 1 :]
     p = argparse.ArgumentParser(
         prog="python -m panoengine.train.export",
-        usage="%(prog)s --out_root DIR [--step N] [--hub_repo NAME] -- <the trainer's args>",
+        usage="%(prog)s --out_root DIR [--step N] [--hub_repo NAME] [--keep N] "
+        "-- <the trainer's args>",
     )
     p.add_argument("--step", type=int, help="the save to export (default: the latest)")
     p.add_argument("--out_root", required=True, type=Path, help="exports land in <out_root>/step-N")
-    p.add_argument("--hub_repo", help="also commit it to this private Hugging Face repo")
+    p.add_argument("--hub_repo", help="commit it to this private Hugging Face repo instead")
+    p.add_argument(
+        "--keep", type=int, default=2, help="exports kept on disk (the trainer's PF_EXPORT_KEEP)"
+    )
     args = p.parse_args(own)
+    if args.step is not None and args.step < 0:
+        p.error("--step must be a saved step (0 or more)")
+    if args.keep < 1:
+        p.error("--keep must keep at least one export")
     if not trainer:
         p.error("pass the run's trainer arguments after --")
     return args, trainer
 
 
 def main(argv: list[str] | None = None, *, report: Emit = emit) -> int:
-    """CLI entry point; the outcome is the PFCHECKPOINT line, the exit code says ok."""
+    """CLI entry point; the outcome is the PFCHECKPOINT line, the exit code says ok.
+
+    The export is written under a temporary name and published like the trainer's
+    (``Publisher``). A step whose export is already on disk, complete (the trainer's,
+    or an earlier one), is not exported again: it is reported ready as it is."""
+    from torch.distributed.checkpoint import CheckpointException
+
     args, trainer_args = _parse(sys.argv[1:] if argv is None else argv)
     step = args.step if args.step is not None else -1
+    outcome: dict[int, Status] = {}
+
+    def tracked(s: int, status: Status, **fields: object) -> None:
+        outcome[s] = status
+        report(s, status, **fields)
+
+    tmp = None
     try:
         cfg = trainer_config(trainer_args)
         if cfg.checkpointer is None:
@@ -425,22 +645,30 @@ def main(argv: list[str] | None = None, *, report: Emit = emit) -> int:
             step = saved[-1]
         elif step not in saved:
             raise FileNotFoundError(f"step {step} was not saved (saved steps: {saved})")
-        report(step, "exporting")
-        out = (args.out_root / f"step-{step}").resolve()
-        size = export_from_dcp(folder / f"step-{step}", out, cfg.model, Path(cfg.hf_assets_path))
-        ref = None
-        if args.hub_repo:
-            hub = HfHub(os.environ.get("HF_TOKEN"))
-            ref = hub.upload(out, args.hub_repo, message=f"step {step}")
-            shutil.rmtree(out, ignore_errors=True)
-    except Exception as e:  # noqa: BLE001  CLI boundary: the outcome line carries the cause
+        publisher = Publisher(
+            ExportSettings("final", args.out_root, args.hub_repo, args.keep),
+            hf_assets=Path(cfg.hf_assets_path),
+            hub=HfHub(os.environ.get("HF_TOKEN")) if args.hub_repo else None,
+            report=tracked,
+        )
+        done = publisher.root / f"step-{step}"
+        if not args.hub_repo and done.is_dir():
+            tracked(step, "ready", path=str(done), size_bytes=_dir_size(done))
+            return 0
+        tracked(step, "exporting")
+        tmp = publisher.workdir(step)
+        export_from_dcp(folder / f"step-{step}", tmp, cfg.model, Path(cfg.hf_assets_path))
+    except (Exception, CheckpointException) as e:  # noqa: BLE001  CLI boundary: the outcome line carries the cause
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
         if step < 0:  # no step to report it on: the caller reads stderr and the exit code
             print(_cause(e), file=sys.stderr)
         else:
             report(step, "failed", error=_cause(e))
         return 1
-    report(step, "ready", path=str(out), size_bytes=size, **({"hub": ref} if ref else {}))
-    return 0
+    publisher.publish(step, tmp)
+    publisher.wait()
+    return 0 if outcome.get(step) == "ready" else 1
 
 
 if __name__ == "__main__":

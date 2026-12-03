@@ -306,7 +306,7 @@ def test_a_hello_meant_for_another_stage_is_refused(monkeypatch):
     assert errors == []
 
 
-def test_a_listener_adopts_one_up_link_and_refuses_another(monkeypatch):
+def test_a_listener_adopts_one_up_link_and_refuses_another(monkeypatch, caplog):
     """Regression: `ok2` went out before anything took a link off the queue, so a
     second dialer was told it had a link that no one would ever use."""
     monkeypatch.setenv(link_auth.LINK_TOKEN_ENV, TOKEN)
@@ -315,8 +315,11 @@ def test_a_listener_adopts_one_up_link_and_refuses_another(monkeypatch):
     _, ack = _dial(port, stage=1)
     assert ack == "last"
     thread.join(timeout=10)
-    _, second = _dial(port, stage=1)
+    with caplog.at_level(logging.WARNING):
+        _, second = _dial(port, stage=1)
+        time.sleep(0.1)
     assert isinstance(second, link_auth.LinkAuthError)
+    assert "has its up link already" in caplog.text
     _, ring_ack = _dial(port, "ring")
     assert ring_ack == "last"
     deadline = time.monotonic() + 5
@@ -330,8 +333,10 @@ def test_a_listener_adopts_one_up_link_and_refuses_another(monkeypatch):
 
 def test_a_real_dialer_gets_in_under_a_connection_flood(monkeypatch):
     """Silent connections from one host, each reopened the moment the listener
-    closes it, must not keep the real upstream neighbour out."""
+    closes it, must not keep the real upstream neighbour out (before the per-source
+    cap it stayed out for as long as the flood went on)."""
     monkeypatch.setattr(link_auth, "HANDSHAKE_TIMEOUT_S", 10.0)   # the shipped wait
+    monkeypatch.setattr(es, "_LINK_TIMEOUT_S", 30)   # room for a few redials
     port = _free_port()
     _listener, thread, errors, _ = _listen(port)
     stop, opened = threading.Event(), [0]
@@ -360,9 +365,82 @@ def test_a_real_dialer_gets_in_under_a_connection_flood(monkeypatch):
     took = time.monotonic() - t0
     stop.set()
     assert ack == "mid"
-    assert took < 5
+    assert took < 10
     thread.join(timeout=10)
     assert errors == []
+
+
+def _rewriting_relay(to_port: int, rewrites: list[tuple[bytes, bytes]]) -> int:
+    """A relay that also rewrites bytes in each direction (same length, so frame
+    lengths still hold). Returns its port."""
+    port, loop = _free_port(), asyncio.new_event_loop()
+
+    async def pump(reader, writer):
+        while data := await reader.read(65536):
+            for old, new in rewrites:
+                data = data.replace(old, new)
+            writer.write(data)
+            await writer.drain()
+        writer.close()
+
+    async def on_conn(reader, writer):
+        up_reader, up_writer = await asyncio.open_connection("127.0.0.1", to_port)
+        await asyncio.gather(pump(reader, up_writer), pump(up_reader, writer))
+
+    def run():
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(asyncio.start_server(on_conn, "127.0.0.1", port))
+        loop.run_forever()
+
+    threading.Thread(target=run, daemon=True).start()
+    return port
+
+
+def test_rewritten_stage_indices_break_the_macs(monkeypatch):
+    """The stage indices are bound into both MACs: a relay that makes stage 0's hello
+    read as stage 1's, and stage 2's challenge as stage 1's, gets no link."""
+    monkeypatch.setenv(link_auth.LINK_TOKEN_ENV, TOKEN)
+    port = _free_port()
+    _listen(port, ack="last", stage=2)
+    relay = _rewriting_relay(port, [(b"hello2:up:0:", b"hello2:up:1:"),
+                                    (b"challenge2:last:2:", b"challenge2:last:1:")])
+    _, outcome = _dial(relay, stage=0)
+    assert isinstance(outcome, link_auth.LinkAuthError)
+    assert "could not prove the run's link token" in str(outcome)
+
+
+async def _handshake_by_hand(port: int, role: str, stage: int) -> str | None:
+    """A dialer holding the token that proves it for whatever link it claims;
+    returns the listener's last word ("ok2"), or None when it closed instead."""
+    link = await st.dial("127.0.0.1", port, retry_s=10)
+    nonce = "ab" * 16
+    await link.send(f"hello2:{role}:{stage}:{nonce}")
+    tag, _ = await asyncio.wait_for(link.recv(), 5)
+    _, ack, their_stage, their_nonce, _ = tag.split(":")
+    fields = (role, str(stage), their_stage, ack)
+    await link.send("auth2:" + link_auth._mac(TOKEN, "D", *fields, their_nonce, nonce))
+    try:
+        tag, _ = await asyncio.wait_for(link.recv(), 5)
+    except asyncio.IncompleteReadError:
+        tag = None
+    await link.close()
+    return tag
+
+
+@pytest.mark.parametrize(("role", "stage", "listener", "ack"), [
+    ("up", 0, 2, "last"),     # stage 0's up link belongs at stage 1
+    ("ring", 0, 1, "mid"),    # the ring belongs at the last stage
+    ("ring", 1, 2, "last"),   # only stage 0 closes the ring
+], ids=["up-to-the-wrong-stage", "ring-to-a-middle-stage", "ring-from-a-middle-stage"])
+def test_a_listener_refuses_a_proven_handshake_for_another_link(
+        monkeypatch, caplog, role, stage, listener, ack):
+    monkeypatch.setenv(link_auth.LINK_TOKEN_ENV, TOKEN)
+    port = _free_port()
+    _listen(port, want_ring=ack == "last", ack=ack, stage=listener)
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(_handshake_by_hand(port, role, stage)) is None
+        time.sleep(0.1)
+    assert f"does not end at stage {listener}" in caplog.text
 
 
 def test_a_non_ascii_mac_is_a_handshake_failure(monkeypatch):

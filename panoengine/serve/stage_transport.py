@@ -284,7 +284,7 @@ class StageServer:
         try:
             accepted = await self._handshake(link)
         except Exception as exc:  # a stranger's bytes: any failure = not a stage
-            # the reason, never the frame (it may carry a token)
+            # the reason, never the frame: a stranger's bytes stay out of the log
             reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
             self._log.warn("rejected hello from %s: %s", peer, reason)
             accepted = None

@@ -1,11 +1,14 @@
 """Serving-format checkpoint export (panoengine.train.export), on CPU."""
 
+import io
 import json
+import multiprocessing
 import threading
 from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from safetensors import safe_open
 from torchtitan.components.checkpointer import ModelWrapper
@@ -30,28 +33,32 @@ class Lines:
 
 def _base_repo(tmp_path: Path) -> Path:
     base = tmp_path / "base"
-    base.mkdir()
+    base.mkdir(exist_ok=True)
     for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json"):
         (base / name).write_text("{}")
     (base / "README.md").write_text("not copied")
     return base
 
 
-class FakeCheckpointer:
-    """The two things the exporter uses: the model's state and an HF-format dcp_save."""
+class FakeAdapter:
+    """The checkpointer's Hugging Face state-dict adapter; HF names are the model's own."""
 
-    def __init__(self, *, fail: bool = False):
-        self.states = {"model": ModelWrapper(torch.nn.Linear(2, 2))}
+    def __init__(self, *, fail: BaseException | None = None, fqn_to_index_mapping=None):
         self.fail = fail
-        self.saved: list[tuple[str, bool, torch.dtype]] = []
+        self.fqn_to_index_mapping = fqn_to_index_mapping
 
-    def dcp_save(self, state, *, checkpoint_id, async_mode, to_hf):
-        if self.fail:
-            raise OSError("disk full")
-        out = Path(checkpoint_id)
-        (out / "sharded").mkdir(parents=True)
-        (out / "model.safetensors").write_bytes(b"x" * 10)
-        self.saved.append((checkpoint_id, to_hf, next(iter(state.values())).dtype))
+    def to_hf(self, state):
+        if self.fail is not None:
+            raise self.fail
+        return dict(state)
+
+
+class FakeCheckpointer:
+    """What the exporter uses: the live model's state and the HF adapter."""
+
+    def __init__(self, model=None, *, adapter=None):
+        self.states = {"model": ModelWrapper(model if model is not None else torch.nn.Linear(2, 2))}
+        self.sd_adapter = adapter if adapter is not None else FakeAdapter()
 
 
 class FakeEngine:
@@ -75,10 +82,31 @@ class FakeHub:
         return f"me/{repo}@{len(self.uploads):040d}"
 
 
+class StuckHub(FakeHub):
+    """A Hub whose uploads hang until ``release`` is set."""
+
+    def __init__(self):
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def upload(self, folder, repo, *, message):
+        self.entered.set()
+        self.release.wait(10)
+        return super().upload(folder, repo, message=message)
+
+
 def _train(engine, steps):
     for step in range(1, steps + 1):
         engine.num_completed_steps = step
         engine.save_checkpoint(last_step=step == steps)
+
+
+def _run(exporter, engine, steps):
+    """What EngineTrainer.train does: train, then export the end state and wait."""
+    _train(engine, steps)
+    exporter.finish(engine)
+    exporter.publisher.wait()
 
 
 def _exporter(tmp_path, policy, *, hub=None, hub_repo=None, keep=2):
@@ -86,6 +114,15 @@ def _exporter(tmp_path, policy, *, hub=None, hub_repo=None, keep=2):
     settings = ex.ExportSettings(policy, tmp_path / "exports", hub_repo, keep)
     publisher = ex.Publisher(settings, hf_assets=_base_repo(tmp_path), hub=hub, report=lines)
     return ex.ServingExport(settings, publisher), lines
+
+
+def _on_disk(tmp_path):
+    root = tmp_path / "exports"
+    return sorted(p.name for p in root.iterdir()) if root.exists() else []
+
+
+def _upload_threads(exporter):
+    return [u[-1] for u in exporter.publisher._uploads]
 
 
 @pytest.mark.parametrize(
@@ -122,7 +159,8 @@ def test_final_policy_exports_only_the_last_step(tmp_path):
     exporter.install(engine)
     _train(engine, 5)
     assert lines.statuses == [(5, "exporting"), (5, "ready")]
-    assert engine.checkpointer.saved[0][1:] == (True, torch.bfloat16)
+    with safe_open(next(Path(lines.rows[-1]["path"]).glob("*.safetensors")), "pt") as f:
+        assert f.get_tensor("weight").dtype == torch.bfloat16
 
 
 def test_every_save_policy_exports_each_save(tmp_path):
@@ -138,7 +176,22 @@ def test_exports_kept_on_disk_are_bounded(tmp_path):
     exporter.install(engine := FakeEngine(FakeCheckpointer()))
     _train(engine, 7)  # saves at 2, 4, 6, 7
     assert [s for s, status in lines.statuses if status == "removed"] == [2, 4]
-    assert sorted(p.name for p in (tmp_path / "exports").iterdir()) == ["step-6", "step-7"]
+    assert _on_disk(tmp_path) == ["step-6", "step-7"]
+
+
+def test_failed_export_does_not_push_out_a_kept_one(tmp_path):
+    exporter, lines = _exporter(tmp_path, "every_save", keep=2)
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 4)  # steps 2 and 4 kept
+    config = tmp_path / "base" / "config.json"
+    config.unlink()  # step 6 fails after its weights are written
+    engine.num_completed_steps = 6
+    engine.save_checkpoint()
+    config.write_text("{}")
+    engine.num_completed_steps = 8
+    engine.save_checkpoint()
+    assert lines.statuses[-4:] == [(6, "failed"), (8, "exporting"), (8, "ready"), (2, "removed")]
+    assert _on_disk(tmp_path) == ["step-4", "step-8"]
 
 
 def test_final_exports_the_state_training_ended_on_when_data_ran_out(tmp_path):
@@ -154,8 +207,7 @@ def test_final_exports_the_state_training_ended_on_when_data_ran_out(tmp_path):
 def test_finish_does_not_export_twice(tmp_path):
     exporter, lines = _exporter(tmp_path, "final")
     exporter.install(engine := FakeEngine(FakeCheckpointer()))
-    _train(engine, 2)
-    exporter.finish(engine)
+    _run(exporter, engine, 2)
     assert lines.statuses == [(2, "exporting"), (2, "ready")]
 
 
@@ -164,62 +216,152 @@ def test_ready_directory_is_servable(tmp_path):
     exporter.install(engine := FakeEngine(FakeCheckpointer()))
     _train(engine, 1)
     out = Path(lines.rows[-1]["path"])
+    assert out == (tmp_path / "exports" / "step-1").resolve()
     assert sorted(p.name for p in out.iterdir()) == [
-        "config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json", "vocab.json",
+        "config.json", "model-00001-of-00001.safetensors", "model.safetensors.index.json",
+        "tokenizer.json", "tokenizer_config.json", "vocab.json",
     ]
     assert lines.rows[-1]["size_bytes"] == sum(p.stat().st_size for p in out.iterdir())
 
 
 def test_failed_export_is_reported_and_training_goes_on(tmp_path):
     exporter, lines = _exporter(tmp_path, "every_save")
-    exporter.install(engine := FakeEngine(FakeCheckpointer(fail=True)))
+    adapter = FakeAdapter(fail=OSError("disk full"))
+    exporter.install(engine := FakeEngine(FakeCheckpointer(adapter=adapter)))
     _train(engine, 4)
     assert lines.rows[-1] == {"step": 4, "status": "failed", "error": "disk full"}
 
 
+def test_failed_write_is_reported_with_its_cause(tmp_path):
+    # dcp.save raises CheckpointException, a BaseException, carrying each rank's error.
+    adapter = FakeAdapter(fqn_to_index_mapping={"weight": 1})  # no file for "bias"
+    exporter, lines = _exporter(tmp_path, "final")
+    exporter.install(engine := FakeEngine(FakeCheckpointer(adapter=adapter)))
+    _train(engine, 2)
+    assert lines.rows[-1] == {"step": 2, "status": "failed", "error": "'bias'"}
+    assert _on_disk(tmp_path) == []
+
+
+def test_failed_export_leaves_no_partial_directory(tmp_path):
+    exporter, lines = _exporter(tmp_path, "final")
+    (tmp_path / "base" / "config.json").unlink()  # fails after the weights are written
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 2)
+    assert lines.statuses == [(2, "exporting"), (2, "failed")]
+    assert _on_disk(tmp_path) == []
+
+
+def test_weights_with_nan_are_not_exported(tmp_path):
+    model = torch.nn.Linear(2, 2)
+    with torch.no_grad():
+        model.weight[0, 0] = float("nan")
+    exporter, lines = _exporter(tmp_path, "final")
+    exporter.install(engine := FakeEngine(FakeCheckpointer(model)))
+    _train(engine, 2)
+    assert lines.statuses == [(2, "exporting"), (2, "failed")]
+    assert "NaN/Inf" in lines.rows[-1]["error"]
+    assert _on_disk(tmp_path) == []
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_cast_refuses_non_finite_weights(bad):
+    t = torch.ones(3)
+    t[1] = bad
+    with pytest.raises(ValueError, match="NaN/Inf"):
+        ex._cast({"ok": torch.ones(2), "bad": t})
+
+
+def test_export_needs_room_on_disk(tmp_path):
+    huge = torch.nn.Linear(10**8, 10**7, device="meta")  # 2 PB in bf16, never allocated
+    exporter, lines = _exporter(tmp_path, "final")
+    exporter.install(engine := FakeEngine(FakeCheckpointer(huge)))
+    _train(engine, 2)
+    assert lines.statuses == [(2, "exporting"), (2, "failed")]
+    assert "not enough disk space" in lines.rows[-1]["error"]
+    assert _on_disk(tmp_path) == []
+
+
 def test_hub_export_commits_each_step_to_the_run_s_one_repo(tmp_path):
     hub = FakeHub()
-    exporter, lines = _exporter(tmp_path, "every_save", hub=hub, hub_repo="ws-r1")
+    exporter, lines = _exporter(tmp_path, "every_save", hub=hub, hub_repo="ws-r1", keep=5)
     exporter.install(engine := FakeEngine(FakeCheckpointer()))
-    _train(engine, 4)  # the last step waits for the uploads
-    assert hub.uploads == [("step-2", "ws-r1", "step 2"), ("step-4", "ws-r1", "step 4")]
+    _run(exporter, engine, 4)
+    assert [msg for _, _, msg in hub.uploads] == ["step 2", "step 4"]
+    assert {repo for _, repo, _ in hub.uploads} == {"ws-r1"}
     assert lines.rows[-1]["hub"] == f"me/ws-r1@{2:040d}"
+    assert "path" not in lines.rows[-1]  # the local copy is gone
 
 
 def test_published_export_leaves_no_local_copy(tmp_path):
     exporter, _ = _exporter(tmp_path, "final", hub=FakeHub(), hub_repo="ws-r1")
     exporter.install(engine := FakeEngine(FakeCheckpointer()))
-    _train(engine, 2)
-    assert list((tmp_path / "exports").iterdir()) == []
+    _run(exporter, engine, 2)
+    assert _on_disk(tmp_path) == []
 
 
-def test_waiting_for_uploads_is_bounded(tmp_path):
-    release = threading.Event()
-
-    class StuckHub(FakeHub):
-        def upload(self, folder, repo, *, message):
-            release.wait(5)
-            return super().upload(folder, repo, message=message)
-
-    exporter, lines = _exporter(tmp_path, "final", hub=StuckHub(), hub_repo="ws-r1")
-    exporter.install(engine := FakeEngine(FakeCheckpointer()))
-    engine.num_completed_steps = 1
-    engine.save_checkpoint(last_step=False)
-    exporter.export(engine.checkpointer, 1)
-    exporter.publisher.wait(timeout=0.05)
-    release.set()
-    assert lines.rows[-1] == {
-        "step": 1, "status": "failed", "error": "the upload did not finish within 0s",
-    }
-
-
-def test_hub_failure_fails_the_checkpoint(tmp_path):
+def test_hub_failure_fails_the_checkpoint_and_removes_its_copy(tmp_path):
     exporter, lines = _exporter(tmp_path, "final", hub=FakeHub(fail=True), hub_repo="ws-r1")
     exporter.install(engine := FakeEngine(FakeCheckpointer()))
-    _train(engine, 2)
+    _run(exporter, engine, 2)
+    assert lines.rows[-1] == {"step": 2, "status": "failed", "error": "token is read-only"}
+    assert _on_disk(tmp_path) == []
+
+
+def test_last_step_save_does_not_wait_for_uploads(tmp_path):
+    hub = StuckHub()
+    exporter, lines = _exporter(tmp_path, "final", hub=hub, hub_repo="ws-r1")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 2)  # returns with the upload still running
+    assert lines.statuses == [(2, "exporting")]
+    hub.release.set()
+    exporter.publisher.wait()
+    assert lines.statuses == [(2, "exporting"), (2, "ready")]
+
+
+def test_waiting_for_uploads_is_bounded_and_reports_once(tmp_path):
+    hub = StuckHub()
+    exporter, lines = _exporter(tmp_path, "final", hub=hub, hub_repo="ws-r1")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    engine.num_completed_steps = 1
+    exporter.export(engine.checkpointer, 1)
+    [thread] = _upload_threads(exporter)
+    exporter.publisher.wait(timeout=0)
+    hub.release.set()  # the upload finishes after it was reported failed
+    thread.join(10)
+    assert lines.rows == [
+        {"step": 1, "status": "exporting"},
+        {"step": 1, "status": "failed", "error": "the upload did not finish within 0s"},
+    ]
+    assert _on_disk(tmp_path) == []
+
+
+def test_uploads_waiting_beyond_keep_are_dropped_oldest_first(tmp_path):
+    hub = StuckHub()
+    exporter, lines = _exporter(tmp_path, "every_save", hub=hub, hub_repo="ws-r1", keep=1)
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    engine.num_completed_steps = 2
+    engine.save_checkpoint()
+    hub.entered.wait(10)  # step 2 uploading; 4 then 6 queue behind it
+    for step in (4, 6):
+        engine.num_completed_steps = step
+        engine.save_checkpoint()
     assert lines.rows[-1] == {
-        "step": 2, "status": "failed", "error": "token is read-only",
+        "step": 4, "status": "failed",
+        "error": "a newer export replaced it before its upload started",
     }
+    assert len(_on_disk(tmp_path)) == 2  # step 2's and step 6's
+    hub.release.set()
+    exporter.publisher.wait()
+    assert [s for s, status in lines.statuses if status == "ready"] == [2, 6]
+    assert _on_disk(tmp_path) == []
+
+
+def test_missing_token_fails_the_hub_export_and_training_goes_on(tmp_path):
+    exporter, lines = _exporter(tmp_path, "final", hub=ex.HfHub(None), hub_repo="ws-r1")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _run(exporter, engine, 2)
+    assert lines.rows[-1]["status"] == "failed"
+    assert "no Hugging Face token" in lines.rows[-1]["error"]
 
 
 def test_finish_dir_refuses_a_base_without_config(tmp_path):
@@ -235,14 +377,6 @@ def test_hf_hub_without_a_token_fails_the_upload_not_the_trainer(tmp_path):
         hub.upload(tmp_path, "r", message="step 1")
 
 
-def test_missing_token_fails_the_hub_export_and_training_goes_on(tmp_path):
-    exporter, lines = _exporter(tmp_path, "final", hub=ex.HfHub(None), hub_repo="ws-r1")
-    exporter.install(engine := FakeEngine(FakeCheckpointer()))
-    _train(engine, 2)
-    assert lines.rows[-1]["status"] == "failed"
-    assert "no Hugging Face token" in lines.rows[-1]["error"]
-
-
 def test_emit_prints_one_parseable_line(capsys):
     ex.emit(3, "ready", path="/x", size_bytes=1)
     out = capsys.readouterr().out
@@ -250,6 +384,76 @@ def test_emit_prints_one_parseable_line(capsys):
     assert json.loads(out.removeprefix("PFCHECKPOINT ")) == {
         "step": 3, "status": "ready", "path": "/x", "size_bytes": 1,
     }
+
+
+def test_emit_writes_the_line_and_its_newline_at_once(monkeypatch):
+    # Separate writes let another thread's log line land in the middle of it.
+    writes = []
+
+    class Stdout(io.StringIO):
+        def write(self, s):
+            writes.append(s)
+            return len(s)
+
+    monkeypatch.setattr("sys.stdout", Stdout())
+    ex.emit(3, "exporting")
+    assert len(writes) == 1 and writes[0].endswith("}\n")
+
+
+# ----------------------------------------------------------- several ranks
+
+
+def _rank_export(rank: int, root: Path, fail_rank: int | None) -> None:
+    """One trainer rank of a two-rank gloo job exporting step 4 (spawned)."""
+    dist.init_process_group(
+        "gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2
+    )
+    try:
+        lines = Lines()
+        settings = ex.ExportSettings("final", root / "exports", None, 2)
+        publisher = ex.Publisher(settings, hf_assets=root / "base", report=lines)
+        exporter = ex.ServingExport(settings, publisher, group=dist.new_group(backend="gloo"))
+        fail = OSError(f"disk full on rank {rank}") if rank == fail_rank else None
+        exporter.export(FakeCheckpointer(adapter=FakeAdapter(fail=fail)), 4)
+        in_step = torch.ones(1)
+        dist.all_reduce(in_step)  # training goes on: every rank is back in step
+        (root / f"rank{rank}.json").write_text(json.dumps([lines.rows, in_step.item()]))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("fail_rank", "rank0_rows"),
+    [
+        (None, ["exporting", "ready"]),
+        (1, ["exporting", "failed"]),
+        (0, ["exporting", "failed"]),
+    ],
+)
+def test_ranks_agree_on_each_phase_of_an_export(tmp_path, fail_rank, rank0_rows):
+    _base_repo(tmp_path)
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_rank_export, args=(r, tmp_path, fail_rank)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(120)
+        assert [p.exitcode for p in procs] == [0, 0]  # None: a rank hung
+    finally:
+        for p in procs:
+            p.kill()
+    (rows0, sum0), (rows1, sum1) = (
+        json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1)
+    )
+    assert [r["status"] for r in rows0] == rank0_rows
+    assert rows1 == []  # rank 0 alone reports
+    assert sum0 == sum1 == 2.0
+    if fail_rank is not None:
+        assert rows0[-1]["error"] == f"disk full on rank {fail_rank}"
+        assert _on_disk(tmp_path) == []
+    else:
+        assert _on_disk(tmp_path) == ["step-4"]
 
 
 # ----------------------------------------------------------- from a save on disk
@@ -273,7 +477,6 @@ def test_export_from_dcp_writes_hf_weights(tmp_path):
         embed = f.get_tensor("model.embed_tokens.weight")
     assert embed.dtype == torch.bfloat16
     assert torch.equal(embed, state["tok_embeddings.weight"].to(torch.bfloat16))
-    assert not (out / "sharded").exists()
 
 
 def test_saved_steps_skips_incomplete_saves(tmp_path):
@@ -283,6 +486,14 @@ def test_saved_steps_skips_incomplete_saves(tmp_path):
             (tmp_path / f"step-{step}" / ".metadata").write_text("")
     (tmp_path / "step-x").mkdir()
     assert ex.saved_steps(tmp_path) == [3, 6]
+
+
+def test_prune_spares_the_export_just_written(tmp_path):
+    for step in (2, 4, 6, 8):
+        (tmp_path / f"step-{step}").mkdir()
+    (tmp_path / ".step-9-x").mkdir()  # an export still being written
+    assert ex.prune(tmp_path, 2, latest=4) == [2, 6]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".step-9-x", "step-4", "step-8"]
 
 
 _TRAINER = [
@@ -303,6 +514,11 @@ def test_cli_needs_the_trainer_args():
         ex.main(["--out_root", "x"])
 
 
+def test_cli_refuses_a_negative_step():
+    with pytest.raises(SystemExit):
+        ex.main(["--step", "-1", *_CLI])
+
+
 def test_cli_without_saves_fails_on_stderr(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     lines = Lines()
@@ -311,12 +527,103 @@ def test_cli_without_saves_fails_on_stderr(tmp_path, monkeypatch, capsys):
     assert "no completed checkpoint save" in capsys.readouterr().err
 
 
+def _saved(tmp_path: Path, *steps: int) -> Path:
+    folder = tmp_path / "outputs/checkpoint/r1/replica-0"
+    for step in steps:
+        (folder / f"step-{step}").mkdir(parents=True)
+        (folder / f"step-{step}" / ".metadata").write_text("")
+    return folder
+
+
 def test_cli_reports_a_step_that_was_not_saved(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "outputs/checkpoint/r1/replica-0/step-3").mkdir(parents=True)
-    (tmp_path / "outputs/checkpoint/r1/replica-0/step-3/.metadata").write_text("")
+    _saved(tmp_path, 3)
     lines = Lines()
     assert ex.main(["--step", "5", *_CLI], report=lines) == 1
     assert lines.rows == [
         {"step": 5, "status": "failed", "error": "step 5 was not saved (saved steps: [3])"}
     ]
+
+
+def test_cli_reports_trainer_args_that_do_not_parse(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    lines = Lines()
+    assert ex.main(["--step", "3", *_CLI, "--no_such_flag=1"], report=lines) == 1
+    assert [(r["step"], r["status"]) for r in lines.rows] == [(3, "failed")]
+    assert "trainer arguments" in lines.rows[0]["error"]
+
+
+def test_cli_skips_a_step_already_exported(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _saved(tmp_path, 3)
+    done = tmp_path / "exports" / "step-3"
+    done.mkdir(parents=True)
+    (done / "model.safetensors").write_bytes(b"x" * 7)
+    lines = Lines()
+    assert ex.main(["--step", "3", *_CLI], report=lines) == 0
+    assert lines.rows == [
+        {"step": 3, "status": "ready", "path": str(done.resolve()), "size_bytes": 7}
+    ]
+    assert (done / "model.safetensors").read_bytes() == b"x" * 7
+
+
+_TINY_REGISTRY = """
+import dataclasses
+from models.qwen3 import model_registry
+from models.qwen3.config_registry import qwen3_moe_debug
+
+def tiny():
+    return dataclasses.replace(
+        qwen3_moe_debug(), model=model_registry("debugmodel", seq_len=64)
+    )
+"""
+
+
+@pytest.fixture
+def tiny_run(tmp_path, monkeypatch):
+    """A run with a tiny model and its saves at steps 2, 4 and 6; returns the CLI
+    arguments that export one of them."""
+    (tmp_path / "tiny_export_registry.py").write_text(_TINY_REGISTRY)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    trainer = [
+        "--module", "tiny_export_registry", "--config", "tiny",
+        f"--hf_assets_path={_base_repo(tmp_path)}",
+        "--enable_checkpoint", "--checkpointer.folder=checkpoint/r1/replica-0",
+    ]
+    folder = tmp_path / "outputs/checkpoint/r1/replica-0"
+    _save_dcp(ex.trainer_config(trainer).model, folder / "step-2")
+    for step in (4, 6):
+        (folder / f"step-{step}").symlink_to(folder / "step-2")
+    return ["--out_root", "exports", "--keep", "2", "--", *trainer]
+
+
+def test_cli_keeps_the_latest_exports_on_disk(tmp_path, tiny_run):
+    lines = Lines()
+    for step in (2, 4, 6, 2):  # step 2 again, after it was removed
+        assert ex.main(["--step", str(step), *tiny_run], report=lines) == 0
+    assert [(s, st) for s, st in lines.statuses if st != "exporting"] == [
+        (2, "ready"), (4, "ready"), (6, "ready"), (2, "removed"), (2, "ready"), (4, "removed"),
+    ]
+    assert _on_disk(tmp_path) == ["step-2", "step-6"]
+
+
+def test_cli_hub_failure_leaves_nothing_on_disk(tmp_path, tiny_run, monkeypatch):
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    lines = Lines()
+    assert ex.main(["--step", "4", "--hub_repo", "r", *tiny_run], report=lines) == 1
+    assert lines.statuses == [(4, "exporting"), (4, "failed")]
+    assert "no Hugging Face token" in lines.rows[-1]["error"]
+    assert _on_disk(tmp_path) == []
+
+
+def test_cli_export_lands_in_place_whole(tmp_path, tiny_run):
+    lines = Lines()
+    assert ex.main(tiny_run, report=lines) == 0  # the latest save
+    out = tmp_path / "exports" / "step-6"
+    assert lines.rows[-1] == {
+        "step": 6, "status": "ready", "path": str(out.resolve()),
+        "size_bytes": sum(p.stat().st_size for p in out.iterdir()),
+    }
+    assert (out / "config.json").exists() and not (out / "sharded").exists()
+    assert _on_disk(tmp_path) == ["step-6"]

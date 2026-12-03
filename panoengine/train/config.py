@@ -88,6 +88,7 @@ class EngineTrainer(FaultTolerantTrainer):
         # it the export a `final` run exists for: export the state it ended on.
         if self._serving_export is not None:
             self._serving_export.finish(self.engine)
+            self._serving_export.publisher.wait()
 
 
 def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:

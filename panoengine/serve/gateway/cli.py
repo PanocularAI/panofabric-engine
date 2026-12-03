@@ -1,0 +1,94 @@
+# Copyright (c) Panocular AI.
+#
+# The gateway's command line. Launched by the control plane as a CoordinatorPlan
+# (same pattern as the RL relay); runs standalone too:
+#   python -m panoengine.serve.gateway --port 8800 \
+#       --targets http://127.0.0.1:8801,http://127.0.0.1:8802
+# With a backend command after `--` it runs co-located (see colocated.py).
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import sys
+import time
+
+from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
+from panoengine.serve.gateway.colocated import serve_with_backend, split_backend_argv
+
+logger = logging.getLogger(__name__)
+
+
+async def _serve(host: str, port: int, gw: Gateway) -> None:
+    await bind(host, port, gw)
+    await asyncio.Event().wait()
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    p = argparse.ArgumentParser(description="distributed-inference gateway")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=8800)
+    p.add_argument("--targets", required=True,
+                   help="comma-separated backend base URLs")
+    p.add_argument("--api-keys", default="",
+                   help="comma-separated plaintext bearer keys (legacy; the "
+                        "control plane pushes digests instead)")
+    p.add_argument("--auth-required", action="store_true",
+                   help="reject every request when no key is known, instead of "
+                        "serving open (env PANOFABRIC_GATEWAY_AUTH_REQUIRED=1)")
+    p.add_argument("--served-name", default="",
+                   help="the model name usage is metered under")
+    p.add_argument("--admin-token", default="",
+                   help="bearer for the /gateway/* admin routes (control-plane "
+                        "retargeting, keys, usage); empty disables them")
+    p.add_argument("--max-inflight-per-target", type=int, default=0,
+                   help="answer 429 + Retry-After when every replica already has "
+                        "this many requests in flight (0 = no cap; env "
+                        "PANOFABRIC_GATEWAY_MAX_INFLIGHT)")
+    p.add_argument("--read-timeout-s", type=float, default=READ_TIMEOUT_S,
+                   help="give up on a backend that sends nothing for this long, "
+                        "answering 504 (env PANOFABRIC_GATEWAY_READ_TIMEOUT_S); a "
+                        "non-streaming answer comes only once the whole generation "
+                        "is done, so keep it generous")
+    p.add_argument("--upstream-key", default="",
+                   help="bearer sent to the BACKENDS in place of the client's "
+                        "(they are launched with VLLM_API_KEY set to it), so a "
+                        "publicly-reachable replica port cannot bypass this "
+                        "gateway's api-key check")
+    gateway_argv, backend = split_backend_argv(sys.argv[1:])
+    args = p.parse_args(gateway_argv)
+    if backend == []:
+        p.error("nothing after `--`: give the backend command to run")
+    # Secrets come from the environment (argv is visible in `ps` and lands in
+    # cloud job scripts/logs); the flags stay for standalone use.
+    api_keys = os.environ.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
+    admin_token = os.environ.get("PANOFABRIC_GATEWAY_ADMIN_TOKEN",
+                                 args.admin_token)
+    key_set_env = os.environ.get("PANOFABRIC_GATEWAY_KEY_SET", "")
+    gw = Gateway(
+        [t for t in args.targets.split(",") if t.strip()],
+        api_keys=[k for k in api_keys.split(",") if k.strip()],
+        key_set=json.loads(key_set_env) if key_set_env else None,
+        auth_required=(args.auth_required
+                       or os.environ.get("PANOFABRIC_GATEWAY_AUTH_REQUIRED") == "1"),
+        admin_token=admin_token,
+        upstream_key=os.environ.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY",
+                                    args.upstream_key),
+        served_name=args.served_name,
+        max_inflight=int(os.environ.get("PANOFABRIC_GATEWAY_MAX_INFLIGHT")
+                         or args.max_inflight_per_target),
+        read_timeout_s=float(os.environ.get("PANOFABRIC_GATEWAY_READ_TIMEOUT_S")
+                             or args.read_timeout_s),
+    )
+    if backend:
+        sys.exit(asyncio.run(serve_with_backend(args.host, args.port, gw, backend)))
+    started = time.monotonic()
+    try:
+        asyncio.run(_serve(args.host, args.port, gw))
+    except KeyboardInterrupt:
+        logger.info("gateway shutting down after %.0fs",
+                    time.monotonic() - started)

@@ -5,29 +5,20 @@
 # are routed to the healthy target with the fewest in-flight requests
 # (least-loaded — decode time varies wildly with sequence length, so
 # round-robin skews badly). Streaming responses pass through chunk-by-chunk.
-#
-# Auth: every request must carry `Authorization: Bearer <key>` for a key the
-# gateway knows. Keys are known by sha256 DIGEST only: the control plane seeds
-# the set at launch (PANOFABRIC_GATEWAY_KEY_SET) and replaces it with
-# PUT /gateway/keys whenever a key is created, revoked or expires, so revoking a
-# key needs no restart and the raw key never reaches the serving host. The
-# legacy plaintext `--api-keys` still work: they are hashed on the way in and
-# kept apart from the pushed set, so a push never drops them. A gateway serves
-# open (`auth: none` endpoints, local demos) only while it has never held a key
-# and runs without `--auth-required`; once any key was loaded, revoking the last
-# one leaves an empty set that rejects everything.
+# This module is the aiohttp app: auth (keys.py), then rate limits, admission,
+# forwarding with retries, and the admin routes.
 #
 # With `--upstream-key` the backends are dialed with THAT bearer instead of the
 # client's (the control plane starts them with VLLM_API_KEY set to it), so a
 # replica whose port is publicly reachable — as it is on any cloud launch —
-# cannot be used to skip the check above. Health: each target's /health is
+# cannot be used to skip the key check. Health: each target's /health is
 # polled in the background, over a connection pool of its own (so probes never
 # wait behind live requests); unhealthy targets are skipped (and everything is
 # eligible again if every target looks down, so a cold-starting deployment
 # still converges instead of 503ing forever). A target that failed 3 probes in a
 # row loses the requests that have heard nothing from it for 15 s (each gets a
 # 502); a request whose backend sends nothing at all for --read-timeout-s (env
-# PANOFABRIC_GATEWAY_READ_TIMEOUT_S, default 1800 s: a non-streaming answer comes
+# PANOFABRIC_GATEWAYREAD_TIMEOUT_S, default 1800 s: a non-streaming answer comes
 # only once the whole generation is done) gets a 504. GET /health is the public
 # liveness probe (healthy-target count only); GET /gateway/health has the per-target
 # detail, including backend addresses, so it takes the admin token.
@@ -37,13 +28,6 @@
 # The admin token (the control plane's own credential) may also call /v1/*: its
 # GETs (the dashboard's model/metrics panels) are not metered, and anything else
 # it sends is the dashboard / CLI playground, metered under `_playground`.
-#
-# Rate limits: a key pushed with `rpm_limit` N gets a token bucket of N requests
-# a minute (a full minute's worth at once, then one every 60/N s); past it the
-# request gets 429 + Retry-After without reaching a backend. GET /metrics reads
-# take from the same bucket; a request then refused for capacity gives its
-# request back. The bucket lives in THIS gateway, so a key used on three
-# endpoints may make 3N a minute.
 #
 # Request ids: every /v1/* answer carries `X-Request-Id`, the client's own when it
 # sent a usable one (<= 128 visible ASCII characters), else a fresh one. The backend
@@ -62,44 +46,17 @@
 # chats are not). `POST /gateway/targets` may name targets to DRAIN: they take no
 # new requests and are dropped once their in-flight count reaches 0, or after
 # 120 s (what is still in flight then is ended, as it is for a target a push
-# leaves out). GET /metrics is the FLEET's: every replica's vLLM metrics, each
-# sample labelled replica="<Gateway.replica_label(target)>", plus the gateway's
-# own routing counters. A replica label is an HMAC of the target's address keyed
-# with the admin token (a random per-process key without one): stable for the
-# gateway's lifetime, and no address for key holders to read; errors a client
-# sees name replicas by that label too.
-#
-# Launched by the control plane as a CoordinatorPlan (same pattern as the RL
-# relay); runs standalone too:
-#   python -m panoengine.serve.gateway --port 8800 \
-#       --targets http://127.0.0.1:8801,http://127.0.0.1:8802
-#
-# Co-located mode: everything after the FIRST `--` is a backend command the
-# gateway runs as its child, on the same node (a single-replica endpoint needs no
-# gateway machine, and a Slurm compute node can't be dialed from outside anyway):
-#   python -m panoengine.serve.gateway --port 8000 \
-#       --targets http://127.0.0.1:8001 --served-name my-model \
-#       -- python -m vllm.entrypoints.openai.api_server --port 8001 ...
-# The gateway binds its port only once the first target's /health answers 2xx,
-# since the control plane reads a TCP connect to that port as "ready", and it
-# lives exactly as long as the backend: it exits with the child's code (1 when
-# the child exited 0), and on SIGTERM/SIGINT stops the child and exits 128+signal
-# (never 0: a serving process never finishes on its own). The child gets the
-# gateway's environment minus the gateway's own secrets.
+# leaves out). GET /metrics is the fleet's (see fleet_metrics.py).
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import hashlib
 import hmac
 import json
 import logging
 import math
-import os
 import secrets
-import signal
-import sys
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -107,6 +64,16 @@ from dataclasses import dataclass
 import aiohttp
 from aiohttp import web
 
+from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
+from panoengine.serve.gateway.keys import (
+    ADMIN_KEY_ID,
+    OPEN_KEY_ID,
+    PLAYGROUND_KEY_ID,
+    KeyEntry,
+    KeyRateLimiter,
+    key_digest,
+    parse_key_set,
+)
 from panoengine.serve.metering import (
     Counts,
     SseUsageFilter,
@@ -126,10 +93,10 @@ _HOP_HEADERS = {"host", "content-length", "transfer-encoding", "connection",
 # that is wedged fails its health probes sooner: once it failed this many in a
 # row, each probe it fails ends the requests that have had no byte from it for
 # _STALLED_S (a stream still flowing is left alone: its replica may just be busy).
-_READ_TIMEOUT_S = 1800.0
+READ_TIMEOUT_S = 1800.0
 _DEAD_AFTER_PROBES = 3
 _STALLED_S = 15.0
-_PROBE_TIMEOUT_S = 4.0
+PROBE_TIMEOUT_S = 4.0
 
 # Bumped when the control plane can rely on a new admin route. 2 = digest keys
 # (PUT /gateway/keys), usage counters (GET /gateway/usage), admin-only health.
@@ -152,30 +119,13 @@ _SCRAPE_TIMEOUT_S = 2.0
 _FAILED_BODY_LIMIT = 64 * 1024
 _FAILED_BODY_S = 2.0
 
-# The key id requests made with the admin token are authenticated as; its reads are
-# not metered, and its chats (the playground) are metered under PLAYGROUND_KEY_ID.
-ADMIN_KEY_ID = "_admin"
-PLAYGROUND_KEY_ID = "_playground"
 REQUEST_ID_HEADER = "X-Request-Id"
 _MAX_REQUEST_ID = 128
-# Requests to an endpoint that serves open (no keys, auth not required).
-OPEN_KEY_ID = ""
 
 # How much of a non-streaming response is kept to read its usage record: a
 # completion's JSON is far smaller; a bigger body (a huge embeddings batch) is
 # passed through unmetered rather than held in memory.
 _TEE_LIMIT = 8 * 1024 * 1024
-
-# Co-located mode (see the module comment): the gateway's secrets a backend child
-# never inherits, how often its /health is polled before the gateway binds, and
-# how long it gets between SIGTERM and SIGKILL.
-_GATEWAY_SECRETS = ("PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET")
-_BACKEND_POLL_S = 0.5
-_BACKEND_STOP_S = 10.0
-
-
-def key_digest(raw_key: str) -> str:
-    return hashlib.sha256(raw_key.encode()).hexdigest()
 
 
 def _rendezvous(session: str, target: str) -> bytes:
@@ -183,126 +133,6 @@ def _rendezvous(session: str, target: str) -> bytes:
     session sticks to its top-scoring target, and when targets come or go only
     the sessions whose winner changed move."""
     return hashlib.sha256(f"{session}\0{target}".encode()).digest()
-
-
-@dataclass(frozen=True)
-class KeyEntry:
-    key_id: str
-    expires_at: float | None = None  # Unix seconds; None never expires
-    rpm_limit: int | None = None     # requests a minute here; None: no limit
-
-
-def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
-    """(set_hash, digest -> entry) from the control plane's key-set document:
-    {"set_hash": str, "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?}]}.
-    Raises ValueError on anything else, so a malformed push never clears the keys."""
-    if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
-        raise ValueError('key set must be {"set_hash": ..., "keys": [...]}')
-    keys: dict[str, KeyEntry] = {}
-    for k in body["keys"]:
-        if not isinstance(k, dict):
-            raise ValueError("each key must be an object")
-        digest, key_id = k.get("sha256"), k.get("key_id")
-        if not isinstance(digest, str) or len(digest) != 64:
-            raise ValueError("each key needs a 64-hex-char sha256")
-        if not isinstance(key_id, str) or not key_id:
-            raise ValueError("each key needs a key_id")
-        expires = k.get("expires_at")
-        if expires is not None and not isinstance(expires, (int, float)):
-            raise ValueError("expires_at must be Unix seconds or null")
-        rpm = k.get("rpm_limit")
-        if rpm is not None and (type(rpm) is not int or rpm < 1):
-            raise ValueError("rpm_limit must be a positive whole number or null")
-        keys[digest.lower()] = KeyEntry(key_id, expires, rpm)
-    return str(body.get("set_hash") or ""), keys
-
-
-# Metric families whose value only grows: a stale copy is still right.
-_MONOTONIC = frozenset({"counter", "histogram", "summary"})
-
-
-def monotonic_only(text: str) -> str:
-    """`text` (Prometheus exposition) with only its counter, histogram and summary
-    families: what may stand in for a replica that did not answer this scrape, so
-    fleet sums don't dip and spike; a gauge from then would be a lie. A family's
-    HELP line comes before its TYPE, so the types are read first."""
-    lines = [(line, line.split(None, 3)) for line in text.splitlines()]
-    types = {bits[2]: bits[3].strip() for line, bits in lines
-             if line.startswith("#") and len(bits) >= 4 and bits[1] == "TYPE"}
-    keep, out = False, []
-    for line, bits in lines:
-        if line.startswith("#") and len(bits) >= 3 and bits[1] in ("HELP", "TYPE"):
-            keep = types.get(bits[2]) in _MONOTONIC
-        if keep:
-            out.append(line)
-    return "\n".join(out)
-
-
-def merge_metrics(parts: list[tuple[str, str]]) -> str:
-    """One Prometheus text exposition from several replicas' (label, text): each
-    metric family's HELP/TYPE once, followed by every replica's samples with a
-    replica="<label>" label added, so summing a metric over its label sets gives
-    the fleet's total."""
-    headers: dict[str, list[str]] = {}
-    samples: dict[str, list[str]] = {}
-    for label, text in parts:
-        family = ""
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            if line.startswith("#"):
-                bits = line.split(None, 3)
-                if len(bits) >= 3 and bits[1] in ("HELP", "TYPE"):
-                    family = bits[2]
-                    seen = headers.setdefault(family, [])
-                    samples.setdefault(family, [])
-                    if not any(h.split(None, 2)[1] == bits[1] for h in seen):
-                        seen.append(line)
-                continue
-            cut = min(i for i in (line.find("{"), line.find(" "), len(line)) if i >= 0)
-            name = line[:cut]
-            # a histogram's _bucket/_sum/_count belong to the family above them
-            fam = family if family and name.startswith(family) else name
-            headers.setdefault(fam, [])
-            rest = line[cut:]
-            if rest.startswith("{}"):
-                rest = rest[2:]
-            labelled = (f'{name}{{replica="{label}",{rest[1:]}' if rest.startswith("{")
-                        else f'{name}{{replica="{label}"}}{rest}')
-            samples.setdefault(fam, []).append(labelled)
-    out = [line for fam in headers for line in (*headers[fam], *samples[fam])]
-    return "\n".join(out) + "\n" if out else ""
-
-
-class KeyRateLimiter:
-    """A token bucket per key: `rpm` requests at once, refilled at rpm/60 a second.
-    A key whose limit changes starts a fresh, full bucket. Used only from the event
-    loop, so no lock."""
-
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
-        self._clock = clock
-        self._buckets: dict[str, tuple[int, float, float]] = {}  # rpm, tokens, at
-
-    def wait(self, key_id: str, rpm: int) -> float:
-        """0.0 and a request is taken, or the seconds until `key_id` may send one."""
-        now = self._clock()
-        held_rpm, tokens, at = self._buckets.get(key_id, (rpm, float(rpm), now))
-        if held_rpm != rpm:
-            tokens = float(rpm)
-        rate = rpm / 60.0
-        tokens = min(float(rpm), tokens + (now - at) * rate)
-        if tokens >= 1.0:
-            self._buckets[key_id] = (rpm, tokens - 1.0, now)
-            return 0.0
-        self._buckets[key_id] = (rpm, tokens, now)
-        return (1.0 - tokens) / rate
-
-    def refund(self, key_id: str) -> None:
-        """Give back the request wait() just took (it was refused before any
-        work), never past a full bucket."""
-        if (held := self._buckets.get(key_id)) is not None:
-            rpm, tokens, at = held
-            self._buckets[key_id] = (rpm, min(float(rpm), tokens + 1.0), at)
 
 
 def request_ids(request: web.Request) -> tuple[str, str]:
@@ -316,24 +146,6 @@ def request_ids(request: web.Request) -> tuple[str, str]:
         return given, f"{given}-{secrets.token_hex(4)}"
     fresh = secrets.token_hex(16)
     return fresh, fresh
-
-
-def upstream_key_middleware(api_key: str):
-    """For a backend that sits behind this gateway but binds a public port (the
-    splice's stage 0): /v1/* answers only the gateway's upstream key, the same
-    contract vLLM replicas get from VLLM_API_KEY. /health stays open for readiness
-    probes, and /admin/* keeps its own token. An empty key checks nothing."""
-
-    @web.middleware
-    async def check(request: web.Request, handler):
-        if api_key and request.path.startswith("/v1/"):
-            auth = request.headers.get("Authorization", "")
-            if not hmac.compare_digest(auth.encode(), f"Bearer {api_key}".encode()):
-                return web.json_response({"error": "invalid or missing API key"},
-                                         status=401)
-        return await handler(request)
-
-    return check
 
 
 def _uncapped_session() -> aiohttp.ClientSession:
@@ -395,7 +207,7 @@ class Gateway:
                  admin_token: str = "", upstream_key: str = "",
                  served_name: str = "", health_interval_s: float = 5.0,
                  max_inflight: int = 0, drain_s: float = _DRAIN_S,
-                 read_timeout_s: float = _READ_TIMEOUT_S,
+                 read_timeout_s: float = READ_TIMEOUT_S,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -513,7 +325,7 @@ class Gateway:
             self._session = _uncapped_session()
         return self._session
 
-    def _probe_http(self) -> aiohttp.ClientSession:
+    def probe_http(self) -> aiohttp.ClientSession:
         """Health probes' and metrics scrapes' own session, so a busy fleet's
         requests never hold them up."""
         if self._probe_session is None or self._probe_session.closed:
@@ -867,7 +679,7 @@ class Gateway:
         headers = ({"Authorization": f"Bearer {self.upstream_key}"}
                    if self.upstream_key else {})
         try:
-            async with self._probe_http().get(
+            async with self.probe_http().get(
                 f"{target}/metrics", headers=headers,
                 timeout=aiohttp.ClientTimeout(total=_SCRAPE_TIMEOUT_S),
             ) as resp:
@@ -952,8 +764,8 @@ class Gateway:
         # Draining targets too: one that dies must not hold its last requests.
         for t in [*self.targets, *self.draining]:
             try:
-                async with self._probe_http().get(
-                    f"{t}/health", timeout=aiohttp.ClientTimeout(total=_PROBE_TIMEOUT_S)
+                async with self.probe_http().get(
+                    f"{t}/health", timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S)
                 ) as resp:
                     up = resp.status == 200
             except (aiohttp.ClientError, asyncio.TimeoutError):
@@ -1028,162 +840,10 @@ class Gateway:
         return app
 
 
-async def _bind(host: str, port: int, gw: Gateway) -> web.AppRunner:
+async def bind(host: str, port: int, gw: Gateway) -> web.AppRunner:
     runner = web.AppRunner(gw.app())
     await runner.setup()
     await web.TCPSite(runner, host, port).start()
     print(f"GATEWAY_ADDR=http://{host}:{port}", flush=True)
     logger.info("gateway on %s:%d -> %s", host, port, ", ".join(gw.targets))
     return runner
-
-
-async def _serve(host: str, port: int, gw: Gateway) -> None:
-    await _bind(host, port, gw)
-    await asyncio.Event().wait()
-
-
-def split_backend_argv(argv: list[str]) -> tuple[list[str], list[str] | None]:
-    """(gateway args, backend command or None): everything after the FIRST `--`
-    is the backend's, any later `--` included (the backend may be a wrapper that
-    passes args on to vLLM the same way)."""
-    if "--" not in argv:
-        return argv, None
-    i = argv.index("--")
-    return argv[:i], argv[i + 1 :]
-
-
-async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
-    """Return once `target`/health answers 2xx. No deadline: a model download
-    can take long, and the control plane's own launch deadline covers it."""
-    while True:
-        try:
-            async with gw._probe_http().get(
-                f"{target}/health", timeout=aiohttp.ClientTimeout(total=_PROBE_TIMEOUT_S)
-            ) as resp:
-                if 200 <= resp.status < 300:
-                    return
-        except (aiohttp.ClientError, TimeoutError):
-            pass
-        await asyncio.sleep(poll_s)
-
-
-async def _serve_with_backend(host: str, port: int, gw: Gateway, backend: list[str],
-                              *, poll_s: float = _BACKEND_POLL_S) -> int:
-    """Co-located mode (see the module comment). Returns the exit code."""
-    loop = asyncio.get_running_loop()
-    stopped: asyncio.Future[int] = loop.create_future()  # -> the signal number
-
-    def on_signal(sig: int) -> None:
-        if not stopped.done():
-            stopped.set_result(sig)
-
-    # Before the child exists, so a teardown during the model download can't
-    # kill the gateway and orphan the backend.
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, on_signal, sig)
-    env = {k: v for k, v in os.environ.items() if k not in _GATEWAY_SECRETS}
-    child = await asyncio.create_subprocess_exec(*backend, env=env)
-    exited = asyncio.ensure_future(child.wait())
-    ready = asyncio.ensure_future(_until_healthy(gw, gw.targets[0], poll_s))
-    runner: web.AppRunner | None = None
-    try:
-        await asyncio.wait({exited, stopped, ready},
-                           return_when=asyncio.FIRST_COMPLETED)
-        if not (exited.done() or stopped.done()):
-            ready.result()  # re-raise if the poll itself broke: never bind blind
-            # proven healthy just now: don't make the first requests wait for
-            # the health loop to find that out again
-            gw.healthy[gw.targets[0]] = True
-            runner = await _bind(host, port, gw)
-            await asyncio.wait({exited, stopped},
-                               return_when=asyncio.FIRST_COMPLETED)
-        if not exited.done():
-            logger.info("signalled: stopping the backend")
-            return 128 + stopped.result()
-        code = child.returncode
-        logger.error("backend exited with %s; the gateway goes with it", code)
-        # a serving backend never finishes on its own, so exit 0 is a failure
-        # too; a signal death (negative code) exits as a shell would report it
-        return (128 - code) if code < 0 else (code or 1)
-    finally:
-        ready.cancel()
-        stopped.cancel()
-        if child.returncode is None:
-            child.terminate()
-            if not (await asyncio.wait({exited}, timeout=_BACKEND_STOP_S))[0]:
-                child.kill()
-                await exited
-        if runner is not None:
-            await runner.cleanup()
-        await gw.close()
-
-
-def main() -> None:
-    logging.basicConfig(level=logging.INFO)
-    p = argparse.ArgumentParser(description="distributed-inference gateway")
-    p.add_argument("--host", default="0.0.0.0")
-    p.add_argument("--port", type=int, default=8800)
-    p.add_argument("--targets", required=True,
-                   help="comma-separated backend base URLs")
-    p.add_argument("--api-keys", default="",
-                   help="comma-separated plaintext bearer keys (legacy; the "
-                        "control plane pushes digests instead)")
-    p.add_argument("--auth-required", action="store_true",
-                   help="reject every request when no key is known, instead of "
-                        "serving open (env PANOFABRIC_GATEWAY_AUTH_REQUIRED=1)")
-    p.add_argument("--served-name", default="",
-                   help="the model name usage is metered under")
-    p.add_argument("--admin-token", default="",
-                   help="bearer for the /gateway/* admin routes (control-plane "
-                        "retargeting, keys, usage); empty disables them")
-    p.add_argument("--max-inflight-per-target", type=int, default=0,
-                   help="answer 429 + Retry-After when every replica already has "
-                        "this many requests in flight (0 = no cap; env "
-                        "PANOFABRIC_GATEWAY_MAX_INFLIGHT)")
-    p.add_argument("--read-timeout-s", type=float, default=_READ_TIMEOUT_S,
-                   help="give up on a backend that sends nothing for this long, "
-                        "answering 504 (env PANOFABRIC_GATEWAY_READ_TIMEOUT_S); a "
-                        "non-streaming answer comes only once the whole generation "
-                        "is done, so keep it generous")
-    p.add_argument("--upstream-key", default="",
-                   help="bearer sent to the BACKENDS in place of the client's "
-                        "(they are launched with VLLM_API_KEY set to it), so a "
-                        "publicly-reachable replica port cannot bypass this "
-                        "gateway's api-key check")
-    gateway_argv, backend = split_backend_argv(sys.argv[1:])
-    args = p.parse_args(gateway_argv)
-    if backend == []:
-        p.error("nothing after `--`: give the backend command to run")
-    # Secrets come from the environment (argv is visible in `ps` and lands in
-    # cloud job scripts/logs); the flags stay for standalone use.
-    api_keys = os.environ.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
-    admin_token = os.environ.get("PANOFABRIC_GATEWAY_ADMIN_TOKEN",
-                                 args.admin_token)
-    key_set_env = os.environ.get("PANOFABRIC_GATEWAY_KEY_SET", "")
-    gw = Gateway(
-        [t for t in args.targets.split(",") if t.strip()],
-        api_keys=[k for k in api_keys.split(",") if k.strip()],
-        key_set=json.loads(key_set_env) if key_set_env else None,
-        auth_required=(args.auth_required
-                       or os.environ.get("PANOFABRIC_GATEWAY_AUTH_REQUIRED") == "1"),
-        admin_token=admin_token,
-        upstream_key=os.environ.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY",
-                                    args.upstream_key),
-        served_name=args.served_name,
-        max_inflight=int(os.environ.get("PANOFABRIC_GATEWAY_MAX_INFLIGHT")
-                         or args.max_inflight_per_target),
-        read_timeout_s=float(os.environ.get("PANOFABRIC_GATEWAY_READ_TIMEOUT_S")
-                             or args.read_timeout_s),
-    )
-    if backend:
-        sys.exit(asyncio.run(_serve_with_backend(args.host, args.port, gw, backend)))
-    started = time.monotonic()
-    try:
-        asyncio.run(_serve(args.host, args.port, gw))
-    except KeyboardInterrupt:
-        logger.info("gateway shutting down after %.0fs",
-                    time.monotonic() - started)
-
-
-if __name__ == "__main__":
-    main()

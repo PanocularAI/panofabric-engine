@@ -83,14 +83,21 @@ class ServingExportTrainer(TrainerActor):
         """Export the state training ended on (unless already exported) and wait for
         its upload; a no-op when the run exports nothing. Every rank takes part."""
         if self._serving_export is not None:
-            self._serving_export.finish(self.engine, wait_s=FINAL_UPLOAD_WAIT_S)
+            self._serving_export.finish(self.engine)
+            await self._wait_for_uploads()
 
     @concurrent_endpoint
     async def stop_export(self, reason: str) -> None:
         """Training stopped early (``reason``): say its last state is not exported, and
         wait for the uploads already started; a no-op when the run exports nothing."""
         if self._serving_export is not None:
-            self._serving_export.stop_early(self.engine, reason, wait_s=FINAL_UPLOAD_WAIT_S)
+            self._serving_export.stop_early(self.engine, reason)
+            await self._wait_for_uploads()
+
+    async def _wait_for_uploads(self) -> None:
+        # A thread join of up to FINAL_UPLOAD_WAIT_S: off the event loop, which other
+        # endpoint calls share.
+        await asyncio.to_thread(self._serving_export.publisher.wait, FINAL_UPLOAD_WAIT_S)
 
 
 class DiLoCoManagerTrainer(ServingExportTrainer):

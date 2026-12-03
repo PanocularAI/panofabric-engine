@@ -14,6 +14,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -521,32 +522,63 @@ def test_train_that_diverges_says_why_its_state_is_not_exported():
     assert "diverged" in reason
 
 
+class _ProducingLoopHost(_LoopHost):
+    """A host whose rollout producers run during training."""
+
+    async def _stop_producers_if_started(self):
+        self.calls.append(("stop_producers",))
+
+
+def test_train_that_diverges_stops_producers_before_its_export_ends():
+    host = _ProducingLoopHost(num_outer_steps=5, diverge_after=1)
+    asyncio.run(host.train())
+    names = [c[0] for c in host.calls]
+    assert names.index("stop_producers") < names.index("export_stopped")
+
+
 def _endpoint(cls, name):
     """The plain method behind a Monarch endpoint, to call on an actor built bare."""
     return inspect.unwrap(cls.__dict__[name]._method)
 
 
 class _Exporter:
+    """ServingExport as the actor drives it; records which thread waited."""
+
     def __init__(self):
         self.calls = []
+        self.waited_on = []  # the threads that waited
+        self.publisher = SimpleNamespace(wait=self._wait)
 
-    def finish(self, engine, *, wait_s):
-        self.calls.append(("finish", engine, wait_s))
+    def finish(self, engine):
+        self.calls.append(("finish", engine))
 
-    def stop_early(self, engine, reason, *, wait_s):
-        self.calls.append(("stop_early", engine, reason, wait_s))
+    def stop_early(self, engine, reason):
+        self.calls.append(("stop_early", engine, reason))
+
+    def _wait(self, timeout):
+        self.calls.append(("wait", timeout))
+        self.waited_on.append(threading.get_ident())
 
 
 def test_trainer_actor_s_export_endpoints_drive_its_exporter():
     actor = object.__new__(ServingExportTrainer)
     actor.engine = object()
     actor._serving_export = exporter = _Exporter()
-    asyncio.run(_endpoint(ServingExportTrainer, "finish_export")(actor))
-    asyncio.run(_endpoint(ServingExportTrainer, "stop_export")(actor, "why"))
+
+    async def both():
+        await _endpoint(ServingExportTrainer, "finish_export")(actor)
+        await _endpoint(ServingExportTrainer, "stop_export")(actor, "why")
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(both())
     assert exporter.calls == [
-        ("finish", actor.engine, FINAL_UPLOAD_WAIT_S),
-        ("stop_early", actor.engine, "why", FINAL_UPLOAD_WAIT_S),
+        ("finish", actor.engine),
+        ("wait", FINAL_UPLOAD_WAIT_S),
+        ("stop_early", actor.engine, "why"),
+        ("wait", FINAL_UPLOAD_WAIT_S),
     ]
+    # The upload wait runs off the actor's event loop, which stays free meanwhile.
+    assert len(exporter.waited_on) == 2 and loop_thread not in exporter.waited_on
 
 
 def test_trainer_actor_that_exports_nothing_has_no_exporter():

@@ -212,19 +212,16 @@ def test_finish_does_not_export_twice(tmp_path):
 
 
 def test_finish_waits_for_uploads_only_as_long_as_asked(tmp_path):
-    release = threading.Event()
-
-    class StuckHub(FakeHub):
-        def upload(self, folder, repo, *, message):
-            release.wait(5)
-            return super().upload(folder, repo, message=message)
-
-    exporter, lines = _exporter(tmp_path, "final", hub=StuckHub(), hub_repo="ws-r1")
+    hub = StuckHub()
+    exporter, lines = _exporter(tmp_path, "final", hub=hub, hub_repo="ws-r1")
     exporter.install(engine := FakeEngine(FakeCheckpointer()))
     engine.num_completed_steps = 3
-    exporter.finish(engine, wait_s=0.05)
-    release.set()
-    assert lines.rows[-1]["status"] == "failed"
+    exporter.finish(engine)
+    [thread] = _upload_threads(exporter)
+    exporter.publisher.wait(timeout=0)
+    hub.release.set()
+    thread.join(10)
+    assert lines.statuses == [(3, "exporting"), (3, "failed")]
     assert lines.rows[-1]["error"] == "the upload did not finish within 0s"
 
 
@@ -233,10 +230,30 @@ def test_stopping_early_reports_why_the_last_state_is_not_exported(tmp_path):
     exporter.install(engine := FakeEngine(FakeCheckpointer()))
     _train(engine, 2)  # step 2's save exported
     engine.num_completed_steps = 3  # then the loss diverged
-    exporter.stop_early(engine, "the loss diverged", wait_s=1)
+    exporter.stop_early(engine, "the loss diverged")
     assert lines.rows[-1] == {"step": 3, "status": "failed", "error": "the loss diverged"}
     assert (2, "ready") in lines.statuses
     assert not (tmp_path / "exports" / "step-3").exists()
+
+
+def test_stopping_early_on_an_exported_step_adds_nothing(tmp_path):
+    exporter, lines = _exporter(tmp_path, "every_save")
+    exporter.install(engine := FakeEngine(FakeCheckpointer()))
+    _train(engine, 2)  # step 2 exported, then its loss turns out to have diverged
+    exporter.stop_early(engine, "the loss diverged")
+    assert lines.statuses == [(2, "exporting"), (2, "ready")]
+
+
+def test_stopping_early_on_a_step_whose_export_failed_reports_it_once(tmp_path):
+    model = torch.nn.Linear(2, 2)
+    exporter, lines = _exporter(tmp_path, "every_save")
+    exporter.install(engine := FakeEngine(FakeCheckpointer(model)))
+    with torch.no_grad():
+        model.weight.fill_(float("nan"))  # the step that diverged was a save step
+    _train(engine, 2)
+    exporter.stop_early(engine, "the loss diverged")
+    assert lines.statuses == [(2, "exporting"), (2, "failed")]
+    assert "NaN/Inf" in lines.rows[-1]["error"]
 
 
 def test_ready_directory_is_servable(tmp_path):

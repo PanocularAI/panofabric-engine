@@ -84,7 +84,7 @@ from panoengine.serve.gateway.keys import (
 )
 from panoengine.serve.gateway.latency import Kind, answer_kind
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
-from panoengine.serve.gateway.rewrite import Rewrites
+from panoengine.serve.gateway.rewrite import DROPPED_HEADERS, Rewrites
 from panoengine.serve.metering import (
     GENERATION_ROUTES,
     Counts,
@@ -490,8 +490,8 @@ class Gateway:
             return self._overloaded(entry, counts)
         prices = (self.prices.for_tier(entry.tier)
                   if self.prices is not None and counts is not None else None)
-        upstream = _Upstream(self._upstream_headers(request, backend_id), body, counts,
-                             strip, request.path, prices)
+        upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), body,
+                             counts, strip, request.path, prices)
         with self.fleet.keyed(prefix):   # entered with no await since the pick
             return await self._with_retries(request, target, upstream, session=session,
                                             cap=cap)
@@ -533,19 +533,22 @@ class Gateway:
             {"error": "every replica is at capacity; retry shortly"},
             status=429, headers={"Retry-After": str(_RETRY_AFTER_S)})
 
-    def _upstream_headers(self, request: web.Request, backend_id: str) -> dict[str, str]:
-        """The headers a backend gets for `request`."""
+    def _upstream_headers(self, request: web.Request, backend_id: str,
+                          tier: str | None) -> dict[str, str]:
+        """The headers a backend gets for `request` from a key of `tier`: never the
+        client's copies of the ones the gateway decides (rewrite.py)."""
         # The client's own bearer stops HERE (it was just checked); with
         # an upstream key the backend gets the internal one it was launched
         # with instead — that key is what makes a replica reachable only
         # THROUGH this gateway, since on a cloud launch its own port is public.
         # Drop every casing of the inbound header, or aiohttp would forward the
         # client's alongside ours.
-        drop = (_HOP_HEADERS | {REQUEST_ID_HEADER.lower()}
+        drop = (_HOP_HEADERS | DROPPED_HEADERS | {REQUEST_ID_HEADER.lower()}
                 | ({"authorization"} if self.upstream_key else set()))
         headers = {k: v for k, v in request.headers.items()
                    if k.lower() not in drop}
         headers[REQUEST_ID_HEADER] = backend_id
+        headers.update(self.rewrites.headers(tier))
         if self.upstream_key:
             headers["Authorization"] = f"Bearer {self.upstream_key}"
         return headers

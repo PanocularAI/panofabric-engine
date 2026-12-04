@@ -8,11 +8,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+from dataclasses import dataclass
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from multidict import CIMultiDictProxy
 
 from panoengine.serve.gateway import key_digest, parse_key_set
 from panoengine.serve.gateway.cli import launch_from
@@ -20,7 +23,7 @@ from panoengine.serve.gateway.cost import COST_HEADER, MAX_PRICE, Prices, parse_
 from panoengine.serve.gateway.rewrite import (
     ADAPTERS_ENV,
     PRIORITY_ENV,
-    PRIORITY_ROUTES,
+    BODY_PRIORITY_ROUTES,
     Rewrites,
     rewrites_from,
 )
@@ -42,15 +45,34 @@ PRICES = Prices(input=0.2, output=0.6, cached_input=0.2, fast=2.0, flex=0.5)
 TARGETS = ["--targets", "http://127.0.0.1:1"]
 
 
+@dataclass(frozen=True)
+class Got:
+    """One request as the backend received it."""
+
+    path: str
+    body: dict
+    headers: CIMultiDictProxy[str]
+    raw: bytes
+
+    @property
+    def priority(self) -> int:
+        """The priority vLLM runs it at: its X-Vllm-Priority header when that reads as
+        an integer, else its body's (vLLM's own rule)."""
+        with contextlib.suppress(TypeError, ValueError):
+            return int(self.headers.get("X-Vllm-Priority"))  # type: ignore[arg-type]
+        return self.body.get("priority", 0)
+
+
 def _with(scenario, **gateway_kw) -> None:
     """Run `scenario(s, base, gw, seen)` against a gateway (keys KEY_SET plus the
-    legacy KEY) over a fake backend that records each body it gets in `seen` and
-    answers with USAGE, as a stream when asked to."""
-    seen: list[tuple[str, dict]] = []
+    legacy KEY) over a fake backend that records each request it gets in `seen` (a
+    Got) and answers with USAGE, as a stream when asked to."""
+    seen: list[Got] = []
 
     async def backend(request: web.Request) -> web.StreamResponse:
-        body = await request.json()
-        seen.append((request.path, body))
+        raw = await request.read()
+        body = json.loads(raw)
+        seen.append(Got(request.path, body, request.headers, raw))
         if not body.get("stream"):
             return web.json_response({"choices": [], "usage": USAGE})
         resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
@@ -76,7 +98,8 @@ def _with(scenario, **gateway_kw) -> None:
 
 
 async def _post(s, base: str, path: str, body: dict, headers: dict) -> int:
-    async with s.post(f"{base}{path}", json=body, headers=headers) as r:
+    async with s.post(f"{base}{path}", data=json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json", **headers}) as r:
         await r.read()
         return r.status
 
@@ -91,12 +114,41 @@ PRIORITY = Rewrites(priority=True)
 # ---------------------------------------------------------------- priority -- #
 
 
+CASINGS = ["X-Vllm-Priority", "x-vllm-priority", "X-VLLM-PRIORITY"]
+# Every route the image's vLLM takes a priority on: from the header the gateway sets
+# (the first six), or from the body only (BODY_PRIORITY_ROUTES).
+PRIORITY_ROUTES = frozenset({
+    CHAT, "/v1/completions", "/v1/responses", MESSAGES, "/cohere/v2/chat", "/invocations",
+    *BODY_PRIORITY_ROUTES,
+})
+
+
 @pytest.mark.parametrize("path", sorted(PRIORITY_ROUTES))
 @pytest.mark.parametrize(("headers", "priority"), [(FAST, -1), (STANDARD, 0), (FLEX, 1)])
-def test_a_keys_tier_sets_the_priority_on_every_route_that_takes_one(path, headers, priority):
+def test_a_keys_tier_decides_the_priority_on_every_route_that_takes_one(path, headers, priority):
+    """Whatever the client sent, in its body or its priority header."""
     async def scenario(s, base, gw, seen):
-        assert await _post(s, base, path, {"priority": -100}, headers) == 200
-        assert seen == [(path, {"priority": priority})]
+        sent = {**headers, "X-Vllm-Priority": "-100"}
+        assert await _post(s, base, path, {"priority": -100}, sent) == 200
+        assert [(g.path, g.priority) for g in seen] == [(path, priority)]
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+@pytest.mark.parametrize("casing", CASINGS)
+def test_a_clients_priority_header_never_reaches_the_backend(casing):
+    async def scenario(s, base, gw, seen):
+        await _post(s, base, CHAT, {}, {**FLEX, casing: "-100"})
+        assert seen[0].headers.getall("X-Vllm-Priority", []) == []
+
+    _with(scenario)
+
+
+@pytest.mark.parametrize("casing", CASINGS)
+def test_with_priority_on_the_backend_gets_the_tiers_header_alone(casing):
+    async def scenario(s, base, gw, seen):
+        await _post(s, base, CHAT, {}, {**FLEX, casing: "-100"})
+        assert seen[0].headers.getall("X-Vllm-Priority") == ["1"]
 
     _with(scenario, rewrites=PRIORITY)
 
@@ -107,65 +159,88 @@ def test_a_keys_tier_sets_the_priority_on_every_route_that_takes_one(path, heade
     {"priority": -100, "stream": True,
      "stream_options": {"include_usage": True, "continuous_usage_stats": True}},
 ], ids=["whole", "stream", "stream-asking-for-usage"])
-def test_a_clients_own_priority_never_reaches_the_backend(body):
+def test_a_clients_own_priority_never_decides(body):
     async def scenario(s, base, gw, seen):
         await _post(s, base, CHAT, body, FLEX)
-        ((_, got),) = seen
-        assert got["priority"] == 1
-        assert got["stream_options"] if body.get("stream") else "stream_options" not in got
+        (got,) = seen
+        assert got.priority == 1
+        assert got.body["stream_options"] if body.get("stream") else "stream_options" not in got.body
 
     _with(scenario, rewrites=PRIORITY)
 
 
 def test_the_playground_and_legacy_keys_run_at_the_standard_priority():
     async def scenario(s, base, gw, seen):
-        await _post(s, base, CHAT, {"priority": -5}, ADMIN)
-        await _post(s, base, CHAT, {"priority": -5}, KEY)
-        assert [b["priority"] for _, b in seen] == [0, 0]
+        await _post(s, base, CHAT, {"priority": -5}, {**ADMIN, "X-Vllm-Priority": "-5"})
+        await _post(s, base, CHAT, {"priority": -5}, {**KEY, "X-Vllm-Priority": "-5"})
+        assert [g.priority for g in seen] == [0, 0]
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+@pytest.mark.parametrize("path", [CHAT, MESSAGES, "/invocations"])
+def test_a_route_that_reads_the_priority_header_gets_its_body_as_sent(path):
+    raw = b'{"priority":  -100, "x": 1}'
+
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}{path}", data=raw, headers=FLEX) as r:
+            assert r.status == 200
+        assert (seen[0].raw, seen[0].priority) == (raw, 1)
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+@pytest.mark.parametrize("path", sorted(BODY_PRIORITY_ROUTES))
+def test_a_body_already_at_its_tiers_priority_is_forwarded_as_sent(path):
+    raw = b'{"priority":  1, "x": 1}'
+
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}{path}", data=raw, headers=FLEX) as r:
+            assert r.status == 200
+        assert seen[0].raw == raw
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+@pytest.mark.parametrize("path", sorted(BODY_PRIORITY_ROUTES))
+@pytest.mark.parametrize("sent", [True, 1.0, "1"])
+def test_a_body_priority_of_another_type_is_rewritten(path, sent):
+    async def scenario(s, base, gw, seen):
+        await _post(s, base, path, {"priority": sent}, FLEX)
+        assert type(seen[0].body["priority"]) is int
 
     _with(scenario, rewrites=PRIORITY)
 
 
 def test_without_priority_on_a_body_is_forwarded_byte_for_byte():
     raw = b'{"priority":  -100, "x": 1}'
-    got: list[bytes] = []
 
-    async def take(request: web.Request) -> web.Response:
-        got.append(await request.read())
-        return web.json_response({})
-
-    async def main() -> None:
-        app = web.Application()
-        app.add_routes([web.post("/{path:.*}", take)])
-        server = TestServer(app)
-        await server.start_server()
-
-        async def scenario(s, base, gw, fleet):
-            async with s.post(f"{base}{CHAT}", data=raw, headers=FLEX) as r:
-                assert r.status == 200
-
-        try:
-            await _serve(scenario, [], extra=[f"http://127.0.0.1:{server.port}"],
-                         key_set=KEY_SET)
-        finally:
-            await server.close()
-
-    asyncio.run(main())
-    assert got == [raw]
-
-
-def test_the_messages_api_takes_no_priority_so_none_is_added():
     async def scenario(s, base, gw, seen):
-        await _post(s, base, MESSAGES, {"model": "m"}, FAST)
-        assert seen == [(MESSAGES, {"model": "m"})]
+        async with s.post(f"{base}{CHAT}", data=raw, headers=FLEX) as r:
+            assert r.status == 200
+        assert seen[0].raw == raw
 
-    _with(scenario, rewrites=PRIORITY)
+    _with(scenario)
 
 
-def test_an_unreadable_body_on_a_priority_route_is_refused_with_400():
+@pytest.mark.parametrize("header", [
+    "X-Amzn-SageMaker-Adapter-Identifier", "x-amzn-sagemaker-adapter-identifier",
+    "X-Amzn-SageMaker-Adapter-Alias"])
+def test_a_clients_adapter_header_never_reaches_the_backend(header):
+    """The backend's /invocations would take the model from it over the body's, which
+    metering reads; a client names its adapter in the body's `model`."""
+    async def scenario(s, base, gw, seen):
+        await _post(s, base, "/invocations", {"model": "m"}, {**FLEX, header: "support-bot"})
+        assert header.lower() not in {k.lower() for k in seen[0].headers}
+
+    _with(scenario)
+
+
+def test_an_unreadable_body_on_a_body_priority_route_is_refused_with_400():
     """Its priority could not be set, so it never reaches a backend."""
     async def scenario(s, base, gw, seen):
-        async with s.post(f"{base}/invocations", data=b"not json", headers=FLEX) as r:
+        async with s.post(f"{base}/generative_scoring", data=b"not json",
+                          headers=FLEX) as r:
             assert r.status == 400
         assert seen == []
 

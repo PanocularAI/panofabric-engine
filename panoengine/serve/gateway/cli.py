@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
 from panoengine.serve.gateway.colocated import serve_with_backend, split_backend_argv
+from panoengine.serve.gateway.cost import PRICES_ENV, Prices, parse_prices
 from panoengine.serve.gateway.prefix import PREFIX_CHARS
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,19 @@ def _prefix_chars(p: argparse.ArgumentParser, args: argparse.Namespace,
     if chars < 1:
         p.error(f"{where} must be a number of characters, 1 or more, not {raw!r}")
     return chars
+
+
+def _prices(p: argparse.ArgumentParser, env: Mapping[str, str]) -> Prices | None:
+    """The per-token prices PRICES_ENV sets (see cost.py), None when it is unset or
+    empty. A value that does not read exits naming it: a gateway never serves with a
+    price it could not read."""
+    raw = env.get(PRICES_ENV)
+    if not raw:
+        return None
+    try:
+        return parse_prices(raw)
+    except ValueError as err:
+        p.error(f"{PRICES_ENV}: {err}")
 
 
 async def _serve(host: str, port: int, gw: Gateway) -> None:
@@ -120,6 +134,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
     if backend == []:
         p.error("nothing after `--`: give the backend command to run")
     prefix_chars = _prefix_chars(p, args, env)
+    prices = _prices(p, env)
     # Secrets come from the environment (argv is visible in `ps` and lands in
     # cloud job scripts/logs); the flags stay for standalone use.
     api_keys = env.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
@@ -141,6 +156,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         read_timeout_s=float(env.get("PANOFABRIC_GATEWAY_READ_TIMEOUT_S")
                              or args.read_timeout_s),
         prefix_chars=prefix_chars,
+        prices=prices,
     )
     return Launch(args.host, args.port, gw, backend)
 

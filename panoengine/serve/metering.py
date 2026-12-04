@@ -11,7 +11,9 @@
 #
 # Token counts come from the response's `usage` record, in either naming: OpenAI
 # chat/completions (`prompt_tokens`, `completion_tokens`) or the Responses and
-# Anthropic Messages APIs (`input_tokens`, `output_tokens`). A non-streaming
+# Anthropic Messages APIs (`input_tokens`, `output_tokens`). The Messages API counts
+# cached prompt tokens apart (`cache_read_input_tokens`, `cache_creation_input_tokens`,
+# not in `input_tokens`), so its prompt is the sum of the three. A non-streaming
 # response carries it in its JSON body. A chat/completions stream carries it only
 # when the client asked (`stream_options.include_usage`), so the gateway asks on
 # the client's behalf and drops that extra final event before the client sees it.
@@ -38,6 +40,7 @@ import enum
 import json
 import re
 import secrets
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 # The model API's generation routes: the ones whose requests the gateway parses
@@ -62,6 +65,27 @@ def _tokens(value: object) -> int:
     return 0
 
 
+def usage_tokens(usage: dict) -> tuple[int, int, int]:
+    """(prompt, completion, cached prompt) tokens of one response's usage record, in
+    either API's field names (see the module comment). It comes from a backend
+    mid-relay, so an odd field counts 0, never raises."""
+    cache_read = _tokens(usage.get("cache_read_input_tokens"))
+    prompt = _tokens(usage.get("prompt_tokens")) or (
+        _tokens(usage.get("input_tokens")) + cache_read
+        + _tokens(usage.get("cache_creation_input_tokens")))
+    completion = _tokens(usage.get("completion_tokens")) or _tokens(usage.get("output_tokens"))
+    details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+    cached = _tokens(details.get("cached_tokens")) if isinstance(details, dict) else cache_read
+    return prompt, completion, cached
+
+
+def compact_json(obj: object) -> bytes:
+    """`obj` as the compact JSON a rewritten answer or event carries: ASCII, with
+    anything else escaped, so it is valid UTF-8 even when the backend escaped a lone
+    surrogate in its own JSON."""
+    return json.dumps(obj, separators=(",", ":")).encode("ascii")
+
+
 @dataclass
 class Counts:
     """One (key, model) row of cumulative counters."""
@@ -74,17 +98,11 @@ class Counts:
     incomplete: int = 0
 
     def add_usage(self, usage: dict) -> None:
-        """Add one response's usage record, in either API's field names. It comes
-        from a backend mid-relay, so an odd field is skipped, never raised."""
-        self.input_tokens += _tokens(usage.get("prompt_tokens")) or _tokens(
-            usage.get("input_tokens")
-        )
-        self.output_tokens += _tokens(usage.get("completion_tokens")) or _tokens(
-            usage.get("output_tokens")
-        )
-        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
-        if isinstance(details, dict):
-            self.cached_tokens += _tokens(details.get("cached_tokens"))
+        """Add one response's usage record (see usage_tokens)."""
+        prompt, completion, cached = usage_tokens(usage)
+        self.input_tokens += prompt
+        self.output_tokens += completion
+        self.cached_tokens += cached
 
 
 class UsageMeter:
@@ -156,6 +174,24 @@ def usage_from_json(body: bytes) -> dict | None:
     return usage if isinstance(usage, dict) else None
 
 
+def _ends_usage(event: dict) -> bool:
+    """Whether `event` holds its stream's final usage on the Responses API (the
+    `response` of `response.completed` and the other terminal events: earlier ones
+    have none) or the Anthropic Messages API (`message_delta`)."""
+    inner = event.get("response")
+    if isinstance(inner, dict) and isinstance(inner.get("usage"), dict):
+        return True
+    return event.get("type") == "message_delta" and isinstance(event.get("usage"), dict)
+
+
+def _with_cost(event: dict, cost: float) -> dict:
+    """`event` with `cost` in its usage record (_ends_usage says where that is)."""
+    inner = event.get("response")
+    if isinstance(inner, dict) and isinstance(inner.get("usage"), dict):
+        return {**event, "response": {**inner, "usage": {**inner["usage"], "cost": cost}}}
+    return {**event, "usage": {**event["usage"], "cost": cost}}
+
+
 # An SSE event ends at a blank line, in any of the spec's line endings.
 _EVENT_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
 # Buffered bytes with no event end in sight before the filter gives up on a stream.
@@ -166,15 +202,20 @@ class SseUsageFilter:
     """Passes a server-sent-events stream through event by event, keeping its final
     usage record (`usage`) and its chunks' running usage (`running`), and taking out
     what `strip` names: the usage-only final event, and the `usage` of each chunk
-    (that chunk is re-emitted as compact JSON without it). Every other event is
-    re-emitted byte for byte."""
+    (that chunk is re-emitted as compact JSON without it). With `price`, the event
+    that ends the stream's usage is re-emitted with `cost` = price(the stream's usage)
+    in that usage record: a chat/completions stream's usage-only final event, when it
+    reaches the client; a Responses stream's event whose `response` has its usage
+    (`response.completed`); an Anthropic stream's `message_delta`. Every other event
+    is re-emitted byte for byte."""
 
     # ponytail: a stream that buffers _MAX_EVENT bytes without an event end is
     # passed through unparsed from then on and counted incomplete; token deltas
     # are tiny, so raise the cap only if a backend streams bigger events.
 
-    def __init__(self, *, strip: Strip) -> None:
+    def __init__(self, *, strip: Strip, price: Callable[[dict], float] | None = None) -> None:
         self._strip = strip
+        self._price = price
         self._buf = b""
         self._gave_up = False
         self.usage: dict | None = None  # merged across the stream's final usage events
@@ -232,12 +273,16 @@ class SseUsageFilter:
             if not isinstance(usage, dict):
                 return event
             # latest non-null value per field: Anthropic repeats cumulative counts
-            self.usage = {
-                **(self.usage or {}),
-                **{k: v for k, v in usage.items() if v is not None},
-            }
-            dropped = chunk and not obj.get("choices") and Strip.FINAL in self._strip
-            return None if dropped else event
+            merged = {**(self.usage or {}), **{k: v for k, v in usage.items() if v is not None}}
+            self.usage = merged
+            final = chunk and not obj.get("choices")
+            if final and Strip.FINAL in self._strip:
+                return None
+            if self._price is None or not (final or _ends_usage(obj)):
+                return event
+            # The merged record: an Anthropic delta may carry only part of the usage.
+            priced = _with_cost(obj, self._price(merged))
+            return event.replace(line, b"data: " + compact_json(priced), 1)
         return event
 
     def _running_usage(self, event: bytes, line: bytes, chunk: dict, usage: dict) -> bytes:
@@ -253,5 +298,4 @@ class SseUsageFilter:
         # about 5.6 us a chunk, some 11% of the relay loop at 20k chunks/s; cut the
         # usage out of the bytes instead if the gateway's CPU ever shows it.
         rest = {k: v for k, v in chunk.items() if k != "usage"}
-        compact = json.dumps(rest, separators=(",", ":"), ensure_ascii=False)
-        return event.replace(line, b"data: " + compact.encode("utf-8", "surrogatepass"), 1)
+        return event.replace(line, b"data: " + compact_json(rest), 1)

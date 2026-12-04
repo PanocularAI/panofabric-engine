@@ -78,9 +78,10 @@ def cost_text(usd: float) -> str:
     return text + "0" if text.endswith(".") else text
 
 
-def priced_body(body: bytes, prices: Prices) -> tuple[bytes, str | None]:
-    """A non-streaming JSON answer with `usage.cost` added, and its cost header value;
-    `body` itself and None when it has no usage record."""
+def priced_body(body: bytes, prices: Prices) -> tuple[bytes, dict | None]:
+    """A non-streaming JSON answer with `usage.cost` added, and that usage record (for
+    the meter, which needs not parse the body again); `body` itself and None when it
+    has no usage record."""
     try:
         obj = parse_json(body)
     except ValueError:
@@ -88,5 +89,5 @@ def priced_body(body: bytes, prices: Prices) -> tuple[bytes, str | None]:
     usage = obj.get("usage") if isinstance(obj, dict) else None
     if not isinstance(usage, dict):
         return body, None
-    usd = prices.cost(usage)
-    return compact_json({**obj, "usage": {**usage, "cost": usd}}), cost_text(usd)
+    priced = {**usage, "cost": prices.cost(usage)}
+    return compact_json({**obj, "usage": priced}), priced

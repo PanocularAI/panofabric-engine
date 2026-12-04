@@ -64,7 +64,7 @@ from dataclasses import dataclass
 import aiohttp
 from aiohttp import web
 
-from panoengine.serve.gateway.cost import COST_HEADER, Prices, priced_body
+from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
 from panoengine.serve.gateway.fleet import (
     DRAIN_S,
     SESSION_HEADER,
@@ -220,8 +220,14 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
 
 
 async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
-                      counts: Counts, *, content_type: str) -> None:
-    """A whole body to the client, its usage record read from it at the end."""
+                      counts: Counts, *, content_type: str, usage: dict | None) -> None:
+    """A whole body to the client, its usage record read from it at the end (`usage`
+    when the gateway read it already, pricing the answer)."""
+    if usage is not None:
+        async for chunk in chunks:
+            await resp.write(chunk)
+        counts.add_usage(usage)
+        return
     # Only a JSON body can hold a usage record; a body over the limit is
     # dropped from the tee for good, never patched together from what's left.
     kept = bytearray() if content_type == "application/json" else None
@@ -239,12 +245,14 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
 async def _read_whole(chunks: AsyncIterator[bytes]) -> tuple[bytes, bool]:
     """(the body, whether it is whole): read until it ends, or until it is past the
     tee's limit, when what was read so far is returned and the rest is not read."""
-    kept = bytearray()
+    parts: list[bytes] = []
+    size = 0
     async for chunk in chunks:
-        kept += chunk
-        if len(kept) > _TEE_LIMIT:
-            return bytes(kept), False
-    return bytes(kept), True
+        parts.append(chunk)
+        size += len(chunk)
+        if size > _TEE_LIMIT:
+            return b"".join(parts), False
+    return b"".join(parts), True
 
 
 async def _then(head: bytes, rest: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
@@ -255,16 +263,18 @@ async def _then(head: bytes, rest: AsyncIterator[bytes]) -> AsyncIterator[bytes]
 
 
 async def _priced(chunks: AsyncIterator[bytes], headers: dict[str, str],
-                  prices: Prices) -> AsyncIterator[bytes]:
+                  prices: Prices) -> tuple[AsyncIterator[bytes], dict | None]:
     """A JSON answer read whole, with its cost added to its usage record and to
-    `headers` (the answer's, not sent yet). One past the tee's limit goes on as it
-    came, without a cost: it is metered without usage too."""
+    `headers` (the answer's, not sent yet): its body, and that usage record (None
+    without one). One past the tee's limit goes on as it came, without a cost: it is
+    metered without usage too."""
     body, whole = await _read_whole(chunks)
+    usage = None
     if whole:
-        body, cost = priced_body(body, prices)
-        if cost is not None:
-            headers[COST_HEADER] = cost
-    return _then(body, chunks)
+        body, usage = priced_body(body, prices)
+        if usage is not None:
+            headers[COST_HEADER] = cost_text(usage["cost"])
+    return _then(body, chunks), usage
 
 
 class Gateway:
@@ -569,15 +579,15 @@ class Gateway:
                                                  _FAILED_BODY_S)
                         return _Failed(upstream.status, out_headers, kept)
                     kind = answer_kind(up.path, upstream.status, upstream.content_type)
-                    chunks = self._chunks(upstream, flight, kind)
+                    chunks, usage = self._chunks(upstream, flight, kind), None
                     if up.prices is not None and upstream.content_type == "application/json":
-                        chunks = await _priced(chunks, out_headers, up.prices)
+                        chunks, usage = await _priced(chunks, out_headers, up.prices)
                     resp = web.StreamResponse(status=upstream.status,
                                               headers=out_headers)
                     await resp.prepare(request)
                     if counts is not None and upstream.status >= 400:
                         counts.errors += 1
-                    await self._relay(upstream, resp, up, chunks)
+                    await self._relay(upstream, resp, up, chunks, usage)
                     await resp.write_eof()
                     return resp
         except (aiohttp.ClientError, TimeoutError) as exc:
@@ -631,9 +641,9 @@ class Gateway:
             self.fleet.observe(flight, kind)
 
     async def _relay(self, upstream: aiohttp.ClientResponse, resp: web.StreamResponse,
-                     up: _Upstream, chunks: AsyncIterator[bytes]) -> None:
+                     up: _Upstream, chunks: AsyncIterator[bytes], usage: dict | None) -> None:
         """Copy the backend's body (`chunks`) to the client, picking up its usage
-        record."""
+        record (`usage` when it was read already)."""
         counts = up.counts
         if counts is None:
             async for chunk in chunks:
@@ -642,7 +652,8 @@ class Gateway:
         if upstream.content_type == "text/event-stream":
             await _relay_stream(chunks, resp, counts, strip=up.strip, prices=up.prices)
         else:
-            await _relay_body(chunks, resp, counts, content_type=upstream.content_type)
+            await _relay_body(chunks, resp, counts, content_type=upstream.content_type,
+                              usage=usage)
 
     # ---------------------------- admin ------------------------------ #
 

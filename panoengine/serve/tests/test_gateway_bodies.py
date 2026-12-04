@@ -25,6 +25,7 @@ from panoengine.serve.metering import (
     Strip,
     parse_json,
     usage_from_json,
+    usage_tokens,
 )
 from panoengine.serve.tests.test_gateway_routing import (
     ADMIN,
@@ -69,6 +70,22 @@ def test_odd_usage_fields_are_skipped_not_raised(usage):
     counts = Counts()
     counts.add_usage(usage)
     assert (counts.input_tokens, counts.output_tokens, counts.cached_tokens) == (0, 3, 0)
+
+
+# vLLM's Anthropic /v1/messages usage once it reports cached tokens: Anthropic's own
+# meaning, where input_tokens counts only the prompt tokens that were neither read from
+# nor written to the cache.
+@pytest.mark.parametrize(("usage", "tokens"), [
+    ({"input_tokens": 1000, "output_tokens": 50, "cache_read_input_tokens": 0},
+     (1000, 50, 0)),   # a fresh prompt
+    ({"input_tokens": 200, "output_tokens": 50, "cache_read_input_tokens": 800},
+     (1000, 50, 800)),   # the same prompt again: most of it from the cache
+    ({"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 800,
+      "cache_creation_input_tokens": 100}, (1000, 50, 800)),
+    ({"input_tokens": 1000, "output_tokens": 0}, (1000, 0, 0)),   # message_start
+])
+def test_an_anthropic_usage_record_counts_its_cached_prompt_tokens(usage, tokens):
+    assert usage_tokens(usage) == tokens
 
 
 def test_a_well_formed_usage_record_still_counts_in_either_naming():

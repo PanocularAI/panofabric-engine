@@ -11,7 +11,9 @@
 #
 # Token counts come from the response's `usage` record, in either naming: OpenAI
 # chat/completions (`prompt_tokens`, `completion_tokens`) or the Responses and
-# Anthropic Messages APIs (`input_tokens`, `output_tokens`). A non-streaming
+# Anthropic Messages APIs (`input_tokens`, `output_tokens`). The Messages API counts
+# cached prompt tokens apart (`cache_read_input_tokens`, `cache_creation_input_tokens`,
+# not in `input_tokens`), so its prompt is the sum of the three. A non-streaming
 # response carries it in its JSON body. A chat/completions stream carries it only
 # when the client asked (`stream_options.include_usage`), so the gateway asks on
 # the client's behalf and drops that extra final event before the client sees it.
@@ -65,13 +67,17 @@ def _tokens(value: object) -> int:
 
 def usage_tokens(usage: dict) -> tuple[int, int, int]:
     """(prompt, completion, cached prompt) tokens of one response's usage record, in
-    either API's field names. It comes from a backend mid-relay, so an odd field
-    counts 0, never raises."""
-    prompt = _tokens(usage.get("prompt_tokens")) or _tokens(usage.get("input_tokens"))
+    either API's field names (see the module comment). It comes from a backend
+    mid-relay, so an odd field counts 0, never raises."""
+    cache_read = _tokens(usage.get("cache_read_input_tokens"))
+    prompt = _tokens(usage.get("prompt_tokens")) or (
+        _tokens(usage.get("input_tokens")) + cache_read
+        + _tokens(usage.get("cache_creation_input_tokens")))
     completion = _tokens(usage.get("completion_tokens")) or _tokens(usage.get("output_tokens"))
     details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
-    cached = _tokens(details.get("cached_tokens")) if isinstance(details, dict) else 0
+    cached = _tokens(details.get("cached_tokens")) if isinstance(details, dict) else cache_read
     return prompt, completion, cached
+
 
 
 def compact_json(obj: object) -> bytes:

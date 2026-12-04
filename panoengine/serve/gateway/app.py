@@ -108,13 +108,14 @@ READ_TIMEOUT_S = 1800.0
 # 3 = draining targets, fleet /metrics, retries, sticky sessions, admission.
 # 4 = per-key rpm_limit, X-Request-Id on every /v1/* answer, `_playground` metering.
 # 5 = `capabilities` in /gateway/health, keys blocked for budget (402).
-# 6 = per-token prices, cost on each answer (`cost`).
+# 6 = per-token prices, cost on each answer (`cost`); the Messages API's cached prompt
+#     tokens metered as prompt tokens (`cached-usage`).
 GATEWAY_VERSION = 6
 # What this gateway does, by name, in /gateway/health: the control plane requires
 # the ones a run uses before it announces the endpoint. Features are announced here;
 # the version moves only with a new contract. `prefix-routing` is added when on.
 CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
-                "upstream-guard", "budget-block", "latency", "cost")
+                "upstream-guard", "budget-block", "latency", "cost", "cached-usage")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2

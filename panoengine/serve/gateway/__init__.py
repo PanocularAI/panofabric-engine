@@ -11,6 +11,8 @@
 #   latency.py        how long each replica takes to answer, streamed and whole apart
 #   prefix.py         prefix routing's key: the head of a prompt, digested
 #   cost.py           per-token prices, and the cost each answer reports
+#   rewrite.py        a request's priority by its key's tier, and the adapter it is
+#                     metered under
 #   colocated.py      co-located mode: the backend runs as the gateway's child
 #   cli.py            the command line
 # This package re-exports the names callers import from `panoengine.serve.gateway`.

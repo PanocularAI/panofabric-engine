@@ -25,6 +25,10 @@
 # GETs (the dashboard's model/metrics panels) are not metered, and anything else
 # it sends is the dashboard / CLI playground, metered under `_playground`.
 #
+# Paths: the gateway decides what to rewrite, meter and time on the path it forwards,
+# and forwards only a canonical one (see _canonical): any other spelling of a route
+# gets 404, and a backend's redirect is relayed, never followed.
+#
 # Request ids: every /v1/* answer carries `X-Request-Id`, the client's own when it
 # sent a usable one (<= 128 visible ASCII characters), else a fresh one. The backend
 # gets that id (a client's with a random suffix, as vLLM uses it as its engine
@@ -44,9 +48,12 @@
 # goes to the replica that holds its prompt prefix while that replica's load allows
 # (prefix.py for the key, fleet.py for the rule), so the backend's prefix cache hits.
 #
-# Cost: with prices (cost.py), a metered answer's usage record says what it cost. A
-# non-streaming JSON answer is then read whole before it is relayed, so its cost
-# header can go out first.
+# Cost: with prices (cost.py), a metered answer's usage record says what it cost, at
+# the prices its key's tier pays. A non-streaming JSON answer is then read whole before
+# it is relayed, so its cost header can go out first.
+#
+# Rewrites (rewrite.py): the priority a key's tier sets, and which adapter a request is
+# metered under.
 
 from __future__ import annotations
 
@@ -56,6 +63,7 @@ import hmac
 import json
 import logging
 import math
+import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Callable
@@ -63,6 +71,7 @@ from dataclasses import dataclass
 
 import aiohttp
 from aiohttp import web
+from yarl import URL
 
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
 from panoengine.serve.gateway.fleet import (
@@ -81,6 +90,7 @@ from panoengine.serve.gateway.keys import (
 )
 from panoengine.serve.gateway.latency import Kind, answer_kind
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
+from panoengine.serve.gateway.rewrite import DROPPED_HEADERS, Rewrites
 from panoengine.serve.metering import (
     GENERATION_ROUTES,
     Counts,
@@ -88,6 +98,7 @@ from panoengine.serve.metering import (
     Strip,
     UsageMeter,
     ask_for_stream_usage,
+    compact_json,
     parse_json,
     usage_from_json,
 )
@@ -112,13 +123,15 @@ READ_TIMEOUT_S = 1800.0
 # 4 = per-key rpm_limit, X-Request-Id on every /v1/* answer, `_playground` metering.
 # 5 = `capabilities` in /gateway/health, keys blocked for budget (402).
 # 6 = per-token prices, cost on each answer (`cost`); the Messages API's cached prompt
-#     tokens metered as prompt tokens (`cached-usage`).
+#     tokens metered as prompt tokens (`cached-usage`); then priorities and prices by
+#     key tier (`priority-tiers`), usage per adapter (`adapter-metering`).
 GATEWAY_VERSION = 6
 # What this gateway does, by name, in /gateway/health: the control plane requires
 # the ones a run uses before it announces the endpoint. Features are announced here;
 # the version moves only with a new contract. `prefix-routing` is added when on.
 CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
-                "upstream-guard", "budget-block", "latency", "cost", "cached-usage")
+                "upstream-guard", "budget-block", "latency", "cost", "cached-usage",
+                "priority-tiers", "adapter-metering")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -140,6 +153,22 @@ _MAX_REQUEST_ID = 128
 # completion's JSON is far smaller; a bigger body (a huge embeddings batch) is
 # passed through unmetered rather than held in memory.
 _TEE_LIMIT = 8 * 1024 * 1024
+
+
+# One path segment of a canonical path: characters no backend decodes or normalises.
+_SEGMENT = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@-]+")
+
+
+def _canonical(path: str) -> bool:
+    """Whether `path` (decoded) is the only spelling of itself: no trailing slash, no
+    empty, "." or ".." segment, nothing left to decode. A backend that normalises paths
+    would route any other spelling of a route to that route, past what the gateway
+    decided on the spelling it saw."""
+    if path == "/":
+        return True
+    head, *segments = path.split("/")
+    return head == "" and all(
+        _SEGMENT.fullmatch(s) and s not in (".", "..") for s in segments)
 
 
 def request_ids(request: web.Request) -> tuple[str, str]:
@@ -292,7 +321,8 @@ class Gateway:
                  served_name: str = "", health_interval_s: float = 5.0,
                  max_inflight: int = 0, drain_s: float = DRAIN_S,
                  read_timeout_s: float = READ_TIMEOUT_S, prefix_chars: int = PREFIX_CHARS,
-                 prices: Prices | None = None, clock: Callable[[], float] = time.monotonic):
+                 prices: Prices | None = None, rewrites: Rewrites = Rewrites(),
+                 clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
         if read_timeout_s <= 0:
@@ -321,6 +351,7 @@ class Gateway:
         self.capabilities = ((*CAPABILITIES, "prefix-routing") if self.prefix_chars
                              else CAPABILITIES)
         self.prices = prices   # None: answers carry no cost
+        self.rewrites = rewrites
         self._clock = clock   # monotonic seconds: last bytes
         # Proxying, and probes + scrapes: separate pools (see _http).
         self._session: aiohttp.ClientSession | None = None
@@ -431,6 +462,11 @@ class Gateway:
     async def handle(self, request: web.Request) -> web.StreamResponse:
         # Stamped on the answer (see app()); the backend gets its own unique one.
         request["request_id"], backend_id = request_ids(request)
+        if not _canonical(request.path):
+            return web.json_response(
+                {"error": {"message": "Not found. Send the path without a trailing slash "
+                                      "or empty, '.' or '..' segments.",
+                           "type": "not_found_error"}}, status=404)
         entry = self.auth.entry_for(request)
         if entry is None:
             self.num_rejected += 1
@@ -441,22 +477,33 @@ class Gateway:
         metered = not (admin and request.method == "GET")
         # The control plane's own chats are the playground's: counted, but apart.
         meter_id = PLAYGROUND_KEY_ID if admin else key_id
-        counts = self.meter.counts(meter_id, self.served_name) if metered else None
-        # Counted like a capacity 429 below: in requests_total and the meter.
+
+        def counts_for(model: str) -> Counts | None:
+            return self.meter.counts(meter_id, model) if metered else None
+
+        # Counted like a capacity 429 below: in requests_total and the meter (under
+        # the base model: its body, which may name an adapter, is not read).
         if (refused := self._refusal(entry)) is not None:
-            return self._refused(counts, refused)
+            return self._refused(counts_for(self.served_name), refused)
         # Read the body first: from the pick below until _forward counts the
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
         generation = request.method == "POST" and request.path in GENERATION_ROUTES
         try:
-            req = parse_json(body) if generation else None
+            req = (parse_json(body) if generation or (
+                request.method == "POST" and self.rewrites.reads(request.path)) else None)
         except ValueError:
-            return self._refused(counts, self._unreadable())
+            return self._refused(counts_for(self.served_name), self._unreadable())
+        counts = counts_for(self.rewrites.metered_model(req, self.served_name))
+        if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
+            req = edited
         strip = Strip.NONE
         if counts is not None and generation:
+            # Serialises `req` (the rewrites included) exactly when it asks for usage.
             body, strip = ask_for_stream_usage(request.path, req, body)
+        if edited is not None and strip == Strip.NONE:
+            body = compact_json(req)
         session = request.headers.get(SESSION_HEADER) or None
         prefix = None if session else self._prefix_key(request.path, req)   # a session wins
         # The control plane's reads skip admission: the dashboard must still see
@@ -468,8 +515,10 @@ class Gateway:
             counts.requests += 1
         if target is None:
             return self._overloaded(entry, counts)
-        upstream = _Upstream(self._upstream_headers(request, backend_id), body, counts,
-                             strip, request.path, self.prices if counts is not None else None)
+        prices = (self.prices.for_tier(entry.tier)
+                  if self.prices is not None and counts is not None else None)
+        upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), body,
+                             counts, strip, request.path, prices)
         with self.fleet.keyed(prefix):   # entered with no await since the pick
             return await self._with_retries(request, target, upstream, session=session,
                                             cap=cap)
@@ -511,19 +560,22 @@ class Gateway:
             {"error": "every replica is at capacity; retry shortly"},
             status=429, headers={"Retry-After": str(_RETRY_AFTER_S)})
 
-    def _upstream_headers(self, request: web.Request, backend_id: str) -> dict[str, str]:
-        """The headers a backend gets for `request`."""
+    def _upstream_headers(self, request: web.Request, backend_id: str,
+                          tier: str | None) -> dict[str, str]:
+        """The headers a backend gets for `request` from a key of `tier`: never the
+        client's copies of the ones the gateway decides (rewrite.py)."""
         # The client's own bearer stops HERE (it was just checked); with
         # an upstream key the backend gets the internal one it was launched
         # with instead — that key is what makes a replica reachable only
         # THROUGH this gateway, since on a cloud launch its own port is public.
         # Drop every casing of the inbound header, or aiohttp would forward the
         # client's alongside ours.
-        drop = (_HOP_HEADERS | {REQUEST_ID_HEADER.lower()}
+        drop = (_HOP_HEADERS | DROPPED_HEADERS | {REQUEST_ID_HEADER.lower()}
                 | ({"authorization"} if self.upstream_key else set()))
         headers = {k: v for k, v in request.headers.items()
                    if k.lower() not in drop}
         headers[REQUEST_ID_HEADER] = backend_id
+        headers.update(self.rewrites.headers(tier))
         if self.upstream_key:
             headers["Authorization"] = f"Bearer {self.upstream_key}"
         return headers
@@ -556,7 +608,9 @@ class Gateway:
         the target failed before answering anything (a connect error, or a
         502/503 status) with `retries_left` to try another one: it holds that
         answer, for the client if nothing else can take the request."""
-        url = f"{target}{request.path_qs}"
+        # The (canonical) path the gateway decided on, and the query as the client sent it.
+        query = request.rel_url.raw_query_string
+        url = URL(f"{target}{request.path}{'?' if query else ''}{query}", encoded=True)
         counts = up.counts
         flight = self.fleet.begin(target)
         resp: web.StreamResponse | None = None
@@ -566,6 +620,7 @@ class Gateway:
                 self.fleet.track(target, flight)
                 async with self._http().request(
                     request.method, url, headers=up.headers, data=up.body,
+                    allow_redirects=False,
                     # sock_read: between two bytes, so only a backend that sends
                     # nothing at all for that long times out. connect: DNS and TCP
                     # (the pool has no cap, so nothing waits for a free connection).

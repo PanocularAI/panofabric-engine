@@ -1,0 +1,457 @@
+# Copyright (c) Panocular AI.
+#
+# What the gateway changes in a request (gateway/rewrite.py): the priority a key's
+# tier sets, and the adapter a request is metered under; and the prices a key's tier
+# pays (cost.py).
+# A fake backend over real sockets records the bodies it gets.
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from dataclasses import dataclass
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from multidict import CIMultiDictProxy
+from yarl import URL
+
+from panoengine.serve.gateway import key_digest, parse_key_set
+from panoengine.serve.gateway.cli import launch_from
+from panoengine.serve.gateway.cost import COST_HEADER, MAX_PRICE, Prices, parse_prices
+from panoengine.serve.gateway.rewrite import (
+    ADAPTERS_ENV,
+    PRIORITY_ENV,
+    BODY_PRIORITY_ROUTES,
+    Rewrites,
+    rewrites_from,
+)
+from panoengine.serve.tests.test_gateway_routing import ADMIN, KEY, _serve
+
+CHAT = "/v1/chat/completions"
+MESSAGES = "/v1/messages"
+FAST = {"Authorization": "Bearer kf"}
+FLEX = {"Authorization": "Bearer kx"}
+STANDARD = {"Authorization": "Bearer ks"}
+KEY_SET = {"set_hash": "h", "keys": [
+    {"key_id": "fast", "sha256": key_digest("kf"), "tier": "fast"},
+    {"key_id": "flex", "sha256": key_digest("kx"), "tier": "flex"},
+    {"key_id": "standard", "sha256": key_digest("ks")},
+]}
+USAGE = {"prompt_tokens": 1000, "completion_tokens": 500}
+# 1000 * 0.2 + 500 * 0.6 = 500 USD per million: 0.0005 at the standard prices.
+PRICES = Prices(input=0.2, output=0.6, cached_input=0.2, fast=2.0, flex=0.5)
+TARGETS = ["--targets", "http://127.0.0.1:1"]
+
+
+@dataclass(frozen=True)
+class Got:
+    """One request as the backend received it."""
+
+    path: str
+    body: dict
+    headers: CIMultiDictProxy[str]
+    raw: bytes
+
+    @property
+    def priority(self) -> int:
+        """The priority vLLM runs it at: its X-Vllm-Priority header when that reads as
+        an integer, else its body's (vLLM's own rule)."""
+        with contextlib.suppress(TypeError, ValueError):
+            return int(self.headers.get("X-Vllm-Priority"))  # type: ignore[arg-type]
+        return self.body.get("priority", 0)
+
+
+def _with(scenario, **gateway_kw) -> None:
+    """Run `scenario(s, base, gw, seen)` against a gateway (keys KEY_SET plus the
+    legacy KEY) over a fake backend that records each request it gets in `seen` (a
+    Got) and answers with USAGE, as a stream when asked to."""
+    seen: list[Got] = []
+
+    async def backend(request: web.Request) -> web.StreamResponse:
+        raw = await request.read()
+        body = json.loads(raw)
+        seen.append(Got(request.path, body, request.headers, raw))
+        if not body.get("stream"):
+            return web.json_response({"choices": [], "usage": USAGE})
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        final = {"object": "chat.completion.chunk", "choices": [], "usage": USAGE}
+        await resp.write(f"data: {json.dumps(final)}\n\ndata: [DONE]\n\n".encode())
+        await resp.write_eof()
+        return resp
+
+    async def main() -> None:
+        app = web.Application()
+        app.add_routes([web.post("/{path:.*}", backend)])
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            await _serve(lambda s, base, gw, fleet: scenario(s, base, gw, seen), [],
+                         extra=[f"http://127.0.0.1:{server.port}"], key_set=KEY_SET,
+                         **gateway_kw)
+        finally:
+            await server.close()
+
+    asyncio.run(main())
+
+
+async def _post(s, base: str, path: str, body: dict, headers: dict) -> int:
+    async with s.post(f"{base}{path}", data=json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json", **headers}) as r:
+        await r.read()
+        return r.status
+
+
+def _counters(gw) -> dict[tuple[str, str], dict]:
+    return {(c["key_id"], c["model"]): c for c in gw.meter.snapshot()["counters"]}
+
+
+PRIORITY = Rewrites(priority=True)
+
+
+# ---------------------------------------------------------------- priority -- #
+
+
+CASINGS = ["X-Vllm-Priority", "x-vllm-priority", "X-VLLM-PRIORITY"]
+# Every route the image's vLLM takes a priority on: from the header the gateway sets
+# (the first six), or from the body only (BODY_PRIORITY_ROUTES).
+PRIORITY_ROUTES = frozenset({
+    CHAT, "/v1/completions", "/v1/responses", MESSAGES, "/cohere/v2/chat", "/invocations",
+    *BODY_PRIORITY_ROUTES,
+})
+
+
+@pytest.mark.parametrize("path", sorted(PRIORITY_ROUTES))
+@pytest.mark.parametrize(("headers", "priority"), [(FAST, -1), (STANDARD, 0), (FLEX, 1)])
+def test_a_keys_tier_decides_the_priority_on_every_route_that_takes_one(path, headers, priority):
+    """Whatever the client sent, in its body or its priority header."""
+    async def scenario(s, base, gw, seen):
+        sent = {**headers, "X-Vllm-Priority": "-100"}
+        assert await _post(s, base, path, {"priority": -100}, sent) == 200
+        assert [(g.path, g.priority) for g in seen] == [(path, priority)]
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+@pytest.mark.parametrize("casing", CASINGS)
+def test_a_clients_priority_header_never_reaches_the_backend(casing):
+    async def scenario(s, base, gw, seen):
+        await _post(s, base, CHAT, {}, {**FLEX, casing: "-100"})
+        assert seen[0].headers.getall("X-Vllm-Priority", []) == []
+
+    _with(scenario)
+
+
+@pytest.mark.parametrize("casing", CASINGS)
+def test_with_priority_on_the_backend_gets_the_tiers_header_alone(casing):
+    async def scenario(s, base, gw, seen):
+        await _post(s, base, CHAT, {}, {**FLEX, casing: "-100"})
+        assert seen[0].headers.getall("X-Vllm-Priority") == ["1"]
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+@pytest.mark.parametrize("body", [
+    {"priority": -100},
+    {"priority": -100, "stream": True},
+    {"priority": -100, "stream": True,
+     "stream_options": {"include_usage": True, "continuous_usage_stats": True}},
+], ids=["whole", "stream", "stream-asking-for-usage"])
+def test_a_clients_own_priority_never_decides(body):
+    async def scenario(s, base, gw, seen):
+        await _post(s, base, CHAT, body, FLEX)
+        (got,) = seen
+        assert got.priority == 1
+        assert got.body["stream_options"] if body.get("stream") else "stream_options" not in got.body
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+def test_the_playground_and_legacy_keys_run_at_the_standard_priority():
+    async def scenario(s, base, gw, seen):
+        await _post(s, base, CHAT, {"priority": -5}, {**ADMIN, "X-Vllm-Priority": "-5"})
+        await _post(s, base, CHAT, {"priority": -5}, {**KEY, "X-Vllm-Priority": "-5"})
+        assert [g.priority for g in seen] == [0, 0]
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+@pytest.mark.parametrize("path", [CHAT, MESSAGES, "/invocations"])
+def test_a_route_that_reads_the_priority_header_gets_its_body_as_sent(path):
+    raw = b'{"priority":  -100, "x": 1}'
+
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}{path}", data=raw, headers=FLEX) as r:
+            assert r.status == 200
+        assert (seen[0].raw, seen[0].priority) == (raw, 1)
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+@pytest.mark.parametrize("path", sorted(BODY_PRIORITY_ROUTES))
+def test_a_body_already_at_its_tiers_priority_is_forwarded_as_sent(path):
+    raw = b'{"priority":  1, "x": 1}'
+
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}{path}", data=raw, headers=FLEX) as r:
+            assert r.status == 200
+        assert seen[0].raw == raw
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+@pytest.mark.parametrize("path", sorted(BODY_PRIORITY_ROUTES))
+@pytest.mark.parametrize("sent", [True, 1.0, "1"])
+def test_a_body_priority_of_another_type_is_rewritten(path, sent):
+    async def scenario(s, base, gw, seen):
+        await _post(s, base, path, {"priority": sent}, FLEX)
+        assert type(seen[0].body["priority"]) is int
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+def test_without_priority_on_a_body_is_forwarded_byte_for_byte():
+    raw = b'{"priority":  -100, "x": 1}'
+
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}{CHAT}", data=raw, headers=FLEX) as r:
+            assert r.status == 200
+        assert seen[0].raw == raw
+
+    _with(scenario)
+
+
+@pytest.mark.parametrize("header", [
+    "X-Amzn-SageMaker-Adapter-Identifier", "x-amzn-sagemaker-adapter-identifier",
+    "X-Amzn-SageMaker-Adapter-Alias"])
+def test_a_clients_adapter_header_never_reaches_the_backend(header):
+    """The backend's /invocations would take the model from it over the body's, which
+    metering reads; a client names its adapter in the body's `model`."""
+    async def scenario(s, base, gw, seen):
+        await _post(s, base, "/invocations", {"model": "m"}, {**FLEX, header: "support-bot"})
+        assert header.lower() not in {k.lower() for k in seen[0].headers}
+
+    _with(scenario)
+
+
+def test_an_unreadable_body_on_a_body_priority_route_is_refused_with_400():
+    """Its priority could not be set, so it never reaches a backend."""
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}/generative_scoring", data=b"not json",
+                          headers=FLEX) as r:
+            assert r.status == 400
+        assert seen == []
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+# ------------------------------------------------------------ path spellings -- #
+
+
+@pytest.mark.parametrize("path", [
+    "/v1/chat/completions/", "/v1/./chat/completions", "/v1/x/../chat/completions",
+    "//v1/chat/completions", "/v1//chat/completions", "/v1/%2e/chat/completions",
+    "/v1/chat%2F%2Fcompletions", "/v1/chat/completions%2F", "/v1/chat/%2525",
+])
+def test_another_spelling_of_a_route_gets_404_and_reaches_no_backend(path):
+    """The gateway decides on the path it forwards, and forwards only a path no backend
+    would normalise into another one."""
+    async def scenario(s, base, gw, seen):
+        body = json.dumps({"stream": True, "priority": -100}).encode()
+        async with s.post(URL(f"{base}{path}", encoded=True), data=body, headers=FLEX) as r:
+            assert r.status == 404
+        assert seen == []
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+def test_a_percent_encoded_route_is_forwarded_as_the_route_it_decodes_to():
+    """Decoded, it is the canonical path: that is what the backend gets, rewritten and
+    asked for its stream usage like any other request to it."""
+    async def scenario(s, base, gw, seen):
+        body = json.dumps({"stream": True}).encode()
+        url = URL(f"{base}/v1/chat/%63ompletions?trace=a%20b", encoded=True)
+        async with s.post(url, data=body, headers=FLEX) as r:
+            assert r.status == 200
+        (got,) = seen
+        assert (got.path, got.priority) == (CHAT, 1)
+        assert got.body["stream_options"]["include_usage"] is True
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+def test_a_query_string_reaches_the_backend_as_sent():
+    got: list[str] = []
+
+    async def take(request: web.Request) -> web.Response:
+        got.append(request.raw_path)
+        return web.json_response({})
+
+    async def main() -> None:
+        app = web.Application()
+        app.add_routes([web.post(CHAT, take)])
+        server = TestServer(app)
+        await server.start_server()
+
+        async def scenario(s, base, gw, fleet):
+            url = URL(f"{base}{CHAT}?a=%20b&c=d%2Fe", encoded=True)
+            async with s.post(url, json={}, headers=FLEX) as r:
+                assert r.status == 200
+
+        try:
+            await _serve(scenario, [], extra=[f"http://127.0.0.1:{server.port}"],
+                         key_set=KEY_SET)
+        finally:
+            await server.close()
+
+    asyncio.run(main())
+    assert got == [f"{CHAT}?a=%20b&c=d%2Fe"]
+
+
+def test_a_backends_redirect_is_relayed_never_followed():
+    hits: list[str] = []
+
+    async def redirect(request: web.Request) -> web.Response:
+        hits.append(request.path)
+        raise web.HTTPTemporaryRedirect("/elsewhere")
+
+    async def elsewhere(request: web.Request) -> web.Response:
+        hits.append(request.path)
+        return web.json_response({})
+
+    async def main() -> None:
+        app = web.Application()
+        app.add_routes([web.post(CHAT, redirect), web.post("/elsewhere", elsewhere)])
+        server = TestServer(app)
+        await server.start_server()
+
+        async def scenario(s, base, gw, fleet):
+            async with s.post(f"{base}{CHAT}", json={}, headers=FLEX,
+                              allow_redirects=False) as r:
+                assert r.status == 307
+
+        try:
+            await _serve(scenario, [], extra=[f"http://127.0.0.1:{server.port}"],
+                         key_set=KEY_SET)
+        finally:
+            await server.close()
+
+    asyncio.run(main())
+    assert hits == [CHAT]
+
+
+# -------------------------------------------------------- adapter metering -- #
+
+
+ADAPTERS = Rewrites(adapters=frozenset({"support-bot"}))
+
+
+@pytest.mark.parametrize(("model", "metered"), [
+    ("support-bot", "support-bot"), ("m", "m"), ("made-up", "m"), (["support-bot"], "m"),
+    (None, "m"),
+])
+def test_a_request_is_metered_under_its_adapter_else_the_base(model, metered):
+    async def scenario(s, base, gw, seen):
+        assert await _post(s, base, CHAT, {"model": model}, FLEX) == 200
+        assert list(_counters(gw)) == [("flex", metered)]
+        assert _counters(gw)[("flex", metered)]["input_tokens"] == 1000
+
+    _with(scenario, rewrites=ADAPTERS)
+
+
+def test_a_request_refused_before_its_body_is_read_counts_under_the_base():
+    blocked = {"set_hash": "b", "keys": [
+        {"key_id": "flex", "sha256": key_digest("kx"), "blocked": "budget"}]}
+
+    async def scenario(s, base, gw, seen):
+        gw.auth.replace(blocked)
+        assert await _post(s, base, CHAT, {"model": "support-bot"}, FLEX) == 402
+        assert _counters(gw)[("flex", "m")]["errors"] == 1
+
+    _with(scenario, rewrites=ADAPTERS)
+
+
+# ------------------------------------------------------------ tier prices -- #
+
+
+@pytest.mark.parametrize(("headers", "cost"), [
+    (FAST, "0.001"), (STANDARD, "0.0005"), (FLEX, "0.00025")])
+def test_an_answer_costs_its_keys_tier_multiple_of_the_prices(headers, cost):
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}{CHAT}", json={}, headers=headers) as r:
+            assert r.headers[COST_HEADER] == cost
+            assert (await r.json())["usage"]["cost"] == float(cost)
+
+    _with(scenario, prices=PRICES)
+
+
+def test_a_flex_stream_reports_the_flex_cost():
+    async def scenario(s, base, gw, seen):
+        body = {"stream": True, "stream_options": {"include_usage": True}}
+        async with s.post(f"{base}{CHAT}", json=body, headers=FLEX) as r:
+            text = await r.text()
+        usage = json.loads(text.split("data: ")[1])["usage"]
+        assert usage["cost"] == 0.00025
+
+    _with(scenario, prices=PRICES)
+
+
+def test_tier_multipliers_default_to_one():
+    prices = parse_prices('{"input": 1, "output": 2, "tiers": {"flex": 0.5}}')
+    assert (prices.fast, prices.flex) == (1.0, 0.5)
+    assert prices.for_tier("fast") == prices.for_tier(None) == Prices(1.0, 2.0, 1.0)
+
+
+@pytest.mark.parametrize("tiers", [
+    "[2]", '{"fast": -1}', f'{{"flex": {MAX_PRICE + 1}}}', '{"fast": "2"}',
+    '{"fast": true}', '{"fast": NaN}', '{"premium": 2}', "null",
+])
+def test_a_malformed_tier_multiplier_is_refused(tiers):
+    with pytest.raises(ValueError, match="tiers"):
+        parse_prices(f'{{"input": 1, "output": 1, "tiers": {tiers}}}')
+
+
+# ------------------------------------------------------------ the key set -- #
+
+
+@pytest.mark.parametrize("tier", ["premium", "", 1, ["fast"]])
+def test_a_key_set_with_an_unknown_tier_is_refused(tier):
+    with pytest.raises(ValueError, match="tier"):
+        parse_key_set({"keys": [{"key_id": "a", "sha256": "0" * 64, "tier": tier}]})
+
+
+def test_a_keys_tier_is_read_from_the_key_set():
+    _, keys = parse_key_set(KEY_SET)
+    assert {e.key_id: e.tier for e in keys.values()} == {
+        "fast": "fast", "flex": "flex", "standard": None}
+
+
+# ---------------------------------------------------------- the settings -- #
+
+
+def test_the_command_line_reads_the_rewrites_from_the_environment():
+    env = {PRIORITY_ENV: "on", ADAPTERS_ENV: '["support-bot", "legal-bot"]'}
+    assert launch_from(TARGETS, env).gateway.rewrites == Rewrites(
+        priority=True, adapters=frozenset({"support-bot", "legal-bot"}))
+    assert launch_from(TARGETS, {}).gateway.rewrites == Rewrites()
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    (PRIORITY_ENV, "yes"),
+    (ADAPTERS_ENV, "support-bot"),
+    (ADAPTERS_ENV, '{"support-bot": 1}'),
+    (ADAPTERS_ENV, '["support-bot", ""]'),
+    (ADAPTERS_ENV, '["support-bot", 2]'),
+])
+def test_a_setting_that_does_not_read_exits_2_naming_it(name, value, capsys):
+    with pytest.raises(SystemExit) as exit_:
+        launch_from(TARGETS, {name: value})
+    assert exit_.value.code == 2
+    assert name in capsys.readouterr().err
+
+
+def test_an_empty_setting_means_off():
+    assert rewrites_from({PRIORITY_ENV: "", ADAPTERS_ENV: ""}) == Rewrites()

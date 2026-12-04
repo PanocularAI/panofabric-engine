@@ -81,10 +81,10 @@ def usage_tokens(usage: dict) -> tuple[int, int, int]:
 
 
 def compact_json(obj: object) -> bytes:
-    """`obj` as the compact JSON a rewritten answer or event carries (a lone
-    surrogate a backend escaped in its JSON is passed on as it came)."""
-    text = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
-    return text.encode("utf-8", "surrogatepass")
+    """`obj` as the compact JSON a rewritten answer or event carries: ASCII, with
+    anything else escaped, so it is valid UTF-8 even when the backend escaped a lone
+    surrogate in its own JSON."""
+    return json.dumps(obj, separators=(",", ":")).encode("ascii")
 
 
 @dataclass

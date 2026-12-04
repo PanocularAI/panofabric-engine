@@ -245,3 +245,79 @@ def test_a_priced_answer_whose_backend_dies_mid_body_is_a_502():
         assert gw.meter.snapshot()["counters"][0]["errors"] == 1
 
     _with(scenario, route=_dies_mid_body, prices=PRICES)
+
+
+# ------------------------------------------------------- other APIs' usage events -- #
+
+
+def test_an_anthropic_answer_is_priced_on_its_whole_prompt():
+    body = json.dumps({"type": "message", "usage": {
+        "input_tokens": 600, "output_tokens": 500, "cache_read_input_tokens": 400}}).encode()
+    priced, usage = priced_body(body, PRICES)
+    assert usage is not None
+    assert json.loads(priced)["usage"]["cost"] == usage["cost"] == COST
+
+
+# ------------------------------------------------------------- what is relayed -- #
+
+
+LONE = b'{"choices": [{"message": {"content": "caf\\u00e9 \\ud800"}}], "usage": %s}'
+
+
+def test_a_rewritten_answer_stays_valid_utf8_with_a_lone_surrogate():
+    body = LONE % json.dumps(USAGE).encode()
+    priced, _ = priced_body(body, PRICES)
+    assert json.loads(priced.decode("utf-8"))["choices"] == json.loads(body)["choices"]
+
+
+def test_a_stripped_running_usage_chunk_stays_valid_utf8_with_a_lone_surrogate():
+    sse = SseUsageFilter(strip=Strip.RUNNING)
+    chunk = (b'data: {"object": "chat.completion.chunk", "choices": [{"index": 0, '
+             b'"delta": {"content": "\\ud800"}}], "usage": {"prompt_tokens": 1, '
+             b'"completion_tokens": 1}}\n\n')
+    out = sse.feed(chunk)
+    assert json.loads(out.decode("utf-8")[6:])["choices"][0]["delta"]["content"] == "\ud800"
+
+
+@pytest.mark.parametrize("raw", ['{"input": 1000001, "output": 1}',
+                                 '{"input": 1, "output": 1e300}',
+                                 '{"input": 1, "output": 1, "cached_input": 2e6}'])
+def test_a_price_over_a_million_dollars_per_million_tokens_is_refused(raw):
+    with pytest.raises(ValueError, match="1000000"):
+        parse_prices(raw)
+
+
+def test_a_price_of_a_million_dollars_per_million_tokens_is_taken():
+    assert parse_prices('{"input": 1000000, "output": 0}').input == 1e6
+
+
+def _answer(status: int, content_type: str, body: bytes, headers: dict | None = None):
+    async def route(request: web.Request) -> web.Response:
+        return web.Response(status=status, body=body, content_type=content_type,
+                            headers=headers or {})
+    return route
+
+
+@pytest.mark.parametrize(("status", "content_type"), [(400, "application/json"),
+                                                      (200, "text/plain")])
+def test_a_priced_error_or_non_json_answer_is_relayed_as_it_came(status, content_type):
+    body = json.dumps({"error": "x", "usage": USAGE}).encode()
+
+    async def scenario(s, base, gw, fleet):
+        async with s.post(f"{base}{CHAT}", json={}, headers=KEY) as r:
+            assert (r.status, await r.read()) == (status, body)
+            assert COST_HEADER not in r.headers
+
+    _with(scenario, route=_answer(status, content_type, body), prices=PRICES)
+
+
+@pytest.mark.parametrize("prices", [None, PRICES])
+def test_a_backends_own_cost_header_never_reaches_the_client(prices):
+    route = _answer(200, "application/json", json.dumps({"usage": USAGE}).encode(),
+                    {"x-panofabric-COST": "999"})
+
+    async def scenario(s, base, gw, fleet):
+        async with s.post(f"{base}{CHAT}", json={}, headers=KEY) as r:
+            assert r.headers.getall(COST_HEADER, []) == ([] if prices is None else ["0.00044"])
+
+    _with(scenario, route=route, prices=prices)

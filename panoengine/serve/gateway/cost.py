@@ -3,13 +3,13 @@
 # Per-token prices: what an endpoint's owner charges for it, set at launch through
 # PANOFABRIC_GATEWAY_PRICES as JSON, USD per million tokens:
 #   {"input": 0.2, "output": 0.6, "cached_input": 0.05}
-# `cached_input` defaults to `input`. With prices, every answer that carries a usage
-# record reports its cost: a non-streaming one in an X-PanoFabric-Cost header (USD, a
-# decimal string) and as `usage.cost`; a chat/completions stream as `usage.cost` in
-# its final usage event, when the client asked for that event. Without prices,
-# answers pass through as they always did. The cost is that of the tokens the
-# gateway meters (metering.py reads them), so a sum of answers' costs is the tokens
-# counted times the prices.
+# `cached_input` defaults to `input`. With prices, every successful answer that
+# carries a usage record reports its cost: a non-streaming JSON one in an
+# X-PanoFabric-Cost header (USD, a decimal string) and as `usage.cost`; a
+# chat/completions stream as `usage.cost` in its final usage event, when the client
+# asked for that event. Without prices, answers pass through as they always did. The
+# cost is that of the tokens the gateway meters (metering.py reads them), so a sum of
+# answers' costs is the tokens counted times the prices.
 
 from __future__ import annotations
 
@@ -24,6 +24,9 @@ COST_HEADER = "X-PanoFabric-Cost"
 # Costs are rounded to this many decimal places of a dollar, so the header and
 # `usage.cost` say the same number.
 _PLACES = 10
+# The most a price may be, USD per million tokens: far past any real one, and low
+# enough that no count of tokens can make a cost overflow to infinity.
+MAX_PRICE = 1_000_000
 _FIELDS = ("input", "output", "cached_input")
 
 
@@ -64,11 +67,11 @@ def parse_prices(raw: str) -> Prices:
 
 
 def _price(name: str, value: object) -> float:
-    """One price: a finite, non-negative number (never a bool)."""
+    """One price: a number from 0 to MAX_PRICE (never a bool)."""
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError(f"{name} must be a number, not {value!r}")
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"{name} must be finite and not negative, not {value!r}")
+    if not (math.isfinite(value) and 0 <= value <= MAX_PRICE):
+        raise ValueError(f"{name} must be from 0 to {MAX_PRICE}, not {value!r}")
     return float(value)
 
 

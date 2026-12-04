@@ -96,6 +96,9 @@ logger = logging.getLogger(__name__)
 
 _HOP_HEADERS = {"host", "content-length", "transfer-encoding", "connection",
                 "keep-alive", "te", "upgrade", "proxy-authorization"}
+# A backend's headers the client never gets: its body is relayed decoded, and the
+# cost header is the gateway's alone to send.
+_DROPPED_HEADERS = _HOP_HEADERS | {"content-encoding", COST_HEADER.lower()}
 
 # A backend may be silent for as long as a generation takes (vLLM, and the splice's
 # stage 0, send a non-streaming answer only once the whole generation is done), so
@@ -571,8 +574,7 @@ class Gateway:
                 ) as upstream:
                     flight.last_byte = self._clock()
                     out_headers = {k: v for k, v in upstream.headers.items()
-                                   if k.lower() not in _HOP_HEADERS
-                                   and k.lower() != "content-encoding"}
+                                   if k.lower() not in _DROPPED_HEADERS}
                     if retries_left and upstream.status in _RETRY_STATUSES:
                         logger.warning("target %s answered %d", target, upstream.status)
                         kept = await _read_up_to(upstream.content, _FAILED_BODY_LIMIT,
@@ -580,7 +582,8 @@ class Gateway:
                         return _Failed(upstream.status, out_headers, kept)
                     kind = answer_kind(up.path, upstream.status, upstream.content_type)
                     chunks, usage = self._chunks(upstream, flight, kind), None
-                    if up.prices is not None and upstream.content_type == "application/json":
+                    if (up.prices is not None and upstream.status < 400
+                            and upstream.content_type == "application/json"):
                         chunks, usage = await _priced(chunks, out_headers, up.prices)
                     resp = web.StreamResponse(status=upstream.status,
                                               headers=out_headers)

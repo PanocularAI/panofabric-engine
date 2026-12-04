@@ -79,7 +79,6 @@ def usage_tokens(usage: dict) -> tuple[int, int, int]:
     return prompt, completion, cached
 
 
-
 def compact_json(obj: object) -> bytes:
     """`obj` as the compact JSON a rewritten answer or event carries: ASCII, with
     anything else escaped, so it is valid UTF-8 even when the backend escaped a lone
@@ -175,6 +174,24 @@ def usage_from_json(body: bytes) -> dict | None:
     return usage if isinstance(usage, dict) else None
 
 
+def _ends_usage(event: dict) -> bool:
+    """Whether `event` holds its stream's final usage on the Responses API (the
+    `response` of `response.completed` and the other terminal events: earlier ones
+    have none) or the Anthropic Messages API (`message_delta`)."""
+    inner = event.get("response")
+    if isinstance(inner, dict) and isinstance(inner.get("usage"), dict):
+        return True
+    return event.get("type") == "message_delta" and isinstance(event.get("usage"), dict)
+
+
+def _with_cost(event: dict, cost: float) -> dict:
+    """`event` with `cost` in its usage record (_ends_usage says where that is)."""
+    inner = event.get("response")
+    if isinstance(inner, dict) and isinstance(inner.get("usage"), dict):
+        return {**event, "response": {**inner, "usage": {**inner["usage"], "cost": cost}}}
+    return {**event, "usage": {**event["usage"], "cost": cost}}
+
+
 # An SSE event ends at a blank line, in any of the spec's line endings.
 _EVENT_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
 # Buffered bytes with no event end in sight before the filter gives up on a stream.
@@ -185,10 +202,12 @@ class SseUsageFilter:
     """Passes a server-sent-events stream through event by event, keeping its final
     usage record (`usage`) and its chunks' running usage (`running`), and taking out
     what `strip` names: the usage-only final event, and the `usage` of each chunk
-    (that chunk is re-emitted as compact JSON without it). With `price`, a
-    chat/completions stream's usage-only final event that reaches the client is
-    re-emitted with `usage.cost` = price(its usage). Every other event is re-emitted
-    byte for byte."""
+    (that chunk is re-emitted as compact JSON without it). With `price`, the event
+    that ends the stream's usage is re-emitted with `cost` = price(the stream's usage)
+    in that usage record: a chat/completions stream's usage-only final event, when it
+    reaches the client; a Responses stream's event whose `response` has its usage
+    (`response.completed`); an Anthropic stream's `message_delta`. Every other event
+    is re-emitted byte for byte."""
 
     # ponytail: a stream that buffers _MAX_EVENT bytes without an event end is
     # passed through unparsed from then on and counted incomplete; token deltas
@@ -254,17 +273,16 @@ class SseUsageFilter:
             if not isinstance(usage, dict):
                 return event
             # latest non-null value per field: Anthropic repeats cumulative counts
-            self.usage = {
-                **(self.usage or {}),
-                **{k: v for k, v in usage.items() if v is not None},
-            }
+            merged = {**(self.usage or {}), **{k: v for k, v in usage.items() if v is not None}}
+            self.usage = merged
             final = chunk and not obj.get("choices")
             if final and Strip.FINAL in self._strip:
                 return None
-            if final and self._price is not None:
-                priced = {**obj, "usage": {**usage, "cost": self._price(usage)}}
-                return event.replace(line, b"data: " + compact_json(priced), 1)
-            return event
+            if self._price is None or not (final or _ends_usage(obj)):
+                return event
+            # The merged record: an Anthropic delta may carry only part of the usage.
+            priced = _with_cost(obj, self._price(merged))
+            return event.replace(line, b"data: " + compact_json(priced), 1)
         return event
 
     def _running_usage(self, event: bytes, line: bytes, chunk: dict, usage: dict) -> bytes:

@@ -5,10 +5,12 @@
 #   {"input": 0.2, "output": 0.6, "cached_input": 0.05}
 # `cached_input` defaults to `input`. With prices, every successful answer that
 # carries a usage record reports its cost: a non-streaming JSON one in an
-# X-PanoFabric-Cost header (USD, a decimal string) and as `usage.cost`; a
-# chat/completions stream as `usage.cost` in its final usage event, when the client
-# asked for that event. Without prices, answers pass through as they always did. The
-# cost is that of the tokens the gateway meters (metering.py reads them), so a sum of
+# X-PanoFabric-Cost header (USD, a decimal string) and as `usage.cost`; a stream as
+# `cost` in the usage record of the event that ends its usage (metering.py
+# SseUsageFilter: a chat/completions stream's final usage event, when the client asked
+# for it; a Responses stream's `response.completed`; a Messages stream's
+# `message_delta`). Without prices, answers pass through as they always did. The cost
+# is that of the tokens the gateway meters (metering.py reads them), so a sum of
 # answers' costs is the tokens counted times the prices.
 
 from __future__ import annotations

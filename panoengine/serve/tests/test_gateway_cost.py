@@ -250,6 +250,37 @@ def test_a_priced_answer_whose_backend_dies_mid_body_is_a_502():
 # ------------------------------------------------------- other APIs' usage events -- #
 
 
+def _sse(obj: dict, event: str | None = None) -> bytes:
+    head = f"event: {event}\n".encode() if event else b""
+    return head + b"data: " + json.dumps(obj).encode() + b"\n\n"
+
+
+def _data(out: bytes) -> dict:
+    return json.loads(next(line for line in out.splitlines() if line.startswith(b"data:"))[5:])
+
+
+def test_a_responses_stream_gives_the_cost_in_its_completed_event():
+    sse = SseUsageFilter(strip=Strip.NONE, price=PRICES.cost)
+    usage = {"input_tokens": 1000, "output_tokens": 500,
+             "input_tokens_details": {"cached_tokens": 400}}
+    done = {"type": "response.completed", "response": {"id": "r1", "usage": usage}}
+    out = sse.feed(_sse(done, "response.completed"))
+    assert out.startswith(b"event: response.completed\n")
+    assert _data(out)["response"]["usage"] == {**usage, "cost": COST}
+
+
+def test_an_anthropic_stream_gives_the_cost_of_the_whole_message_in_its_delta():
+    """vLLM's message_start says the whole prompt; its message_delta the uncached part
+    and the cache read. The delta carries the cost of the merged usage."""
+    sse = SseUsageFilter(strip=Strip.NONE, price=PRICES.cost)
+    start = {"type": "message_start",
+             "message": {"id": "m1", "usage": {"input_tokens": 1000, "output_tokens": 0}}}
+    assert sse.feed(_sse(start, "message_start")) == _sse(start, "message_start")
+    usage = {"input_tokens": 600, "output_tokens": 500, "cache_read_input_tokens": 400}
+    delta = {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage}
+    assert _data(sse.feed(_sse(delta, "message_delta")))["usage"] == {**usage, "cost": COST}
+
+
 def test_an_anthropic_answer_is_priced_on_its_whole_prompt():
     body = json.dumps({"type": "message", "usage": {
         "input_tokens": 600, "output_tokens": 500, "cache_read_input_tokens": 400}}).encode()

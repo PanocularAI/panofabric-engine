@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 
 import pytest
@@ -96,6 +97,155 @@ def test_a_pushed_limit_applies_to_the_next_request():
     _run(scenario, auth_required=True, key_set=_limited(None))
 
 
+# ---------------------------------------------------------- budget block -- #
+
+_BUDGET = {"error": {"message": "This key's workspace is over its budget; it is accepted "
+                                "again once the budget is raised or renewed.",
+                     "type": "budget_exceeded"}}
+
+
+def _with_blocked(rpm: int | None = None, *, blocked: object = "budget") -> dict:
+    """k1 (limited to `rpm`), and kb carrying `blocked` (by default: over its
+    workspace's budget)."""
+    doc = _limited(rpm)
+    doc["keys"].append({"key_id": "ik_b", "sha256": key_digest("kb"), "expires_at": None,
+                        "blocked": blocked})
+    return doc
+
+
+@pytest.mark.parametrize("blocked", [True, 1, ["budget"], {"reason": "budget"}])
+def test_a_key_set_with_a_block_that_is_not_a_string_is_refused(blocked):
+    with pytest.raises(ValueError, match="blocked"):
+        parse_key_set(_with_blocked(blocked=blocked))
+
+
+def test_a_key_marked_null_is_not_blocked():
+    _, keys = parse_key_set(_with_blocked(blocked=None))
+    assert keys[key_digest("kb")].blocked is None
+
+
+def test_a_push_with_a_malformed_block_is_refused_and_the_current_keys_kept():
+    async def scenario(s, base, gw, seen):
+        async with s.put(f"{base}/gateway/keys", json=_with_blocked(blocked=True),
+                         headers=ADMIN) as r:
+            assert r.status == 400
+        assert (await _chat(s, base, "k1"))[0] == 200
+        assert (await _chat(s, base, "kb"))[0] == 401   # the refused set never landed
+
+    _run(scenario, auth_required=True, key_set=_limited(None))
+
+
+def test_a_blocked_key_gets_402_without_reaching_a_backend_and_is_metered():
+    async def scenario(s, base, gw, seen):
+        status, text = await _chat(s, base, "kb")
+        assert (status, json.loads(text)) == (402, _BUDGET)
+        assert seen == []
+        row = (await _usage(s, base))[("ik_b", "served")]
+        assert (row["requests"], row["errors"]) == (1, 1)
+        assert (await _chat(s, base, "k1"))[0] == 200   # other keys are untouched
+
+    _run(scenario, auth_required=True, key_set=_with_blocked())
+
+
+@pytest.mark.parametrize("reason", ["suspended", ""])
+def test_a_key_blocked_for_another_reason_gets_a_generic_402(reason):
+    """A reason this gateway does not know still blocks that key (fail closed), and
+    the rest of the set still lands."""
+    async def scenario(s, base, gw, seen):
+        status, text = await _chat(s, base, "kb")
+        assert status == 402
+        assert json.loads(text)["error"]["type"] == "key_blocked"
+        assert seen == []
+        row = (await _usage(s, base))[("ik_b", "served")]
+        assert (row["requests"], row["errors"]) == (1, 1)
+        assert (await _chat(s, base, "k1"))[0] == 200
+
+    _run(scenario, auth_required=True, key_set=_with_blocked(blocked=reason))
+
+
+def test_blocking_a_key_that_is_serving_refuses_its_next_request():
+    async def scenario(s, base, gw, seen):
+        assert (await _chat(s, base, "kb"))[0] == 200
+        async with s.put(f"{base}/gateway/keys", json=_with_blocked(), headers=ADMIN) as r:
+            assert r.status == 200
+        status, text = await _chat(s, base, "kb")
+        assert (status, json.loads(text)) == (402, _BUDGET)
+        assert len(seen) == 1
+
+    _run(scenario, auth_required=True, key_set=_with_blocked(blocked=None))
+
+
+@pytest.mark.parametrize(("method", "path", "key", "status"), [
+    ("POST", "/v1/chat/completions", "kb", 402),
+    ("POST", "/v1/chat/completions", "k1", 429),
+    ("GET", "/metrics", "kb", 402),
+    ("GET", "/gateway/health", "k1", 401),
+    ("GET", "/gateway/usage", "k1", 401),
+    ("PUT", "/gateway/keys", "k1", 401),
+    ("POST", "/gateway/targets", "k1", 401),
+])
+def test_refusals_hold_where_a_fresh_response_is_falsy(monkeypatch, method, path, key, status):
+    """Where aiohttp's StreamResponse has no __bool__, a fresh response is an empty
+    mapping and so falsy: no refusal may depend on a response's truth value."""
+    monkeypatch.delattr(web.StreamResponse, "__bool__")
+
+    async def scenario(s, base, gw, seen):
+        await _chat(s, base, "k1")  # spend the one request a minute
+        async with s.request(method, f"{base}{path}", json={"model": "served"},
+                             headers={"Authorization": f"Bearer {key}"}) as r:
+            assert r.status == status
+        assert len(seen) == 1
+
+    _run(scenario, auth_required=True, key_set=_with_blocked(1))
+
+
+def test_a_blocked_key_spends_none_of_its_rate_limit():
+    """The block is checked before the rate limit: once lifted, the key still has
+    its whole bucket."""
+    async def scenario(s, base, gw, seen):
+        assert (await _chat(s, base, "kb"))[0] == 402
+        doc = _with_blocked(blocked=None)
+        doc["keys"][1]["rpm_limit"] = 1
+        async with s.put(f"{base}/gateway/keys", json=doc, headers=ADMIN) as r:
+            assert r.status == 200
+        assert (await _chat(s, base, "kb"))[0] == 200
+
+    blocked = _with_blocked()
+    blocked["keys"][1]["rpm_limit"] = 1
+    _run(scenario, auth_required=True, key_set=blocked)
+
+
+def test_the_next_push_without_the_mark_lifts_the_block():
+    async def scenario(s, base, gw, seen):
+        assert (await _chat(s, base, "kb"))[0] == 402
+        async with s.put(f"{base}/gateway/keys", json=_with_blocked(blocked=None),
+                         headers=ADMIN) as r:
+            assert r.status == 200
+        assert (await _chat(s, base, "kb"))[0] == 200
+
+    _run(scenario, auth_required=True, key_set=_with_blocked())
+
+
+def test_a_blocked_keys_metrics_reads_are_refused_too():
+    async def scenario(s, base, gw, seen):
+        async with s.get(f"{base}/metrics", headers={"Authorization": "Bearer kb"}) as r:
+            assert r.status == 402
+            assert await r.json() == _BUDGET
+
+    _run(scenario, auth_required=True, key_set=_with_blocked())
+
+
+def test_blocked_requests_count_in_requests_total_and_rejected_total():
+    async def scenario(s, base, gw, seen):
+        assert (await _chat(s, base, "kb"))[0] == 402
+        async with s.get(f"{base}/metrics", headers=ADMIN) as r:
+            lines = (await r.text()).splitlines()
+        assert "panofabric_gateway_requests_total 1" in lines
+        assert 'panofabric_gateway_rejected_total{reason="blocked"} 1' in lines
+
+    _run(scenario, auth_required=True, key_set=_with_blocked())
+
+
 # ------------------------------------------------------------ request id -- #
 
 
@@ -159,7 +309,7 @@ def test_an_unusable_client_request_id_is_replaced(bad):
     _run(scenario, auth_required=True, key_set=_limited(None))
 
 
-@pytest.mark.parametrize(("key", "status"), [("wrong", 401), ("k1", 429)])
+@pytest.mark.parametrize(("key", "status"), [("wrong", 401), ("k1", 429), ("kb", 402)])
 def test_a_refused_request_carries_a_request_id_too(key, status):
     async def scenario(s, base, gw, seen):
         await _chat(s, base, "k1")  # spend the one request a minute
@@ -168,7 +318,7 @@ def test_a_refused_request_carries_a_request_id_too(key, status):
             assert r.status == status
             assert r.headers["X-Request-Id"]
 
-    _run(scenario, auth_required=True, key_set=_limited(1))
+    _run(scenario, auth_required=True, key_set=_with_blocked(1))
 
 
 # ------------------------------------------------------------ playground -- #

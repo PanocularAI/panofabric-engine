@@ -21,6 +21,12 @@
 # usage events are merged, never summed, and the stream is counted once at its
 # end. A stream that ends without a usage record (client disconnect, backend
 # crash) is counted as `incomplete`, with its tokens unknown.
+#
+# A generation request's body must be JSON the gateway can parse (parse_json): it
+# answers 400 otherwise, as no backend could do useful work with it and its usage
+# could not be asked for. Nothing here raises on what a BACKEND sends: a response
+# or event nested past the parser's depth has no usage, and a usage field that is
+# not a non-negative integer is skipped.
 
 from __future__ import annotations
 
@@ -28,6 +34,27 @@ import json
 import re
 import secrets
 from dataclasses import asdict, dataclass
+
+# The model API's generation routes: the ones whose requests the gateway parses
+# (to ask for stream usage, route by prefix) and whose answers it times.
+GENERATION_ROUTES = frozenset({"/v1/chat/completions", "/v1/completions",
+                               "/v1/messages", "/v1/responses"})
+
+
+def parse_json(body: bytes) -> object:
+    """`body` parsed. Raises ValueError for anything that is not JSON, nested past
+    the parser's depth included (json.loads raises RecursionError for that)."""
+    try:
+        return json.loads(body)
+    except RecursionError as err:
+        raise ValueError("JSON nested too deep") from err
+
+
+def _tokens(value: object) -> int:
+    """A usage field's token count: a non-negative integer, else 0 (skipped)."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
 
 
 @dataclass
@@ -42,19 +69,17 @@ class Counts:
     incomplete: int = 0
 
     def add_usage(self, usage: dict) -> None:
-        """Add one response's usage record, in either API's field names."""
-        self.input_tokens += int(
-            usage.get("prompt_tokens") or usage.get("input_tokens") or 0
+        """Add one response's usage record, in either API's field names. It comes
+        from a backend mid-relay, so an odd field is skipped, never raised."""
+        self.input_tokens += _tokens(usage.get("prompt_tokens")) or _tokens(
+            usage.get("input_tokens")
         )
-        self.output_tokens += int(
-            usage.get("completion_tokens") or usage.get("output_tokens") or 0
+        self.output_tokens += _tokens(usage.get("completion_tokens")) or _tokens(
+            usage.get("output_tokens")
         )
-        details = (
-            usage.get("prompt_tokens_details")
-            or usage.get("input_tokens_details")
-            or {}
-        )
-        self.cached_tokens += int(details.get("cached_tokens") or 0)
+        details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+        if isinstance(details, dict):
+            self.cached_tokens += _tokens(details.get("cached_tokens"))
 
 
 class UsageMeter:
@@ -83,35 +108,28 @@ _STREAM_USAGE_PATHS = frozenset({"/v1/chat/completions", "/v1/completions"})
 _CHUNK_OBJECTS = frozenset({"chat.completion.chunk", "text_completion"})
 
 
-def ask_for_stream_usage(path: str, body: bytes) -> tuple[bytes, bool]:
-    """For a streaming chat/completions request, make the backend send its final
-    usage event.
+def ask_for_stream_usage(path: str, req: object, body: bytes) -> tuple[bytes, bool]:
+    """For a streaming chat/completions request (`req`, its `body` parsed), make the
+    backend send its final usage event.
 
     Returns the body to forward and whether to strip that event: True exactly when
     the gateway asked on the client's behalf, since a client that never asked may not
     expect an event with an empty `choices` list. Any other route, and anything that
     isn't a streaming JSON object, passes through untouched."""
-    if path not in _STREAM_USAGE_PATHS:
-        return body, False
-    try:
-        req = json.loads(body)
-    except ValueError:
-        return body, False
-    if not isinstance(req, dict) or not req.get("stream"):
+    if path not in _STREAM_USAGE_PATHS or not isinstance(req, dict) or not req.get("stream"):
         return body, False
     opts = req.get("stream_options")
     if not isinstance(opts, dict):
         opts = {}
     if opts.get("include_usage"):
         return body, False
-    req["stream_options"] = {**opts, "include_usage": True}
-    return json.dumps(req).encode(), True
+    return json.dumps({**req, "stream_options": {**opts, "include_usage": True}}).encode(), True
 
 
 def usage_from_json(body: bytes) -> dict | None:
     """The `usage` record of a non-streaming JSON response, if it has one."""
     try:
-        obj = json.loads(body)
+        obj = parse_json(body)
     except ValueError:
         return None
     usage = obj.get("usage") if isinstance(obj, dict) else None
@@ -167,7 +185,7 @@ class SseUsageFilter:
             if not line.startswith(b"data:"):
                 continue
             try:
-                obj = json.loads(line[5:].strip())
+                obj = parse_json(line[5:].strip())
             except ValueError:
                 return False
             if not isinstance(obj, dict):

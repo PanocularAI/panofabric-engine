@@ -252,7 +252,8 @@ def test_admin_health_names_the_gateways_capabilities():
             body = await r.json()
         assert body["version"] == 5
         assert body["capabilities"] == ["keys-digest", "usage", "draining", "rate-limit",
-                                        "request-id", "upstream-guard", "budget-block"]
+                                        "request-id", "upstream-guard", "budget-block",
+                                        "latency"]
 
     _run(scenario)
 
@@ -446,7 +447,7 @@ def test_add_usage_reads_input_output_token_names():
         ("/v1/chat/completions", b'{"stream": false}', False),
         ("/v1/chat/completions",
          b'{"stream": true, "stream_options": {"include_usage": true}}', False),
-        ("/v1/chat/completions", b"not json", False),
+        ("/v1/chat/completions", b"[1]", False),
         ("/v1/chat/completions", b'{"stream": true}', True),
         ("/v1/completions", b'{"stream": true}', True),
         ("/v1/messages", b'{"stream": true}', False),
@@ -455,7 +456,7 @@ def test_add_usage_reads_input_output_token_names():
 )
 def test_ask_for_stream_usage_only_rewrites_openai_streams_that_did_not_ask(
         path, body, strip):
-    out, stripped = ask_for_stream_usage(path, body)
+    out, stripped = ask_for_stream_usage(path, json.loads(body), body)
     assert stripped is strip
     assert (out != body) is strip
 

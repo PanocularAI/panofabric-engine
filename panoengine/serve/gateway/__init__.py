@@ -8,6 +8,7 @@
 #   keys.py           who may call: key set by digest, pseudo-keys, rate limits
 #   fleet.py          where requests go: targets, health, draining, picking
 #   fleet_metrics.py  the fleet's merged Prometheus metrics
+#   latency.py        how long each replica takes to answer, streamed and whole apart
 #   colocated.py      co-located mode: the backend runs as the gateway's child
 #   cli.py            the command line
 # This package re-exports the names callers import from `panoengine.serve.gateway`.

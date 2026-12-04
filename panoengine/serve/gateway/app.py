@@ -36,6 +36,9 @@
 # that finds every replica at N in-flight gets 429 + Retry-After instead of
 # queueing without bound (admin READS are exempt, so the dashboard still sees a
 # saturated fleet; playground chats are not).
+#
+# Latency: each successful answer is timed per replica, streamed and non-streamed
+# apart (latency.py), for /gateway/health and /metrics.
 
 from __future__ import annotations
 
@@ -67,11 +70,14 @@ from panoengine.serve.gateway.keys import (
     KeyRateLimiter,
     KeyRing,
 )
+from panoengine.serve.gateway.latency import Kind, answer_kind
 from panoengine.serve.metering import (
+    GENERATION_ROUTES,
     Counts,
     SseUsageFilter,
     UsageMeter,
     ask_for_stream_usage,
+    parse_json,
     usage_from_json,
 )
 
@@ -93,9 +99,10 @@ READ_TIMEOUT_S = 1800.0
 # 5 = `capabilities` in /gateway/health, keys blocked for budget (402).
 GATEWAY_VERSION = 5
 # What this gateway does, by name, in /gateway/health: the control plane requires
-# the ones a run uses before it announces the endpoint.
+# the ones a run uses before it announces the endpoint. Features added since 5 are
+# announced here only, not by a version bump.
 CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
-                "upstream-guard", "budget-block")
+                "upstream-guard", "budget-block", "latency")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -157,6 +164,7 @@ class _Upstream:
     body: bytes
     counts: Counts | None   # None when the request is not metered
     strip_usage: bool
+    path: str   # the route: whether its answer is timed (see latency.py)
 
 
 @dataclass(frozen=True)
@@ -241,6 +249,7 @@ class Gateway:
         self.num_overloaded = 0
         self.num_rate_limited = 0
         self.num_blocked = 0
+        self.num_bad_request = 0
         # Admission: requests in flight per target before the gateway answers
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
@@ -373,9 +382,14 @@ class Gateway:
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
+        generation = request.method == "POST" and request.path in GENERATION_ROUTES
+        try:
+            req = parse_json(body) if generation else None
+        except ValueError:
+            return self._refused(counts, self._unreadable())
         strip_usage = False
-        if counts is not None and request.method == "POST":
-            body, strip_usage = ask_for_stream_usage(request.path, body)
+        if counts is not None and generation:
+            body, strip_usage = ask_for_stream_usage(request.path, req, body)
         session = request.headers.get(SESSION_HEADER) or None
         # The control plane's reads skip admission: the dashboard must still see
         # a saturated fleet answering. Its playground chats are real load: capped.
@@ -387,7 +401,7 @@ class Gateway:
         if target is None:
             return self._overloaded(entry, counts)
         upstream = _Upstream(self._upstream_headers(request, backend_id), body, counts,
-                             strip_usage)
+                             strip_usage, request.path)
         return await self._with_retries(request, target, upstream, session=session, cap=cap)
 
     def _refused(self, counts: Counts | None, response: web.Response) -> web.Response:
@@ -398,6 +412,15 @@ class Gateway:
             counts.requests += 1
             counts.errors += 1
         return response
+
+    def _unreadable(self) -> web.Response:
+        """The 400 for a generation request whose body is not JSON the gateway can
+        parse (nested too deep included): no backend could do useful work with it."""
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": "The request body is not valid JSON, or is nested "
+                                  "too deeply to read.",
+                       "type": "invalid_request_error"}}, status=400)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
         """The 429 for a request every replica is too full to take (it is already
@@ -524,17 +547,26 @@ class Gateway:
     def _unavailable(self, target: str) -> str:
         return f"replica {self.replica_label(target)} unavailable"
 
-    async def _chunks(self, upstream: aiohttp.ClientResponse,
-                      flight: InFlight) -> AsyncIterator[bytes]:
-        """The backend's body as it arrives, noting when (see Fleet._end_requests)."""
+    async def _chunks(self, upstream: aiohttp.ClientResponse, flight: InFlight,
+                      kind: Kind | None) -> AsyncIterator[bytes]:
+        """The backend's body as it arrives, noting when (see Fleet._end_requests),
+        and the answer's time when it is timed as `kind` (see latency.py): a
+        streamed one's at its first byte, a whole one's once its last byte is
+        relayed (not if the relay fails first)."""
         async for chunk in upstream.content.iter_any():
             flight.last_byte = self._clock()
+            if kind == "stream":
+                self.fleet.observe(flight, kind)
+                kind = None   # timed at its first byte only
             yield chunk
+        if kind == "whole":
+            self.fleet.observe(flight, kind)
 
     async def _relay(self, upstream: aiohttp.ClientResponse, resp: web.StreamResponse,
                      up: _Upstream, flight: InFlight) -> None:
         """Copy the backend's body to the client, picking up its usage record."""
-        counts, chunks = up.counts, self._chunks(upstream, flight)
+        kind = answer_kind(up.path, upstream.status, upstream.content_type)
+        counts, chunks = up.counts, self._chunks(upstream, flight, kind)
         if counts is None:
             async for chunk in chunks:
                 await resp.write(chunk)
@@ -566,7 +598,8 @@ class Gateway:
             "key_set_hash": self.auth.set_hash,
             "targets": {t: {"healthy": fleet.healthy[t],
                             "inflight": fleet.inflight[t],
-                            "draining": t in fleet.draining}
+                            "draining": t in fleet.draining,
+                            "latency": fleet.latency.report(t)}
                         for t in [*fleet.targets, *fleet.draining]},
             "requests": self.num_requests,
             "rejected": self.num_rejected,
@@ -642,7 +675,8 @@ class Gateway:
                          lambda t: int(self.fleet.healthy.get(t, False))),
             *single("panofabric_gateway_requests_total", "counter",
                     "Requests to the model API past auth, those then refused for a "
-                    "blocked key, a rate limit or capacity included (see rejected_total).",
+                    "blocked key, a rate limit, capacity or a body that could not be "
+                    "read included (see rejected_total).",
                     f"panofabric_gateway_requests_total {self.num_requests}"),
             *single("panofabric_gateway_retries_total", "counter",
                     "Requests retried on another replica.",
@@ -655,10 +689,13 @@ class Gateway:
                     f'panofabric_gateway_rejected_total{{reason="rate_limit"}} '
                     f"{self.num_rate_limited}",
                     f'panofabric_gateway_rejected_total{{reason="blocked"}} '
-                    f"{self.num_blocked}"),
+                    f"{self.num_blocked}",
+                    f'panofabric_gateway_rejected_total{{reason="bad_request"}} '
+                    f"{self.num_bad_request}"),
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
                     f"panofabric_gateway_draining {len(self.fleet.draining)}"),
+            *self.fleet.latency.exposition({t: self.replica_label(t) for t in targets}),
         ]
         return "\n".join(lines) + "\n"
 
@@ -669,10 +706,10 @@ class Gateway:
         of the targets to drain (see Fleet.retarget)."""
         if (denied := self._require_admin(request)) is not None:
             return denied
-        body = await request.json()
         try:
+            body = await request.json()
             self.fleet.retarget(list(body["targets"]), list(body.get("draining") or []))
-        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
         logger.info("retargeted -> %s (draining: %s)", ", ".join(self.fleet.targets),
                     ", ".join(self.fleet.draining) or "none")
@@ -685,7 +722,7 @@ class Gateway:
             return denied
         try:
             self.auth.replace(await request.json())
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:   # RecursionError: JSON nested too deep
             return web.json_response({"error": str(exc)}, status=400)
         logger.info("key set %s: %d keys", self.auth.set_hash or "-", len(self.auth.keys))
         return web.json_response({"set_hash": self.auth.set_hash})

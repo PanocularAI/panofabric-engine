@@ -29,8 +29,9 @@ KEY = {"Authorization": "Bearer k"}
 
 class Backend:
     """A fake replica: answers chat with its name (or `status`), holds a request
-    while `hold` is clear, and serves `metrics` on /metrics. /v1/completions
-    streams one event, a second once `tick` is set, and ends once `hold` is."""
+    while `hold` is clear, and serves `metrics` on /metrics and a model list on
+    /v1/models. /v1/completions sends its headers, then one event once `first` is
+    set, a second once `tick` is, and ends once `hold` is."""
 
     def __init__(self, name: str, *, status: int = 200, metrics: str = "") -> None:
         self.name = name
@@ -38,6 +39,8 @@ class Backend:
         self.metrics = metrics
         self.hold = asyncio.Event()
         self.hold.set()
+        self.first = asyncio.Event()
+        self.first.set()
         self.tick = asyncio.Event()
         self.tick.set()
         self.health_status = 200
@@ -58,10 +61,14 @@ class Backend:
         async def metrics(request):
             return web.Response(text=self.metrics)
 
+        async def models(request):
+            return web.json_response({"data": [{"id": self.name}]})
+
         async def stream(request):
             self.seen += 1
             resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await resp.prepare(request)
+            await self.first.wait()
             await resp.write(b"data: 1\n\n")
             await self.tick.wait()
             await resp.write(b"data: 2\n\n")
@@ -72,6 +79,7 @@ class Backend:
 
         app = web.Application()
         app.add_routes([web.get("/health", health), web.get("/metrics", metrics),
+                        web.get("/v1/models", models),
                         web.post("/v1/chat/completions", chat),
                         web.post("/v1/completions", stream)])
         return app
@@ -548,7 +556,9 @@ def test_a_draining_target_finishes_its_requests_takes_no_new_ones_then_goes():
         gw.inflight[new.url] = 0
         await _push(s, base, [new.url], draining=[old.url])
         health = await _health(s, base)
-        assert health["targets"][old.url] == {"healthy": True, "inflight": 1, "draining": True}
+        old_health = health["targets"][old.url]
+        assert {k: old_health[k] for k in ("healthy", "inflight", "draining")} == {
+            "healthy": True, "inflight": 1, "draining": True}
         assert health["version"] == GATEWAY_VERSION
         for _ in range(3):
             assert (await _chat(s, base))[1]["backend"] == "new"

@@ -25,6 +25,10 @@
 # GETs (the dashboard's model/metrics panels) are not metered, and anything else
 # it sends is the dashboard / CLI playground, metered under `_playground`.
 #
+# Paths: the gateway decides what to rewrite, meter and time on the path it forwards,
+# and forwards only a canonical one (see _canonical): any other spelling of a route
+# gets 404, and a backend's redirect is relayed, never followed.
+#
 # Request ids: every /v1/* answer carries `X-Request-Id`, the client's own when it
 # sent a usable one (<= 128 visible ASCII characters), else a fresh one. The backend
 # gets that id (a client's with a random suffix, as vLLM uses it as its engine
@@ -59,6 +63,7 @@ import hmac
 import json
 import logging
 import math
+import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Callable
@@ -66,6 +71,7 @@ from dataclasses import dataclass
 
 import aiohttp
 from aiohttp import web
+from yarl import URL
 
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
 from panoengine.serve.gateway.fleet import (
@@ -147,6 +153,22 @@ _MAX_REQUEST_ID = 128
 # completion's JSON is far smaller; a bigger body (a huge embeddings batch) is
 # passed through unmetered rather than held in memory.
 _TEE_LIMIT = 8 * 1024 * 1024
+
+
+# One path segment of a canonical path: characters no backend decodes or normalises.
+_SEGMENT = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@-]+")
+
+
+def _canonical(path: str) -> bool:
+    """Whether `path` (decoded) is the only spelling of itself: no trailing slash, no
+    empty, "." or ".." segment, nothing left to decode. A backend that normalises paths
+    would route any other spelling of a route to that route, past what the gateway
+    decided on the spelling it saw."""
+    if path == "/":
+        return True
+    head, *segments = path.split("/")
+    return head == "" and all(
+        _SEGMENT.fullmatch(s) and s not in (".", "..") for s in segments)
 
 
 def request_ids(request: web.Request) -> tuple[str, str]:
@@ -440,6 +462,11 @@ class Gateway:
     async def handle(self, request: web.Request) -> web.StreamResponse:
         # Stamped on the answer (see app()); the backend gets its own unique one.
         request["request_id"], backend_id = request_ids(request)
+        if not _canonical(request.path):
+            return web.json_response(
+                {"error": {"message": "Not found. Send the path without a trailing slash "
+                                      "or empty, '.' or '..' segments.",
+                           "type": "not_found_error"}}, status=404)
         entry = self.auth.entry_for(request)
         if entry is None:
             self.num_rejected += 1
@@ -581,7 +608,9 @@ class Gateway:
         the target failed before answering anything (a connect error, or a
         502/503 status) with `retries_left` to try another one: it holds that
         answer, for the client if nothing else can take the request."""
-        url = f"{target}{request.path_qs}"
+        # The (canonical) path the gateway decided on, and the query as the client sent it.
+        query = request.rel_url.raw_query_string
+        url = URL(f"{target}{request.path}{'?' if query else ''}{query}", encoded=True)
         counts = up.counts
         flight = self.fleet.begin(target)
         resp: web.StreamResponse | None = None
@@ -591,6 +620,7 @@ class Gateway:
                 self.fleet.track(target, flight)
                 async with self._http().request(
                     request.method, url, headers=up.headers, data=up.body,
+                    allow_redirects=False,
                     # sock_read: between two bytes, so only a backend that sends
                     # nothing at all for that long times out. connect: DNS and TCP
                     # (the pool has no cap, so nothing waits for a free connection).

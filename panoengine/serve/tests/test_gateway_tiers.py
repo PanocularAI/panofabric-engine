@@ -16,6 +16,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from multidict import CIMultiDictProxy
+from yarl import URL
 
 from panoengine.serve.gateway import key_digest, parse_key_set
 from panoengine.serve.gateway.cli import launch_from
@@ -245,6 +246,101 @@ def test_an_unreadable_body_on_a_body_priority_route_is_refused_with_400():
         assert seen == []
 
     _with(scenario, rewrites=PRIORITY)
+
+
+# ------------------------------------------------------------ path spellings -- #
+
+
+@pytest.mark.parametrize("path", [
+    "/v1/chat/completions/", "/v1/./chat/completions", "/v1/x/../chat/completions",
+    "//v1/chat/completions", "/v1//chat/completions", "/v1/%2e/chat/completions",
+    "/v1/chat%2F%2Fcompletions", "/v1/chat/completions%2F", "/v1/chat/%2525",
+])
+def test_another_spelling_of_a_route_gets_404_and_reaches_no_backend(path):
+    """The gateway decides on the path it forwards, and forwards only a path no backend
+    would normalise into another one."""
+    async def scenario(s, base, gw, seen):
+        body = json.dumps({"stream": True, "priority": -100}).encode()
+        async with s.post(URL(f"{base}{path}", encoded=True), data=body, headers=FLEX) as r:
+            assert r.status == 404
+        assert seen == []
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+def test_a_percent_encoded_route_is_forwarded_as_the_route_it_decodes_to():
+    """Decoded, it is the canonical path: that is what the backend gets, rewritten and
+    asked for its stream usage like any other request to it."""
+    async def scenario(s, base, gw, seen):
+        body = json.dumps({"stream": True}).encode()
+        url = URL(f"{base}/v1/chat/%63ompletions?trace=a%20b", encoded=True)
+        async with s.post(url, data=body, headers=FLEX) as r:
+            assert r.status == 200
+        (got,) = seen
+        assert (got.path, got.priority) == (CHAT, 1)
+        assert got.body["stream_options"]["include_usage"] is True
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+def test_a_query_string_reaches_the_backend_as_sent():
+    got: list[str] = []
+
+    async def take(request: web.Request) -> web.Response:
+        got.append(request.raw_path)
+        return web.json_response({})
+
+    async def main() -> None:
+        app = web.Application()
+        app.add_routes([web.post(CHAT, take)])
+        server = TestServer(app)
+        await server.start_server()
+
+        async def scenario(s, base, gw, fleet):
+            url = URL(f"{base}{CHAT}?a=%20b&c=d%2Fe", encoded=True)
+            async with s.post(url, json={}, headers=FLEX) as r:
+                assert r.status == 200
+
+        try:
+            await _serve(scenario, [], extra=[f"http://127.0.0.1:{server.port}"],
+                         key_set=KEY_SET)
+        finally:
+            await server.close()
+
+    asyncio.run(main())
+    assert got == [f"{CHAT}?a=%20b&c=d%2Fe"]
+
+
+def test_a_backends_redirect_is_relayed_never_followed():
+    hits: list[str] = []
+
+    async def redirect(request: web.Request) -> web.Response:
+        hits.append(request.path)
+        raise web.HTTPTemporaryRedirect("/elsewhere")
+
+    async def elsewhere(request: web.Request) -> web.Response:
+        hits.append(request.path)
+        return web.json_response({})
+
+    async def main() -> None:
+        app = web.Application()
+        app.add_routes([web.post(CHAT, redirect), web.post("/elsewhere", elsewhere)])
+        server = TestServer(app)
+        await server.start_server()
+
+        async def scenario(s, base, gw, fleet):
+            async with s.post(f"{base}{CHAT}", json={}, headers=FLEX,
+                              allow_redirects=False) as r:
+                assert r.status == 307
+
+        try:
+            await _serve(scenario, [], extra=[f"http://127.0.0.1:{server.port}"],
+                         key_set=KEY_SET)
+        finally:
+            await server.close()
+
+    asyncio.run(main())
+    assert hits == [CHAT]
 
 
 # -------------------------------------------------------- adapter metering -- #

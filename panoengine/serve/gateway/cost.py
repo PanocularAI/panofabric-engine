@@ -3,7 +3,9 @@
 # Per-token prices: what an endpoint's owner charges for it, set at launch through
 # PANOFABRIC_GATEWAY_PRICES as JSON, USD per million tokens:
 #   {"input": 0.2, "output": 0.6, "cached_input": 0.05}
-# `cached_input` defaults to `input`. With prices, every successful answer that
+# `cached_input` defaults to `input`. `tiers` may give a fast or a flex key's tokens a
+# multiple of the prices, `"tiers": {"fast": 2, "flex": 0.5}` (each 1 by default; see
+# keys.py for tiers). With prices, every successful answer that
 # carries a usage record reports its cost: a non-streaming JSON one in an
 # X-PanoFabric-Cost header (USD, a decimal string) and as `usage.cost`; a stream as
 # `cost` in the usage record of the event that ends its usage (metering.py
@@ -11,7 +13,7 @@
 # for it; a Responses stream's `response.completed`; a Messages stream's
 # `message_delta`). Without prices, answers pass through as they always did. The cost
 # is that of the tokens the gateway meters (metering.py reads them), so a sum of
-# answers' costs is the tokens counted times the prices.
+# answers' costs is the tokens counted times the prices (each key's tier's multiple).
 
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ import json
 import math
 from dataclasses import dataclass
 
+from panoengine.serve.gateway.rewrite import TIERS
 from panoengine.serve.metering import compact_json, parse_json, usage_tokens
 
 PRICES_ENV = "PANOFABRIC_GATEWAY_PRICES"
@@ -27,9 +30,10 @@ COST_HEADER = "X-PanoFabric-Cost"
 # `usage.cost` say the same number.
 _PLACES = 10
 # The most a price may be, USD per million tokens: far past any real one, and low
-# enough that no count of tokens can make a cost overflow to infinity.
+# enough that no count of tokens can make a cost overflow to infinity. A tier's
+# multiplier has the same bound.
 MAX_PRICE = 1_000_000
-_FIELDS = ("input", "output", "cached_input")
+_FIELDS = ("input", "output", "cached_input", "tiers")
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,14 @@ class Prices:
     input: float
     output: float
     cached_input: float
+    fast: float = 1.0   # a fast key's tokens cost this many times the prices
+    flex: float = 1.0   # and a flex key's
+
+    def for_tier(self, tier: str | None) -> Prices:
+        """The prices a key of `tier` (None: standard) pays: each one times its tier's
+        multiplier."""
+        times = {"fast": self.fast, "flex": self.flex}.get(tier or "", 1.0)
+        return Prices(self.input * times, self.output * times, self.cached_input * times)
 
     def cost(self, usage: dict) -> float:
         """The USD cost of one answer's `usage` record, rounded to _PLACES."""
@@ -63,9 +75,18 @@ def parse_prices(raw: str) -> Prices:
         raise ValueError(f"unknown fields {unknown}; it takes {', '.join(_FIELDS)}")
     if missing := [f for f in ("input", "output") if f not in doc]:
         raise ValueError(f"missing {', '.join(missing)}")
-    values = {f: _price(f, doc[f]) for f in _FIELDS if f in doc}
+    values = {f: _price(f, doc[f]) for f in _FIELDS if f in doc and f != "tiers"}
     values.setdefault("cached_input", values["input"])
-    return Prices(**values)
+    return Prices(**values, **_tiers(doc.get("tiers", {})))
+
+
+def _tiers(doc: object) -> dict[str, float]:
+    """The tier multipliers `doc` (the prices' `tiers`) sets, bounded like a price."""
+    if not isinstance(doc, dict):
+        raise ValueError('tiers must be a JSON object such as {"fast": 2, "flex": 0.5}')
+    if unknown := sorted(set(doc) - set(TIERS)):
+        raise ValueError(f"unknown tiers {unknown}; there are {', '.join(TIERS)}")
+    return {t: _price(f"tiers.{t}", doc[t]) for t in TIERS if t in doc}
 
 
 def _price(name: str, value: object) -> float:

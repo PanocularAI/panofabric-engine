@@ -26,6 +26,10 @@
 # reason this gateway does not know still blocks the key (`key_blocked`), so a
 # newer control plane's reasons fail closed instead of refusing the whole set. It
 # stays a known key: the next push without the mark lifts the block.
+#
+# Tiers: a key pushed with `"tier": "fast"` or `"flex"` (absent: standard) is
+# scheduled ahead of or behind standard keys where the gateway sets priorities, and
+# pays its tier's multiple of the prices (rewrite.py, cost.py).
 
 from __future__ import annotations
 
@@ -36,6 +40,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from aiohttp import web
+
+from panoengine.serve.gateway.rewrite import TIERS
 
 # The key id requests made with the admin token are authenticated as; its reads are
 # not metered, and its chats (the playground) are metered under PLAYGROUND_KEY_ID.
@@ -55,12 +61,13 @@ class KeyEntry:
     expires_at: float | None = None  # Unix seconds; None never expires
     rpm_limit: int | None = None     # requests a minute here; None: no limit
     blocked: str | None = None       # why it is refused with 402; None: not blocked
+    tier: str | None = None          # "fast" or "flex"; None: standard
 
 
 def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
     """(set_hash, digest -> entry) from the control plane's key-set document:
     {"set_hash": str,
-     "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?, "blocked"?}]}.
+     "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?, "blocked"?, "tier"?}]}.
     Raises ValueError on anything else, so a malformed push never clears the keys."""
     if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
         raise ValueError('key set must be {"set_hash": ..., "keys": [...]}')
@@ -82,7 +89,10 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
         blocked = k.get("blocked")
         if blocked is not None and not isinstance(blocked, str):
             raise ValueError('blocked must be a reason (a string, such as "budget") or null')
-        keys[digest.lower()] = KeyEntry(key_id, expires, rpm, blocked)
+        tier = k.get("tier")
+        if tier is not None and tier not in TIERS:
+            raise ValueError(f"tier must be {' or '.join(TIERS)} or null, not {tier!r}")
+        keys[digest.lower()] = KeyEntry(key_id, expires, rpm, blocked, tier)
     return str(body.get("set_hash") or ""), keys
 
 

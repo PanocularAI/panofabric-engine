@@ -22,6 +22,7 @@ from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
 from panoengine.serve.gateway.colocated import serve_with_backend, split_backend_argv
 from panoengine.serve.gateway.cost import PRICES_ENV, Prices, parse_prices
 from panoengine.serve.gateway.prefix import PREFIX_CHARS
+from panoengine.serve.gateway.rewrite import Rewrites, rewrites_from
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,15 @@ def _prices(p: argparse.ArgumentParser, env: Mapping[str, str]) -> Prices | None
         return parse_prices(raw)
     except ValueError as err:
         p.error(f"{PRICES_ENV}: {err}")
+
+
+def _rewrites(p: argparse.ArgumentParser, env: Mapping[str, str]) -> Rewrites:
+    """What the environment asks the gateway to change in requests (see rewrite.py).
+    A value that does not read exits naming it."""
+    try:
+        return rewrites_from(env)
+    except ValueError as err:
+        p.error(str(err))
 
 
 async def _serve(host: str, port: int, gw: Gateway) -> None:
@@ -135,6 +145,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         p.error("nothing after `--`: give the backend command to run")
     prefix_chars = _prefix_chars(p, args, env)
     prices = _prices(p, env)
+    rewrites = _rewrites(p, env)
     # Secrets come from the environment (argv is visible in `ps` and lands in
     # cloud job scripts/logs); the flags stay for standalone use.
     api_keys = env.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
@@ -157,6 +168,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
                              or args.read_timeout_s),
         prefix_chars=prefix_chars,
         prices=prices,
+        rewrites=rewrites,
     )
     return Launch(args.host, args.port, gw, backend)
 

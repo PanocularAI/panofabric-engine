@@ -80,6 +80,7 @@ from panoengine.serve.metering import (
     GENERATION_ROUTES,
     Counts,
     SseUsageFilter,
+    Strip,
     UsageMeter,
     ask_for_stream_usage,
     parse_json,
@@ -168,7 +169,7 @@ class _Upstream:
     headers: dict[str, str]
     body: bytes
     counts: Counts | None   # None when the request is not metered
-    strip_usage: bool
+    strip: Strip   # the stream usage asked for on the client's behalf
     path: str   # the route: whether its answer is timed (see latency.py)
 
 
@@ -186,9 +187,9 @@ class _Failed:
 
 
 async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
-                        counts: Counts, *, strip_usage: bool) -> None:
+                        counts: Counts, *, strip: Strip) -> None:
     """An event stream to the client, its usage record picked up on the way."""
-    sse = SseUsageFilter(strip=strip_usage)
+    sse = SseUsageFilter(strip=strip)
     ended = False
     try:
         async for chunk in chunks:
@@ -198,12 +199,15 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
             await resp.write(rest)
         ended = True
     finally:
-        # A cut-off stream's tokens are unknown even when it already
-        # carried some usage (Anthropic's message_start does).
         if ended and sse.usage is not None:
             counts.add_usage(sse.usage)
         else:
+            # Cut off before its final usage: the tokens its chunks' running usage
+            # counted until then (none without it; a usage such as Anthropic's
+            # message_start says too little of a cut-off stream to count it).
             counts.incomplete += 1
+            if (seen := sse.running) is not None:
+                counts.add_usage(seen)
 
 
 async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
@@ -396,9 +400,9 @@ class Gateway:
             req = parse_json(body) if generation else None
         except ValueError:
             return self._refused(counts, self._unreadable())
-        strip_usage = False
+        strip = Strip.NONE
         if counts is not None and generation:
-            body, strip_usage = ask_for_stream_usage(request.path, req, body)
+            body, strip = ask_for_stream_usage(request.path, req, body)
         session = request.headers.get(SESSION_HEADER) or None
         prefix = None if session else self._prefix_key(request.path, req)   # a session wins
         # The control plane's reads skip admission: the dashboard must still see
@@ -411,7 +415,7 @@ class Gateway:
         if target is None:
             return self._overloaded(entry, counts)
         upstream = _Upstream(self._upstream_headers(request, backend_id), body, counts,
-                             strip_usage, request.path)
+                             strip, request.path)
         with self.fleet.keyed(prefix):   # entered with no await since the pick
             return await self._with_retries(request, target, upstream, session=session,
                                             cap=cap)
@@ -591,7 +595,7 @@ class Gateway:
                 await resp.write(chunk)
             return
         if upstream.content_type == "text/event-stream":
-            await _relay_stream(chunks, resp, counts, strip_usage=up.strip_usage)
+            await _relay_stream(chunks, resp, counts, strip=up.strip)
         else:
             await _relay_body(chunks, resp, counts, content_type=upstream.content_type)
 

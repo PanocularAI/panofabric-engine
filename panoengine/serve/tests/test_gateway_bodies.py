@@ -22,6 +22,7 @@ from panoengine.serve.metering import (
     GENERATION_ROUTES,
     Counts,
     SseUsageFilter,
+    Strip,
     parse_json,
     usage_from_json,
 )
@@ -51,7 +52,7 @@ def test_a_response_too_deep_to_parse_has_no_usage():
 
 
 def test_a_stream_event_too_deep_to_parse_passes_through_without_usage():
-    sse = SseUsageFilter(strip=True)
+    sse = SseUsageFilter(strip=Strip.FINAL)
     event = b'data: {"usage": ' + DEEP + b"}\n\n"
     assert sse.feed(event) == event
     assert sse.usage is None

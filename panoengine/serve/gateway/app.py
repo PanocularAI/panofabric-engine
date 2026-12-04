@@ -39,6 +39,10 @@
 #
 # Latency: each successful answer is timed per replica, streamed and non-streamed
 # apart (latency.py), for /gateway/health and /metrics.
+#
+# Prefix routing (on unless `--prefix-routing off`): a request without a session
+# goes to the replica that holds its prompt prefix while that replica's load allows
+# (prefix.py for the key, fleet.py for the rule), so the backend's prefix cache hits.
 
 from __future__ import annotations
 
@@ -71,6 +75,7 @@ from panoengine.serve.gateway.keys import (
     KeyRing,
 )
 from panoengine.serve.gateway.latency import Kind, answer_kind
+from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
 from panoengine.serve.metering import (
     GENERATION_ROUTES,
     Counts,
@@ -100,7 +105,7 @@ READ_TIMEOUT_S = 1800.0
 GATEWAY_VERSION = 5
 # What this gateway does, by name, in /gateway/health: the control plane requires
 # the ones a run uses before it announces the endpoint. Features added since 5 are
-# announced here only, not by a version bump.
+# announced here only, not by a version bump. `prefix-routing` is added when on.
 CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "upstream-guard", "budget-block", "latency")
 
@@ -229,7 +234,7 @@ class Gateway:
                  admin_token: str = "", upstream_key: str = "",
                  served_name: str = "", health_interval_s: float = 5.0,
                  max_inflight: int = 0, drain_s: float = DRAIN_S,
-                 read_timeout_s: float = READ_TIMEOUT_S,
+                 read_timeout_s: float = READ_TIMEOUT_S, prefix_chars: int = PREFIX_CHARS,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -254,6 +259,10 @@ class Gateway:
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
         self.read_timeout_s = read_timeout_s
+        # Prefix routing: characters of each leading message its key covers (0 = off).
+        self.prefix_chars = max(0, prefix_chars)
+        self.capabilities = ((*CAPABILITIES, "prefix-routing") if self.prefix_chars
+                             else CAPABILITIES)
         self._clock = clock   # monotonic seconds: last bytes
         # Proxying, and probes + scrapes: separate pools (see _http).
         self._session: aiohttp.ClientSession | None = None
@@ -391,10 +400,11 @@ class Gateway:
         if counts is not None and generation:
             body, strip_usage = ask_for_stream_usage(request.path, req, body)
         session = request.headers.get(SESSION_HEADER) or None
+        prefix = None if session else self._prefix_key(request.path, req)   # a session wins
         # The control plane's reads skip admission: the dashboard must still see
         # a saturated fleet answering. Its playground chats are real load: capped.
         cap = 0 if admin and request.method == "GET" else self.max_inflight
-        target = self.fleet.pick(session, cap=cap)
+        target = self.fleet.pick(session, prefix=prefix, cap=cap)
         self.num_requests += 1
         if counts is not None:
             counts.requests += 1
@@ -402,7 +412,16 @@ class Gateway:
             return self._overloaded(entry, counts)
         upstream = _Upstream(self._upstream_headers(request, backend_id), body, counts,
                              strip_usage, request.path)
-        return await self._with_retries(request, target, upstream, session=session, cap=cap)
+        with self.fleet.keyed(prefix):   # entered with no await since the pick
+            return await self._with_retries(request, target, upstream, session=session,
+                                            cap=cap)
+
+    def _prefix_key(self, path: str, req: object) -> str | None:
+        """The prefix-routing key (prefix.py) of a request to `path` whose parsed body
+        is `req`, when prefix routing is on and there is a replica to choose."""
+        if not self.prefix_chars or len(self.fleet.targets) < 2:
+            return None
+        return prefix_key(path, req, chars=self.prefix_chars)
 
     def _refused(self, counts: Counts | None, response: web.Response) -> web.Response:
         """`response`, for a request refused before reaching a backend: counted in
@@ -593,7 +612,7 @@ class Gateway:
         fleet.finish_drains()
         return web.json_response({
             "version": GATEWAY_VERSION,
-            "capabilities": list(CAPABILITIES),
+            "capabilities": list(self.capabilities),
             "instance": self.meter.instance,
             "key_set_hash": self.auth.set_hash,
             "targets": {t: {"healthy": fleet.healthy[t],
@@ -697,6 +716,16 @@ class Gateway:
                     f"panofabric_gateway_draining {len(self.fleet.draining)}"),
             *self.fleet.latency.exposition({t: self.replica_label(t) for t in targets}),
         ]
+        if self.prefix_chars:
+            lines += single(
+                "panofabric_gateway_prefix_routing_total", "counter",
+                "Requests routed by prompt prefix: a hit went to the replica that holds "
+                "the prefix, a miss to another one (that replica was too busy or full, "
+                "or the key already had a request in flight).",
+                f'panofabric_gateway_prefix_routing_total{{result="hit"}} '
+                f"{self.fleet.prefix_hits}",
+                f'panofabric_gateway_prefix_routing_total{{result="miss"}} '
+                f"{self.fleet.prefix_misses}")
         return "\n".join(lines) + "\n"
 
     async def handle_retarget(self, request: web.Request) -> web.Response:

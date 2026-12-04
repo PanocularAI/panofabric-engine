@@ -15,11 +15,41 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
 from panoengine.serve.gateway.colocated import serve_with_backend, split_backend_argv
+from panoengine.serve.gateway.prefix import PREFIX_CHARS
 
 logger = logging.getLogger(__name__)
+
+
+_MODE_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING"
+_CHARS_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS"
+
+
+def _prefix_chars(p: argparse.ArgumentParser, args: argparse.Namespace,
+                  env: Mapping[str, str]) -> int:
+    """The gateway's prefix_chars: the length when prefix routing is on, 0 when off
+    (the length is not read then). The environment wins over the flags; a bad value
+    exits naming where it came from, so a typo fails the launch instead of routing
+    differently."""
+    mode, where = ((env[_MODE_ENV], _MODE_ENV) if env.get(_MODE_ENV)
+                   else (args.prefix_routing, "--prefix-routing"))
+    if mode not in ("on", "off"):
+        p.error(f"{where} must be on or off, not {mode!r}")
+    if mode == "off":
+        return 0
+    raw, where = ((env[_CHARS_ENV], _CHARS_ENV) if env.get(_CHARS_ENV)
+                  else (str(args.prefix_routing_chars), "--prefix-routing-chars"))
+    try:
+        chars = int(raw)
+    except ValueError:
+        chars = 0
+    if chars < 1:
+        p.error(f"{where} must be a number of characters, 1 or more, not {raw!r}")
+    return chars
 
 
 async def _serve(host: str, port: int, gw: Gateway) -> None:
@@ -27,8 +57,18 @@ async def _serve(host: str, port: int, gw: Gateway) -> None:
     await asyncio.Event().wait()
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+@dataclass(frozen=True)
+class Launch:
+    """What a command line asks for: where to listen, the gateway, and the backend
+    command to run co-located (None when there is none)."""
+
+    host: str
+    port: int
+    gateway: Gateway
+    backend: list[str] | None
+
+
+def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m panoengine.serve.gateway",
                                 description="distributed-inference gateway")
     p.add_argument("--host", default="0.0.0.0")
@@ -60,36 +100,60 @@ def main() -> None:
                         "(they are launched with VLLM_API_KEY set to it), so a "
                         "publicly-reachable replica port cannot bypass this "
                         "gateway's api-key check")
-    gateway_argv, backend = split_backend_argv(sys.argv[1:])
+    p.add_argument("--prefix-routing", default="on",
+                   help="on: send requests that share a prompt prefix to the same "
+                        "replica while its load allows, so its prefix cache hits; off: "
+                        "least-loaded only (env PANOFABRIC_GATEWAY_PREFIX_ROUTING)")
+    p.add_argument("--prefix-routing-chars", type=int, default=PREFIX_CHARS,
+                   help="characters from each end of a leading message (from the "
+                        "start of a completions prompt) that make a request's prefix "
+                        "(env PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS)")
+    return p
+
+
+def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
+    """The launch `argv` (without the program name) and the environment `env` ask
+    for; exits 2 with a message on a bad setting, as argparse does."""
+    p = _parser()
+    gateway_argv, backend = split_backend_argv(argv)
     args = p.parse_args(gateway_argv)
     if backend == []:
         p.error("nothing after `--`: give the backend command to run")
+    prefix_chars = _prefix_chars(p, args, env)
     # Secrets come from the environment (argv is visible in `ps` and lands in
     # cloud job scripts/logs); the flags stay for standalone use.
-    api_keys = os.environ.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
-    admin_token = os.environ.get("PANOFABRIC_GATEWAY_ADMIN_TOKEN",
+    api_keys = env.get("PANOFABRIC_GATEWAY_API_KEYS", args.api_keys)
+    admin_token = env.get("PANOFABRIC_GATEWAY_ADMIN_TOKEN",
                                  args.admin_token)
-    key_set_env = os.environ.get("PANOFABRIC_GATEWAY_KEY_SET", "")
+    key_set_env = env.get("PANOFABRIC_GATEWAY_KEY_SET", "")
     gw = Gateway(
         [t for t in args.targets.split(",") if t.strip()],
         api_keys=[k for k in api_keys.split(",") if k.strip()],
         key_set=json.loads(key_set_env) if key_set_env else None,
         auth_required=(args.auth_required
-                       or os.environ.get("PANOFABRIC_GATEWAY_AUTH_REQUIRED") == "1"),
+                       or env.get("PANOFABRIC_GATEWAY_AUTH_REQUIRED") == "1"),
         admin_token=admin_token,
-        upstream_key=os.environ.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY",
+        upstream_key=env.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY",
                                     args.upstream_key),
         served_name=args.served_name,
-        max_inflight=int(os.environ.get("PANOFABRIC_GATEWAY_MAX_INFLIGHT")
+        max_inflight=int(env.get("PANOFABRIC_GATEWAY_MAX_INFLIGHT")
                          or args.max_inflight_per_target),
-        read_timeout_s=float(os.environ.get("PANOFABRIC_GATEWAY_READ_TIMEOUT_S")
+        read_timeout_s=float(env.get("PANOFABRIC_GATEWAY_READ_TIMEOUT_S")
                              or args.read_timeout_s),
+        prefix_chars=prefix_chars,
     )
-    if backend:
-        sys.exit(asyncio.run(serve_with_backend(args.host, args.port, gw, backend)))
+    return Launch(args.host, args.port, gw, backend)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    launch = launch_from(sys.argv[1:], os.environ)
+    if launch.backend:
+        sys.exit(asyncio.run(serve_with_backend(launch.host, launch.port, launch.gateway,
+                                                launch.backend)))
     started = time.monotonic()
     try:
-        asyncio.run(_serve(args.host, args.port, gw))
+        asyncio.run(_serve(launch.host, launch.port, launch.gateway))
     except KeyboardInterrupt:
         logger.info("gateway shutting down after %.0fs",
                     time.monotonic() - started)

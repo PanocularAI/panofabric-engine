@@ -31,11 +31,14 @@ class _Server:
     def __init__(self, items):
         self.eng = SimpleNamespace(vllm_config=None, model_config=None, renderer=None,
                                    input_processor=None)
-        self.items, self.admits = items, []
+        self.items, self.admits, self.checked = items, [], []
 
     def submit(self, admit):
         self.admits.append(admit)
         return "r0", None
+
+    async def check_grammar(self, admit):
+        self.checked.append(admit)
 
     async def stream_results(self, rid, out_q, client_gone=None):
         for item in self.items:
@@ -80,12 +83,14 @@ def test_every_stage_gets_the_grammar_and_reasoning_flags_the_serving_chose():
     kwargs = {"chat_template_kwargs": {"enable_thinking": False}}
     _generate(server, params, reasoning_ended=True, reasoning_parser_kwargs=kwargs)
     (admit,) = server.admits
+    assert server.checked == [admit]   # its grammar compiled before any stage sees it
     assert admit["token_ids"] == [7, 8] and admit["max_tokens"] == 16
     assert admit["skip_special_tokens"] is False
     assert (admit["reasoning_ended"], admit["reasoning_parser_kwargs"]) == (True, kwargs)
     stage = _params_from({**admit, "rid": "r0"}, ignore_eos=True)
     assert stage.structured_outputs == StructuredOutputsParams(json=_SCHEMA)
     assert (stage.temperature, stage.skip_special_tokens, stage.ignore_eos) == (0.0, False, True)
+    assert stage.output_kind == RequestOutputKind.DELTA   # each step's new tokens
 
 
 def test_a_request_without_a_grammar_has_none_on_any_stage():

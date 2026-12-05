@@ -68,14 +68,16 @@ class SpliceEngineClient:
             raise ValueError("a spliced pipeline answers with one choice and no "
                              "logprobs (n: 1, no logprobs)")
         prompt_ids = list(prompt["prompt_token_ids"])
-        rid, out_q = self._server.submit({
+        admit = {
             "token_ids": prompt_ids,
             "max_tokens": sampling_params.max_tokens,
             "skip_special_tokens": sampling_params.skip_special_tokens,
             "structured_outputs": _grammar(sampling_params),
             "reasoning_ended": reasoning_ended,
             "reasoning_parser_kwargs": reasoning_parser_kwargs,
-        })
+        }
+        await self._server.check_grammar(admit)
+        rid, out_q = self._server.submit(admit)
         streamed = sampling_params.output_kind == RequestOutputKind.DELTA
         text, ids = "", []
         async for piece, piece_ids, reason in self._server.stream_results(

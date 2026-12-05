@@ -8,27 +8,22 @@
 # ones), the model family's tool-call and reasoning parsers, the whole and the
 # streamed answer shapes, and usage. The client's generate() hands each rendered
 # request to the splice's driver loop and turns its results back into vLLM's
-# RequestOutputs. Imported by stage 0 only: it needs vLLM.
+# RequestOutputs. Serving needs vLLM, which is imported where it is used, so the
+# module's plain HTTP parts import (and are tested) without it.
 
 from __future__ import annotations
 
 import contextvars
 import dataclasses
 from collections.abc import AsyncGenerator, Callable
+from typing import TYPE_CHECKING
 
 from aiohttp import web
-from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionRequest,
-    ChatCompletionResponse,
-)
-from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
-from vllm.entrypoints.openai.models.protocol import BaseModelPath
-from vllm.entrypoints.openai.models.serving import OpenAIServingModels
-from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.exceptions import VLLMError
-from vllm.outputs import CompletionOutput, RequestOutput
-from vllm.renderers.online_renderer import OnlineRenderer
-from vllm.sampling_params import RequestOutputKind, SamplingParams
+
+if TYPE_CHECKING:
+    from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+    from vllm.outputs import RequestOutput
+    from vllm.sampling_params import SamplingParams
 
 # Whether the client of the request being answered has hung up. Set around a
 # non-streaming answer only: a stream notices a hang-up when its next write fails.
@@ -64,6 +59,8 @@ class SpliceEngineClient:
         request: greedy (the splice's rule), with the grammar, detokenization and
         reasoning flags vLLM's serving chose. Yields what vLLM's engine would: one
         output per new token when streaming, else the whole answer at the end."""
+        from vllm.sampling_params import RequestOutputKind
+
         if sampling_params.n != 1 or sampling_params.logprobs is not None:
             raise ValueError("a spliced pipeline answers with one choice and no "
                              "logprobs (n: 1, no logprobs)")
@@ -101,6 +98,8 @@ def _grammar(params: SamplingParams) -> dict | None:
 
 def _output(request_id: str, prompt_ids: list[int], text: str, ids: list[int],
             reason: str | None) -> RequestOutput:
+    from vllm.outputs import CompletionOutput, RequestOutput
+
     return RequestOutput(
         request_id, None, prompt_ids, None,
         [CompletionOutput(index=0, text=text, token_ids=ids,
@@ -112,6 +111,17 @@ def _output(request_id: str, prompt_ids: list[int], text: str, ids: list[int],
 def chat_handler(server, *, tool_parser: str, reasoning_parser: str):
     """Stage 0's POST /v1/chat/completions for `server` (a SpliceServer), with the
     model family's vLLM parsers (empty: none)."""
+    from vllm.entrypoints.openai.chat_completion.protocol import (
+        ChatCompletionRequest,
+        ChatCompletionResponse,
+    )
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.entrypoints.openai.models.protocol import BaseModelPath
+    from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+    from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+    from vllm.exceptions import VLLMError
+    from vllm.renderers.online_renderer import OnlineRenderer
+
     client = SpliceEngineClient(server)
     models = OpenAIServingModels(client, [BaseModelPath(
         name=server.model_name, model_path=str(server.stage.stage_dir))])

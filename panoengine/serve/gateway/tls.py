@@ -77,9 +77,15 @@ def upstream_context(ca_pem: str) -> ssl.SSLContext:
 
 
 def served_from(env: Mapping[str, str]) -> ServedCert | None:
-    """The TLS the gateway was launched with, or None: it serves plain HTTP."""
+    """The TLS the gateway was launched with, or None (neither variable set): it serves
+    plain HTTP. Raises ValueError for only one of the two (a gateway asked for TLS
+    never falls back to plain HTTP) and ssl.SSLError for a pair that does not match."""
     key, chain = env.get(TLS_KEY_ENV), env.get(TLS_CHAIN_ENV)
-    return ServedCert(key, chain) if key and chain else None
+    if not key and not chain:
+        return None
+    if not key or not chain:
+        raise ValueError(f"{TLS_KEY_ENV} and {TLS_CHAIN_ENV} go together: set both or neither")
+    return ServedCert(key, chain)
 
 
 def upstream_from(env: Mapping[str, str]) -> ssl.SSLContext | None:

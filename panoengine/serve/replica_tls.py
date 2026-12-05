@@ -7,20 +7,25 @@ The control plane seals a fleet replica's key and certificate (signed by the fle
 own CA) into its environment, PANOFABRIC_REPLICA_TLS_KEY and _CERT, as PEM. vLLM reads
 TLS only from files: this writes both into a fresh private directory (mode 0700, the
 files 0600), takes them out of the environment so neither vLLM nor model code inherits
-them, and replaces itself with the command after `--`, plus --ssl-keyfile and
---ssl-certfile.
+them, and runs the command after `--` with --ssl-keyfile and --ssl-certfile added, as
+its child: it forwards SIGTERM, SIGINT and SIGHUP to it, exits with its code, and
+removes the directory once it has exited (best effort: not after a SIGKILL).
 """
 
 from __future__ import annotations
 
 import os
+import shutil
+import signal
+import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, MutableMapping
+from collections.abc import MutableMapping
 from pathlib import Path
 
 REPLICA_KEY_ENV = "PANOFABRIC_REPLICA_TLS_KEY"
 REPLICA_CERT_ENV = "PANOFABRIC_REPLICA_TLS_CERT"
+_FORWARDED = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -46,11 +51,20 @@ def tls_command(argv: list[str], env: MutableMapping[str, str]) -> list[str]:
             "--ssl-certfile", str(where / "cert.pem")]
 
 
-def main(argv: list[str] | None = None,
-         execvp: Callable[[str, list[str]], object] = os.execvp) -> None:
+def main(argv: list[str] | None = None) -> int:
+    """Run the replica (see the module docstring); its exit code, as a shell reports a
+    signal death (128 + the signal)."""
     command = tls_command(sys.argv[1:] if argv is None else argv, os.environ)
-    execvp(command[0], command)  # os.environ, without the two secrets, goes along
+    files = Path(command[command.index("--ssl-keyfile") + 1]).parent
+    try:
+        child = subprocess.Popen(command)  # os.environ, without the two secrets
+        for sig in _FORWARDED:
+            signal.signal(sig, lambda signum, _frame: child.send_signal(signum))
+        code = child.wait()
+    finally:
+        shutil.rmtree(files, ignore_errors=True)
+    return 128 - code if code < 0 else code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

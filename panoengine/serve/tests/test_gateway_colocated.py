@@ -130,7 +130,9 @@ def _gateway_cli(tmp_path: Path) -> tuple[subprocess.Popen, int]:
         [sys.executable, "-m", "panoengine.serve.gateway", "--host", "127.0.0.1",
          "--port", str(port), "--targets", f"http://127.0.0.1:{backend_port}",
          "--served-name", "x", "--", *_stub(tmp_path, backend_port)],
-        env={**os.environ, **_SECRET_ENV, "PYTHONPATH": str(repo)},
+        # The TLS key alone would stop the launch (it needs its chain): this one is plain.
+        env={**os.environ, **{k: v for k, v in _SECRET_ENV.items() if "TLS" not in k},
+             "PYTHONPATH": str(repo)},
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return proc, port
 

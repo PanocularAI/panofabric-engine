@@ -186,9 +186,12 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
 
 def _served(p: argparse.ArgumentParser, env: Mapping[str, str]) -> ServedCert | None:
     """The TLS the environment asks the gateway to serve; exits 2 when its key and
-    chain do not go together (a gateway must never fall back to plain HTTP)."""
+    chain do not go together, or only one is set (a gateway must never fall back to
+    plain HTTP)."""
     try:
         return served_from(env)
+    except ValueError as e:
+        p.error(str(e))
     except ssl.SSLError as e:
         p.error(f"{TLS_CHAIN_ENV} is not a certificate chain for {TLS_KEY_ENV}: {e}")
 

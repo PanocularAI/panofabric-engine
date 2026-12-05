@@ -237,3 +237,24 @@ def test_the_replica_wrapper_hands_vllm_private_tls_files():
 def test_the_replica_wrapper_needs_its_key_and_certificate():
     with pytest.raises(SystemExit, match=REPLICA_KEY_ENV):
         tls_command(["--", "vllm"], {REPLICA_CERT_ENV: "CERT"})
+
+
+@pytest.mark.parametrize("only", [TLS_KEY_ENV, TLS_CHAIN_ENV])
+def test_launch_refuses_a_key_without_a_chain_or_the_reverse(only):
+    env = {only: KEY if only == TLS_KEY_ENV else CHAIN}
+    with pytest.raises(SystemExit):
+        launch_from(["--targets=http://127.0.0.1:9", "--port=8000"], env)
+
+
+def test_the_replica_wrapper_removes_its_tls_files_when_vllm_exits(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, REPLICA_KEY_ENV: "KEY", REPLICA_CERT_ENV: "CERT",
+           "TMPDIR": str(tmp_path)}
+    child = [sys.executable, "-c", "import sys; sys.exit(3)"]
+    done = subprocess.run([sys.executable, "-m", "panoengine.serve.replica_tls", "--", *child],
+                          env=env, timeout=60, check=False)
+    assert done.returncode == 3
+    assert list(tmp_path.iterdir()) == []

@@ -866,6 +866,14 @@ class SpliceServer:
                 "stage compiles it while the requests in flight wait. Send a "
                 "simpler schema or fewer tools")
 
+    def warm_grammar_backend(self) -> None:
+        """Build this stage's grammar backend now, with a trivial schema. Building
+        it reads the whole vocabulary (a few hundred ms): left to the first request
+        with a grammar, that time would count against that request's compile budget
+        on stage 0 and stall the requests in flight on every stage."""
+        self._compile_grammar({"token_ids": [0], "max_tokens": 1,
+                               "structured_outputs": {"json": {"type": "object"}}})
+
     def _timed_compile(self, admit: dict) -> float:
         start = self._clock()
         self._compile_grammar(admit)
@@ -1488,6 +1496,7 @@ def main() -> None:
                                        and not stage.is_first):
         # serving splice: every stage runs the manual lockstep loop forever
         server = splice_server(stage, args)
+        server.warm_grammar_backend()   # every rank of every stage
         if stage.rank != 0:
             # TP peers of any stage: no HTTP bind, no transport — mirror
             # rank 0's ctl frames (the crash in the wild: every rank ran

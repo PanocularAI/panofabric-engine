@@ -539,3 +539,17 @@ def test_lockstep_streams_each_steps_new_text_and_tokens(monkeypatch):
     threading.Thread(target=run, daemon=True).start()
     assert [q.get(timeout=5), q.get(timeout=5)] == [("Hel", [1], None), ("lo", [2], "stop")]
     assert idle.wait(5)
+
+
+def test_a_serving_stage_builds_its_grammar_backend_before_any_request():
+    """Building it reads the whole vocabulary (a few hundred ms): left to the first
+    request with a grammar, that time counted against its compile budget on stage 0
+    (a trivial schema was refused) and stalled the requests in flight on every stage."""
+    from panoengine.serve.engine_stage import SpliceServer
+
+    srv = SpliceServer.__new__(SpliceServer)
+    compiled = []
+    srv._compile_grammar = compiled.append
+    srv.warm_grammar_backend()
+    (admit,) = compiled
+    assert admit["structured_outputs"] == {"json": {"type": "object"}}

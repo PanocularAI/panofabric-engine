@@ -94,7 +94,7 @@ def _openai_backend(seen: list[dict]) -> web.Application:
 
     app = web.Application()
     app.add_routes([web.get("/health", health), web.get("/v1/models", models),
-                    web.post("/v1/chat/completions", chat), web.post("/v1/plain", plain),
+                    web.post("/v1/chat/completions", chat), web.post("/tokenize", plain),
                     web.post("/v1/messages", messages)])
     return app
 
@@ -305,7 +305,7 @@ def test_stream_usage_the_client_asked_for_reaches_it():
 
 def test_non_json_response_is_not_teed_for_usage():
     async def scenario(s, base, gw, seen):
-        async with s.post(f"{base}/v1/plain", json={},
+        async with s.post(f"{base}/tokenize", json={},
                           headers={"Authorization": "Bearer k1"}) as r:
             assert r.status == 200
         row = (await _usage(s, base))[("ik_1", "served")]

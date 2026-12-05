@@ -25,9 +25,10 @@
 # GETs (the dashboard's model/metrics panels) are not metered, and anything else
 # it sends is the dashboard / CLI playground, metered under `_playground`.
 #
-# Paths: the gateway decides what to rewrite, meter and time on the path it forwards,
-# and forwards only a canonical one (see _canonical): any other spelling of a route
-# gets 404, and a backend's redirect is relayed, never followed.
+# Paths: the gateway forwards only the model API's routes (routes.py) and decides what
+# to rewrite, meter and time on the path it forwards; it forwards only a canonical one
+# (see _canonical): any other spelling of a route gets 404, and a backend's redirect is
+# relayed, never followed. Of a client's headers, only those routes.py lists go on.
 #
 # A client that hangs up ends its request: the runner cancels its handler (app_runner),
 # which closes the backend connection (vLLM then stops generating that answer) and
@@ -95,9 +96,14 @@ from panoengine.serve.gateway.keys import (
 )
 from panoengine.serve.gateway.latency import Kind, answer_kind
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
-from panoengine.serve.gateway.rewrite import DROPPED_HEADERS, Rewrites
+from panoengine.serve.gateway.rewrite import Rewrites
+from panoengine.serve.gateway.routes import (
+    CLIENT_HEADERS,
+    FORWARDED,
+    forwarded,
+    scheduled,
+)
 from panoengine.serve.metering import (
-    GENERATION_ROUTES,
     Counts,
     SseUsageFilter,
     Strip,
@@ -110,11 +116,10 @@ from panoengine.serve.metering import (
 
 logger = logging.getLogger(__name__)
 
-_HOP_HEADERS = {"host", "content-length", "transfer-encoding", "connection",
-                "keep-alive", "te", "upgrade", "proxy-authorization"}
-# A backend's headers the client never gets: its body is relayed decoded, and the
-# cost header is the gateway's alone to send.
-_DROPPED_HEADERS = _HOP_HEADERS | {"content-encoding", COST_HEADER.lower()}
+# A backend's headers the client never gets: hop-by-hop ones, its body is relayed
+# decoded, and the cost header is the gateway's alone to send.
+_DROPPED_HEADERS = {"content-length", "transfer-encoding", "connection", "keep-alive",
+                    "te", "upgrade", "content-encoding", COST_HEADER.lower()}
 
 # A backend may be silent for as long as a generation takes (vLLM, and the splice's
 # stage 0, send a non-streaming answer only once the whole generation is done), so
@@ -161,6 +166,9 @@ _MAX_REQUEST_ID = 128
 # passed through unmetered rather than held in memory.
 _TEE_LIMIT = 8 * 1024 * 1024
 
+
+# The routes a 404 names.
+_SERVED = ", ".join(f"{m} {p}" for m, p in sorted(FORWARDED, key=lambda r: r[1]))
 
 # One path segment of a canonical path: characters no backend decodes or normalises.
 _SEGMENT = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@-]+")
@@ -366,6 +374,9 @@ class Gateway:
                              else CAPABILITIES)
         self.prices = prices   # None: answers carry no cost
         self.rewrites = rewrites
+        # Without an upstream key the client's bearer is the backend's own credential.
+        self._client_headers = (CLIENT_HEADERS if upstream_key
+                                else CLIENT_HEADERS | {"authorization"})
         self._clock = clock   # monotonic seconds: last bytes
         # Proxying, and probes + scrapes: separate pools (see _http).
         self._session: aiohttp.ClientSession | None = None
@@ -481,6 +492,10 @@ class Gateway:
                 {"error": {"message": "Not found. Send the path without a trailing slash "
                                       "or empty, '.' or '..' segments.",
                            "type": "not_found_error"}}, status=404)
+        if not forwarded(request.method, request.path):
+            return web.json_response(
+                {"error": {"message": f"Not found. This endpoint serves {_SERVED}.",
+                           "type": "not_found_error"}}, status=404)
         entry = self.auth.entry_for(request)
         if entry is None:
             self.num_rejected += 1
@@ -503,17 +518,15 @@ class Gateway:
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
-        generation = request.method == "POST" and request.path in GENERATION_ROUTES
         try:
-            req = (parse_json(body) if generation or (
-                request.method == "POST" and self.rewrites.reads(request.path)) else None)
+            req = parse_json(body) if scheduled(request.method, request.path) else None
         except ValueError:
             return self._refused(counts_for(self.served_name), self._unreadable())
         counts = counts_for(self.rewrites.metered_model(req, self.served_name))
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE
-        if counts is not None and generation:
+        if counts is not None:
             # Serialises `req` (the rewrites included) exactly when it asks for usage.
             body, strip = ask_for_stream_usage(request.path, req, body)
         if edited is not None and strip == Strip.NONE:
@@ -576,18 +589,14 @@ class Gateway:
 
     def _upstream_headers(self, request: web.Request, backend_id: str,
                           tier: str | None) -> dict[str, str]:
-        """The headers a backend gets for `request` from a key of `tier`: never the
-        client's copies of the ones the gateway decides (rewrite.py)."""
-        # The client's own bearer stops HERE (it was just checked); with
-        # an upstream key the backend gets the internal one it was launched
-        # with instead — that key is what makes a replica reachable only
-        # THROUGH this gateway, since on a cloud launch its own port is public.
-        # Drop every casing of the inbound header, or aiohttp would forward the
-        # client's alongside ours.
-        drop = (_HOP_HEADERS | DROPPED_HEADERS | {REQUEST_ID_HEADER.lower()}
-                | ({"authorization"} if self.upstream_key else set()))
-        headers = {k: v for k, v in request.headers.items()
-                   if k.lower() not in drop}
+        """The headers a backend gets for `request` from a key of `tier`: the client's
+        that routes.py lists, then the ones the gateway decides."""
+        # With an upstream key the client's own bearer stops HERE (it was just
+        # checked) and the backend gets the internal one it was launched with: that
+        # key is what makes a replica reachable only THROUGH this gateway, since on a
+        # cloud launch its own port is public.
+        keep = self._client_headers
+        headers = {k: v for k, v in request.headers.items() if k.lower() in keep}
         headers[REQUEST_ID_HEADER] = backend_id
         headers.update(self.rewrites.headers(tier))
         if self.upstream_key:

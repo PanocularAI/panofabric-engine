@@ -43,12 +43,6 @@ import secrets
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
-# The model API's generation routes: the ones whose requests the gateway parses
-# (to ask for stream usage, route by prefix) and whose answers it times.
-GENERATION_ROUTES = frozenset({"/v1/chat/completions", "/v1/completions",
-                               "/v1/messages", "/v1/responses"})
-
-
 def parse_json(body: bytes) -> object:
     """`body` parsed. Raises ValueError for anything that is not JSON, nested past
     the parser's depth included (json.loads raises RecursionError for that)."""

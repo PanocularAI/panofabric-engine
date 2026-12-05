@@ -7,23 +7,17 @@
 # priority: vLLM's --scheduling-policy priority, which runs a lower value first). A
 # key-set entry's `tier` sets the request's priority: fast -1, standard (no tier) 0,
 # flex 1. vLLM reads it from the X-Vllm-Priority header, over the body's `priority`,
-# on chat, completions, responses and the APIs that run through chat (Messages,
-# Cohere chat, /invocations): the gateway sets that header on every request. The
-# routes that read it from the body only (BODY_PRIORITY_ROUTES) get the body's
-# `priority` set too, re-serialised only when it changes. Whatever the client sent is
-# overwritten, so no client can move itself up the queue. Ordering only: every tier
+# on the generation routes (routes.py): the gateway sets that header on every request.
+# The routes that read it from the body only (routes.BODY_PRIORITY_ROUTES) get the
+# body's `priority` set too, re-serialised only when it changes. Whatever the client
+# sent is overwritten (a client's own priority header never reaches a backend, see
+# routes.py), so no client can move itself up the queue. Ordering only: every tier
 # shares the in-flight cap.
 #
-# Whether or not priority is on, the client's own copies of the headers the backend
-# would read in place of the gateway's decisions are dropped (DROPPED_HEADERS): the
-# priority header, and SageMaker's adapter headers, from which /invocations takes the
-# model over the body's `model` (which metering reads). A client names its adapter in
-# the body's `model`.
-#
 # Adapter metering (PANOFABRIC_GATEWAY_ADAPTERS, a JSON list of the adapters' served
-# names). A request whose body the gateway reads is metered under that body's `model`
-# when it is one of them, else under the base model's served name, so a client
-# cannot make up rows.
+# names). A request whose body the gateway reads (routes.SCHEDULED_ROUTES) is metered
+# under that body's `model` when it is one of them, else under the base model's served
+# name, so a client cannot make up rows.
 
 from __future__ import annotations
 
@@ -31,21 +25,12 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from panoengine.serve.gateway.routes import BODY_PRIORITY_ROUTES
+
 PRIORITY_ENV = "PANOFABRIC_GATEWAY_PRIORITY"
 ADAPTERS_ENV = "PANOFABRIC_GATEWAY_ADAPTERS"
 
 PRIORITY_HEADER = "X-Vllm-Priority"
-# Lower-case, as matched against a client's headers in any casing.
-DROPPED_HEADERS = frozenset({
-    PRIORITY_HEADER.lower(), "x-amzn-sagemaker-adapter-identifier",
-    "x-amzn-sagemaker-adapter-alias",
-})
-# The routes on which the image's vLLM reads a request's priority from its body only:
-# the batched chat, generative scoring, and token-in/token-out generation (off unless
-# the backend's environment turns it on).
-BODY_PRIORITY_ROUTES = frozenset({
-    "/v1/chat/completions/batch", "/generative_scoring", "/inference/v1/generate",
-})
 TIERS = ("fast", "flex")
 _PRIORITY = {"fast": -1, None: 0, "flex": 1}
 

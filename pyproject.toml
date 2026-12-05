@@ -90,6 +90,11 @@ exclude = [
   "panoengine.train.rl.tests*",
 ]
 
+[tool.setuptools.package-data]
+# The chat templates the engine ships (panoengine.serve.vllm_server resolves them by
+# name): not Python, so an installed engine has them only when listed here.
+"panoengine.serve" = ["chat_templates/*.jinja"]
+
 [tool.pytest.ini_options]
 testpaths = [
   "tests",

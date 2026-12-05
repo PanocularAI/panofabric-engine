@@ -250,7 +250,7 @@ def test_admin_health_names_the_gateways_capabilities():
     async def scenario(s, base, gw, seen):
         async with s.get(f"{base}/gateway/health", headers=ADMIN) as r:
             body = await r.json()
-        assert body["version"] == 6
+        assert body["version"] == 7
         assert body["capabilities"] == ["keys-digest", "usage", "draining", "rate-limit",
                                         "request-id", "upstream-guard", "budget-block",
                                         "latency", "cost", "cached-usage", "priority-tiers",

@@ -207,7 +207,7 @@ def test_admin_health_reports_the_cost_capability():
     async def scenario(s, base, gw, fleet):
         async with s.get(f"{base}/gateway/health", headers=ADMIN) as r:
             body = await r.json()
-        assert body["version"] == GATEWAY_VERSION == 6
+        assert body["version"] == GATEWAY_VERSION == 7
         assert "cost" in body["capabilities"]
 
     _with(scenario)

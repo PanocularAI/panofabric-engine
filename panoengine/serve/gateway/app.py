@@ -125,7 +125,9 @@ READ_TIMEOUT_S = 1800.0
 # 6 = per-token prices, cost on each answer (`cost`); the Messages API's cached prompt
 #     tokens metered as prompt tokens (`cached-usage`); then priorities and prices by
 #     key tier (`priority-tiers`), usage per adapter (`adapter-metering`).
-GATEWAY_VERSION = 6
+# 7 = only listed client headers reach a backend; a client that hangs up ends its
+#     backend request and frees its in-flight slot.
+GATEWAY_VERSION = 7
 # What this gateway does, by name, in /gateway/health: the control plane requires
 # the ones a run uses before it announces the endpoint. Features are announced here;
 # the version moves only with a new contract. `prefix-routing` is added when on.

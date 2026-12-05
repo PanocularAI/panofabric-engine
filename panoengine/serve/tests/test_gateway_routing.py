@@ -22,6 +22,7 @@ from panoengine.serve.gateway import (
     merge_metrics,
     monotonic_only,
 )
+from panoengine.serve.gateway.app import app_runner
 
 ADMIN = {"Authorization": "Bearer adm"}
 KEY = {"Authorization": "Bearer k"}
@@ -31,7 +32,8 @@ class Backend:
     """A fake replica: answers chat with its name (or `status`), holds a request
     while `hold` is clear, and serves `metrics` on /metrics and a model list on
     /v1/models. /v1/completions sends its headers, then one event once `first` is
-    set, a second once `tick` is, and ends once `hold` is."""
+    set, a second once `tick` is, and ends once `hold` is. `ended` counts the requests
+    whose caller hung up before their answer was done (vLLM then stops generating)."""
 
     def __init__(self, name: str, *, status: int = 200, metrics: str = "") -> None:
         self.name = name
@@ -45,7 +47,8 @@ class Backend:
         self.tick.set()
         self.health_status = 200
         self.seen = 0
-        self.server = TestServer(self._app())
+        self.ended = 0
+        self.server = TestServer(self._app())   # cancels a handler whose caller left
 
     def _app(self) -> web.Application:
         async def health(request):
@@ -53,7 +56,11 @@ class Backend:
 
         async def chat(request):
             self.seen += 1
-            await self.hold.wait()
+            try:
+                await self.hold.wait()
+            except asyncio.CancelledError:
+                self.ended += 1
+                raise
             if self.status != 200:
                 return web.json_response({"error": self.name}, status=self.status)
             return web.json_response({"backend": self.name})
@@ -68,11 +75,15 @@ class Backend:
             self.seen += 1
             resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await resp.prepare(request)
-            await self.first.wait()
-            await resp.write(b"data: 1\n\n")
-            await self.tick.wait()
-            await resp.write(b"data: 2\n\n")
-            await self.hold.wait()
+            try:
+                await self.first.wait()
+                await resp.write(b"data: 1\n\n")
+                await self.tick.wait()
+                await resp.write(b"data: 2\n\n")
+                await self.hold.wait()
+            except asyncio.CancelledError:
+                self.ended += 1
+                raise
             await resp.write(b"data: [DONE]\n\n")
             await resp.write_eof()
             return resp
@@ -114,7 +125,7 @@ async def _serve(scenario: Scenario, fleet: list[Backend], *, extra: list[str],
     targets = [*extra, *(b.url for b in fleet)]
     gw = Gateway(targets, api_keys=["k"], admin_token="adm", served_name="m",
                  health_interval_s=3600, **gateway_kw)
-    runner = web.AppRunner(gw.app())
+    runner = app_runner(gw)
     await runner.setup()
     runner.app["prober"].cancel()   # health is the scenario's to set
     for t in targets:
@@ -541,6 +552,47 @@ def test_health_probes_pass_with_more_than_100_requests_in_flight():
         assert gw.num_retries == 0
 
     _run(scenario, lambda: [Backend("a"), Backend("b")])
+
+
+# ------------------------------------------------------------ client hang-up -- #
+
+
+def _usage_row(gw: Gateway) -> dict:
+    (row,) = gw.meter.snapshot()["counters"]
+    return row
+
+
+def test_a_client_that_hangs_up_on_a_whole_answer_ends_it_on_the_backend():
+    """The backend sees its caller leave (vLLM then stops generating), the in-flight
+    slot is free, and the request is metered incomplete (no answer, no usage)."""
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.hold.clear()   # the answer takes as long as a long generation
+        with pytest.raises(asyncio.TimeoutError):
+            async with s.post(f"{base}/v1/chat/completions", json={}, headers=KEY,
+                              timeout=aiohttp.ClientTimeout(total=0.2)) as r:
+                await r.read()
+        await _until(lambda: b.ended == 1 and gw.inflight[b.url] == 0)
+        row = _usage_row(gw)
+        assert (row["requests"], row["incomplete"], row["errors"]) == (1, 1, 0)
+        assert gw.healthy[b.url]
+
+    _run(scenario, lambda: [Backend("b")])
+
+
+def test_a_client_that_hangs_up_mid_stream_ends_it_on_the_backend():
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        b.tick.clear()   # one event, then nothing for as long as the client waits
+        async with s.post(f"{base}/v1/completions", json={"stream": True},
+                          headers=KEY) as r:
+            assert await r.content.readline() == b"data: 1\n"
+            r.close()
+        await _until(lambda: b.ended == 1 and gw.inflight[b.url] == 0)
+        row = _usage_row(gw)
+        assert (row["requests"], row["incomplete"], row["errors"]) == (1, 1, 0)
+
+    _run(scenario, lambda: [Backend("b")])
 
 
 # ----------------------------------------------------------------- draining -- #

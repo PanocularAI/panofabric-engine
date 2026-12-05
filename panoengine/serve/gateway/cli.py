@@ -13,9 +13,11 @@ import asyncio
 import json
 import logging
 import os
+import resource
+import ssl
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
@@ -23,6 +25,13 @@ from panoengine.serve.gateway.colocated import serve_with_backend, split_backend
 from panoengine.serve.gateway.cost import PRICES_ENV, Prices, parse_prices
 from panoengine.serve.gateway.prefix import PREFIX_CHARS
 from panoengine.serve.gateway.rewrite import Rewrites, rewrites_from
+from panoengine.serve.gateway.tls import (
+    TLS_CHAIN_ENV,
+    TLS_KEY_ENV,
+    ServedCert,
+    served_from,
+    upstream_from,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -169,12 +178,45 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         prefix_chars=prefix_chars,
         prices=prices,
         rewrites=rewrites,
+        tls=_served(p, env),
+        upstream_tls=upstream_from(env),
     )
     return Launch(args.host, args.port, gw, backend)
 
 
+def _served(p: argparse.ArgumentParser, env: Mapping[str, str]) -> ServedCert | None:
+    """The TLS the environment asks the gateway to serve; exits 2 when its key and
+    chain do not go together, or only one is set (a gateway must never fall back to
+    plain HTTP)."""
+    try:
+        return served_from(env)
+    except ValueError as e:
+        p.error(str(e))
+    except ssl.SSLError as e:
+        p.error(f"{TLS_CHAIN_ENV} is not a certificate chain for {TLS_KEY_ENV}: {e}")
+
+
+def raise_open_files_limit(
+        *, getrlimit: Callable[[int], tuple[int, int]] = resource.getrlimit,
+        setrlimit: Callable[[int, tuple[int, int]], None] = resource.setrlimit) -> None:
+    """Raise this process's open-file limit to its hard limit, as vLLM does for itself,
+    so the gateway can hold as many requests in flight as its admission cap allows: each
+    holds two sockets, its client's and its backend's. A host that refuses (macOS takes
+    no unlimited soft limit, a sandbox may take no change) leaves the limit as it is,
+    with a warning."""
+    soft, hard = getrlimit(resource.RLIMIT_NOFILE)
+    if soft == hard:
+        return
+    try:
+        setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    except (ValueError, OSError) as err:
+        logger.warning("open-file limit stays at %d (raising it to %d failed: %s); "
+                       "requests in flight past about half of it will fail", soft, hard, err)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    raise_open_files_limit()
     launch = launch_from(sys.argv[1:], os.environ)
     if launch.backend:
         sys.exit(asyncio.run(serve_with_backend(launch.host, launch.port, launch.gateway,

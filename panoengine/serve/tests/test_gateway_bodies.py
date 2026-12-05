@@ -18,8 +18,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from panoengine.serve.gateway import REQUEST_ID_HEADER
+from panoengine.serve.gateway.routes import GENERATION_ROUTES
 from panoengine.serve.metering import (
-    GENERATION_ROUTES,
     Counts,
     SseUsageFilter,
     Strip,
@@ -132,7 +132,7 @@ def test_a_body_too_deep_on_another_route_is_forwarded_untouched():
     app.add_routes([web.post("/{path:.*}", take)])
 
     async def scenario(s, base, gw, fleet):
-        async with s.post(f"{base}/v1/embeddings", data=DEEP, headers=KEY) as r:
+        async with s.post(f"{base}/tokenize", data=DEEP, headers=KEY) as r:
             assert r.status == 200
         assert got == [DEEP]
 

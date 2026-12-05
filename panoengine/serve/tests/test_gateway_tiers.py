@@ -24,10 +24,10 @@ from panoengine.serve.gateway.cost import COST_HEADER, MAX_PRICE, Prices, parse_
 from panoengine.serve.gateway.rewrite import (
     ADAPTERS_ENV,
     PRIORITY_ENV,
-    BODY_PRIORITY_ROUTES,
     Rewrites,
     rewrites_from,
 )
+from panoengine.serve.gateway.routes import BODY_PRIORITY_ROUTES, SCHEDULED_ROUTES
 from panoengine.serve.tests.test_gateway_routing import ADMIN, KEY, _serve
 
 CHAT = "/v1/chat/completions"
@@ -116,15 +116,9 @@ PRIORITY = Rewrites(priority=True)
 
 
 CASINGS = ["X-Vllm-Priority", "x-vllm-priority", "X-VLLM-PRIORITY"]
-# Every route the image's vLLM takes a priority on: from the header the gateway sets
-# (the first six), or from the body only (BODY_PRIORITY_ROUTES).
-PRIORITY_ROUTES = frozenset({
-    CHAT, "/v1/completions", "/v1/responses", MESSAGES, "/cohere/v2/chat", "/invocations",
-    *BODY_PRIORITY_ROUTES,
-})
 
 
-@pytest.mark.parametrize("path", sorted(PRIORITY_ROUTES))
+@pytest.mark.parametrize("path", sorted(SCHEDULED_ROUTES))
 @pytest.mark.parametrize(("headers", "priority"), [(FAST, -1), (STANDARD, 0), (FLEX, 1)])
 def test_a_keys_tier_decides_the_priority_on_every_route_that_takes_one(path, headers, priority):
     """Whatever the client sent, in its body or its priority header."""
@@ -179,7 +173,7 @@ def test_the_playground_and_legacy_keys_run_at_the_standard_priority():
     _with(scenario, rewrites=PRIORITY)
 
 
-@pytest.mark.parametrize("path", [CHAT, MESSAGES, "/invocations"])
+@pytest.mark.parametrize("path", [CHAT, MESSAGES])
 def test_a_route_that_reads_the_priority_header_gets_its_body_as_sent(path):
     raw = b'{"priority":  -100, "x": 1}'
 
@@ -224,15 +218,48 @@ def test_without_priority_on_a_body_is_forwarded_byte_for_byte():
     _with(scenario)
 
 
-@pytest.mark.parametrize("header", [
-    "X-Amzn-SageMaker-Adapter-Identifier", "x-amzn-sagemaker-adapter-identifier",
-    "X-Amzn-SageMaker-Adapter-Alias"])
-def test_a_clients_adapter_header_never_reaches_the_backend(header):
-    """The backend's /invocations would take the model from it over the body's, which
-    metering reads; a client names its adapter in the body's `model`."""
+# Headers the image's vLLM reads that only the gateway may decide: which replica rank
+# serves, the session its cache events carry, the load report its answer carries, a
+# trace to join, and the SageMaker adapter and session headers.
+UNLISTED = ["X-data-parallel-rank", "X-Session-ID", "endpoint-load-metrics-format",
+            "traceparent", "X-Amzn-SageMaker-Adapter-Identifier",
+            "x-amzn-sagemaker-session-id", "X-Custom"]
+
+
+@pytest.mark.parametrize("header", UNLISTED)
+def test_a_client_header_off_the_list_never_reaches_the_backend(header):
     async def scenario(s, base, gw, seen):
-        await _post(s, base, "/invocations", {"model": "m"}, {**FLEX, header: "support-bot"})
+        await _post(s, base, CHAT, {"model": "m"}, {**FLEX, header: "1"})
         assert header.lower() not in {k.lower() for k in seen[0].headers}
+
+    _with(scenario)
+
+
+def test_the_listed_client_headers_reach_the_backend_as_sent():
+    listed = {"Content-Type": "application/json", "Accept": "text/event-stream",
+              "anthropic-version": "2023-06-01"}
+
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}{MESSAGES}", data=b"{}", headers={**FLEX, **listed}) as r:
+            assert r.status == 200
+        assert {k: seen[0].headers.get(k) for k in listed} == listed
+
+    _with(scenario)
+
+
+@pytest.mark.parametrize(("method", "path"), [
+    ("POST", "/invocations"), ("POST", "/cohere/v2/chat"), ("POST", "/v1/embeddings"),
+    ("POST", "/inference/v1/generate"), ("POST", "/scale_elastic_ep"),
+    ("POST", "/reset_prefix_cache"), ("GET", "/v1/responses/resp_1"),
+    ("GET", "/v1/chat/completions"), ("PUT", "/v1/chat/completions"),
+])
+def test_a_route_off_the_list_gets_404_and_reaches_no_backend(method, path):
+    async def scenario(s, base, gw, seen):
+        async with s.request(method, f"{base}{path}", data=b"{}", headers=FLEX) as r:
+            assert r.status == 404
+            assert "/v1/chat/completions" in (await r.json())["error"]["message"]
+        assert seen == []
+        assert _counters(gw) == {}   # nothing to meter
 
     _with(scenario)
 

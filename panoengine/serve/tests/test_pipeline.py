@@ -126,31 +126,56 @@ def _bare_server():
     return srv
 
 
+def _read(srv, q, client_gone=None, *, stop_after=None):
+    """The items stage 0's reader gets for request r1 (all, or the first
+    `stop_after`, then it closes the reader as a hung-up stream does)."""
+    import asyncio
+
+    async def read():
+        got = []
+        results = srv.stream_results("r1", q, client_gone)
+        async for item in results:
+            got.append(item)
+            if len(got) == stop_after:
+                await results.aclose()
+                break
+        return got
+
+    return asyncio.run(read())
+
+
 def test_a_non_streaming_request_whose_client_left_is_aborted():
     """Regression: only the streaming path aborted on disconnect, so a non-streaming
     request whose client (the gateway) gave up kept every stage decoding it to
     max_tokens."""
-    import asyncio
-
     srv = _bare_server()
     q = srv.results["r1"]
-    q.put(("Hel", False, 1))
-    q.put(("lo", False, 2))
+    q.put(("Hel", [1], None))
+    q.put(("lo", [2], None))
     gone = iter([False, True])
-    got = asyncio.run(srv._collect("r1", q, lambda: next(gone)))
-    assert got is None
+    assert _read(srv, q, lambda: next(gone)) == [("Hel", [1], None), ("lo", [2], None)]
     assert srv._aborts == ["r1"]
 
 
-def test_a_non_streaming_request_completes_without_an_abort():
-    import asyncio
-
+def test_a_request_read_to_its_end_is_not_aborted():
     srv = _bare_server()
     q = srv.results["r1"]
-    for item in (("Hel", False, 1), ("lo", True, 2)):
+    for item in (("Hel", [1], None), ("lo", [2], "stop")):
         q.put(item)
-    assert asyncio.run(srv._collect("r1", q, lambda: False)) == ("Hello", 2)
+    assert _read(srv, q, lambda: False)[-1] == ("lo", [2], "stop")
     assert srv._aborts == []
+
+
+def test_a_reader_that_stops_early_aborts_and_wakes_its_queue():
+    """A stream whose client hung up closes its reader: the request is aborted on
+    every stage, and its queue gets an item, so an executor thread blocked on it
+    returns instead of waiting forever."""
+    srv = _bare_server()
+    q = srv.results["r1"]
+    q.put(("Hel", [1], None))
+    assert _read(srv, q, stop_after=1) == [("Hel", [1], None)]
+    assert srv._aborts == ["r1"]
+    assert q.get_nowait() == ("", [], "abort") and "r1" not in srv.results
 
 
 def test_stage0_binds_the_host_serve_host_names():

@@ -71,6 +71,16 @@ _LINK_TIMEOUT_S = float(os.environ.get("PANOFABRIC_LINK_TIMEOUT_S", "3600"))
 _REDIAL_S = 1.0
 
 
+# The model family's vLLM parsers, from the environment (like the gateway's
+# settings: an engine older than them boots without them, and its gateway's
+# capabilities say so). The tool-call parser (e.g. hermes) makes stage 0 answer
+# with OpenAI tool_calls; the reasoning parser (e.g. qwen3) splits the reasoning
+# out of the answer and makes a grammar start after it, so it must MATCH on every
+# stage. Empty: none.
+TOOL_CALL_PARSER_ENV = "PANOFABRIC_SPLICE_TOOL_CALL_PARSER"
+REASONING_PARSER_ENV = "PANOFABRIC_SPLICE_REASONING_PARSER"
+
+
 # "step: N" progress lines: every step for the first N (the supervisor's
 # start_steps readiness gate needs a few), then every Nth.
 _STEP_LOG_EVERY = 25
@@ -235,7 +245,7 @@ class EngineStage:
 
     def __init__(self, stage_dir: Path, *, gpu_memory_utilization: float = 0.45,
                  max_model_len: int = 8192, tp: int = 1,
-                 sync_scheduler: bool = False):
+                 sync_scheduler: bool = False, reasoning_parser: str = ""):
         from vllm import LLM
 
         self.tp = tp
@@ -279,10 +289,21 @@ class EngineStage:
             # into later — wrong-wave — steps. The synchronous scheduler
             # completes schedule->execute->update inside each step() call.
             kwargs["async_scheduling"] = False
+        if reasoning_parser:
+            # A grammar (structured outputs, a forced tool call) starts where the
+            # model's reasoning ends: the engine finds that end with this parser.
+            kwargs["reasoning_parser"] = reasoning_parser
         self.llm = LLM(model=str(stage_dir), enforce_eager=True,
                        gpu_memory_utilization=gpu_memory_utilization,
                        max_model_len=max_model_len, dtype="bfloat16",
                        disable_log_stats=True, **kwargs)
+        # Grammars compile on the step thread. Compiled in the background, a request
+        # would wait for its grammar a different number of steps on each stage, and
+        # the stages' schedulers, which must decide identically, would diverge (vLLM
+        # compiles synchronously for its own external_launcher ranks for the same
+        # reason).
+        _scheduler(self.llm).structured_output_manager \
+            ._use_async_grammar_compilation = False
         self._hooks = []
 
     def _tp_broadcast(self, template, received):
@@ -611,9 +632,19 @@ def _ctl_wire(frame: dict | None, is_src: bool, bcast) -> dict:
 
 
 def _params_from(admit: dict, *, ignore_eos: bool = False):
+    """Every stage's sampling params for an admitted request: greedy, so the
+    splice stays deterministic, with the request's grammar (structured outputs,
+    a forced tool call) and detokenization. Identical on every stage: the
+    schedulers must decide identically, and a grammar only ever constrains the
+    last stage's real sample (elsewhere it shapes placeholders nobody reads)."""
     from vllm import SamplingParams
-    return SamplingParams(max_tokens=admit["max_tokens"], temperature=0.0,
-                          seed=0, ignore_eos=ignore_eos)
+    from vllm.sampling_params import StructuredOutputsParams
+    grammar = admit.get("structured_outputs")
+    return SamplingParams(
+        max_tokens=admit["max_tokens"], temperature=0.0, seed=0,
+        ignore_eos=ignore_eos,
+        skip_special_tokens=admit.get("skip_special_tokens", True),
+        structured_outputs=StructuredOutputsParams(**grammar) if grammar else None)
 
 
 def _scheduler(llm):
@@ -640,13 +671,13 @@ class SpliceServer:
     the SAME order, then step()s — so every V1 scheduler makes identical
     decisions with REAL continuous batching (requests join mid-flight).
     The existing forward hooks move hidden states / tokens during step().
-    Stage 0 additionally runs an OpenAI-compatible HTTP server; greedy-only
+    Stage 0 additionally runs an OpenAI-compatible HTTP server (chat through
+    vLLM's own chat serving: tools, structured outputs, reasoning); greedy-only
     (temperature forced to 0) so the splice stays deterministic."""
 
     def __init__(self, stage: EngineStage, http_port: int | None, *,
                  http_host: str = "0.0.0.0",
                  admin_token: str = "", api_key: str = "",
-                 max_model_len: int = 8192,
                  model_name: str = "cross-site-pipeline", waves: int = 0):
         import queue as _q
         self.stage = stage
@@ -662,14 +693,13 @@ class SpliceServer:
         self.waves = waves
         self.wave_of: dict[str, int] = {}       # rid -> wave (every stage)
         self._aborts_by_wave: dict[int, list[str]] = {}
-        self.inbox: "_q.Queue" = _q.Queue()      # (rid, prompt, max_tokens)
+        self.inbox: "_q.Queue" = _q.Queue()      # admits (see submit)
         self.results: dict[str, "_q.Queue"] = {}
         self.seq = 0
         self.admin_token = admin_token
         # The gateway's upstream key: /v1/* on stage 0's public port answers
         # only the gateway in front of it (see gateway.upstream_key_middleware).
         self.api_key = api_key
-        self.max_model_len = max_model_len
         # What /v1/models advertises and responses echo. Clients (chat UIs)
         # show this in their model picker, so it must be the REAL repo id —
         # the pipeline is an implementation detail of how it is served.
@@ -693,7 +723,11 @@ class SpliceServer:
     def abort(self, rid: str) -> None:
         with self._reload_lock:
             self._aborts.append(rid)
-        self.results.pop(rid, None)
+        q = self.results.pop(rid, None)
+        if q is not None:
+            # wakes a reader blocked on the queue (an executor thread otherwise
+            # waits on it forever)
+            q.put(("", [], "abort"))
 
     def _claim_reload(self) -> str | None:
         with self._reload_lock:
@@ -719,105 +753,18 @@ class SpliceServer:
 
     # ------------------------- stage 0: HTTP ------------------------- #
 
-    def _start_http(self) -> None:
-        import queue as _q
-
+    def _start_http(self, *, tool_parser: str = "",
+                    reasoning_parser: str = "") -> None:
+        """Stage 0's OpenAI-compatible server: chat through vLLM's own chat
+        serving (panoengine.serve.stage_chat: the chat template with tools,
+        tool_choice, the tool-call and reasoning parsers, streaming, usage),
+        the model list, and the weight hot-swap."""
         from aiohttp import web
-        from transformers import AutoTokenizer
 
         from panoengine.serve.gateway import upstream_key_middleware
+        from panoengine.serve.stage_chat import chat_handler
 
-        tok = AutoTokenizer.from_pretrained(self.stage.stage_dir)
         server = self
-
-        async def chat(request):
-            body = await request.json()
-            # Validate HERE: an admitted request is broadcast to every stage
-            # before any engine sees it, so a request vLLM rejects would take
-            # down the whole pipeline instead of returning a 4xx.
-            try:
-                messages = body["messages"]
-                prompt = tok.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True)
-                asked = body.get("max_tokens")
-                asked = int(asked) if asked is not None else None
-            except (KeyError, TypeError, ValueError) as exc:
-                return web.json_response(
-                    {"error": f"invalid request: {exc}"}, status=400)
-            n_prompt = len(tok(prompt).input_ids)
-            # No max_tokens => fill the remaining context window, matching
-            # vLLM's own OpenAI server. A small constant default silently
-            # truncated every client that omits the field (chat UIs do),
-            # cutting thinking models off inside their <think> block.
-            room = server.max_model_len - n_prompt
-            if room < 1:
-                return web.json_response(
-                    {"error": f"prompt ({n_prompt} tokens) fills the "
-                              f"context window ({server.max_model_len})"},
-                    status=400)
-            max_tokens = room if asked is None else asked
-            if not 1 <= max_tokens <= server.max_model_len:
-                return web.json_response(
-                    {"error": f"max_tokens must be 1..{server.max_model_len}"},
-                    status=400)
-            if n_prompt + max_tokens > server.max_model_len:
-                return web.json_response(
-                    {"error": f"prompt ({n_prompt} tokens) + max_tokens "
-                              f"({max_tokens}) exceeds the engine's "
-                              f"max_model_len ({server.max_model_len})"},
-                    status=400)
-            rid = f"r{server.seq}"
-            server.seq += 1
-            out_q: "_q.Queue" = _q.Queue()
-            server.results[rid] = out_q
-            server.inbox.put({"rid": rid, "prompt": prompt,
-                              "max_tokens": max_tokens})
-            loop = asyncio.get_event_loop()
-            n_out = 0  # tokens generated so far, as the driver loop reports them
-
-            def usage() -> dict:
-                return {"prompt_tokens": n_prompt, "completion_tokens": n_out,
-                        "total_tokens": n_prompt + n_out}
-
-            if body.get("stream"):
-                opts = body.get("stream_options")
-                want_usage = isinstance(opts, dict) and bool(opts.get("include_usage"))
-                resp = web.StreamResponse(headers={
-                    "Content-Type": "text/event-stream"})
-                await resp.prepare(request)
-                try:
-                    while True:
-                        delta, fin, n_out = await loop.run_in_executor(
-                            None, out_q.get)
-                        chunk = {"object": "chat.completion.chunk", "choices": [{
-                            "index": 0, "delta": {"content": delta},
-                            "finish_reason": "stop" if fin else None}]}
-                        await resp.write(
-                            f"data: {json.dumps(chunk)}\n\n".encode())
-                        if fin:
-                            if want_usage:
-                                last = {"object": "chat.completion.chunk",
-                                        "choices": [], "usage": usage()}
-                                await resp.write(
-                                    f"data: {json.dumps(last)}\n\n".encode())
-                            await resp.write(b"data: [DONE]\n\n")
-                            return resp
-                except (ConnectionResetError, asyncio.CancelledError):
-                    server.abort(rid)     # stop decoding on every stage
-                    raise
-            got = await server._collect(
-                rid, out_q,
-                lambda: request.transport is None or request.transport.is_closing())
-            if got is None:
-                return web.Response(status=499)  # nobody is listening any more
-            text, n_out = got
-            return web.json_response({
-                "object": "chat.completion",
-                "model": self.model_name,
-                "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant",
-                                         "content": text}}],
-                "usage": usage()})
 
         async def reload_weights(request):
             # Replacing the served model is privileged: gate it on the
@@ -847,6 +794,8 @@ class SpliceServer:
                  # how it is served, for anything that wants the detail
                  "panofabric_serving": "spliced pipeline"}]})
 
+        chat = chat_handler(self, tool_parser=tool_parser,
+                            reasoning_parser=reasoning_parser)
         app = web.Application(middlewares=[upstream_key_middleware(server.api_key)])
         app.add_routes([web.post("/v1/chat/completions", chat),
                         web.post("/admin/reload", reload_weights),
@@ -854,24 +803,44 @@ class SpliceServer:
                         web.get("/health", lambda r: web.Response(text="ok"))])
         self._serve_in_background(app)
 
-    async def _collect(self, rid: str, out_q, client_gone):
-        """Stage 0, non-streaming: the whole completion as (text, tokens out), or
-        None once the client has gone. An abandoned request is aborted, as the
-        streaming path does, or every stage would decode it to max_tokens."""
+    def submit(self, admit: dict) -> tuple[str, "queue.Queue"]:
+        """Stage 0: queue a request (`admit` without its id: token_ids,
+        max_tokens, and the optional grammar and reasoning fields _admit reads)
+        for the driver loop; returns its id and result queue. Refuses here,
+        with ValueError, what an engine would refuse: an admitted request
+        reaches every stage before any engine sees it, so a request vLLM
+        rejects would take down the whole pipeline."""
+        import queue
+
+        rid = f"r{self.seq}"
+        self.seq += 1
+        admit = {**admit, "rid": rid}
+        self.eng.input_processor.process_inputs(
+            rid, {"prompt_token_ids": admit["token_ids"]}, _params_from(admit),
+            supported_tasks=self.eng.get_supported_tasks())
+        out_q: queue.Queue = queue.Queue()
+        self.results[rid] = out_q
+        self.inbox.put(admit)
+        return rid, out_q
+
+    async def stream_results(self, rid: str, out_q, client_gone=None):
+        """Stage 0: request `rid`'s result-queue items as the driver loop puts
+        them, the last one carrying a finish reason. Stops early once
+        `client_gone()` says nobody is listening any more; a request whose
+        reader stops before its end (that, a close, a cancel) is aborted on
+        every stage, which would otherwise decode it to max_tokens."""
         loop = asyncio.get_running_loop()
-        text = ""
+        finished = False
         try:
-            while True:
-                delta, fin, n_out = await loop.run_in_executor(None, out_q.get)
-                text += delta
-                if fin:
-                    return text, n_out
-                if client_gone():
-                    self.abort(rid)
-                    return None
-        except asyncio.CancelledError:
-            self.abort(rid)
-            raise
+            while not finished:
+                item = await loop.run_in_executor(None, out_q.get)
+                finished = item[2] is not None
+                yield item
+                if not finished and client_gone is not None and client_gone():
+                    return
+        finally:
+            if not finished:
+                self.abort(rid)
 
     def _serve_in_background(self, app):
         """Serve `app` on http_host:http_port from a daemon thread's event loop;
@@ -907,9 +876,16 @@ class SpliceServer:
 
     def _admit(self, admits: list[dict], *, ignore_eos: bool = False) -> None:
         for a in admits:
-            self.eng.add_request(a["rid"], a.get("prompt") or {
-                "prompt_token_ids": a["token_ids"]},
-                _params_from(a, ignore_eos=ignore_eos))
+            params = _params_from(a, ignore_eos=ignore_eos)
+            req = self.eng.input_processor.process_inputs(
+                a["rid"], {"prompt_token_ids": a["token_ids"]},
+                params, supported_tasks=self.eng.get_supported_tasks())
+            # What vLLM's server hands its engine with a chat request: whether the
+            # prompt already ended the model's reasoning, and the template kwargs
+            # (thinking on or off), so a grammar starts after the reasoning.
+            req.reasoning_ended = a.get("reasoning_ended")
+            req.reasoning_parser_kwargs = a.get("reasoning_parser_kwargs")
+            self.eng.add_request(a["rid"], req, params)
 
     def _abort(self, rids: list[str]) -> None:
         """Drop requests from THIS stage's engine (called on every stage from
@@ -939,14 +915,15 @@ class SpliceServer:
         outs = self.eng.step()
         return outs
 
-    def _fail_requests(self, admits: list[dict], exc: Exception) -> None:
-        """Hand an admit-time error back to the waiting HTTP handlers instead
-        of leaving them blocked on their result queues forever. Result-queue
-        items are (text delta, finished, tokens generated so far)."""
-        for a in admits:
-            q = self.results.pop(a["rid"], None)
+    def _fail_requests(self, rids: list[str]) -> None:
+        """Hand a step's error (printed by the caller) back to the waiting HTTP
+        handlers instead of leaving them blocked on their result queues forever.
+        Result-queue items are (text delta, token ids delta, finish reason: None
+        until the last item)."""
+        for rid in rids:
+            q = self.results.pop(rid, None)
             if q is not None:
-                q.put((f"\n[error: {exc}]", True, 0))
+                q.put(("", [], "error"))
 
     def _heartbeat(self) -> None:
         """No-op ctl frame emitted while idle: keeps follower/peer recvs
@@ -968,7 +945,7 @@ class SpliceServer:
 
     def run_first(self) -> None:
         import queue as _q
-        prev: dict[str, str] = {}
+        prev: dict[str, tuple[str, int]] = {}   # rid -> (text, tokens) reported
         while True:
             admits = []
             # block while idle so the chain sleeps between requests, waking
@@ -985,7 +962,7 @@ class SpliceServer:
                 except _q.Empty:
                     break
             for a in admits:
-                prev[a["rid"]] = ""
+                prev[a["rid"]] = ("", 0)
             try:
                 outs = self._broadcast_step(admits)
             except Exception as exc:      # noqa: BLE001 - never kill the ring
@@ -993,17 +970,18 @@ class SpliceServer:
                 # same state; report to the clients and keep serving rather
                 # than taking the whole pipeline down.
                 print(f"step failed: {exc!r}", flush=True)
-                self._fail_requests(admits, exc)
+                self._fail_requests([a["rid"] for a in admits])
                 continue
             for out in outs:
-                text = out.outputs[0].text
-                delta = text[len(prev.get(out.request_id, "")):]
-                prev[out.request_id] = text
-                if delta or out.finished:
+                done = out.outputs[0]
+                text, n = prev.get(out.request_id, ("", 0))
+                delta, ids = done.text[len(text):], list(done.token_ids[n:])
+                prev[out.request_id] = (done.text, len(done.token_ids))
+                if delta or ids or out.finished:
                     q = self.results.get(out.request_id)
                     if q is not None:
-                        q.put((delta, out.finished,
-                               len(out.outputs[0].token_ids)))
+                        q.put((delta, ids,
+                               done.finish_reason if out.finished else None))
                 if out.finished:
                     prev.pop(out.request_id, None)
                     self.results.pop(out.request_id, None)
@@ -1070,6 +1048,16 @@ class SpliceServer:
                 wq.add_request(r)
             self.stage.current_wave = None
 
+    def _stop_token_ids(self) -> set[int]:
+        """Every token id that ends a request, as the engines' own stop check
+        counts them (and a grammar's end allows): the tokenizer's EOS and the
+        generation config's (a model may end its turn on either)."""
+        from vllm import SamplingParams
+        probe = self.eng.input_processor.process_inputs(
+            "stop-ids", {"prompt_token_ids": [0]}, SamplingParams(max_tokens=1),
+            supported_tasks=self.eng.get_supported_tasks())
+        return set(probe.sampling_params.all_stop_token_ids)
+
     def _patch_next_input(self, rid: str, tok: int) -> None:
         """Overwrite the placeholder the runner booked for `rid`'s last
         sampled token with the TRUE ring token, before the wave's next step
@@ -1097,7 +1085,7 @@ class SpliceServer:
         stage = self.stage
         self._sched = _scheduler(stage.llm)
         tok = AutoTokenizer.from_pretrained(stage.stage_dir)
-        eos_id = tok.eos_token_id
+        stop_ids = self._stop_token_ids()
         ring = stage.ring or stage.down
 
         row_q = {w: _q.Queue() for w in range(G)}   # per step: rid row order
@@ -1107,6 +1095,7 @@ class SpliceServer:
         true_ids: dict[str, list[int]] = {}
         prev_text: dict[str, str] = {}
         max_toks: dict[str, int] = {}
+        skip_special: dict[str, bool] = {}   # how each request's text decodes
 
         def reader() -> None:
             while True:
@@ -1133,10 +1122,14 @@ class SpliceServer:
                     continue                      # aborted mid-flight
                 true_ids[rid].append(t)
                 self._patch_next_input(irid, t)
-                text = tok.decode(true_ids[rid], skip_special_tokens=True)
-                delta = text[len(prev_text[rid]):]
-                prev_text[rid] = text
-                eos = t == eos_id
+                eos = t in stop_ids
+                delta = ""
+                if not eos:   # a stop token's text is no part of the answer (as
+                    #           vLLM's own detokenizer leaves it out)
+                    text = tok.decode(true_ids[rid],
+                                      skip_special_tokens=skip_special[rid])
+                    delta = text[len(prev_text[rid]):]
+                    prev_text[rid] = text
                 # length-finish is decided HERE, not from engine outputs:
                 # this runner reports request completion asynchronously (a
                 # step late), and there is no ring token after the last step
@@ -1144,8 +1137,9 @@ class SpliceServer:
                 length_done = len(true_ids[rid]) >= max_toks[rid]
                 finished = eos or length_done
                 q = self.results.get(rid)
-                if q is not None and (delta or finished):
-                    q.put((delta, finished, len(true_ids[rid])))
+                if q is not None:   # every token: parsers read the ids too
+                    q.put((delta, [t], ("stop" if eos else "length")
+                           if finished else None))
                 if eos and not length_done:
                     # every stage runs ignore_eos: ONLY this loop sees true
                     # tokens, so the stop is ours to call — as a synchronized
@@ -1154,7 +1148,7 @@ class SpliceServer:
                     self._aborts_by_wave.setdefault(w, []).append(rid)
                 if finished:
                     live[w].discard(rid)
-                    for m in (true_ids, prev_text, max_toks):
+                    for m in (true_ids, prev_text, max_toks, skip_special):
                         m.pop(rid, None)
                     self.results.pop(rid, None)
                     if length_done:
@@ -1215,6 +1209,7 @@ class SpliceServer:
                     true_ids[rid] = []
                     prev_text[rid] = ""
                     max_toks[rid] = a["max_tokens"]
+                    skip_special[rid] = a.get("skip_special_tokens", True)
                 # ignore_eos everywhere: stage 0's own engine books
                 # placeholder samples too, and a placeholder that happens to
                 # be the EOS id must not end the request
@@ -1226,7 +1221,7 @@ class SpliceServer:
                     import traceback
                     traceback.print_exc()
                     print(f"step failed: {exc!r}", flush=True)
-                    self._fail_requests(admits, exc)
+                    self._fail_requests([a["rid"] for a in admits])
                     for a in admits:
                         live[w].discard(a["rid"])
                     continue
@@ -1237,9 +1232,19 @@ class SpliceServer:
                     # so the wave must NOT be marked in flight (deadlock).
                     row_q[w].put(list(stage.last_rows))
                     outstanding[w] = True
-                del outs      # finish/streaming ride the ring tokens, not
-                #               engine outputs (which lag a step on this
-                #               runner and carry placeholder text anyway)
+                # finish/streaming ride the ring tokens, not engine outputs
+                # (which lag a step on this runner and carry placeholder text
+                # anyway), except a request the engines failed: one whose
+                # grammar did not compile ends on every stage at once, and no
+                # ring token will ever come for it
+                for out in outs:
+                    if out.finished and out.outputs[0].finish_reason == "error":
+                        rid = out.request_id
+                        live[w].discard(rid)
+                        self.wave_of.pop(rid, None)
+                        for m in (true_ids, prev_text, max_toks, skip_special):
+                            m.pop(rid, None)
+                        self._fail_requests([rid])
                 next_wave = (w + 1) % G
                 stepped = True
                 break
@@ -1308,7 +1313,6 @@ def splice_server(stage: EngineStage, args: argparse.Namespace) -> SpliceServer:
                         admin_token=os.environ.get("PANOFABRIC_RELOAD_ADMIN_TOKEN",
                                                    args.admin_token),
                         api_key=os.environ.get("VLLM_API_KEY", ""),
-                        max_model_len=args.max_model_len,
                         model_name=(args.served_model_name or args.ensure_from
                                     or "cross-site-pipeline"),
                         waves=args.waves)
@@ -1393,7 +1397,8 @@ def main() -> None:
     stage = EngineStage(stage_dir,
                         gpu_memory_utilization=args.gpu_memory_utilization,
                         max_model_len=args.max_model_len, tp=args.tp,
-                        sync_scheduler=bool(args.waves))
+                        sync_scheduler=bool(args.waves),
+                        reasoning_parser=os.environ.get(REASONING_PARSER_ENV, ""))
     stage.connect(listen_port=args.listen_port, next_addr=args.next,
                   ring_addr=args.ring,
                   profile=tp.LinkProfile(latency_ms=args.latency_ms,
@@ -1411,7 +1416,9 @@ def main() -> None:
             # the rank-0 loops, racing the port bind / hitting a None link)
             server.run_tp_peer()
         elif stage.is_first:
-            server._start_http()
+            server._start_http(
+                tool_parser=os.environ.get(TOOL_CALL_PARSER_ENV, ""),
+                reasoning_parser=os.environ.get(REASONING_PARSER_ENV, ""))
             (server.run_first_waves if args.waves else server.run_first)()
         else:
             (server.run_follower_waves if args.waves

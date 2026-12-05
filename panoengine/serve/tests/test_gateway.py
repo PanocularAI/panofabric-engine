@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import resource
 import time
 from collections.abc import Awaitable, Callable
 
@@ -24,6 +25,7 @@ from panoengine.serve.gateway import (
     upstream_key_middleware,
 )
 from panoengine.serve.gateway.app import app_runner
+from panoengine.serve.gateway.cli import raise_open_files_limit
 from panoengine.serve.metering import Counts, SseUsageFilter, Strip, ask_for_stream_usage
 
 ADMIN = {"Authorization": "Bearer adm"}
@@ -495,3 +497,15 @@ def test_upstream_key_middleware_guards_only_v1(path, auth, status):
             await server.close()
 
     asyncio.run(main())
+
+
+def test_the_gateway_may_open_as_many_files_as_its_hard_limit_allows():
+    """Two sockets per request in flight: a soft limit of 1024 would fail requests with
+    502 at about 500 in flight."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(1024, hard), hard))
+    try:
+        raise_open_files_limit()
+        assert resource.getrlimit(resource.RLIMIT_NOFILE) == (hard, hard)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

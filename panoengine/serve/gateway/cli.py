@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import resource
 import sys
 import time
 from collections.abc import Mapping
@@ -173,8 +174,19 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
     return Launch(args.host, args.port, gw, backend)
 
 
+def raise_open_files_limit() -> None:
+    """Raise this process's open-file limit to its hard limit, as vLLM does for itself:
+    every request in flight holds two sockets (its client's and its backend's), and
+    under the common soft limit of 1024 the gateway would fail to reach its backend
+    (a 502) at about 500 requests in flight, far below its admission cap."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != hard:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    raise_open_files_limit()
     launch = launch_from(sys.argv[1:], os.environ)
     if launch.backend:
         sys.exit(asyncio.run(serve_with_backend(launch.host, launch.port, launch.gateway,

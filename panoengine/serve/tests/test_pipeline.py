@@ -481,7 +481,7 @@ def test_a_grammar_is_refused_when_it_compiles_too_slowly(took_s, refused):
     from panoengine.serve import engine_stage as es
 
     srv = es.SpliceServer.__new__(es.SpliceServer)
-    srv._grammar_pool = ThreadPoolExecutor(max_workers=1)
+    srv._grammar_pool, srv._slow_grammars = ThreadPoolExecutor(max_workers=1), es.OrderedDict()
     ticks = iter([0.0, took_s])
     srv._clock = lambda: next(ticks)
     compiled = []
@@ -553,3 +553,28 @@ def test_a_serving_stage_builds_its_grammar_backend_before_any_request():
     srv.warm_grammar_backend()
     (admit,) = compiled
     assert admit["structured_outputs"] == {"json": {"type": "object"}}
+
+
+def test_a_grammar_refused_as_too_slow_is_refused_again_without_compiling():
+    """The first compile leaves the grammar in stage 0's cache: compiled again, an
+    identical request would take no time there and be let through, while every
+    other stage compiles it cold on its step thread."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    from panoengine.serve import engine_stage as es
+
+    srv = es.SpliceServer.__new__(es.SpliceServer)
+    srv._grammar_pool, srv._slow_grammars = ThreadPoolExecutor(max_workers=1), es.OrderedDict()
+    ticks = iter([0.0, 0.5, 0.0, 0.0])   # a cold compile, then a cache hit
+    srv._clock = lambda: next(ticks)
+    compiled = []
+    srv._compile_grammar = compiled.append
+    admit = {"structured_outputs": {"json": {"type": "object", "properties": {"a": {}}}}}
+    try:
+        for _ in range(2):
+            with pytest.raises(ValueError, match="500 ms to compile"):
+                asyncio.run(srv.check_grammar(dict(admit)))
+    finally:
+        srv._grammar_pool.shutdown()
+    assert len(compiled) == 1

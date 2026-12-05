@@ -45,10 +45,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -88,6 +90,10 @@ REASONING_PARSER_ENV = "PANOFABRIC_SPLICE_REASONING_PARSER"
 # not bound it: many optional properties or deep nesting compile in seconds from a
 # few kilobytes.
 GRAMMAR_BUDGET_S = 0.1
+# How many grammars refused as too slow stage 0 remembers (by digest), and refuses
+# again without compiling: its first compile left each in its grammar cache, where
+# compiling it again takes no time, while every other stage would compile it cold.
+_SLOW_GRAMMARS_KEPT = 4096
 
 
 # "step: N" progress lines: every step for the first N (the supervisor's
@@ -730,6 +736,7 @@ class SpliceServer:
         self._grammar_pool = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="grammar-check")
         self._clock = time.monotonic
+        self._slow_grammars: OrderedDict[bytes, float] = OrderedDict()   # digest -> s
         # rids whose client vanished: dropped from every stage's engine on
         # the next frame (an abandoned request would otherwise decode to
         # max_tokens in lockstep, pinning the whole pipeline)
@@ -854,11 +861,19 @@ class SpliceServer:
         step thread, which also warms this stage's grammar cache. Raises
         ValueError when it does not compile, or took longer than
         GRAMMAR_BUDGET_S (see there)."""
-        if not admit.get("structured_outputs"):
+        grammar = admit.get("structured_outputs")
+        if not grammar:
             return
-        loop = asyncio.get_running_loop()
-        took = await loop.run_in_executor(self._grammar_pool, self._timed_compile, admit)
+        key = hashlib.sha256(json.dumps(grammar, sort_keys=True).encode()).digest()
+        took = self._slow_grammars.get(key)
+        if took is None:
+            loop = asyncio.get_running_loop()
+            took = await loop.run_in_executor(self._grammar_pool, self._timed_compile, admit)
         if took > GRAMMAR_BUDGET_S:
+            self._slow_grammars[key] = took
+            self._slow_grammars.move_to_end(key)
+            while len(self._slow_grammars) > _SLOW_GRAMMARS_KEPT:
+                self._slow_grammars.popitem(last=False)
             raise ValueError(
                 f"this request's schema (its response_format, or the tools a forced "
                 f"tool call chooses from) takes {took * 1000:.0f} ms to compile, and a "

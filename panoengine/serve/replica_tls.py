@@ -1,0 +1,56 @@
+# Copyright (c) Panocular AI.
+"""Run a replica's vLLM with the TLS its fleet's gateway checks.
+
+    python -m panoengine.serve.replica_tls -- python -m vllm.entrypoints.openai.api_server ...
+
+The control plane seals a fleet replica's key and certificate (signed by the fleet's
+own CA) into its environment, PANOFABRIC_REPLICA_TLS_KEY and _CERT, as PEM. vLLM reads
+TLS only from files: this writes both into a fresh private directory (mode 0700, the
+files 0600), takes them out of the environment so neither vLLM nor model code inherits
+them, and replaces itself with the command after `--`, plus --ssl-keyfile and
+--ssl-certfile.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from collections.abc import Callable, MutableMapping
+from pathlib import Path
+
+REPLICA_KEY_ENV = "PANOFABRIC_REPLICA_TLS_KEY"
+REPLICA_CERT_ENV = "PANOFABRIC_REPLICA_TLS_CERT"
+
+
+def _write_private(path: Path, text: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def tls_command(argv: list[str], env: MutableMapping[str, str]) -> list[str]:
+    """The command to run: `argv`'s part after `--`, serving the key and certificate
+    `env` holds, which are written to a private directory and removed from `env`.
+    Raises SystemExit with a message when either is missing or no command is given."""
+    if "--" not in argv or argv.index("--") == len(argv) - 1:
+        raise SystemExit("usage: python -m panoengine.serve.replica_tls -- <vllm command>")
+    command = argv[argv.index("--") + 1:]
+    key, cert = env.pop(REPLICA_KEY_ENV, ""), env.pop(REPLICA_CERT_ENV, "")
+    if not key or not cert:
+        raise SystemExit(f"{REPLICA_KEY_ENV} and {REPLICA_CERT_ENV} must both be set")
+    where = Path(tempfile.mkdtemp(prefix="pf-replica-tls-"))  # mode 0700
+    _write_private(where / "key.pem", key)
+    _write_private(where / "cert.pem", cert)
+    return [*command, "--ssl-keyfile", str(where / "key.pem"),
+            "--ssl-certfile", str(where / "cert.pem")]
+
+
+def main(argv: list[str] | None = None,
+         execvp: Callable[[str, list[str]], object] = os.execvp) -> None:
+    command = tls_command(sys.argv[1:] if argv is None else argv, os.environ)
+    execvp(command[0], command)  # os.environ, without the two secrets, goes along
+
+
+if __name__ == "__main__":
+    main()

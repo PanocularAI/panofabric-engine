@@ -23,6 +23,7 @@ from panoengine.serve.gateway import (
     key_digest,
     upstream_key_middleware,
 )
+from panoengine.serve.gateway.app import app_runner
 from panoengine.serve.metering import Counts, SseUsageFilter, Strip, ask_for_stream_usage
 
 ADMIN = {"Authorization": "Bearer adm"}
@@ -107,9 +108,7 @@ def _run(scenario: Scenario, **gateway_kw) -> None:
         target = f"http://127.0.0.1:{backend.port}"
         gw = Gateway([target], admin_token="adm", served_name="served", **gateway_kw)
         gw.healthy[target] = True
-        # Served as main() serves it: a TestServer would cancel the handler when
-        # its client hangs up, which the real gateway's runner does not.
-        runner = web.AppRunner(gw.app())
+        runner = app_runner(gw)   # served as main() serves it
         await runner.setup()
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         try:

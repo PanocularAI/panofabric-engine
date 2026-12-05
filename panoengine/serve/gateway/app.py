@@ -29,6 +29,11 @@
 # and forwards only a canonical one (see _canonical): any other spelling of a route
 # gets 404, and a backend's redirect is relayed, never followed.
 #
+# A client that hangs up ends its request: the runner cancels its handler (app_runner),
+# which closes the backend connection (vLLM then stops generating that answer) and
+# frees its in-flight slot. Its usage counts it `incomplete`: a stream with the tokens
+# its running usage counted, a whole answer with none (the backend never sends one).
+#
 # Request ids: every /v1/* answer carries `X-Request-Id`, the client's own when it
 # sent a usable one (<= 128 visible ASCII characters), else a fresh one. The backend
 # gets that id (a client's with a random suffix, as vLLM uses it as its engine
@@ -257,23 +262,30 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                       counts: Counts, *, content_type: str, usage: dict | None) -> None:
     """A whole body to the client, its usage record read from it at the end (`usage`
     when the gateway read it already, pricing the answer)."""
-    if usage is not None:
+    ended = False
+    try:
+        if usage is not None:
+            async for chunk in chunks:
+                await resp.write(chunk)
+            counts.add_usage(usage)
+            ended = True
+            return
+        # Only a JSON body can hold a usage record; a body over the limit is
+        # dropped from the tee for good, never patched together from what's left.
+        kept = bytearray() if content_type == "application/json" else None
         async for chunk in chunks:
             await resp.write(chunk)
-        counts.add_usage(usage)
-        return
-    # Only a JSON body can hold a usage record; a body over the limit is
-    # dropped from the tee for good, never patched together from what's left.
-    kept = bytearray() if content_type == "application/json" else None
-    async for chunk in chunks:
-        await resp.write(chunk)
-        if kept is not None:
-            if len(kept) + len(chunk) <= _TEE_LIMIT:
-                kept += chunk
-            else:
-                kept = None
-    if kept and (usage := usage_from_json(bytes(kept))):
-        counts.add_usage(usage)
+            if kept is not None:
+                if len(kept) + len(chunk) <= _TEE_LIMIT:
+                    kept += chunk
+                else:
+                    kept = None
+        if kept and (usage := usage_from_json(bytes(kept))):
+            counts.add_usage(usage)
+        ended = True
+    finally:
+        if not ended:   # cut off: its usage record never got through
+            counts.incomplete += 1
 
 
 async def _read_whole(chunks: AsyncIterator[bytes]) -> tuple[bytes, bool]:
@@ -650,6 +662,12 @@ class Gateway:
                     await self._relay(upstream, resp, up, chunks, usage)
                     await resp.write_eof()
                     return resp
+        except asyncio.CancelledError:
+            # The client hung up (see the module comment) before its answer began:
+            # one that began counts itself (_relay_stream, _relay_body).
+            if counts is not None and resp is None:
+                counts.incomplete += 1
+            raise
         except (aiohttp.ClientError, TimeoutError) as exc:
             if resp is not None and (request.transport is None
                                      or request.transport.is_closing()):
@@ -913,8 +931,15 @@ class Gateway:
         return app
 
 
+def app_runner(gw: Gateway) -> web.AppRunner:
+    """`gw`'s app, served so that a client that hangs up cancels its handler: aiohttp
+    leaves the handler running by default, and a non-streaming request would keep its
+    backend generating (and its in-flight slot) for an answer no one reads."""
+    return web.AppRunner(gw.app(), handler_cancellation=True)
+
+
 async def bind(host: str, port: int, gw: Gateway) -> web.AppRunner:
-    runner = web.AppRunner(gw.app())
+    runner = app_runner(gw)
     await runner.setup()
     await web.TCPSite(runner, host, port).start()
     print(f"GATEWAY_ADDR=http://{host}:{port}", flush=True)

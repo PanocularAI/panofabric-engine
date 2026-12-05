@@ -45,9 +45,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import link_auth
@@ -69,6 +73,27 @@ _LINK_TIMEOUT_S = float(os.environ.get("PANOFABRIC_LINK_TIMEOUT_S", "3600"))
 # How long a dialer waits between attempts when the listener closed before its
 # challenge (at its handshake cap, or not up yet).
 _REDIAL_S = 1.0
+
+
+# The model family's vLLM parsers, from the environment (like the gateway's
+# settings: an engine older than them boots without them, and its gateway's
+# capabilities say so). The tool-call parser (e.g. hermes) makes stage 0 answer
+# with OpenAI tool_calls; the reasoning parser (e.g. qwen3) splits the reasoning
+# out of the answer and makes a grammar start after it, so it must MATCH on every
+# stage. Empty: none.
+TOOL_CALL_PARSER_ENV = "PANOFABRIC_SPLICE_TOOL_CALL_PARSER"
+REASONING_PARSER_ENV = "PANOFABRIC_SPLICE_REASONING_PARSER"
+
+# The longest a request's grammar (structured outputs, a forced tool call) may take
+# to compile on stage 0. Every stage compiles it again on its step thread, where
+# every request in flight waits for it, so a slower one is refused. Size alone does
+# not bound it: many optional properties or deep nesting compile in seconds from a
+# few kilobytes.
+GRAMMAR_BUDGET_S = 0.1
+# How many grammars refused as too slow stage 0 remembers (by digest), and refuses
+# again without compiling: its first compile left each in its grammar cache, where
+# compiling it again takes no time, while every other stage would compile it cold.
+_SLOW_GRAMMARS_KEPT = 4096
 
 
 # "step: N" progress lines: every step for the first N (the supervisor's
@@ -235,7 +260,7 @@ class EngineStage:
 
     def __init__(self, stage_dir: Path, *, gpu_memory_utilization: float = 0.45,
                  max_model_len: int = 8192, tp: int = 1,
-                 sync_scheduler: bool = False):
+                 sync_scheduler: bool = False, reasoning_parser: str = ""):
         from vllm import LLM
 
         self.tp = tp
@@ -279,10 +304,15 @@ class EngineStage:
             # into later — wrong-wave — steps. The synchronous scheduler
             # completes schedule->execute->update inside each step() call.
             kwargs["async_scheduling"] = False
+        if reasoning_parser:
+            # A grammar (structured outputs, a forced tool call) starts where the
+            # model's reasoning ends: the engine finds that end with this parser.
+            kwargs["reasoning_parser"] = reasoning_parser
         self.llm = LLM(model=str(stage_dir), enforce_eager=True,
                        gpu_memory_utilization=gpu_memory_utilization,
                        max_model_len=max_model_len, dtype="bfloat16",
                        disable_log_stats=True, **kwargs)
+        compile_grammars_on_step_thread(self.llm)
         self._hooks = []
 
     def _tp_broadcast(self, template, received):
@@ -611,9 +641,37 @@ def _ctl_wire(frame: dict | None, is_src: bool, bcast) -> dict:
 
 
 def _params_from(admit: dict, *, ignore_eos: bool = False):
+    """Every stage's sampling params for an admitted request: greedy, so the
+    splice stays deterministic, with the request's grammar (structured outputs,
+    a forced tool call) and detokenization. Identical on every stage: the
+    schedulers must decide identically, and a grammar only ever constrains the
+    last stage's real sample (elsewhere it shapes placeholders nobody reads)."""
     from vllm import SamplingParams
-    return SamplingParams(max_tokens=admit["max_tokens"], temperature=0.0,
-                          seed=0, ignore_eos=ignore_eos)
+    from vllm.sampling_params import RequestOutputKind, StructuredOutputsParams
+    grammar = admit.get("structured_outputs")
+    return SamplingParams(
+        max_tokens=admit["max_tokens"], temperature=0.0, seed=0,
+        ignore_eos=ignore_eos,
+        skip_special_tokens=admit.get("skip_special_tokens", True),
+        structured_outputs=StructuredOutputsParams(**grammar) if grammar else None,
+        # each step's new text and tokens only: stage 0 streams them as they come
+        output_kind=RequestOutputKind.DELTA)
+
+
+def compile_grammars_on_step_thread(llm) -> None:
+    """Make `llm`'s engine compile grammars on its step thread. Compiled in the
+    background, a request would wait for its grammar a different number of steps
+    on each stage, and the stages' schedulers, which must decide identically,
+    would diverge (vLLM compiles synchronously for its own external_launcher
+    ranks for the same reason). A vLLM without the switch fails the stage at
+    boot rather than corrupting answers."""
+    manager = _scheduler(llm).structured_output_manager
+    if not hasattr(manager, "_use_async_grammar_compilation"):
+        raise RuntimeError(
+            "this vLLM cannot compile grammars synchronously (its structured-output "
+            "manager has no _use_async_grammar_compilation): a splice's stages "
+            "would diverge; run the vLLM this engine is built against")
+    manager._use_async_grammar_compilation = False
 
 
 def _scheduler(llm):
@@ -640,13 +698,13 @@ class SpliceServer:
     the SAME order, then step()s — so every V1 scheduler makes identical
     decisions with REAL continuous batching (requests join mid-flight).
     The existing forward hooks move hidden states / tokens during step().
-    Stage 0 additionally runs an OpenAI-compatible HTTP server; greedy-only
+    Stage 0 additionally runs an OpenAI-compatible HTTP server (chat through
+    vLLM's own chat serving: tools, structured outputs, reasoning); greedy-only
     (temperature forced to 0) so the splice stays deterministic."""
 
     def __init__(self, stage: EngineStage, http_port: int | None, *,
                  http_host: str = "0.0.0.0",
                  admin_token: str = "", api_key: str = "",
-                 max_model_len: int = 8192,
                  model_name: str = "cross-site-pipeline", waves: int = 0):
         import queue as _q
         self.stage = stage
@@ -662,18 +720,23 @@ class SpliceServer:
         self.waves = waves
         self.wave_of: dict[str, int] = {}       # rid -> wave (every stage)
         self._aborts_by_wave: dict[int, list[str]] = {}
-        self.inbox: "_q.Queue" = _q.Queue()      # (rid, prompt, max_tokens)
+        self.inbox: "_q.Queue" = _q.Queue()      # admits (see submit)
         self.results: dict[str, "_q.Queue"] = {}
         self.seq = 0
         self.admin_token = admin_token
         # The gateway's upstream key: /v1/* on stage 0's public port answers
         # only the gateway in front of it (see gateway.upstream_key_middleware).
         self.api_key = api_key
-        self.max_model_len = max_model_len
         # What /v1/models advertises and responses echo. Clients (chat UIs)
         # show this in their model picker, so it must be the REAL repo id —
         # the pipeline is an implementation detail of how it is served.
         self.model_name = model_name
+        # Stage 0 compiles a request's grammar here first, off the step thread
+        # (check_grammar); two at a time.
+        self._grammar_pool = ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="grammar-check")
+        self._clock = time.monotonic
+        self._slow_grammars: OrderedDict[bytes, float] = OrderedDict()   # digest -> s
         # rids whose client vanished: dropped from every stage's engine on
         # the next frame (an abandoned request would otherwise decode to
         # max_tokens in lockstep, pinning the whole pipeline)
@@ -693,7 +756,11 @@ class SpliceServer:
     def abort(self, rid: str) -> None:
         with self._reload_lock:
             self._aborts.append(rid)
-        self.results.pop(rid, None)
+        q = self.results.pop(rid, None)
+        if q is not None:
+            # wakes a reader blocked on the queue (an executor thread otherwise
+            # waits on it forever)
+            q.put(("", [], "abort"))
 
     def _claim_reload(self) -> str | None:
         with self._reload_lock:
@@ -719,105 +786,18 @@ class SpliceServer:
 
     # ------------------------- stage 0: HTTP ------------------------- #
 
-    def _start_http(self) -> None:
-        import queue as _q
-
+    def _start_http(self, *, tool_parser: str = "",
+                    reasoning_parser: str = "") -> None:
+        """Stage 0's OpenAI-compatible server: chat through vLLM's own chat
+        serving (panoengine.serve.stage_chat: the chat template with tools,
+        tool_choice, the tool-call and reasoning parsers, streaming, usage),
+        the model list, and the weight hot-swap."""
         from aiohttp import web
-        from transformers import AutoTokenizer
 
         from panoengine.serve.gateway import upstream_key_middleware
+        from panoengine.serve.stage_chat import chat_handler
 
-        tok = AutoTokenizer.from_pretrained(self.stage.stage_dir)
         server = self
-
-        async def chat(request):
-            body = await request.json()
-            # Validate HERE: an admitted request is broadcast to every stage
-            # before any engine sees it, so a request vLLM rejects would take
-            # down the whole pipeline instead of returning a 4xx.
-            try:
-                messages = body["messages"]
-                prompt = tok.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True)
-                asked = body.get("max_tokens")
-                asked = int(asked) if asked is not None else None
-            except (KeyError, TypeError, ValueError) as exc:
-                return web.json_response(
-                    {"error": f"invalid request: {exc}"}, status=400)
-            n_prompt = len(tok(prompt).input_ids)
-            # No max_tokens => fill the remaining context window, matching
-            # vLLM's own OpenAI server. A small constant default silently
-            # truncated every client that omits the field (chat UIs do),
-            # cutting thinking models off inside their <think> block.
-            room = server.max_model_len - n_prompt
-            if room < 1:
-                return web.json_response(
-                    {"error": f"prompt ({n_prompt} tokens) fills the "
-                              f"context window ({server.max_model_len})"},
-                    status=400)
-            max_tokens = room if asked is None else asked
-            if not 1 <= max_tokens <= server.max_model_len:
-                return web.json_response(
-                    {"error": f"max_tokens must be 1..{server.max_model_len}"},
-                    status=400)
-            if n_prompt + max_tokens > server.max_model_len:
-                return web.json_response(
-                    {"error": f"prompt ({n_prompt} tokens) + max_tokens "
-                              f"({max_tokens}) exceeds the engine's "
-                              f"max_model_len ({server.max_model_len})"},
-                    status=400)
-            rid = f"r{server.seq}"
-            server.seq += 1
-            out_q: "_q.Queue" = _q.Queue()
-            server.results[rid] = out_q
-            server.inbox.put({"rid": rid, "prompt": prompt,
-                              "max_tokens": max_tokens})
-            loop = asyncio.get_event_loop()
-            n_out = 0  # tokens generated so far, as the driver loop reports them
-
-            def usage() -> dict:
-                return {"prompt_tokens": n_prompt, "completion_tokens": n_out,
-                        "total_tokens": n_prompt + n_out}
-
-            if body.get("stream"):
-                opts = body.get("stream_options")
-                want_usage = isinstance(opts, dict) and bool(opts.get("include_usage"))
-                resp = web.StreamResponse(headers={
-                    "Content-Type": "text/event-stream"})
-                await resp.prepare(request)
-                try:
-                    while True:
-                        delta, fin, n_out = await loop.run_in_executor(
-                            None, out_q.get)
-                        chunk = {"object": "chat.completion.chunk", "choices": [{
-                            "index": 0, "delta": {"content": delta},
-                            "finish_reason": "stop" if fin else None}]}
-                        await resp.write(
-                            f"data: {json.dumps(chunk)}\n\n".encode())
-                        if fin:
-                            if want_usage:
-                                last = {"object": "chat.completion.chunk",
-                                        "choices": [], "usage": usage()}
-                                await resp.write(
-                                    f"data: {json.dumps(last)}\n\n".encode())
-                            await resp.write(b"data: [DONE]\n\n")
-                            return resp
-                except (ConnectionResetError, asyncio.CancelledError):
-                    server.abort(rid)     # stop decoding on every stage
-                    raise
-            got = await server._collect(
-                rid, out_q,
-                lambda: request.transport is None or request.transport.is_closing())
-            if got is None:
-                return web.Response(status=499)  # nobody is listening any more
-            text, n_out = got
-            return web.json_response({
-                "object": "chat.completion",
-                "model": self.model_name,
-                "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant",
-                                         "content": text}}],
-                "usage": usage()})
 
         async def reload_weights(request):
             # Replacing the served model is privileged: gate it on the
@@ -847,6 +827,8 @@ class SpliceServer:
                  # how it is served, for anything that wants the detail
                  "panofabric_serving": "spliced pipeline"}]})
 
+        chat = chat_handler(self, tool_parser=tool_parser,
+                            reasoning_parser=reasoning_parser)
         app = web.Application(middlewares=[upstream_key_middleware(server.api_key)])
         app.add_routes([web.post("/v1/chat/completions", chat),
                         web.post("/admin/reload", reload_weights),
@@ -854,24 +836,102 @@ class SpliceServer:
                         web.get("/health", lambda r: web.Response(text="ok"))])
         self._serve_in_background(app)
 
-    async def _collect(self, rid: str, out_q, client_gone):
-        """Stage 0, non-streaming: the whole completion as (text, tokens out), or
-        None once the client has gone. An abandoned request is aborted, as the
-        streaming path does, or every stage would decode it to max_tokens."""
+    def submit(self, admit: dict) -> tuple[str, "queue.Queue"]:
+        """Stage 0: queue a request (`admit` without its id: token_ids,
+        max_tokens, and the optional grammar and reasoning fields _admit reads)
+        for the driver loop; returns its id and result queue. Refuses here,
+        with ValueError, what an engine would refuse: an admitted request
+        reaches every stage before any engine sees it, so a request vLLM
+        rejects would take down the whole pipeline."""
+        import queue
+
+        rid = f"r{self.seq}"
+        self.seq += 1
+        admit = {**admit, "rid": rid}
+        self.eng.input_processor.process_inputs(
+            rid, {"prompt_token_ids": admit["token_ids"]}, _params_from(admit),
+            supported_tasks=self.eng.get_supported_tasks())
+        out_q: queue.Queue = queue.Queue()
+        self.results[rid] = out_q
+        self.inbox.put(admit)
+        return rid, out_q
+
+    async def check_grammar(self, admit: dict) -> None:
+        """Stage 0: compile the grammar of `admit` (a request for submit) off the
+        step thread, which also warms this stage's grammar cache. Raises
+        ValueError when it does not compile, or took longer than
+        GRAMMAR_BUDGET_S (see there)."""
+        grammar = admit.get("structured_outputs")
+        if not grammar:
+            return
+        key = hashlib.sha256(json.dumps(grammar, sort_keys=True).encode()).digest()
+        took = self._slow_grammars.get(key)
+        if took is None:
+            loop = asyncio.get_running_loop()
+            took = await loop.run_in_executor(self._grammar_pool, self._timed_compile, admit)
+        if took > GRAMMAR_BUDGET_S:
+            self._slow_grammars[key] = took
+            self._slow_grammars.move_to_end(key)
+            while len(self._slow_grammars) > _SLOW_GRAMMARS_KEPT:
+                self._slow_grammars.popitem(last=False)
+            raise ValueError(
+                f"this request's schema (its response_format, or the tools a forced "
+                f"tool call chooses from) takes {took * 1000:.0f} ms to compile, and a "
+                f"spliced pipeline allows {GRAMMAR_BUDGET_S * 1000:.0f} ms: every "
+                "stage compiles it while the requests in flight wait. Send a "
+                "simpler schema or fewer tools")
+
+    def warm_grammar_backend(self) -> None:
+        """Build this stage's grammar backend now, with a trivial schema. Building
+        it reads the whole vocabulary (a few hundred ms): left to the first request
+        with a grammar, that time would count against that request's compile budget
+        on stage 0 and stall the requests in flight on every stage."""
+        self._compile_grammar({"token_ids": [0], "max_tokens": 1,
+                               "structured_outputs": {"json": {"type": "object"}}})
+
+    def _timed_compile(self, admit: dict) -> float:
+        start = self._clock()
+        self._compile_grammar(admit)
+        return self._clock() - start
+
+    def _compile_grammar(self, admit: dict) -> None:
+        """Compile `admit`'s grammar with this stage's own structured-output
+        manager, as its step thread would (which then finds it cached). Raises
+        ValueError when it does not compile."""
+        from types import SimpleNamespace
+
+        from vllm.v1.structured_output.request import StructuredOutputRequest
+
+        req = self.eng.input_processor.process_inputs(
+            "grammar-check", {"prompt_token_ids": admit["token_ids"]},
+            _params_from(admit), supported_tasks=self.eng.get_supported_tasks())
+        params = req.sampling_params
+        probe = SimpleNamespace(
+            request_id="grammar-check", sampling_params=params,
+            structured_output_request=StructuredOutputRequest.from_sampling_params(params))
+        _scheduler(self.stage.llm).structured_output_manager.grammar_init(probe)
+        grammar = probe.structured_output_request.grammar
+        if isinstance(grammar, Exception):
+            raise ValueError(f"the request's grammar does not compile: {grammar}") from grammar
+
+    async def stream_results(self, rid: str, out_q, client_gone=None):
+        """Stage 0: request `rid`'s result-queue items as the driver loop puts
+        them, the last one carrying a finish reason. Stops early once
+        `client_gone()` says nobody is listening any more; a request whose
+        reader stops before its end (that, a close, a cancel) is aborted on
+        every stage, which would otherwise decode it to max_tokens."""
         loop = asyncio.get_running_loop()
-        text = ""
+        finished = False
         try:
-            while True:
-                delta, fin, n_out = await loop.run_in_executor(None, out_q.get)
-                text += delta
-                if fin:
-                    return text, n_out
-                if client_gone():
-                    self.abort(rid)
-                    return None
-        except asyncio.CancelledError:
-            self.abort(rid)
-            raise
+            while not finished:
+                item = await loop.run_in_executor(None, out_q.get)
+                finished = item[2] is not None
+                yield item
+                if not finished and client_gone is not None and client_gone():
+                    return
+        finally:
+            if not finished:
+                self.abort(rid)
 
     def _serve_in_background(self, app):
         """Serve `app` on http_host:http_port from a daemon thread's event loop;
@@ -907,18 +967,23 @@ class SpliceServer:
 
     def _admit(self, admits: list[dict], *, ignore_eos: bool = False) -> None:
         for a in admits:
-            self.eng.add_request(a["rid"], a.get("prompt") or {
-                "prompt_token_ids": a["token_ids"]},
-                _params_from(a, ignore_eos=ignore_eos))
+            params = _params_from(a, ignore_eos=ignore_eos)
+            req = self.eng.input_processor.process_inputs(
+                a["rid"], {"prompt_token_ids": a["token_ids"]},
+                params, supported_tasks=self.eng.get_supported_tasks())
+            # What vLLM's server hands its engine with a chat request: whether the
+            # prompt already ended the model's reasoning, and the template kwargs
+            # (thinking on or off), so a grammar starts after the reasoning.
+            req.reasoning_ended = a.get("reasoning_ended")
+            req.reasoning_parser_kwargs = a.get("reasoning_parser_kwargs")
+            self.eng.add_request(a["rid"], req, params)
 
     def _abort(self, rids: list[str]) -> None:
         """Drop requests from THIS stage's engine (called on every stage from
-        the same ctl frame, so the schedulers stay identical)."""
-        for rid in rids:
-            try:
-                self.eng.abort_request(rid)
-            except Exception:      # noqa: BLE001 - already finished/unknown
-                pass
+        the same ctl frame, so the schedulers stay identical). vLLM takes the
+        ids as a list and skips any it no longer holds."""
+        if rids:
+            self.eng.abort_request(list(rids))
 
     def _emit(self, frame: dict) -> None:
         """Send a ctl frame down the transport ring AND fan it out to this
@@ -939,14 +1004,15 @@ class SpliceServer:
         outs = self.eng.step()
         return outs
 
-    def _fail_requests(self, admits: list[dict], exc: Exception) -> None:
-        """Hand an admit-time error back to the waiting HTTP handlers instead
-        of leaving them blocked on their result queues forever. Result-queue
-        items are (text delta, finished, tokens generated so far)."""
-        for a in admits:
-            q = self.results.pop(a["rid"], None)
+    def _fail_requests(self, rids: list[str]) -> None:
+        """Hand a step's error (printed by the caller) back to the waiting HTTP
+        handlers instead of leaving them blocked on their result queues forever.
+        Result-queue items are (text delta, token ids delta, finish reason: None
+        until the last item)."""
+        for rid in rids:
+            q = self.results.pop(rid, None)
             if q is not None:
-                q.put((f"\n[error: {exc}]", True, 0))
+                q.put(("", [], "error"))
 
     def _heartbeat(self) -> None:
         """No-op ctl frame emitted while idle: keeps follower/peer recvs
@@ -968,7 +1034,6 @@ class SpliceServer:
 
     def run_first(self) -> None:
         import queue as _q
-        prev: dict[str, str] = {}
         while True:
             admits = []
             # block while idle so the chain sleeps between requests, waking
@@ -984,8 +1049,6 @@ class SpliceServer:
                     admits.append(self.inbox.get_nowait())
                 except _q.Empty:
                     break
-            for a in admits:
-                prev[a["rid"]] = ""
             try:
                 outs = self._broadcast_step(admits)
             except Exception as exc:      # noqa: BLE001 - never kill the ring
@@ -993,19 +1056,15 @@ class SpliceServer:
                 # same state; report to the clients and keep serving rather
                 # than taking the whole pipeline down.
                 print(f"step failed: {exc!r}", flush=True)
-                self._fail_requests(admits, exc)
+                self._fail_requests([a["rid"] for a in admits])
                 continue
-            for out in outs:
-                text = out.outputs[0].text
-                delta = text[len(prev.get(out.request_id, "")):]
-                prev[out.request_id] = text
-                if delta or out.finished:
-                    q = self.results.get(out.request_id)
-                    if q is not None:
-                        q.put((delta, out.finished,
-                               len(out.outputs[0].token_ids)))
+            for out in outs:   # each step's new text and tokens (output deltas)
+                done = out.outputs[0]
+                q = self.results.get(out.request_id)
+                if q is not None:
+                    q.put((done.text, list(done.token_ids),
+                           done.finish_reason if out.finished else None))
                 if out.finished:
-                    prev.pop(out.request_id, None)
                     self.results.pop(out.request_id, None)
 
     def run_follower(self) -> None:
@@ -1048,27 +1107,46 @@ class SpliceServer:
             ext = (getattr(r, "external_req_id", None)
                    or r.request_id.rsplit("-", 1)[0])
             (mine if self.wave_of.get(ext) == wave else others).append(r)
-        # waiting must be masked too: the scheduler may defer an admit past
-        # its own wave's step (budget, prefill throttling), and the NEXT
-        # wave's schedule() would otherwise pull it into the wrong wave
-        wq = sched.waiting
-        kept, stashed = [], []
-        while wq:
-            r = wq.pop_request()
-            ext = (getattr(r, "external_req_id", None)
-                   or r.request_id.rsplit("-", 1)[0])
-            (kept if self.wave_of.get(ext) == wave else stashed).append(r)
-        for r in kept:
-            wq.add_request(r)
+        # the waiting queues must be masked too: the scheduler may defer an
+        # admit past its own wave's step (budget, prefill throttling), and the
+        # NEXT wave's schedule() would otherwise pull it into the wrong wave.
+        # A request with a grammar starts in skipped_waiting, which is
+        # scheduled first.
+        stashed = [(q, self._stash_other_waves(q, wave))
+                   for q in (sched.waiting, sched.skipped_waiting)]
         sched.running = mine
         self.stage.current_wave = wave
         try:
             return self.eng.step()
         finally:
             sched.running.extend(others)
-            for r in stashed:
-                wq.add_request(r)
+            for q, theirs in stashed:
+                for r in theirs:
+                    q.add_request(r)
             self.stage.current_wave = None
+
+    def _stash_other_waves(self, queue, wave: int) -> list:
+        """Take every request not of `wave` out of a scheduler queue, keeping the
+        rest in order; returns those taken."""
+        kept, stashed = [], []
+        while queue:
+            r = queue.pop_request()
+            ext = (getattr(r, "external_req_id", None)
+                   or r.request_id.rsplit("-", 1)[0])
+            (kept if self.wave_of.get(ext) == wave else stashed).append(r)
+        for r in kept:
+            queue.add_request(r)
+        return stashed
+
+    def _stop_token_ids(self) -> set[int]:
+        """Every token id that ends a request, as the engines' own stop check
+        counts them (and a grammar's end allows): the tokenizer's EOS and the
+        generation config's (a model may end its turn on either)."""
+        from vllm import SamplingParams
+        probe = self.eng.input_processor.process_inputs(
+            "stop-ids", {"prompt_token_ids": [0]}, SamplingParams(max_tokens=1),
+            supported_tasks=self.eng.get_supported_tasks())
+        return set(probe.sampling_params.all_stop_token_ids)
 
     def _patch_next_input(self, rid: str, tok: int) -> None:
         """Overwrite the placeholder the runner booked for `rid`'s last
@@ -1097,7 +1175,7 @@ class SpliceServer:
         stage = self.stage
         self._sched = _scheduler(stage.llm)
         tok = AutoTokenizer.from_pretrained(stage.stage_dir)
-        eos_id = tok.eos_token_id
+        stop_ids = self._stop_token_ids()
         ring = stage.ring or stage.down
 
         row_q = {w: _q.Queue() for w in range(G)}   # per step: rid row order
@@ -1107,6 +1185,7 @@ class SpliceServer:
         true_ids: dict[str, list[int]] = {}
         prev_text: dict[str, str] = {}
         max_toks: dict[str, int] = {}
+        skip_special: dict[str, bool] = {}   # how each request's text decodes
 
         def reader() -> None:
             while True:
@@ -1114,6 +1193,16 @@ class SpliceServer:
                 tok_q[int(tag.split(":", 1)[1])].put(tensors[0])
 
         threading.Thread(target=reader, daemon=True).start()
+
+        def forget(rid: str) -> None:
+            """Drop stage 0's bookkeeping for a request that left its wave
+            (finished, aborted, failed); its wave mapping (wave_of) is the
+            caller's to drop, when every engine has dropped the request too."""
+            wv = self.wave_of.get(rid)
+            if wv is not None:
+                live[wv].discard(rid)
+            for m in (true_ids, prev_text, max_toks, skip_special):
+                m.pop(rid, None)
 
         def absorb(w: int) -> None:
             """Wave w's ring token arrived: patch runners' view, stream true
@@ -1133,19 +1222,28 @@ class SpliceServer:
                     continue                      # aborted mid-flight
                 true_ids[rid].append(t)
                 self._patch_next_input(irid, t)
-                text = tok.decode(true_ids[rid], skip_special_tokens=True)
-                delta = text[len(prev_text[rid]):]
-                prev_text[rid] = text
-                eos = t == eos_id
+                eos = t in stop_ids
                 # length-finish is decided HERE, not from engine outputs:
                 # this runner reports request completion asynchronously (a
                 # step late), and there is no ring token after the last step
                 # to flush a late finish against
                 length_done = len(true_ids[rid]) >= max_toks[rid]
                 finished = eos or length_done
+                delta = ""
+                if not eos:   # a stop token's text is no part of the answer (as
+                    #           vLLM's own detokenizer leaves it out)
+                    text = tok.decode(true_ids[rid],
+                                      skip_special_tokens=skip_special[rid])
+                    if not length_done:
+                        # a character split across tokens decodes as U+FFFD
+                        # until its last byte arrives: hold it back until then
+                        text = text.rstrip("\ufffd")
+                    delta = text[len(prev_text[rid]):]
+                    prev_text[rid] = text
                 q = self.results.get(rid)
-                if q is not None and (delta or finished):
-                    q.put((delta, finished, len(true_ids[rid])))
+                if q is not None:   # every token: parsers read the ids too
+                    q.put((delta, [t], ("stop" if eos else "length")
+                           if finished else None))
                 if eos and not length_done:
                     # every stage runs ignore_eos: ONLY this loop sees true
                     # tokens, so the stop is ours to call — as a synchronized
@@ -1153,9 +1251,7 @@ class SpliceServer:
                     # otherwise decode to max_tokens)
                     self._aborts_by_wave.setdefault(w, []).append(rid)
                 if finished:
-                    live[w].discard(rid)
-                    for m in (true_ids, prev_text, max_toks):
-                        m.pop(rid, None)
+                    forget(rid)
                     self.results.pop(rid, None)
                     if length_done:
                         # engines self-finished this request in the same
@@ -1177,10 +1273,12 @@ class SpliceServer:
                     absorb(w)
                     moved = True
             # client-side aborts (HTTP disconnects) land in self._aborts
-            # without a wave; route them
+            # without a wave; route them, and the request leaves its wave now
+            # (a ring token still in flight for it is dropped by absorb)
             for rid in self._drain_aborts():
                 wv = self.wave_of.get(rid)
                 if wv is not None:
+                    forget(rid)
                     self._aborts_by_wave.setdefault(wv, []).append(rid)
             # step the next eligible wave
             stepped = False
@@ -1215,6 +1313,7 @@ class SpliceServer:
                     true_ids[rid] = []
                     prev_text[rid] = ""
                     max_toks[rid] = a["max_tokens"]
+                    skip_special[rid] = a.get("skip_special_tokens", True)
                 # ignore_eos everywhere: stage 0's own engine books
                 # placeholder samples too, and a placeholder that happens to
                 # be the EOS id must not end the request
@@ -1226,7 +1325,7 @@ class SpliceServer:
                     import traceback
                     traceback.print_exc()
                     print(f"step failed: {exc!r}", flush=True)
-                    self._fail_requests(admits, exc)
+                    self._fail_requests([a["rid"] for a in admits])
                     for a in admits:
                         live[w].discard(a["rid"])
                     continue
@@ -1237,9 +1336,16 @@ class SpliceServer:
                     # so the wave must NOT be marked in flight (deadlock).
                     row_q[w].put(list(stage.last_rows))
                     outstanding[w] = True
-                del outs      # finish/streaming ride the ring tokens, not
-                #               engine outputs (which lag a step on this
-                #               runner and carry placeholder text anyway)
+                # finish/streaming ride the ring tokens, not engine outputs
+                # (which lag a step on this runner and carry placeholder text
+                # anyway), except a request the engines failed: one whose
+                # grammar did not compile ends on every stage at once, and no
+                # ring token will ever come for it
+                for out in outs:
+                    if out.finished and out.outputs[0].finish_reason == "error":
+                        forget(out.request_id)   # from its own wave
+                        self.wave_of.pop(out.request_id, None)
+                        self._fail_requests([out.request_id])
                 next_wave = (w + 1) % G
                 stepped = True
                 break
@@ -1308,7 +1414,6 @@ def splice_server(stage: EngineStage, args: argparse.Namespace) -> SpliceServer:
                         admin_token=os.environ.get("PANOFABRIC_RELOAD_ADMIN_TOKEN",
                                                    args.admin_token),
                         api_key=os.environ.get("VLLM_API_KEY", ""),
-                        max_model_len=args.max_model_len,
                         model_name=(args.served_model_name or args.ensure_from
                                     or "cross-site-pipeline"),
                         waves=args.waves)
@@ -1393,7 +1498,8 @@ def main() -> None:
     stage = EngineStage(stage_dir,
                         gpu_memory_utilization=args.gpu_memory_utilization,
                         max_model_len=args.max_model_len, tp=args.tp,
-                        sync_scheduler=bool(args.waves))
+                        sync_scheduler=bool(args.waves),
+                        reasoning_parser=os.environ.get(REASONING_PARSER_ENV, ""))
     stage.connect(listen_port=args.listen_port, next_addr=args.next,
                   ring_addr=args.ring,
                   profile=tp.LinkProfile(latency_ms=args.latency_ms,
@@ -1405,13 +1511,16 @@ def main() -> None:
                                        and not stage.is_first):
         # serving splice: every stage runs the manual lockstep loop forever
         server = splice_server(stage, args)
+        server.warm_grammar_backend()   # every rank of every stage
         if stage.rank != 0:
             # TP peers of any stage: no HTTP bind, no transport — mirror
             # rank 0's ctl frames (the crash in the wild: every rank ran
             # the rank-0 loops, racing the port bind / hitting a None link)
             server.run_tp_peer()
         elif stage.is_first:
-            server._start_http()
+            server._start_http(
+                tool_parser=os.environ.get(TOOL_CALL_PARSER_ENV, ""),
+                reasoning_parser=os.environ.get(REASONING_PARSER_ENV, ""))
             (server.run_first_waves if args.waves else server.run_first)()
         else:
             (server.run_follower_waves if args.waves

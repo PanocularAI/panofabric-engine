@@ -148,7 +148,13 @@ GATEWAY_VERSION = 7
 # the version moves only with a new contract. `prefix-routing` is added when on.
 CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "upstream-guard", "budget-block", "latency", "cost", "cached-usage",
-                "priority-tiers", "adapter-metering", "tls")
+                "priority-tiers", "adapter-metering", "tls",
+                # a spliced pipeline's stage 0 (behind this gateway, from the same
+                # engine) answers chat with tool calls (serve/stage_chat.py)
+                "splice-tools",
+                # the engine ships chat templates, which vLLM is served with by
+                # name (serve/vllm_server.py)
+                "chat-templates")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2

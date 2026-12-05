@@ -255,7 +255,8 @@ def test_admin_health_names_the_gateways_capabilities():
         assert body["capabilities"] == ["keys-digest", "usage", "draining", "rate-limit",
                                         "request-id", "upstream-guard", "budget-block",
                                         "latency", "cost", "cached-usage", "priority-tiers",
-                                        "adapter-metering", "tls", "prefix-routing"]
+                                        "adapter-metering", "tls", "splice-tools",
+                                        "chat-templates", "prefix-routing"]
 
     _run(scenario)
 

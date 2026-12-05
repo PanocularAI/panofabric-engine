@@ -144,6 +144,9 @@ def main() -> None:
         python -m panoengine.serve.weights \\
             --manifest-url http://relay/models/qwen3-0.6b --dest /data/w \\
             -- --port 8800 --max-model-len 8192 ...     (vllm serve args)
+
+    A `--chat-template` naming a template the engine ships is resolved, as
+    panoengine.serve.vllm_server does.
     """
     import argparse
     import os
@@ -159,13 +162,15 @@ def main() -> None:
                         "api_server verbatim (do NOT pass --model)")
     args = p.parse_args()
 
+    from .vllm_server import resolve_chat_template
+
     model_dir = fetch_model_dir(args.manifest_url, Path(args.dest))
     vllm_args = [a for a in args.vllm_args if a != "--"]
     if "--model" in vllm_args:
         raise SystemExit("--model is set by the wrapper (the fetched dir)")
     os.execv(sys.executable, [
         sys.executable, "-m", "vllm.entrypoints.openai.api_server",
-        "--model", str(model_dir), *vllm_args,
+        "--model", str(model_dir), *resolve_chat_template(vllm_args),
     ])
 
 

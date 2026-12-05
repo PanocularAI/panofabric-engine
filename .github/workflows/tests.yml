@@ -1,0 +1,42 @@
+# The engine's CPU test suite on every pull request: the serving plane and the checkpoint
+# export. No GPU, no secrets; the token can only read the repository.
+name: tests
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu:
+    name: CPU tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+          # Keep the downloaded wheels (torch above all), not only the ones built here.
+          prune-cache: false
+      # CPU torch first, from PyTorch's CPU index: the next install finds it satisfied
+      # and does not pull a CUDA build. Then the serve extra, and torchtitan at the pin
+      # the train extra names (the rest of that extra, torchft, needs a Rust build and
+      # no test here imports it).
+      - name: Install
+        run: |
+          uv venv --python 3.13
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          torchtitan=$(.venv/bin/python -c 'import tomllib; train = tomllib.load(open("pyproject.toml", "rb"))["project"]["optional-dependencies"]["train"]; print(next(d for d in train if d.startswith("torchtitan")))')
+          uv pip install -e ".[serve]" pytest "$torchtitan"
+      - name: Test
+        run: .venv/bin/python -m pytest -q panoengine/serve/tests/ tests/test_export.py

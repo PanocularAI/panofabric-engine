@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextvars
 import dataclasses
+import json
 from collections.abc import AsyncGenerator, Callable
 from typing import TYPE_CHECKING
 
@@ -159,16 +160,43 @@ def chat_handler(server, *, tool_parser: str, reasoning_parser: str):
             return _error(result)
         if isinstance(result, ChatCompletionResponse):
             return web.json_response(result.model_dump())
-        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-        await resp.prepare(request)
-        try:
-            async for chunk in result:
-                await resp.write(chunk.encode())
-        finally:
-            await result.aclose()     # a hang-up mid-stream aborts the request
-        return resp
+        return await relay_stream(request, result)
 
     return chat
+
+
+async def relay_stream(request: web.Request, events) -> web.StreamResponse:
+    """Relay `events`, vLLM's server-sent chat events, to the client. The first is
+    awaited before the 200 goes out: a request refused before generating (its grammar,
+    say) then gets its HTTP status and error body, as a whole answer does, instead of
+    a 200 stream carrying an error event."""
+    try:
+        first = await anext(events, None)
+        refused = _error_event(first)
+        if refused is not None:
+            return web.json_response(refused, status=refused["error"]["code"])
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        if first is not None:
+            await resp.write(first.encode())
+        async for chunk in events:
+            await resp.write(chunk.encode())
+        return resp
+    finally:
+        await events.aclose()     # a hang-up mid-stream aborts the request
+
+
+def _error_event(event: str | None) -> dict | None:
+    """The error an SSE event carries (`data: {"error": {..., "code": <status>}}`), or
+    None for any other event."""
+    if not event or not event.startswith("data: "):
+        return None
+    try:
+        doc = json.loads(event.removeprefix("data: "))
+    except json.JSONDecodeError:     # [DONE]
+        return None
+    error = doc.get("error") if isinstance(doc, dict) else None
+    return doc if isinstance(error, dict) and isinstance(error.get("code"), int) else None
 
 
 def _error(err: ErrorResponse) -> web.Response:

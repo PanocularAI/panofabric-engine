@@ -578,3 +578,45 @@ def test_a_grammar_refused_as_too_slow_is_refused_again_without_compiling():
     finally:
         srv._grammar_pool.shutdown()
     assert len(compiled) == 1
+
+
+async def _relay(events):
+    """What a client gets when stage 0 relays `events` (vLLM's SSE chunks) as a stream:
+    (status, body)."""
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from panoengine.serve.stage_chat import relay_stream
+
+    async def gen():
+        for e in events:
+            yield e
+
+    async def handler(request):
+        return await relay_stream(request, gen())
+
+    app = web.Application()
+    app.router.add_post("/", handler)
+    async with TestServer(app) as srv, aiohttp.ClientSession() as s:
+        async with s.post(srv.make_url("/")) as r:
+            return r.status, await r.text()
+
+
+def test_a_stream_refused_before_its_first_token_gets_an_http_error():
+    """A request refused before generating (a grammar too slow to compile, say) gets
+    its status, as a whole answer does, not a 200 stream carrying an error event."""
+    import asyncio
+    import json
+
+    error = {"error": {"message": "takes 500 ms to compile", "type": "BadRequestError",
+                       "param": None, "code": 400}}
+    status, body = asyncio.run(_relay([f"data: {json.dumps(error)}\n\n", "data: [DONE]\n\n"]))
+    assert (status, json.loads(body)) == (400, error)
+
+
+def test_a_stream_is_relayed_whole():
+    import asyncio
+
+    events = ['data: {"choices": [{"delta": {"content": "hi"}}]}\n\n', "data: [DONE]\n\n"]
+    assert asyncio.run(_relay(events)) == (200, "".join(events))

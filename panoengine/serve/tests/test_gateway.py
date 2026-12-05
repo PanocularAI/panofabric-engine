@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import resource
 import time
 from collections.abc import Awaitable, Callable
 
@@ -23,6 +24,8 @@ from panoengine.serve.gateway import (
     key_digest,
     upstream_key_middleware,
 )
+from panoengine.serve.gateway.app import app_runner
+from panoengine.serve.gateway.cli import raise_open_files_limit
 from panoengine.serve.metering import Counts, SseUsageFilter, Strip, ask_for_stream_usage
 
 ADMIN = {"Authorization": "Bearer adm"}
@@ -91,7 +94,7 @@ def _openai_backend(seen: list[dict]) -> web.Application:
 
     app = web.Application()
     app.add_routes([web.get("/health", health), web.get("/v1/models", models),
-                    web.post("/v1/chat/completions", chat), web.post("/v1/plain", plain),
+                    web.post("/v1/chat/completions", chat), web.post("/tokenize", plain),
                     web.post("/v1/messages", messages)])
     return app
 
@@ -107,9 +110,7 @@ def _run(scenario: Scenario, **gateway_kw) -> None:
         target = f"http://127.0.0.1:{backend.port}"
         gw = Gateway([target], admin_token="adm", served_name="served", **gateway_kw)
         gw.healthy[target] = True
-        # Served as main() serves it: a TestServer would cancel the handler when
-        # its client hangs up, which the real gateway's runner does not.
-        runner = web.AppRunner(gw.app())
+        runner = app_runner(gw)   # served as main() serves it
         await runner.setup()
         await web.TCPSite(runner, "127.0.0.1", 0).start()
         try:
@@ -250,7 +251,7 @@ def test_admin_health_names_the_gateways_capabilities():
     async def scenario(s, base, gw, seen):
         async with s.get(f"{base}/gateway/health", headers=ADMIN) as r:
             body = await r.json()
-        assert body["version"] == 6
+        assert body["version"] == 7
         assert body["capabilities"] == ["keys-digest", "usage", "draining", "rate-limit",
                                         "request-id", "upstream-guard", "budget-block",
                                         "latency", "cost", "cached-usage", "priority-tiers",
@@ -304,7 +305,7 @@ def test_stream_usage_the_client_asked_for_reaches_it():
 
 def test_non_json_response_is_not_teed_for_usage():
     async def scenario(s, base, gw, seen):
-        async with s.post(f"{base}/v1/plain", json={},
+        async with s.post(f"{base}/tokenize", json={},
                           headers={"Authorization": "Bearer k1"}) as r:
             assert r.status == 200
         row = (await _usage(s, base))[("ik_1", "served")]
@@ -496,3 +497,27 @@ def test_upstream_key_middleware_guards_only_v1(path, auth, status):
             await server.close()
 
     asyncio.run(main())
+
+
+def test_the_gateway_may_open_as_many_files_as_its_hard_limit_allows():
+    """Two sockets per request in flight: a soft limit of 1024 would fail requests with
+    502 at about 500 in flight."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(1024, hard), hard))
+    try:
+        raise_open_files_limit()
+        assert resource.getrlimit(resource.RLIMIT_NOFILE) == (hard, hard)
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+@pytest.mark.parametrize("error", [ValueError("hard limit is RLIM_INFINITY"),
+                                   OSError("not permitted")])
+def test_a_host_that_refuses_a_higher_open_file_limit_still_starts_the_gateway(error, caplog):
+    """macOS refuses RLIM_INFINITY as a soft limit (ValueError), a sandbox any change
+    (OSError): the gateway serves on at the limit it has, and says so."""
+    def refuse(resource_id: int, limits: tuple[int, int]) -> None:
+        raise error
+
+    raise_open_files_limit(setrlimit=refuse, getrlimit=lambda _: (1024, 4096))
+    assert "open-file limit" in caplog.text

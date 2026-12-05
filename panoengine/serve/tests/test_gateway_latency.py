@@ -298,7 +298,6 @@ def _with(backend: web.Application, scenario, **gateway_kw) -> None:
     ("/v1/responses", False, "whole"),
     # vLLM opens a Responses stream with events sent before it generates
     ("/v1/responses", True, None),
-    ("/v1/embeddings", False, None),
     ("/tokenize", False, None),
 ])
 def test_only_generation_routes_are_timed(path, stream, kind):

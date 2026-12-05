@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-from panoengine.serve.metering import GENERATION_ROUTES
+from panoengine.serve.gateway.routes import GENERATION_ROUTES
 
 Kind = Literal["stream", "whole"]
 KINDS: tuple[Kind, ...] = ("stream", "whole")

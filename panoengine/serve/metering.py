@@ -43,11 +43,6 @@ import secrets
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
-# The model API's generation routes: the ones whose requests the gateway parses
-# (to ask for stream usage, route by prefix) and whose answers it times.
-GENERATION_ROUTES = frozenset({"/v1/chat/completions", "/v1/completions",
-                               "/v1/messages", "/v1/responses"})
-
 
 def parse_json(body: bytes) -> object:
     """`body` parsed. Raises ValueError for anything that is not JSON, nested past
@@ -129,6 +124,16 @@ class UsageMeter:
 _STREAM_USAGE_PATHS = frozenset({"/v1/chat/completions", "/v1/completions"})
 # The `object` of those routes' stream chunks: only such a chunk is ever dropped.
 _CHUNK_OBJECTS = frozenset({"chat.completion.chunk", "text_completion"})
+# The same chunks as vLLM writes them (compact JSON, `usage` the last member it sets),
+# for the bytes-only read of their running usage (_cut_running_usage).
+_CHUNK_OBJECT_BYTES = tuple(f'"object":"{o}"'.encode() for o in sorted(_CHUNK_OBJECTS))
+_USAGE_MEMBER = b',"usage":{'
+# The usage member, then the chunk's closing brace: an object whose values are numbers,
+# nulls or objects of those (its token details), so no brace inside it but theirs.
+_USAGE_TAIL = re.compile(rb',"usage":\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}\}')
+_FIRST_CHOICE = re.compile(rb'"choices":\[\{"index":(\d+)')
+_PROMPT_TOKENS = re.compile(rb'"prompt_tokens":(\d+)')
+_COMPLETION_TOKENS = re.compile(rb'"completion_tokens":(\d+)')
 
 
 class Strip(enum.Flag):
@@ -174,6 +179,26 @@ def usage_from_json(body: bytes) -> dict | None:
     return usage if isinstance(usage, dict) else None
 
 
+def _cut_running_usage(line: bytes) -> tuple[bytes, int, tuple[int, int]] | None:
+    """A chunk's `data:` line with running usage, read from its bytes without parsing
+    the chunk: (the line without its usage, its first choice's index, its prompt and
+    completion tokens so far). None when the line is not laid out the way vLLM writes
+    such a chunk (the caller then parses it whole). A member followed by nothing but the
+    line's last `}` is a member of the top-level object, and a quote inside a JSON
+    string is escaped, so no text in the content can pass for the usage member."""
+    at = line.rfind(_USAGE_MEMBER)
+    if at < 0 or not _USAGE_TAIL.fullmatch(line, at):
+        return None
+    head = line[:at]
+    choice = _FIRST_CHOICE.search(head)
+    if choice is None or not (_CHUNK_OBJECT_BYTES[0] in head or _CHUNK_OBJECT_BYTES[1] in head):
+        return None
+    prompt = _PROMPT_TOKENS.search(line, at)
+    completion = _COMPLETION_TOKENS.search(line, at)
+    tokens = (int(prompt[1]) if prompt else 0, int(completion[1]) if completion else 0)
+    return head + b"}", int(choice[1]), tokens
+
+
 def _ends_usage(event: dict) -> bool:
     """Whether `event` holds its stream's final usage on the Responses API (the
     `response` of `response.completed` and the other terminal events: earlier ones
@@ -194,6 +219,16 @@ def _with_cost(event: dict, cost: float) -> dict:
 
 # An SSE event ends at a blank line, in any of the spec's line endings.
 _EVENT_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
+
+
+def _event_end(buf: bytes) -> int:
+    """Where the first event in `buf` ends (past its blank line), or -1: found with a
+    plain search when `buf` has no carriage return, as vLLM's streams have none."""
+    if b"\r" not in buf:
+        at = buf.find(b"\n\n")
+        return at + 2 if at >= 0 else -1
+    end = _EVENT_END.search(buf)
+    return end.end() if end else -1
 # Buffered bytes with no event end in sight before the filter gives up on a stream.
 _MAX_EVENT = 1024 * 1024
 
@@ -236,8 +271,8 @@ class SseUsageFilter:
             return chunk
         self._buf += chunk
         out: list[bytes] = []
-        while end := _EVENT_END.search(self._buf):
-            event, self._buf = self._buf[: end.end()], self._buf[end.end() :]
+        while (end := _event_end(self._buf)) > 0:
+            event, self._buf = self._buf[:end], self._buf[end:]
             if (kept := self._scan(event)) is not None:
                 out.append(kept)
         if len(self._buf) > _MAX_EVENT:
@@ -257,6 +292,9 @@ class SseUsageFilter:
         for line in event.splitlines():
             if not line.startswith(b"data:"):
                 continue
+            if (cut := _cut_running_usage(line)) is not None:
+                stripped, index, self._running[index] = cut
+                return event.replace(line, stripped, 1) if Strip.RUNNING in self._strip else event
             try:
                 obj = parse_json(line[5:].strip())
             except ValueError:
@@ -286,16 +324,14 @@ class SseUsageFilter:
         return event
 
     def _running_usage(self, event: bytes, line: bytes, chunk: dict, usage: dict) -> bytes:
-        """Keep a chunk's running usage (per choice: it counts that choice's
-        completion so far) and return the chunk as the client gets it."""
+        """Keep a parsed chunk's running usage (per choice: it counts that choice's
+        completion so far) and return the chunk as the client gets it (re-serialised
+        without its usage, when that is stripped)."""
         first = chunk["choices"][0]
         index = first.get("index") if isinstance(first, dict) else None
         self._running[index if isinstance(index, int) else 0] = (
             _tokens(usage.get("prompt_tokens")), _tokens(usage.get("completion_tokens")))
         if Strip.RUNNING not in self._strip:
             return event
-        # ponytail: a chunk with running usage is parsed and, stripped, re-serialised:
-        # about 5.6 us a chunk, some 11% of the relay loop at 20k chunks/s; cut the
-        # usage out of the bytes instead if the gateway's CPU ever shows it.
         rest = {k: v for k, v in chunk.items() if k != "usage"}
         return event.replace(line, b"data: " + compact_json(rest), 1)

@@ -258,3 +258,33 @@ def test_the_replica_wrapper_removes_its_tls_files_when_vllm_exits(tmp_path):
                           env=env, timeout=60, check=False)
     assert done.returncode == 3
     assert list(tmp_path.iterdir()) == []
+
+
+_SIGNAL_DURING_START = """
+import os, signal, sys
+from panoengine.serve import replica_tls
+
+class Child:
+    got = []
+    def __init__(self, command):
+        os.kill(os.getpid(), signal.SIGTERM)  # the wrapper is signalled while it starts vLLM
+    def send_signal(self, signum):
+        Child.got.append(signum)
+    def wait(self):
+        return -Child.got[0] if Child.got else 0
+
+os.environ.update({replica_tls.REPLICA_KEY_ENV: "KEY", replica_tls.REPLICA_CERT_ENV: "CERT"})
+code = replica_tls.main(["--", "vllm"], popen=Child)
+print("forwarded", Child.got, "code", code)
+"""
+
+
+def test_a_signal_while_the_wrapper_starts_vllm_is_forwarded_to_it(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    done = subprocess.run([sys.executable, "-c", _SIGNAL_DURING_START],
+                          env={**os.environ, "TMPDIR": str(tmp_path)},
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert "forwarded [15] code 143" in done.stdout, (done.returncode, done.stderr[-500:])

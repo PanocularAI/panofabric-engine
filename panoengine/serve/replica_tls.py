@@ -20,7 +20,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import MutableMapping
+from collections.abc import Callable, MutableMapping
 from pathlib import Path
 
 REPLICA_KEY_ENV = "PANOFABRIC_REPLICA_TLS_KEY"
@@ -51,15 +51,29 @@ def tls_command(argv: list[str], env: MutableMapping[str, str]) -> list[str]:
             "--ssl-certfile", str(where / "cert.pem")]
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *,
+         popen: Callable[[list[str]], subprocess.Popen] = subprocess.Popen) -> int:
     """Run the replica (see the module docstring); its exit code, as a shell reports a
-    signal death (128 + the signal)."""
+    signal death (128 + the signal). The signals are caught before the child starts:
+    one that arrives meanwhile is passed on as soon as it exists, never lost with the
+    child left running."""
     command = tls_command(sys.argv[1:] if argv is None else argv, os.environ)
     files = Path(command[command.index("--ssl-keyfile") + 1]).parent
+    child: subprocess.Popen | None = None
+    early: list[int] = []
+
+    def forward(signum: int, _frame: object) -> None:
+        if child is None:
+            early.append(signum)
+        else:
+            child.send_signal(signum)
+
+    for sig in _FORWARDED:
+        signal.signal(sig, forward)
     try:
-        child = subprocess.Popen(command)  # os.environ, without the two secrets
-        for sig in _FORWARDED:
-            signal.signal(sig, lambda signum, _frame: child.send_signal(signum))
+        child = popen(command)  # os.environ, without the two secrets
+        for signum in early:
+            child.send_signal(signum)
         code = child.wait()
     finally:
         shutil.rmtree(files, ignore_errors=True)

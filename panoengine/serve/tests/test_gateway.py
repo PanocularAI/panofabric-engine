@@ -509,3 +509,15 @@ def test_the_gateway_may_open_as_many_files_as_its_hard_limit_allows():
         assert resource.getrlimit(resource.RLIMIT_NOFILE) == (hard, hard)
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+@pytest.mark.parametrize("error", [ValueError("hard limit is RLIM_INFINITY"),
+                                   OSError("not permitted")])
+def test_a_host_that_refuses_a_higher_open_file_limit_still_starts_the_gateway(error, caplog):
+    """macOS refuses RLIM_INFINITY as a soft limit (ValueError), a sandbox any change
+    (OSError): the gateway serves on at the limit it has, and says so."""
+    def refuse(resource_id: int, limits: tuple[int, int]) -> None:
+        raise error
+
+    raise_open_files_limit(setrlimit=refuse, getrlimit=lambda _: (1024, 4096))
+    assert "open-file limit" in caplog.text

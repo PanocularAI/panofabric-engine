@@ -190,6 +190,37 @@ def test_running_usage_is_summed_over_choices_and_counts_the_prompt_once():
     assert sse.running == {"prompt_tokens": PROMPT, "completion_tokens": 3 + 2}
 
 
+_HEAD = b'data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":1,'
+
+
+@pytest.mark.parametrize("line", [
+    # as vLLM writes it (read from its bytes), with and without nested details
+    _HEAD + b'"delta":{"content":"x"}}],"usage":{"prompt_tokens":11,"total_tokens":13,'
+    b'"completion_tokens":2,"completion_tokens_details":null}}',
+    _HEAD + b'"delta":{"content":"x"}}],"usage":{"prompt_tokens":11,'
+    b'"completion_tokens":2,"completion_tokens_details":{"reasoning_tokens":1}}}',
+    # content that spells the usage member (escaped, as JSON must)
+    _HEAD + b'"delta":{"content":"a\\",\\"usage\\":{\\"x\\":1}}"}}],'
+    b'"usage":{"prompt_tokens":11,"completion_tokens":2}}',
+    # laid out another way: parsed whole
+    b'data: {"usage": {"prompt_tokens": 11, "completion_tokens": 2}, "object": '
+    b'"chat.completion.chunk", "choices": [{"index": 1, "delta": {"content": "x"}}]}',
+], ids=["vllm", "vllm-nested", "content-spells-usage", "other-layout"])
+def test_running_usage_is_read_and_stripped_whatever_the_chunks_layout(line):
+    sse = SseUsageFilter(strip=Strip.FINAL | Strip.RUNNING)
+    out = sse.feed(line + b"\n\n")
+    assert out.startswith(b"data: ") and out.endswith(b"}\n\n")
+    assert json.loads(out[6:]) == {k: v for k, v in json.loads(line[6:]).items() if k != "usage"}
+    assert sse.running == {"prompt_tokens": 11, "completion_tokens": 2}
+
+
+def test_a_usage_inside_a_choice_is_not_the_chunks_running_usage():
+    line = _HEAD + b'"delta":{},"usage":{"prompt_tokens":11,"completion_tokens":2}}]}'
+    sse = SseUsageFilter(strip=Strip.FINAL | Strip.RUNNING)
+    assert sse.feed(line + b"\n\n") == line + b"\n\n"
+    assert sse.running is None
+
+
 def test_a_chunk_is_passed_byte_for_byte_when_its_running_usage_is_not_stripped():
     sse = SseUsageFilter(strip=Strip.FINAL)
     event = _event(_chunk(1, running=True))

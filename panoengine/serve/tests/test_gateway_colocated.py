@@ -39,7 +39,8 @@ class H(http.server.BaseHTTPRequestHandler):
         pass
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
-names = ("PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET", "VLLM_API_KEY")
+names = ("PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET",
+         "PANOFABRIC_GATEWAY_TLS_KEY", "VLLM_API_KEY")
 with open(os.path.join(d, "env.tmp"), "w") as f:
     json.dump({"pid": os.getpid(), "has": {n: n in os.environ for n in names}}, f)
 os.rename(os.path.join(d, "env.tmp"), os.path.join(d, "env.json"))
@@ -52,6 +53,7 @@ sys.exit(code)
 """
 _SECRET_ENV = {"PANOFABRIC_GATEWAY_ADMIN_TOKEN": "adm",
                "PANOFABRIC_GATEWAY_KEY_SET": '{"set_hash": "", "keys": []}',
+               "PANOFABRIC_GATEWAY_TLS_KEY": "not-a-real-key",
                "VLLM_API_KEY": "up"}
 
 
@@ -115,7 +117,8 @@ def test_colocated_backend_does_not_inherit_the_gateway_secrets(tmp_path, monkey
     async def scenario(port):
         has = json.loads((tmp_path / "env.json").read_text())["has"]
         assert has == {"PANOFABRIC_GATEWAY_ADMIN_TOKEN": False,
-                       "PANOFABRIC_GATEWAY_KEY_SET": False, "VLLM_API_KEY": True}
+                       "PANOFABRIC_GATEWAY_KEY_SET": False,
+                       "PANOFABRIC_GATEWAY_TLS_KEY": False, "VLLM_API_KEY": True}
 
     _colocated(tmp_path, scenario)
 
@@ -127,7 +130,9 @@ def _gateway_cli(tmp_path: Path) -> tuple[subprocess.Popen, int]:
         [sys.executable, "-m", "panoengine.serve.gateway", "--host", "127.0.0.1",
          "--port", str(port), "--targets", f"http://127.0.0.1:{backend_port}",
          "--served-name", "x", "--", *_stub(tmp_path, backend_port)],
-        env={**os.environ, **_SECRET_ENV, "PYTHONPATH": str(repo)},
+        # The TLS key alone would stop the launch (it needs its chain): this one is plain.
+        env={**os.environ, **{k: v for k, v in _SECRET_ENV.items() if "TLS" not in k},
+             "PYTHONPATH": str(repo)},
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return proc, port
 

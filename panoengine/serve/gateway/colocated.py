@@ -25,12 +25,15 @@ from aiohttp import web
 
 from panoengine.serve.gateway.app import Gateway, bind
 from panoengine.serve.gateway.fleet import PROBE_TIMEOUT_S
+from panoengine.serve.gateway.tls import TLS_KEY_ENV
 
 logger = logging.getLogger(__name__)
 
 # The gateway's secrets a backend child never inherits, how often its /health is
 # polled before the gateway binds, and how long it gets between SIGTERM and SIGKILL.
-_GATEWAY_SECRETS = ("PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET")
+_GATEWAY_SECRETS = (
+    "PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET", TLS_KEY_ENV,
+)
 _BACKEND_POLL_S = 0.5
 _BACKEND_STOP_S = 10.0
 

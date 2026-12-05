@@ -19,6 +19,10 @@
 # GET /gateway/health has the per-target detail, including backend addresses, so
 # it takes the admin token.
 #
+# TLS (tls.py): launched with a key and a chain, the gateway serves HTTPS from its first
+# bind and takes a newer chain for the same key on PUT /gateway/tls/chain (admin token);
+# launched with a CA, it reaches https:// backends only if that CA signed them.
+#
 # Usage: every forwarded request is metered per (key, served model) — see
 # metering.py — and the control plane pulls the counters from GET /gateway/usage.
 # The admin token (the control plane's own credential) may also call /v1/*: its
@@ -70,6 +74,7 @@ import logging
 import math
 import re
 import secrets
+import ssl
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -102,6 +107,7 @@ from panoengine.serve.gateway.routes import (
     forwarded,
     scheduled,
 )
+from panoengine.serve.gateway.tls import MAX_CHAIN_BYTES, ServedCert
 from panoengine.serve.metering import (
     Counts,
     SseUsageFilter,
@@ -142,7 +148,7 @@ GATEWAY_VERSION = 7
 # the version moves only with a new contract. `prefix-routing` is added when on.
 CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "upstream-guard", "budget-block", "latency", "cost", "cached-usage",
-                "priority-tiers", "adapter-metering")
+                "priority-tiers", "adapter-metering", "tls")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -198,8 +204,10 @@ def request_ids(request: web.Request) -> tuple[str, str]:
     return fresh, fresh
 
 
-def _uncapped_session() -> aiohttp.ClientSession:
-    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0))
+def _uncapped_session(upstream_tls: ssl.SSLContext | None) -> aiohttp.ClientSession:
+    """A session to the backends; https:// ones are checked with `upstream_tls` (tls.py)."""
+    return aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(limit=0, ssl=upstream_tls or True))
 
 
 async def _read_up_to(content: aiohttp.StreamReader, limit: int,
@@ -343,6 +351,7 @@ class Gateway:
                  max_inflight: int = 0, drain_s: float = DRAIN_S,
                  read_timeout_s: float = READ_TIMEOUT_S, prefix_chars: int = PREFIX_CHARS,
                  prices: Prices | None = None, rewrites: Rewrites = Rewrites(),
+                 tls: ServedCert | None = None, upstream_tls: ssl.SSLContext | None = None,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -377,6 +386,9 @@ class Gateway:
         self._client_headers = (CLIENT_HEADERS if upstream_key
                                 else CLIENT_HEADERS | {"authorization"})
         self._clock = clock   # monotonic seconds: last bytes
+        # The TLS it serves (None: plain HTTP) and checks its backends with (tls.py).
+        self.tls = tls
+        self._upstream_tls = upstream_tls
         # Proxying, and probes + scrapes: separate pools (see _http).
         self._session: aiohttp.ClientSession | None = None
         self._probe_session: aiohttp.ClientSession | None = None
@@ -427,14 +439,14 @@ class Gateway:
         connections: admission (max_inflight) is the cap, and a pool limit would
         queue requests behind each other, and anything sharing it behind them."""
         if self._session is None or self._session.closed:
-            self._session = _uncapped_session()
+            self._session = _uncapped_session(self._upstream_tls)
         return self._session
 
     def probe_http(self) -> aiohttp.ClientSession:
         """Health probes' and metrics scrapes' own session, so a busy fleet's
         requests never hold them up."""
         if self._probe_session is None or self._probe_session.closed:
-            self._probe_session = _uncapped_session()
+            self._probe_session = _uncapped_session(self._upstream_tls)
         return self._probe_session
 
     async def close(self) -> None:
@@ -907,6 +919,24 @@ class Gateway:
             return denied
         return web.json_response(self.meter.snapshot())
 
+    async def handle_tls_chain(self, request: web.Request) -> web.Response:
+        """The control plane's newer certificate chain for this gateway's key: served
+        from the next handshake on (the same chain again changes nothing)."""
+        if (denied := self._require_admin(request)) is not None:
+            return denied
+        if self.tls is None:
+            return web.json_response({"error": "this gateway serves plain HTTP"}, status=404)
+        body = await request.content.read(MAX_CHAIN_BYTES + 1)
+        if len(body) > MAX_CHAIN_BYTES:
+            return web.json_response({"error": "chain too large"}, status=413)
+        try:
+            self.tls.swap(body.decode())
+        except (ssl.SSLError, UnicodeDecodeError):
+            return web.json_response({"error": "not a certificate chain for this key"},
+                                     status=422)
+        logger.info("gateway: serving a new certificate chain")
+        return web.json_response({"ok": True})
+
     def app(self) -> web.Application:
         app = web.Application(client_max_size=64 * 1024 * 1024)
         app.add_routes([
@@ -915,6 +945,7 @@ class Gateway:
             web.post("/gateway/targets", self.handle_retarget),
             web.put("/gateway/keys", self.handle_keys),
             web.get("/gateway/usage", self.handle_usage),
+            web.put("/gateway/tls/chain", self.handle_tls_chain),
             web.get("/metrics", self.handle_metrics),
             web.route("*", "/{path:.*}", self.handle),
         ])
@@ -949,7 +980,8 @@ def app_runner(gw: Gateway) -> web.AppRunner:
 async def bind(host: str, port: int, gw: Gateway) -> web.AppRunner:
     runner = app_runner(gw)
     await runner.setup()
-    await web.TCPSite(runner, host, port).start()
-    print(f"GATEWAY_ADDR=http://{host}:{port}", flush=True)
+    tls = gw.tls.listening if gw.tls is not None else None
+    await web.TCPSite(runner, host, port, ssl_context=tls).start()
+    print(f"GATEWAY_ADDR={'https' if tls else 'http'}://{host}:{port}", flush=True)
     logger.info("gateway on %s:%d -> %s", host, port, ", ".join(gw.targets))
     return runner

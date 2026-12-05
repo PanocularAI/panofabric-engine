@@ -25,9 +25,10 @@ jobs:
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+          # Pruned (the default): only what uv builds here, torchtitan from git, is kept.
+          # Keeping the downloaded wheels too made a 630 MB entry per pull request and
+          # restored no faster than downloading them again.
           cache-dependency-glob: pyproject.toml
-          # Keep the downloaded wheels (torch above all), not only the ones built here.
-          prune-cache: false
       # CPU torch first, from PyTorch's CPU index: the next install finds it satisfied
       # and does not pull a CUDA build. Then the serve extra, and torchtitan at the pin
       # the train extra names (the rest of that extra, torchft, needs a Rust build and

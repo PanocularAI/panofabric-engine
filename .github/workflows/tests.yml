@@ -1,0 +1,48 @@
+# The engine's CPU test suite on every pull request and every push to main: the serving
+# plane and the checkpoint export. No GPU, no secrets; the token can only read the
+# repository. A run on main also seeds the dependency cache every pull request can read.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  # A run on main is never cancelled by the next push; a pull request's newer push
+  # cancels its older run.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  cpu:
+    name: CPU tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
+        with:
+          enable-cache: true
+          # Pruned (the default): only what uv builds here, torchtitan from git, is kept.
+          # Keeping the downloaded wheels too made a 630 MB entry per pull request and
+          # restored no faster than downloading them again.
+          cache-dependency-glob: pyproject.toml
+      # CPU torch first, from PyTorch's CPU index: the next install finds it satisfied
+      # and does not pull a CUDA build. Then the serve extra, and torchtitan at the pin
+      # the train extra names (the rest of that extra, torchft, needs a Rust build and
+      # no test here imports it).
+      - name: Install
+        run: |
+          uv venv --python 3.13
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          torchtitan=$(.venv/bin/python -c 'import tomllib; train = tomllib.load(open("pyproject.toml", "rb"))["project"]["optional-dependencies"]["train"]; print(next(d for d in train if d.startswith("torchtitan")))')
+          uv pip install -e ".[serve]" pytest "$torchtitan"
+      - name: Test
+        run: .venv/bin/python -m pytest -q panoengine/serve/tests/ tests/test_export.py

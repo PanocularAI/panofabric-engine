@@ -21,12 +21,8 @@
 #                         answers whole, with its usage.
 #   _READ_ROUTES          the tokenizer and the model list: no generation.
 #
-# Not forwarded, though the image's vLLM serves some of them: SageMaker's /invocations
-# and Cohere's chat (they stream without a usage record the gateway reads, and repeat
-# the routes above), the stored-response routes (nothing is stored), vLLM's
-# token-in/token-out generation (off unless its environment turns it on), and every
-# route that manages the server instead of answering (scaling, profiling, cache resets,
-# weight updates).
+# Nothing else is part of the served API: any other route the model server has gets 404
+# from the gateway.
 
 from __future__ import annotations
 

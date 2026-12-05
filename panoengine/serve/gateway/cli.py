@@ -17,7 +17,7 @@ import resource
 import ssl
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
@@ -196,14 +196,22 @@ def _served(p: argparse.ArgumentParser, env: Mapping[str, str]) -> ServedCert | 
         p.error(f"{TLS_CHAIN_ENV} is not a certificate chain for {TLS_KEY_ENV}: {e}")
 
 
-def raise_open_files_limit() -> None:
-    """Raise this process's open-file limit to its hard limit, as vLLM does for itself:
-    every request in flight holds two sockets (its client's and its backend's), and
-    under the common soft limit of 1024 the gateway would fail to reach its backend
-    (a 502) at about 500 requests in flight, far below its admission cap."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if soft != hard:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+def raise_open_files_limit(
+        *, getrlimit: Callable[[int], tuple[int, int]] = resource.getrlimit,
+        setrlimit: Callable[[int, tuple[int, int]], None] = resource.setrlimit) -> None:
+    """Raise this process's open-file limit to its hard limit, as vLLM does for itself,
+    so the gateway can hold as many requests in flight as its admission cap allows: each
+    holds two sockets, its client's and its backend's. A host that refuses (macOS takes
+    no unlimited soft limit, a sandbox may take no change) leaves the limit as it is,
+    with a warning."""
+    soft, hard = getrlimit(resource.RLIMIT_NOFILE)
+    if soft == hard:
+        return
+    try:
+        setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    except (ValueError, OSError) as err:
+        logger.warning("open-file limit stays at %d (raising it to %d failed: %s); "
+                       "requests in flight past about half of it will fail", soft, hard, err)
 
 
 def main() -> None:

@@ -36,8 +36,7 @@
 #
 # A client that hangs up ends its request: the runner cancels its handler (app_runner),
 # which closes the backend connection (vLLM then stops generating that answer) and
-# frees its in-flight slot. Its usage counts it `incomplete`: a stream with the tokens
-# its running usage counted, a whole answer with none (the backend never sends one).
+# frees its in-flight slot. Its usage counts it `incomplete` (see metering.py).
 #
 # Request ids: every /v1/* answer carries `X-Request-Id`, the client's own when it
 # sent a usable one (<= 128 visible ASCII characters), else a fresh one. The backend

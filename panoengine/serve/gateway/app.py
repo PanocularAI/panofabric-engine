@@ -134,7 +134,10 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "priority-tiers", "adapter-metering",
                 # a spliced pipeline's stage 0 (behind this gateway, from the same
                 # engine) answers chat with tool calls (serve/stage_chat.py)
-                "splice-tools")
+                "splice-tools",
+                # the engine ships chat templates, which vLLM is served with by
+                # name (serve/vllm_server.py)
+                "chat-templates")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2

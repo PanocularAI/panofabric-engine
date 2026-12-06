@@ -451,6 +451,32 @@ def test_a_wave_step_hides_other_waves_requests_waiting_for_their_grammar():
     assert sorted(r.external_req_id for r in sched.skipped_waiting) == ["a", "b"]
 
 
+def test_a_wave_step_hides_other_waves_requests_in_every_waiting_queue_of_vllm_0_34():
+    """vLLM 0.34 has no skipped_waiting: its waiting requests sit in waiting,
+    kv_holding_waiting or async_kv_waiting, and another wave's step must see none of
+    theirs in any."""
+    from types import SimpleNamespace
+
+    from panoengine.serve.engine_stage import SpliceServer
+
+    reqs = {r: SimpleNamespace(external_req_id=r) for r in ("a", "b", "c", "d")}
+    sched = SimpleNamespace(
+        running=[],
+        waiting=_Queue([reqs["b"], reqs["a"]]),
+        kv_holding_waiting=_Queue([reqs["c"]]),
+        async_kv_waiting=_Queue([reqs["d"]]),
+    )
+    queues = (sched.waiting, sched.kv_holding_waiting, sched.async_kv_waiting)
+    seen = []
+    srv = SpliceServer.__new__(SpliceServer)
+    srv._sched, srv.wave_of = sched, {"a": 0, "b": 1, "c": 1, "d": 1}
+    srv.stage = SimpleNamespace(current_wave=None)
+    srv.eng = SimpleNamespace(step=lambda: seen.extend(r for q in queues for r in q) or [])
+    srv._step_wave(0)
+    assert seen == [reqs["a"]]
+    assert sorted(r.external_req_id for q in queues for r in q) == ["a", "b", "c", "d"]
+
+
 def test_a_vllm_without_the_grammar_switch_fails_the_stage_at_boot():
     """Without synchronous grammar compiles the stages' schedulers diverge: refuse to
     serve rather than corrupt answers."""

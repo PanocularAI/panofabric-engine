@@ -175,7 +175,7 @@ def _opening_with_context(prompt: str) -> list[dict]:
 
 
 @pytest.mark.parametrize("path", [CHAT, RESPONSES])
-def test_a_prompt_cache_key_keys_a_conversation_whatever_it_opens_with(path):
+def test_a_prompt_cache_key_per_conversation_separates_conversations_that_open_alike(path):
     field = "messages" if path == CHAT else "input"
 
     def key(prompt: str, cache_key: str) -> str | None:
@@ -186,6 +186,25 @@ def test_a_prompt_cache_key_keys_a_conversation_whatever_it_opens_with(path):
     # without one, conversations that open alike share a key
     assert _key({field: _opening_with_context("Fix foo.")}, path) == _key(
         {field: _opening_with_context("Add tests.")}, path)
+
+
+@pytest.mark.parametrize("path", [CHAT, RESPONSES])
+def test_conversations_that_open_differently_keep_their_own_keys_under_one_prompt_cache_key(
+        path):
+    """One value for a whole user or app, not one per conversation."""
+    def key(question: str) -> str | None:
+        return _key({**_body(path, question), "prompt_cache_key": "user-42"}, path)
+
+    assert key("Summarise report A.") != key("Translate letter B.")
+    assert key("Summarise report A.") == _key(
+        {**_body(path, "Summarise report A.", "Done.", "Shorter?"), "prompt_cache_key": "user-42"},
+        path)
+
+
+def test_a_prompt_cache_key_alone_keys_a_body_with_no_opening():
+    alone = _key({"input": [], "prompt_cache_key": "s"}, RESPONSES)
+    assert alone is not None and alone == _key({"prompt_cache_key": "s"})
+    assert alone != _key({"input": [], "prompt_cache_key": "t"}, RESPONSES)
 
 
 def test_a_prompt_cache_key_makes_a_key_of_its_own_and_of_bounded_length():
@@ -353,8 +372,8 @@ def _held_burst(fleet: list[Backend]):
                                    "one prompt_cache_key for every client"])
 def test_concurrent_requests_sharing_one_key_spread_evenly(shape):
     """Shapes whose requests all share one key (examples before the question, a
-    shared prompt preamble, an application-wide `prompt_cache_key`): six at once on
-    three replicas go two to each, not piled on the key's home."""
+    shared prompt preamble, one opening and one application-wide `prompt_cache_key`):
+    six at once on three replicas go two to each, not piled on the key's home."""
     examples = ["2+2?", "4", "3+3?", "6"]
 
     def body(i: int) -> tuple[str, dict]:
@@ -362,7 +381,8 @@ def test_concurrent_requests_sharing_one_key_spread_evenly(shape):
             return CHAT, {"messages": _messages(*examples, f"{i}+{i}?")}
         if shape == "completions preamble":
             return "/v1/completions", {"prompt": "Translate to French. " * 200 + f"item {i}"}
-        return RESPONSES, {"input": f"Question {i}?", "prompt_cache_key": "my-app"}
+        return RESPONSES, {"input": _opening_with_context(f"Question {i}?"),
+                           "prompt_cache_key": "my-app"}
 
     async def scenario(s, base, gw, fleet):
         async def send(i: int) -> int:

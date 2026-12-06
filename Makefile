@@ -17,11 +17,13 @@ TORCHFT_URL    ?= https://github.com/PanocularAI/torchft.git
 TORCHTITAN_REF ?= 0483d9ff3a939a206c6e66c79e0ceae56efadfa7
 TORCHFT_REF    ?= 716bff9584a9e0613dd07f1837a63a9f2e3583b4
 
-# RL builds pin torch to the nightly vLLM was built against (TORCH_VERSION, below).
-# Unpinned, install-torch pulls the NEWEST nightly and install-rl then downgrades it to
-# vLLM's pin: a wasted ~2.5 GB download and thousands of deleted/re-created files on the
-# shared FS, every env build.
-TORCH_SPEC ?= $(if $(filter 1,$(PF_RL)),torch==$(TORCH_VERSION),torch)
+# RL builds (PF_RL=1) pin torch to the nightly vLLM was built against (TORCH_VERSION,
+# below), installed by its wheel URL: the nightly index stops listing a build a few weeks
+# after publishing it, though the file stays (scripts/pf_nightly_wheel.sh). Unpinned,
+# install-torch would pull the NEWEST nightly and install-rl then downgrade it to vLLM's
+# pin: a wasted ~2.5 GB download and thousands of deleted/re-created files on the shared
+# FS, every env build. TORCH_SPEC is the unpinned (PF_RL!=1) spec.
+TORCH_SPEC ?= torch
 PYTORCH_BASE_URL ?= https://download.pytorch.org/whl/nightly
 
 PROTOC_VERSION ?= 32.0
@@ -110,10 +112,15 @@ install-torch:
 			exit 1; \
 			;; \
 	esac; \
+	spec='$(TORCH_SPEC)'; \
+	if [ "$${PF_RL:-0}" = "1" ]; then \
+		spec="torch @ $$(sh scripts/pf_nightly_wheel.sh "$$index_url" torch $(TORCH_VERSION) \
+			"$$VIRTUAL_ENV/bin/python")" || exit 1; \
+	fi; \
 	echo "[make install-torch] Backend: $$backend"; \
 	echo "[make install-torch] Index URL: $$index_url"; \
 	set -x; \
-	$(UV_PIP_CMD) --pre $(TORCH_SPEC) --index-url "$$index_url" --force-reinstall
+	$(UV_PIP_CMD) --pre "$$spec" --index-url "$$index_url" --force-reinstall
 # NO trailing `set +x`: it was the recipe's LAST command, so its 0 exit status MASKED a
 # failed torch install and the build marched on. The next target then resolved
 # torchdata's `torch` dep off PyPI and installed a STABLE CUDA torch over the backend-
@@ -186,7 +193,9 @@ install-torchtt-ft: forks
 #     overridden to verifiers' range, as in the image.
 #   - TORCH_VERSION is the nightly the vllm/torchvision wheels below were built against
 #     (same date); the image build reads it from here. torchtitan at a182e530 needs a
-#     2.15 nightly (torch.distributed.config.pipeline_per_edge_p2p).
+#     2.15 nightly (torch.distributed.config.pipeline_per_edge_p2p). All three install
+#     by wheel URL (scripts/pf_nightly_wheel.sh): the nightly index stops listing a build
+#     a few weeks after publishing it, though the file stays.
 # Resolved together 2026-09-30 from the pytorch cu130 nightly index, the way
 # torchtitan's own RL CI installs them.
 TORCH_VERSION ?= 2.15.0.dev20260928
@@ -209,11 +218,16 @@ install-rl:
 	esac; \
 	index_url="$(PYTORCH_BASE_URL)/$$backend"; \
 	test_index_url="$(patsubst %/nightly,%,$(PYTORCH_BASE_URL))/test/$$backend"; \
+	py="$$VIRTUAL_ENV/bin/python"; \
+	torchvision_url=$$(sh scripts/pf_nightly_wheel.sh "$$index_url" torchvision \
+	  $(RL_TORCHVISION_VERSION) "$$py"); \
+	vllm_url=$$(sh scripts/pf_nightly_wheel.sh "$$index_url" vllm $(RL_VLLM_VERSION) \
+	  "$$py" cp38-abi3); \
 	echo "[make install-rl] vllm+torchvision from $$index_url"; \
 	set -x; \
 	$(UV_PIP_CMD) --pre \
-	  "torchvision==$(RL_TORCHVISION_VERSION)+$$backend" \
-	  "vllm==$(RL_VLLM_VERSION)+$$backend" \
+	  "torchvision @ $$torchvision_url" \
+	  "vllm @ $$vllm_url" \
 	  --extra-index-url "$$index_url" --index-strategy unsafe-best-match; \
 	$(UV_PIP_CMD) "torchmonarch==$(RL_TORCHMONARCH_VERSION)" \
 	  "renderers==$(RL_RENDERERS_VERSION)" pygtrie portpicker \

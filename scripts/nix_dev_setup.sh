@@ -167,7 +167,8 @@ if [ "$pf_rl" = "1" ]; then
 		"$RL_TORCHVISION_VERSION" "$venv/bin/python")
 	overrides="$venv/rl-overrides.txt"
 	printf '%s\n' "$torch_spec" "torchvision @ $torchvision_url" \
-		'torchaudio ; sys_platform == "never"' 'mcp>=1.24,<2' >"$overrides"
+		'torchaudio ; sys_platform == "never"' 'mcp>=1.24,<2' \
+		'huggingface-hub>=2' >"$overrides"
 	log "RL runtime: vllm ${RL_VLLM_VERSION}, overrides in $overrides"
 	uv_pip "vllm==${RL_VLLM_VERSION}" --override "$overrides" \
 		--extra-index-url "$index_url" --index-strategy unsafe-best-match

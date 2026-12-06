@@ -191,6 +191,11 @@ install-torchtt-ft: forks
 #     0.3.1). It needs mcp<2 (it imports mcp.server.fastmcp); vLLM DECLARES mcp>=2 but
 #     only imports it lazily for --tool-server, through APIs mcp 1.x has. So mcp is
 #     overridden to verifiers' range, as in the image.
+#   - huggingface-hub>=2 is vLLM's own floor, forced because the torchtitan fork pins
+#     datasets<4.8, whose releases all declare huggingface-hub<2, so the RL step would
+#     move it back to 1.x under vLLM. datasets 4.7 loads hub datasets on 2.6 (checked
+#     2026-12-06: c4 streaming, gsm8k). Drop it once the fork takes datasets>=5.2, as
+#     upstream torchtitan has.
 #   - vllm is the PyPI release. It declares the STABLE torch/torchvision/torchaudio it was
 #     built against, but its kernels call torch only through the stable C shim, so they
 #     load on the nightly. The overrides (written into the venv, used by each step here)
@@ -231,7 +236,8 @@ install-rl:
 	  $(RL_TORCHVISION_VERSION) "$$py"); \
 	overrides="$$VIRTUAL_ENV/rl-overrides.txt"; \
 	printf '%s\n' "torch @ $$torch_url" "torchvision @ $$torchvision_url" \
-	  'torchaudio ; sys_platform == "never"' 'mcp>=1.24,<2' > "$$overrides"; \
+	  'torchaudio ; sys_platform == "never"' 'mcp>=1.24,<2' \
+	  'huggingface-hub>=2' > "$$overrides"; \
 	echo "[make install-rl] vllm $(RL_VLLM_VERSION), overrides in $$overrides"; \
 	set -x; \
 	$(UV_PIP_CMD) "vllm==$(RL_VLLM_VERSION)" --override "$$overrides" \

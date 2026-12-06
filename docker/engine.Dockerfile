@@ -198,6 +198,7 @@ COPY --from=uv /uv /usr/local/bin/uv
 #     vLLM's kernel warmup imports it.
 #   - torchaudio: none. Its stable wheel needs the stable torch; only audio models use it.
 #   - mcp: see the RL runtime below, which installs with the same overrides.
+#   - huggingface-hub: vLLM needs >=2; see the Makefile's RL pins for why it is forced.
 # No --pre: the pins name their own pre-releases, and --pre let unrelated packages
 # resolve to release candidates. Defaults come from the Makefile's RL_* vars via the
 # build script — bump them THERE, not here.
@@ -213,7 +214,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     fi; \
     torchvision_url=$(sh /tmp/pf_nightly_wheel.sh "$index" torchvision "${TORCHVISION_VERSION}" "$py"); \
     printf '%s\n' "$torch_spec" "torchvision @ $torchvision_url" \
-      'torchaudio ; sys_platform == "never"' 'mcp>=1.24,<2' > /tmp/vllm-overrides.txt; \
+      'torchaudio ; sys_platform == "never"' 'mcp>=1.24,<2' \
+      'huggingface-hub>=2' > /tmp/vllm-overrides.txt; \
     uv pip install --python "$py" "vllm==${VLLM_VERSION}" --override /tmp/vllm-overrides.txt \
       --extra-index-url "$index" --index-strategy unsafe-best-match
 

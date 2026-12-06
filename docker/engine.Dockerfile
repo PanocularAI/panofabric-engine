@@ -80,10 +80,17 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # TORCH_VERSION (e.g. 2.14.0.dev20260804) pins the exact nightly for reproducible
 # rebuilds — and for derived images that must layer wheels matched to this exact
 # torch build on top without reinstalling it. Unset = newest nightly (old behavior).
+# A pinned nightly is installed by its wheel URL: the index stops listing a build a few
+# weeks after publishing it, though the file stays (scripts/pf_nightly_wheel.sh).
 ARG TORCH_VERSION=
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --pre "torch${TORCH_VERSION:+==${TORCH_VERSION}+${CUDA_TAG}}" \
-    --index-url "${PYTORCH_BASE_URL}/${CUDA_TAG}" --force-reinstall
+    --mount=type=bind,source=scripts/pf_nightly_wheel.sh,target=/tmp/pf_nightly_wheel.sh \
+    set -eu; index="${PYTORCH_BASE_URL}/${CUDA_TAG}"; torch_spec=torch; \
+    if [ -n "${TORCH_VERSION}" ]; then \
+      torch_spec="torch @ $(sh /tmp/pf_nightly_wheel.sh "$index" torch "${TORCH_VERSION}" \
+        "${VIRTUAL_ENV}/bin/python")"; \
+    fi; \
+    uv pip install --pre "$torch_spec" --index-url "$index" --force-reinstall
 
 # ---------------------------------------------------------------------------
 # runtime — slim: CUDA runtime libs + the baked dependencies, no toolchain. Shared base of
@@ -180,35 +187,34 @@ ARG PYTORCH_BASE_URL=https://download.pytorch.org/whl/nightly
 # The runtime stage ships no installer (uv lived only in the builder).
 COPY --from=uv /uv /usr/local/bin/uv
 
-# vLLM FIRST (the slow, rarely-changing, ~3 GB layer). All three EXACT-pinned to one
-# nightly date so the vllm wheel matches the torch it was compiled against (torchtitan
-# rl/README §4: build numbers must match; torchvision only because vllm's kernel warmup
-# imports it). Do NOT unpin: an unpinned resolve here backtracked past every nightly to
-# the vllm 0.2.5 SDIST from PyPI and tried to compile it (no nvcc in this runtime stage).
-# unsafe-best-match is still needed so uv consults the nightly index for the pins while
-# vllm's ordinary deps resolve from PyPI.
-#
-# NO --force-reinstall, and TORCH_VERSION must equal the train stage's own pin: torch is
-# then already satisfied and this layer holds ONLY vllm+torchvision+deps. If they drift
-# apart the pin still forces the matched torch — correct, but the layer silently
-# re-fattens by ~5 GB of duplicated torch stack.
-#
-# The dates are NOT all equal: torchvision's nightly of day D pins the torch of day D-1,
-# so it rides one day AHEAD of the torch/vllm pair. Defaults come from the Makefile's
-# RL_* vars via the build script — bump them THERE, not here.
+# vLLM FIRST (the slow, rarely-changing, ~3 GB layer): the PyPI release, on the torch
+# nightly the train stage holds. vLLM declares the STABLE torch/torchvision/torchaudio it
+# was built against, but its kernels call torch only through the stable C shim
+# (aoti_torch_*), so they load on the nightly. The overrides keep the nightly:
+#   - torch: the train stage's own pin, already installed, so this layer holds no second
+#     copy of it. TORCH_VERSION must equal that pin, or ~5 GB of torch lands here again.
+#   - torchvision: the nightly built for that torch (its ops use the unstable C++ ABI);
+#     vLLM's kernel warmup imports it.
+#   - torchaudio: none. Its stable wheel needs the stable torch; only audio models use it.
+#   - mcp: see the RL runtime below, which installs with the same overrides.
+# No --pre: the pins name their own pre-releases, and --pre let unrelated packages
+# resolve to release candidates. Defaults come from the Makefile's RL_* vars via the
+# build script — bump them THERE, not here.
 ARG TORCH_VERSION=
 ARG TORCHVISION_VERSION
 ARG VLLM_VERSION
 RUN --mount=type=cache,target=/root/.cache/uv \
-    set -eu; \
-    if [ -n "${TORCH_VERSION}" ]; then torch_spec="torch==${TORCH_VERSION}+${CUDA_TAG}"; \
-    else torch_spec="torch"; fi; \
-    uv pip install --python ${VIRTUAL_ENV}/bin/python --pre \
-      "$torch_spec" \
-      "torchvision==${TORCHVISION_VERSION}+${CUDA_TAG}" \
-      "vllm==${VLLM_VERSION}+${CUDA_TAG}" \
-      --extra-index-url "${PYTORCH_BASE_URL}/${CUDA_TAG}" \
-      --index-strategy unsafe-best-match
+    --mount=type=bind,source=scripts/pf_nightly_wheel.sh,target=/tmp/pf_nightly_wheel.sh \
+    set -eu; py="${VIRTUAL_ENV}/bin/python"; index="${PYTORCH_BASE_URL}/${CUDA_TAG}"; \
+    torch_spec=torch; \
+    if [ -n "${TORCH_VERSION}" ]; then \
+      torch_spec="torch @ $(sh /tmp/pf_nightly_wheel.sh "$index" torch "${TORCH_VERSION}" "$py")"; \
+    fi; \
+    torchvision_url=$(sh /tmp/pf_nightly_wheel.sh "$index" torchvision "${TORCHVISION_VERSION}" "$py"); \
+    printf '%s\n' "$torch_spec" "torchvision @ $torchvision_url" \
+      'torchaudio ; sys_platform == "never"' 'mcp>=1.24,<2' > /tmp/vllm-overrides.txt; \
+    uv pip install --python "$py" "vllm==${VLLM_VERSION}" --override /tmp/vllm-overrides.txt \
+      --extra-index-url "$index" --index-strategy unsafe-best-match
 
 # The RL runtime. All four are hand-pinned because none is resolvable the obvious way:
 #   - torchstore's PyPI release pins torch==2.9.0 + torchmonarch==0.1.2 and would drag the
@@ -227,8 +233,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 #   - verifiers runs bring-your-own agent harnesses (panoengine.train.rl.harness, on
 #     torchtitan's rl/examples/verifiers bridge). 0.3.1 is the version that bridge
 #     targets; it needs mcp<2 (its taskset package imports mcp.server.fastmcp, gone in
-#     2.x) while this vLLM nightly DECLARES mcp>=2. vLLM only imports mcp lazily for
-#     --tool-server, through APIs mcp 1.x has, so the override takes verifiers' side.
+#     2.x) while vLLM DECLARES mcp>=2. vLLM only imports mcp lazily for --tool-server,
+#     through APIs mcp 1.x has, so the override takes verifiers' side. The vLLM step's
+#     override file carries it, and keeps this step from moving torch/torchvision too.
 # Bump these together with TORCH_VERSION in the Makefile, and re-run the alphabet_sort
 # smoke test.
 ARG TORCHMONARCH_VERSION
@@ -238,12 +245,11 @@ ARG FLASH_ATTN_3_VERSION
 ARG MATH_VERIFY_VERSION
 ARG VERIFIERS_VERSION
 RUN --mount=type=cache,target=/root/.cache/uv \
-    printf 'mcp>=1.24,<2\n' > /tmp/rl-overrides.txt \
-    && uv pip install --python ${VIRTUAL_ENV}/bin/python \
+    uv pip install --python ${VIRTUAL_ENV}/bin/python \
       "torchmonarch==${TORCHMONARCH_VERSION}" \
       "renderers==${RENDERERS_VERSION}" \
       "math-verify==${MATH_VERIFY_VERSION}" \
-      "verifiers==${VERIFIERS_VERSION}" --override /tmp/rl-overrides.txt \
+      "verifiers==${VERIFIERS_VERSION}" --override /tmp/vllm-overrides.txt \
       pygtrie portpicker opentelemetry-sdk opentelemetry-exporter-otlp-proto-http \
     && uv pip install --python ${VIRTUAL_ENV}/bin/python --no-deps \
       "torchstore @ https://github.com/meta-pytorch/torchstore/archive/${TORCHSTORE_SHA}.tar.gz" \

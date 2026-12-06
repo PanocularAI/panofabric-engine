@@ -17,11 +17,13 @@ TORCHFT_URL    ?= https://github.com/PanocularAI/torchft.git
 TORCHTITAN_REF ?= 0483d9ff3a939a206c6e66c79e0ceae56efadfa7
 TORCHFT_REF    ?= 716bff9584a9e0613dd07f1837a63a9f2e3583b4
 
-# RL builds pin torch to the nightly vLLM was built against (TORCH_VERSION, below).
-# Unpinned, install-torch pulls the NEWEST nightly and install-rl then downgrades it to
-# vLLM's pin: a wasted ~2.5 GB download and thousands of deleted/re-created files on the
-# shared FS, every env build.
-TORCH_SPEC ?= $(if $(filter 1,$(PF_RL)),torch==$(TORCH_VERSION),torch)
+# RL builds (PF_RL=1) pin torch to the nightly the RL stack was resolved with
+# (TORCH_VERSION, below), installed by its wheel URL: the nightly index stops listing a
+# build a few weeks after publishing it, though the file stays (scripts/pf_nightly_wheel.sh).
+# Unpinned, install-torch would pull the NEWEST nightly and install-rl then downgrade it
+# to the pin: a wasted ~2.5 GB download and thousands of deleted/re-created files on the
+# shared FS, every env build. TORCH_SPEC is the unpinned (PF_RL!=1) spec.
+TORCH_SPEC ?= torch
 PYTORCH_BASE_URL ?= https://download.pytorch.org/whl/nightly
 
 PROTOC_VERSION ?= 32.0
@@ -110,10 +112,15 @@ install-torch:
 			exit 1; \
 			;; \
 	esac; \
+	spec='$(TORCH_SPEC)'; \
+	if [ "$${PF_RL:-0}" = "1" ]; then \
+		spec="torch @ $$(sh scripts/pf_nightly_wheel.sh "$$index_url" torch $(TORCH_VERSION) \
+			"$$VIRTUAL_ENV/bin/python")" || exit 1; \
+	fi; \
 	echo "[make install-torch] Backend: $$backend"; \
 	echo "[make install-torch] Index URL: $$index_url"; \
 	set -x; \
-	$(UV_PIP_CMD) --pre $(TORCH_SPEC) --index-url "$$index_url" --force-reinstall
+	$(UV_PIP_CMD) --pre "$$spec" --index-url "$$index_url" --force-reinstall
 # NO trailing `set +x`: it was the recipe's LAST command, so its 0 exit status MASKED a
 # failed torch install and the build marched on. The next target then resolved
 # torchdata's `torch` dep off PyPI and installed a STABLE CUDA torch over the backend-
@@ -163,8 +170,8 @@ install-torchtt-ft: forks
 # bootstrap (a Slurm site without Pyxis/enroot) produced a venv that dies with
 # "ModuleNotFoundError: No module named 'monarch'" the moment an RL island starts.
 #
-# Pins are the image's, verbatim (panofabric infra/engine-image/Dockerfile) — they must
-# move together:
+# Pins are the image's, verbatim (docker/engine.Dockerfile, whose build script reads them
+# from here) — they must move together:
 #   - torchmonarch is the STABLE release, not a nightly: monarch nightlies are pruned
 #     from PyPI after a few weeks (0.7.0.dev20260930 vanished, breaking fresh installs),
 #     and post-branch-cut ones are built on 2.16. 0.7.0 is built against torch 2.14.1,
@@ -178,20 +185,29 @@ install-torchtt-ft: forks
 #     rides here rather than needing model.requirements (whose file is not packaged).
 #   - renderers is pinned EXACTLY by torchtitan itself (==0.1.11 at a182e530).
 #   - verifiers runs bring-your-own agent harnesses (torchtitan's verifiers bridge targets
-#     0.3.1). It needs mcp<2 (it imports mcp.server.fastmcp); this vLLM DECLARES mcp>=2 but
+#     0.3.1). It needs mcp<2 (it imports mcp.server.fastmcp); vLLM DECLARES mcp>=2 but
 #     only imports it lazily for --tool-server, through APIs mcp 1.x has. So mcp is
 #     overridden to verifiers' range, as in the image.
-#   - TORCH_VERSION is the nightly the vllm/torchvision wheels below were built against
-#     (same date); the image build reads it from here. torchtitan at a182e530 needs a
-#     2.15 nightly (torch.distributed.config.pipeline_per_edge_p2p).
-# Resolved together 2026-09-30 from the pytorch cu130 nightly index, the way
-# torchtitan's own RL CI installs them.
+#   - vllm is the PyPI release. It declares the STABLE torch/torchvision/torchaudio it was
+#     built against, but its kernels call torch only through the stable C shim, so they
+#     load on the nightly. The overrides (written into the venv, used by each step here)
+#     keep torch at TORCH_VERSION, put torchvision on the nightly built for it (its ops
+#     use the unstable C++ ABI), and leave torchaudio out (its stable wheel needs the
+#     stable torch; only audio models use it). No --pre: the pins name their own
+#     pre-releases, and --pre let unrelated packages resolve to release candidates.
+#   - TORCH_VERSION is the nightly the torchvision wheel below was built against (same
+#     date); the image build reads it from here. torchtitan at a182e530 needs a 2.15
+#     nightly (torch.distributed.config.pipeline_per_edge_p2p). Both nightlies install
+#     by wheel URL (scripts/pf_nightly_wheel.sh): the index no longer lists them.
+# torch/torchvision/monarch/torchstore/FA3 were resolved together 2026-09-30 from the
+# pytorch cu130 nightly index, the way torchtitan's own RL CI installs them; vllm moved
+# to the 0.34.0 release on 2026-12-06.
 TORCH_VERSION ?= 2.15.0.dev20260928
 RL_TORCHMONARCH_VERSION ?= 0.7.0
 RL_TORCHSTORE_SHA ?= a80f8cae60ed9336b547fded9108f4df8222f0e8
 RL_RENDERERS_VERSION ?= 0.1.11
 RL_FLASH_ATTN_3_VERSION ?= 3.0.0
-RL_VLLM_VERSION ?= 1.0.0.dev20260928
+RL_VLLM_VERSION ?= 0.34.0
 RL_TORCHVISION_VERSION ?= 0.30.0.dev20260928
 RL_MATH_VERIFY_VERSION ?= 0.9.0
 RL_VERIFIERS_VERSION ?= 0.3.1
@@ -206,18 +222,22 @@ install-rl:
 	esac; \
 	index_url="$(PYTORCH_BASE_URL)/$$backend"; \
 	test_index_url="$(patsubst %/nightly,%,$(PYTORCH_BASE_URL))/test/$$backend"; \
-	echo "[make install-rl] vllm+torchvision from $$index_url"; \
+	py="$$VIRTUAL_ENV/bin/python"; \
+	torch_url=$$(sh scripts/pf_nightly_wheel.sh "$$index_url" torch $(TORCH_VERSION) "$$py"); \
+	torchvision_url=$$(sh scripts/pf_nightly_wheel.sh "$$index_url" torchvision \
+	  $(RL_TORCHVISION_VERSION) "$$py"); \
+	overrides="$$VIRTUAL_ENV/rl-overrides.txt"; \
+	printf '%s\n' "torch @ $$torch_url" "torchvision @ $$torchvision_url" \
+	  'torchaudio ; sys_platform == "never"' 'mcp>=1.24,<2' > "$$overrides"; \
+	echo "[make install-rl] vllm $(RL_VLLM_VERSION), overrides in $$overrides"; \
 	set -x; \
-	$(UV_PIP_CMD) --pre \
-	  "torchvision==$(RL_TORCHVISION_VERSION)+$$backend" \
-	  "vllm==$(RL_VLLM_VERSION)+$$backend" \
+	$(UV_PIP_CMD) "vllm==$(RL_VLLM_VERSION)" --override "$$overrides" \
 	  --extra-index-url "$$index_url" --index-strategy unsafe-best-match; \
 	$(UV_PIP_CMD) "torchmonarch==$(RL_TORCHMONARCH_VERSION)" \
 	  "renderers==$(RL_RENDERERS_VERSION)" pygtrie portpicker \
 	  opentelemetry-sdk opentelemetry-exporter-otlp-proto-http \
-	  "math-verify==$(RL_MATH_VERIFY_VERSION)"; \
-	printf 'mcp>=1.24,<2\n' > "$(VENV)/rl-overrides.txt"; \
-	$(UV_PIP_CMD) "verifiers==$(RL_VERIFIERS_VERSION)" --override "$(VENV)/rl-overrides.txt"; \
+	  "math-verify==$(RL_MATH_VERIFY_VERSION)" --override "$$overrides"; \
+	$(UV_PIP_CMD) "verifiers==$(RL_VERIFIERS_VERSION)" --override "$$overrides"; \
 	$(UV_PIP_CMD) --no-deps \
 	  "torchstore @ https://github.com/meta-pytorch/torchstore/archive/$(RL_TORCHSTORE_SHA).tar.gz"; \
 	$(UV_PIP_CMD) "flash-attn-3==$(RL_FLASH_ATTN_3_VERSION)" \

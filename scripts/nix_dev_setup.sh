@@ -123,7 +123,9 @@ cu130 | rocm7.2 | cpu) index_url="https://download.pytorch.org/whl/nightly/$back
 *) die "unknown backend $backend" ;;
 esac
 if [ "$pf_rl" = "1" ] && [ "$backend" = "cu130" ]; then
-	torch_spec="torch==${TORCH_VERSION}+${backend}"
+	# By wheel URL: the nightly index no longer lists a pin this old.
+	torch_spec="torch @ $(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" torch \
+		"$TORCH_VERSION" "$venv/bin/python")"
 else
 	torch_spec="torch"
 fi
@@ -159,17 +161,20 @@ uv_pip transformers
 if [ "$pf_rl" = "1" ]; then
 	[ "$backend" = "cu130" ] || die "RL runtime is CUDA-only; backend=$backend"
 	test_index_url="https://download.pytorch.org/whl/test/$backend"
-	log "RL runtime: vllm+torchvision from $index_url"
-	uv_pip --pre \
-		"torchvision==${RL_TORCHVISION_VERSION}+${backend}" \
-		"vllm==${RL_VLLM_VERSION}+${backend}" \
+	# The overrides and why: the Makefile's install-rl, which this mirrors.
+	torchvision_url=$(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" torchvision \
+		"$RL_TORCHVISION_VERSION" "$venv/bin/python")
+	overrides="$venv/rl-overrides.txt"
+	printf '%s\n' "$torch_spec" "torchvision @ $torchvision_url" \
+		'torchaudio ; sys_platform == "never"' 'mcp>=1.24,<2' >"$overrides"
+	log "RL runtime: vllm ${RL_VLLM_VERSION}, overrides in $overrides"
+	uv_pip "vllm==${RL_VLLM_VERSION}" --override "$overrides" \
 		--extra-index-url "$index_url" --index-strategy unsafe-best-match
 	uv_pip "torchmonarch==${RL_TORCHMONARCH_VERSION}" \
 		"renderers==${RL_RENDERERS_VERSION}" pygtrie portpicker \
 		opentelemetry-sdk opentelemetry-exporter-otlp-proto-http \
-		"math-verify==${RL_MATH_VERIFY_VERSION}"
-	printf 'mcp>=1.24,<2\n' >"$venv/rl-overrides.txt"
-	uv_pip "verifiers==${RL_VERIFIERS_VERSION}" --override "$venv/rl-overrides.txt"
+		"math-verify==${RL_MATH_VERIFY_VERSION}" --override "$overrides"
+	uv_pip "verifiers==${RL_VERIFIERS_VERSION}" --override "$overrides"
 	uv_pip --no-deps \
 		"torchstore @ https://github.com/meta-pytorch/torchstore/archive/${RL_TORCHSTORE_SHA}.tar.gz"
 	uv_pip "flash-attn-3==${RL_FLASH_ATTN_3_VERSION}" --extra-index-url "$test_index_url"

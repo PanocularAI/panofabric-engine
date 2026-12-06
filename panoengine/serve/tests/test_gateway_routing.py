@@ -29,11 +29,12 @@ KEY = {"Authorization": "Bearer k"}
 
 
 class Backend:
-    """A fake replica: answers chat with its name (or `status`), holds a request
-    while `hold` is clear, and serves `metrics` on /metrics and a model list on
-    /v1/models. /v1/completions sends its headers, then one event once `first` is
-    set, a second once `tick` is, and ends once `hold` is. `ended` counts the requests
-    whose caller hung up before their answer was done (vLLM then stops generating)."""
+    """A fake replica: answers chat, messages and responses with its name (or
+    `status`), holds a request while `hold` is clear, and serves `metrics` on
+    /metrics and a model list on /v1/models. /v1/completions sends its headers, then
+    one event once `first` is set, a second once `tick` is, and ends once `hold` is.
+    `ended` counts the requests whose caller hung up before their answer was done
+    (vLLM then stops generating)."""
 
     def __init__(self, name: str, *, status: int = 200, metrics: str = "") -> None:
         self.name = name
@@ -92,6 +93,7 @@ class Backend:
         app.add_routes([web.get("/health", health), web.get("/metrics", metrics),
                         web.get("/v1/models", models),
                         web.post("/v1/chat/completions", chat),
+                        web.post("/v1/messages", chat), web.post("/v1/responses", chat),
                         web.post("/v1/completions", stream)])
         return app
 

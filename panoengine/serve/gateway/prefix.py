@@ -12,6 +12,21 @@
 #                         conversations differ when their first user messages
 #                         differ in their first or last `chars` characters (a
 #                         question after a long shared template or context does).
+#   /v1/messages          the same, with the top-level `system` (a string or text
+#                         blocks) as a leading system message; an image block
+#                         counts by its `source`'s data or URL.
+#   /v1/responses         the same over `instructions` (as a leading system
+#                         message) and `input` up to and including its first user
+#                         item; a string `input` is one user message, so a first
+#                         turn sent as a string shares the key of the later turns
+#                         that resend it as a list. A request naming a
+#                         `previous_response_id` has no key: its conversation's
+#                         opening is not in its body. vLLM stores responses only
+#                         when started with VLLM_ENABLE_RESPONSES_API_STORE=1 (off
+#                         by default), in that one server's memory; without it
+#                         every server answers such a follow-up 404. A fleet whose
+#                         servers store responses needs `X-Session-ID` to keep a
+#                         conversation's follow-ups on the replica that has them.
 #   /v1/completions       the prompt's first `chars` characters (one string prompt
 #                         only): a prompt that grows by appending keeps its key.
 # Anything else has no key and is routed as before: another route, a batch or
@@ -35,17 +50,22 @@ PREFIX_CHARS = 2048
 
 _CHAT = "/v1/chat/completions"
 _COMPLETIONS = "/v1/completions"
+_MESSAGES = "/v1/messages"
+_RESPONSES = "/v1/responses"
 
 
 def _part(part: object) -> str:
-    """A content part as the key sees it: its text, else the URL or data its typed
-    field carries (`{"type": "image_url", "image_url": {"url": ...}}`)."""
+    """A content part as the key sees it: its text, else the URL or data it carries,
+    in chat's typed field (`{"type": "image_url", "image_url": {"url": ...}}`), a
+    Messages block's `source` (`{"type": "image", "source": {"data": ...}}`) or a
+    Responses part's `image_url` string (`{"type": "input_image", "image_url": ...}`)."""
     if not isinstance(part, dict):
         return ""
     if isinstance(part.get("text"), str):
         return part["text"]
     kind = part.get("type")
-    payload = part.get(kind) if isinstance(kind, str) else None
+    payload = ((part.get(kind) if isinstance(kind, str) else None)
+               or part.get("source") or part.get("image_url"))
     if isinstance(payload, dict):
         payload = payload.get("url") or payload.get("data")
     return payload if isinstance(payload, str) else ""
@@ -78,6 +98,23 @@ def _chat_head(messages: object, chars: int) -> str | None:
     return "\x1e".join(head)
 
 
+def _led_head(system: object, messages: object, chars: int) -> str | None:
+    """_chat_head of `messages` behind `system` (absent when None) as a system message."""
+    if not isinstance(messages, list) or not messages:
+        return None
+    lead = [] if system is None else [{"role": "system", "content": system}]
+    return _chat_head([*lead, *messages], chars)
+
+
+def _responses_head(req: dict, chars: int) -> str | None:
+    if req.get("previous_response_id") is not None:
+        return None
+    items = req.get("input")
+    if isinstance(items, str) and items:
+        items = [{"role": "user", "content": items}]
+    return _led_head(req.get("instructions"), items, chars)
+
+
 def _prompt_head(prompt: object, chars: int) -> str | None:
     if isinstance(prompt, list) and len(prompt) == 1:
         prompt = prompt[0]
@@ -87,10 +124,18 @@ def _prompt_head(prompt: object, chars: int) -> str | None:
 def prefix_key(path: str, req: object, *, chars: int) -> str | None:
     """The routing key of a request to `path` whose parsed JSON body is `req` (see
     the module comment), or None when it has none."""
-    if path not in (_CHAT, _COMPLETIONS) or not isinstance(req, dict):
+    if not isinstance(req, dict):
         return None
-    head = (_chat_head(req.get("messages"), chars) if path == _CHAT
-            else _prompt_head(req.get("prompt"), chars))
+    if path == _CHAT:
+        head = _chat_head(req.get("messages"), chars)
+    elif path == _MESSAGES:
+        head = _led_head(req.get("system"), req.get("messages"), chars)
+    elif path == _RESPONSES:
+        head = _responses_head(req, chars)
+    elif path == _COMPLETIONS:
+        head = _prompt_head(req.get("prompt"), chars)
+    else:
+        return None
     if head is None:
         return None
     # surrogatepass: JSON may carry a lone surrogate (\ud800), which strict UTF-8 refuses

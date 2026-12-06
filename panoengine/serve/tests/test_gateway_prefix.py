@@ -28,14 +28,30 @@ from panoengine.serve.tests.test_gateway_routing import (
 )
 
 CHAT = "/v1/chat/completions"
+MESSAGES = "/v1/messages"
+RESPONSES = "/v1/responses"
+# The routes keyed by a conversation's opening.
+CONVERSATIONS = [CHAT, MESSAGES, RESPONSES]
 SYSTEM = "You are a careful assistant. " * 10
 
 
-def _messages(*turns: str | list, system: str = SYSTEM) -> list[dict]:
+def _turns(turns: tuple[str | list, ...]) -> list[dict]:
+    return [{"role": ("user", "assistant")[i % 2], "content": t} for i, t in enumerate(turns)]
+
+
+def _messages(*turns: str | list, system: str | list = SYSTEM) -> list[dict]:
     """A conversation: the system prompt, then user and assistant turns in order."""
-    return [{"role": "system", "content": system},
-            *({"role": ("user", "assistant")[i % 2], "content": t}
-              for i, t in enumerate(turns))]
+    return [{"role": "system", "content": system}, *_turns(turns)]
+
+
+def _body(path: str, *turns: str | list, system: str | list = SYSTEM) -> dict:
+    """A conversation as a request to `path` carries it: chat's system message,
+    the Messages API's top-level `system`, the Responses API's `instructions`."""
+    if path == CHAT:
+        return {"messages": _messages(*turns, system=system)}
+    if path == MESSAGES:
+        return {"system": system, "messages": _turns(turns)}
+    return {"instructions": system, "input": _turns(turns)}
 
 
 def _key(body: dict, path: str = CHAT, chars: int = PREFIX_CHARS) -> str | None:
@@ -45,51 +61,110 @@ def _key(body: dict, path: str = CHAT, chars: int = PREFIX_CHARS) -> str | None:
 # --------------------------------------------------------------- the key -- #
 
 
-def test_later_turns_of_a_conversation_share_its_key():
-    first = _key({"messages": _messages("What is a cat?")})
-    later = _key({"messages": _messages("What is a cat?", "A small mammal.", "And a dog?"),
-                  "stream": True, "temperature": 0.2})
+@pytest.mark.parametrize("path", CONVERSATIONS)
+def test_later_turns_of_a_conversation_share_its_key(path):
+    first = _key(_body(path, "What is a cat?"), path)
+    later = _key({**_body(path, "What is a cat?", "A small mammal.", "And a dog?"),
+                  "stream": True, "temperature": 0.2}, path)
     assert first is not None and first == later
 
 
-def test_conversations_that_share_a_long_system_prompt_differ_by_their_first_question():
+@pytest.mark.parametrize("path", CONVERSATIONS)
+def test_conversations_that_share_a_long_system_prompt_differ_by_their_first_question(path):
     """The cut is per message: a system prompt longer than it still leaves the
     first user message in the key."""
     long_system = "x" * (3 * PREFIX_CHARS)
-    one = _key({"messages": _messages("What is a cat?", system=long_system)})
-    two = _key({"messages": _messages("What is a dog?", system=long_system)})
+    one = _key(_body(path, "What is a cat?", system=long_system), path)
+    two = _key(_body(path, "What is a dog?", system=long_system), path)
     assert one != two
 
 
-def test_each_message_counts_by_its_head_and_its_tail():
+@pytest.mark.parametrize("path", CONVERSATIONS)
+def test_another_system_prompt_makes_another_key(path):
+    one = _key(_body(path, "What is a cat?"), path)
+    assert one != _key(_body(path, "What is a cat?", system="Answer in French."), path)
+
+
+@pytest.mark.parametrize("path", CONVERSATIONS)
+def test_each_message_counts_by_its_head_and_its_tail(path):
     head, tail = "same opening " * 10, " same ending!" * 10   # 130 characters each
-    one = _key({"messages": _messages(head + "X" * 50 + tail)}, chars=len(head))
-    two = _key({"messages": _messages(head + "Y" * 50 + tail)}, chars=len(head))
+    one = _key(_body(path, head + "X" * 50 + tail), path, chars=len(head))
+    two = _key(_body(path, head + "Y" * 50 + tail), path, chars=len(head))
     assert one == two   # only the middle differs
-    assert _key({"messages": _messages("a")}) != _key({"messages": _messages("b")})
+    assert _key(_body(path, "a"), path) != _key(_body(path, "b"), path)
 
 
-def test_a_first_message_that_opens_with_a_long_shared_template_is_keyed_by_its_end():
+@pytest.mark.parametrize("path", CONVERSATIONS)
+def test_a_first_message_that_opens_with_a_long_shared_template_is_keyed_by_its_end(path):
     """A shared template or retrieved context longer than the cut, then the
     question: conversations differ, and each one keeps its key over its turns."""
     template = "Context: the store opens at nine. " * 200
-    cats = _key({"messages": _messages(template + "Q: what is a cat?")})
-    dogs = _key({"messages": _messages(template + "Q: what is a dog?")})
-    cats_later = _key({"messages": _messages(template + "Q: what is a cat?", "A pet.", "More?")})
+    cats = _key(_body(path, template + "Q: what is a cat?"), path)
+    dogs = _key(_body(path, template + "Q: what is a dog?"), path)
+    cats_later = _key(_body(path, template + "Q: what is a cat?", "A pet.", "More?"), path)
     assert cats != dogs
     assert cats == cats_later
 
 
-def test_a_messages_images_are_part_of_its_key():
-    def image(url: str) -> list[dict]:
-        return [{"type": "image_url", "image_url": {"url": url}}]
+def _image(path: str, data: str) -> list[dict]:
+    """A content list holding one image, as `path` takes it."""
+    if path == CHAT:
+        return [{"type": "image_url", "image_url": {"url": data}}]
+    if path == MESSAGES:
+        return [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                             "data": data}}]
+    return [{"type": "input_image", "image_url": f"data:image/png;base64,{data}"}]
 
-    one, other = "data:image/png;base64," + "A" * 9000, "data:image/png;base64," + "B" * 9000
-    assert _key({"messages": _messages(image(one))}) != _key({"messages": _messages(image(other))})
-    assert _key({"messages": _messages(image(one))}) == _key(
-        {"messages": _messages(image(one), "A cat.", "Sure?")})
-    described = [{"type": "text", "text": "Describe this."}, *image(one)]
-    assert _key({"messages": _messages(described)}) != _key({"messages": _messages(image(one))})
+
+@pytest.mark.parametrize("path", CONVERSATIONS)
+def test_a_messages_images_are_part_of_its_key(path):
+    one, other = _image(path, "A" * 9000), _image(path, "B" * 9000)
+    assert _key(_body(path, one), path) != _key(_body(path, other), path)
+    assert _key(_body(path, one), path) == _key(_body(path, one, "A cat.", "Sure?"), path)
+    described = [{"type": "text", "text": "Describe this."}, *one]
+    assert _key(_body(path, described), path) != _key(_body(path, one), path)
+
+
+def test_a_messages_image_by_url_is_part_of_its_key():
+    def image(url: str) -> list[dict]:
+        return [{"type": "image", "source": {"type": "url", "url": url}}]
+
+    one = _key(_body(MESSAGES, image("https://example.com/a.png")), MESSAGES)
+    assert one != _key(_body(MESSAGES, image("https://example.com/b.png")), MESSAGES)
+
+
+def test_a_messages_system_and_blocks_count_by_their_text_only():
+    """Clients move `cache_control` to the newest blocks every turn: it must not
+    move the conversation."""
+    def blocks(text: str, *, cached: bool) -> list[dict]:
+        return [{"type": "text", "text": text,
+                 **({"cache_control": {"type": "ephemeral"}} if cached else {})}]
+
+    first = _key(_body(MESSAGES, blocks("What is a cat?", cached=True),
+                       system=blocks(SYSTEM, cached=True)), MESSAGES)
+    later = _key(_body(MESSAGES, blocks("What is a cat?", cached=False), "A pet.",
+                       blocks("More?", cached=True), system=blocks(SYSTEM, cached=True)),
+                 MESSAGES)
+    assert first is not None and first == later
+
+
+def test_a_responses_string_input_shares_the_key_of_the_turns_that_resend_it():
+    first = _key({"instructions": SYSTEM, "input": "What is a cat?"}, RESPONSES)
+    later = _key({"instructions": SYSTEM, "input": [
+        {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "What is a cat?"}]},
+        {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "A pet."}]},
+        {"type": "message", "role": "user", "content": "More?"}]}, RESPONSES)
+    assert first is not None and first == later
+
+
+@pytest.mark.parametrize(("path", "body"), [
+    (MESSAGES, {"messages": [{"role": "user", "content": "What is a cat?"}]}),
+    (RESPONSES, {"input": "What is a cat?"}),
+])
+def test_a_conversation_without_a_system_prompt_has_a_key(path, body):
+    assert _key(body, path) is not None
 
 
 def test_a_lone_surrogate_in_a_message_still_makes_a_key():
@@ -115,6 +190,17 @@ def test_a_completions_key_is_its_prompts_head(prompt):
     ("/v1/completions", {"prompt": ["a", "b"]}),
     ("/v1/completions", {"prompt": [1, 2, 3]}),
     ("/v1/completions", {"prompt": ""}),
+    (MESSAGES, {"system": "s"}),
+    (MESSAGES, {"system": "s", "messages": []}),
+    (MESSAGES, {"messages": "hi"}),
+    (MESSAGES, {"messages": [None]}),
+    (RESPONSES, {"instructions": "s"}),
+    (RESPONSES, {"input": ""}),
+    (RESPONSES, {"input": []}),
+    (RESPONSES, {"input": 3}),
+    (RESPONSES, {"input": ["hi"]}),
+    # its conversation's opening is held by a server, not in the body
+    (RESPONSES, {"input": "And then?", "previous_response_id": "resp_1"}),
 ])
 def test_a_request_with_no_usable_prefix_has_no_key(path, body):
     assert prefix_key(path, body, chars=PREFIX_CHARS) is None
@@ -183,8 +269,9 @@ def test_an_unhealthy_home_hands_its_prefix_to_the_next_replica_and_back():
 # ------------------------------------------------------------- end to end -- #
 
 
-async def _send(s, base: str, body: dict, *, headers: dict | None = None) -> str:
-    async with s.post(f"{base}{CHAT}", json=body, headers=headers or KEY) as r:
+async def _send(s, base: str, body: dict, *, headers: dict | None = None,
+                path: str = CHAT) -> str:
+    async with s.post(f"{base}{path}", json=body, headers=headers or KEY) as r:
         assert r.status == 200
         return (await r.json())["backend"]
 
@@ -202,10 +289,11 @@ def _three() -> list[Backend]:
     return [Backend(f"b{i}") for i in range(3)]
 
 
-def test_every_turn_of_a_conversation_lands_on_one_replica():
+@pytest.mark.parametrize("path", CONVERSATIONS)
+def test_every_turn_of_a_conversation_lands_on_one_replica(path):
     async def scenario(s, base, gw, fleet):
         turns = ["Hi.", "Hello!", "What is a cat?", "A mammal.", "And a dog?"]
-        served = {await _send(s, base, {"messages": _messages(*turns[:n])})
+        served = {await _send(s, base, _body(path, *turns[:n]), path=path)
                   for n in (1, 3, 5)}
         assert len(served) == 1
         assert await _prefix_counts(s, base) == (3, 0)

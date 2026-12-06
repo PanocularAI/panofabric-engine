@@ -6,7 +6,8 @@
 # A generation request (chat, completions, messages, responses) whose body the
 # gateway cannot parse gets a 400, counted as a request and an error of its key;
 # on any other route the body is forwarded untouched. An admin push it cannot
-# parse gets a 400.
+# parse gets a 400. So does a Responses request naming `previous_response_id`: the
+# replicas keep no responses for it to name.
 
 from __future__ import annotations
 
@@ -117,6 +118,33 @@ def test_a_generation_request_the_gateway_cannot_parse_gets_400(route, body):
             text = await r.text()
         assert 'panofabric_gateway_rejected_total{reason="bad_request"} 1' in text
         assert "panofabric_gateway_requests_total 1" in text
+
+    _run(scenario, lambda: [Backend("b")])
+
+
+def test_a_responses_request_naming_an_earlier_response_gets_400_from_the_gateway():
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        body = {"model": "m", "input": "And then?", "previous_response_id": "resp_1"}
+        async with s.post(f"{base}/v1/responses", json=body, headers=KEY) as r:
+            assert r.status == 400
+            error = (await r.json())["error"]
+        assert error["param"] == "previous_response_id"
+        assert "send the whole conversation in input" in error["message"]
+        assert b.seen == 0
+        snap = gw.meter.snapshot()["counters"][0]
+        assert (snap["requests"], snap["errors"]) == (1, 1)
+
+    _run(scenario, lambda: [Backend("b")])
+
+
+@pytest.mark.parametrize("body", [{"input": "Hi"}, {"input": "Hi", "previous_response_id": None}])
+def test_a_responses_request_naming_no_earlier_response_is_forwarded(body):
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        async with s.post(f"{base}/v1/responses", json=body, headers=KEY) as r:
+            assert r.status == 200
+        assert b.seen == 1
 
     _run(scenario, lambda: [Backend("b")])
 

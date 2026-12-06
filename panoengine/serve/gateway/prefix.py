@@ -20,15 +20,19 @@
 #                         item; a string `input` is one user message, so a first
 #                         turn sent as a string shares the key of the later turns
 #                         that resend it as a list. A request naming a
-#                         `previous_response_id` has no key: its conversation's
-#                         opening is not in its body. vLLM stores responses only
-#                         when started with VLLM_ENABLE_RESPONSES_API_STORE=1 (off
-#                         by default), in that one server's memory; without it
-#                         every server answers such a follow-up 404. A fleet whose
-#                         servers store responses needs `X-Session-ID` to keep a
-#                         conversation's follow-ups on the replica that has them.
+#                         `previous_response_id` never gets here: the replicas keep
+#                         no responses, so the gateway refuses it (app.py). Known
+#                         limit: vLLM's `previous_input_messages` (harmony-format
+#                         models) carries earlier turns outside `input`, so each
+#                         turn sent that way gets a key of its own.
 #   /v1/completions       the prompt's first `chars` characters (one string prompt
 #                         only): a prompt that grows by appending keeps its key.
+# A chat or Responses request that carries a non-empty string `prompt_cache_key` is
+# keyed by that instead (a digest, in a namespace of its own): clients that open every
+# conversation with the same context message (project instructions, the environment)
+# send one per conversation, and the content rule would give all of their
+# conversations one key. An application-wide value is one key shared by many clients,
+# which the rules in fleet.py keep from piling up on one replica.
 # Anything else has no key and is routed as before: another route, a batch or
 # token-id prompt, a body that is not a JSON object of the expected shape.
 # Fleet.pick turns a key into a replica (see fleet.py); requests that share a key
@@ -52,6 +56,8 @@ _CHAT = "/v1/chat/completions"
 _COMPLETIONS = "/v1/completions"
 _MESSAGES = "/v1/messages"
 _RESPONSES = "/v1/responses"
+# What a key from `prompt_cache_key` starts with: a content key is a bare digest.
+_CACHE_KEY = "cache-key:"
 
 
 def _part(part: object) -> str:
@@ -107,8 +113,6 @@ def _led_head(system: object, messages: object, chars: int) -> str | None:
 
 
 def _responses_head(req: dict, chars: int) -> str | None:
-    if req.get("previous_response_id") is not None:
-        return None
     items = req.get("input")
     if isinstance(items, str) and items:
         items = [{"role": "user", "content": items}]
@@ -126,6 +130,9 @@ def prefix_key(path: str, req: object, *, chars: int) -> str | None:
     the module comment), or None when it has none."""
     if not isinstance(req, dict):
         return None
+    cache_key = req.get("prompt_cache_key")
+    if path in (_CHAT, _RESPONSES) and isinstance(cache_key, str) and cache_key:
+        return f"{_CACHE_KEY}{_digest(cache_key)}"
     if path == _CHAT:
         head = _chat_head(req.get("messages"), chars)
     elif path == _MESSAGES:
@@ -136,7 +143,9 @@ def prefix_key(path: str, req: object, *, chars: int) -> str | None:
         head = _prompt_head(req.get("prompt"), chars)
     else:
         return None
-    if head is None:
-        return None
+    return None if head is None else _digest(head)
+
+
+def _digest(text: str) -> str:
     # surrogatepass: JSON may carry a lone surrogate (\ud800), which strict UTF-8 refuses
-    return hashlib.sha256(head.encode("utf-8", "surrogatepass")).hexdigest()
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()

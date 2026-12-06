@@ -167,6 +167,40 @@ def test_a_conversation_without_a_system_prompt_has_a_key(path, body):
     assert _key(body, path) is not None
 
 
+def _opening_with_context(prompt: str) -> list[dict]:
+    """A conversation that opens with the same context message as every other one
+    (project instructions, the environment); its request is the second user item."""
+    return [{"role": "user", "content": "<context>Run make check. cwd: /repo</context>"},
+            {"role": "user", "content": prompt}]
+
+
+@pytest.mark.parametrize("path", [CHAT, RESPONSES])
+def test_a_prompt_cache_key_keys_a_conversation_whatever_it_opens_with(path):
+    field = "messages" if path == CHAT else "input"
+
+    def key(prompt: str, cache_key: str) -> str | None:
+        return _key({field: _opening_with_context(prompt), "prompt_cache_key": cache_key}, path)
+
+    assert key("Fix foo.", "session-1") != key("Add tests.", "session-2")
+    assert key("Fix foo.", "session-1") == key("Fix foo. Then?", "session-1")
+    # without one, conversations that open alike share a key
+    assert _key({field: _opening_with_context("Fix foo.")}, path) == _key(
+        {field: _opening_with_context("Add tests.")}, path)
+
+
+def test_a_prompt_cache_key_makes_a_key_of_its_own_and_of_bounded_length():
+    body = {"messages": [{"role": "user", "content": "Hi"}]}
+    short = _key({**body, "prompt_cache_key": "s"})
+    long = _key({**body, "prompt_cache_key": "s" * 1_000_000})
+    assert short is not None and long is not None and len(short) == len(long) < 100
+    assert short != _key(body)
+
+
+def test_a_messages_request_is_keyed_by_its_content_even_with_a_prompt_cache_key():
+    body = _body(MESSAGES, "What is a cat?")
+    assert _key({**body, "prompt_cache_key": "s"}, MESSAGES) == _key(body, MESSAGES)
+
+
 def test_a_lone_surrogate_in_a_message_still_makes_a_key():
     body = json.loads(b'{"messages": [{"role": "user", "content": "\\ud800"}]}')
     assert prefix_key(CHAT, body, chars=PREFIX_CHARS) is not None
@@ -199,8 +233,8 @@ def test_a_completions_key_is_its_prompts_head(prompt):
     (RESPONSES, {"input": []}),
     (RESPONSES, {"input": 3}),
     (RESPONSES, {"input": ["hi"]}),
-    # its conversation's opening is held by a server, not in the body
-    (RESPONSES, {"input": "And then?", "previous_response_id": "resp_1"}),
+    (RESPONSES, {"input": [], "prompt_cache_key": ""}),
+    (CHAT, {"prompt_cache_key": 7}),
 ])
 def test_a_request_with_no_usable_prefix_has_no_key(path, body):
     assert prefix_key(path, body, chars=PREFIX_CHARS) is None
@@ -315,17 +349,20 @@ def _held_burst(fleet: list[Backend]):
     return Held()
 
 
-@pytest.mark.parametrize("shape", ["few-shot chat", "completions preamble"])
+@pytest.mark.parametrize("shape", ["few-shot chat", "completions preamble",
+                                   "one prompt_cache_key for every client"])
 def test_concurrent_requests_sharing_one_key_spread_evenly(shape):
     """Shapes whose requests all share one key (examples before the question, a
-    shared prompt preamble): six at once on three replicas go two to each, not
-    piled on the key's home."""
+    shared prompt preamble, an application-wide `prompt_cache_key`): six at once on
+    three replicas go two to each, not piled on the key's home."""
     examples = ["2+2?", "4", "3+3?", "6"]
 
     def body(i: int) -> tuple[str, dict]:
         if shape == "few-shot chat":
             return CHAT, {"messages": _messages(*examples, f"{i}+{i}?")}
-        return "/v1/completions", {"prompt": "Translate to French. " * 200 + f"item {i}"}
+        if shape == "completions preamble":
+            return "/v1/completions", {"prompt": "Translate to French. " * 200 + f"item {i}"}
+        return RESPONSES, {"input": f"Question {i}?", "prompt_cache_key": "my-app"}
 
     async def scenario(s, base, gw, fleet):
         async def send(i: int) -> int:

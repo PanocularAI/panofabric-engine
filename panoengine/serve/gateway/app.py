@@ -56,6 +56,10 @@
 # Prefix routing (on unless `--prefix-routing off`): a request without a session
 # goes to the replica that holds its prompt prefix while that replica's load allows
 # (prefix.py for the key, fleet.py for the rule), so the backend's prefix cache hits.
+# Sessions: X-Session-ID, and with agent sessions on the headers coding agents send
+# (sessions.py). Load is requests in flight, or their bodies' bytes with load by size
+# (fleet.py). KV-pressure admission (admission.py, off by default) holds a new session
+# while every replica's cache is full of live sessions, then answers it 429.
 #
 # Cost: with prices (cost.py), a metered answer's usage record says what it cost, at
 # the prices its key's tier pays. A non-streaming JSON answer is then read whole before
@@ -88,13 +92,9 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
+from panoengine.serve.gateway.admission import POLL_S, KvAdmission, kv_capacity
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
-from panoengine.serve.gateway.fleet import (
-    DRAIN_S,
-    SESSION_HEADER,
-    Fleet,
-    InFlight,
-)
+from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,
@@ -112,6 +112,7 @@ from panoengine.serve.gateway.routes import (
     forwarded,
     scheduled,
 )
+from panoengine.serve.gateway.sessions import session_of
 from panoengine.serve.gateway.tls import MAX_CHAIN_BYTES, ServedCert
 from panoengine.serve.metering import (
     Counts,
@@ -169,6 +170,9 @@ _RETRY_STATUSES = frozenset({502, 503})
 _CONNECT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 _RETRY_AFTER_S = 1
 _SCRAPE_TIMEOUT_S = 2.0
+# How often KV-pressure admission reads each replica's KV capacity (admission.py): it
+# changes only when a replica restarts.
+_CAPACITY_EVERY_S = 30.0
 # How much of a failed answer (a 502/503 body) is kept for the client, and how
 # long reading it may take.
 _FAILED_BODY_LIMIT = 64 * 1024
@@ -363,6 +367,9 @@ class Gateway:
                  read_timeout_s: float = READ_TIMEOUT_S, prefix_chars: int = PREFIX_CHARS,
                  prices: Prices | None = None, rewrites: Rewrites = Rewrites(),
                  tls: ServedCert | None = None, upstream_tls: ssl.SSLContext | None = None,
+                 agent_headers: tuple[tuple[str, str | None], ...] = (),
+                 load_by: LoadBy = "requests",
+                 kv_admission: tuple[float, float] | None = None,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -383,6 +390,7 @@ class Gateway:
         self.num_rate_limited = 0
         self.num_blocked = 0
         self.num_bad_request = 0
+        self.num_kv_held = 0   # new sessions answered 429 by KV-pressure admission
         # Admission: requests in flight per target before the gateway answers
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
@@ -393,6 +401,11 @@ class Gateway:
                              else CAPABILITIES)
         self.prices = prices   # None: answers carry no cost
         self.rewrites = rewrites
+        # The coding agents' session headers read (sessions.py; empty: X-Session-ID only).
+        self.agent_headers = agent_headers
+        # KV-pressure admission (admission.py); None: off.
+        self.admission = (KvAdmission(*kv_admission, clock=clock)
+                          if kv_admission is not None else None)
         # Without an upstream key the client's bearer is the backend's own credential.
         self._client_headers = (CLIENT_HEADERS if upstream_key
                                 else CLIENT_HEADERS | {"authorization"})
@@ -406,7 +419,7 @@ class Gateway:
         # Each replica's last good /metrics text (see handle_metrics).
         self._last_metrics: dict[str, str] = {}
         self.fleet = Fleet(targets, drain_s=drain_s, health_interval_s=health_interval_s,
-                           clock=clock, probe_http=self.probe_http)
+                           clock=clock, probe_http=self.probe_http, load_by=load_by)
 
     # The fleet's state and routing, as callers of the gateway reach them.
 
@@ -556,17 +569,27 @@ class Gateway:
             body, strip = ask_for_stream_usage(request.path, req, body)
         if edited is not None and strip == Strip.NONE:
             body = compact_json(req)
-        session = request.headers.get(SESSION_HEADER) or None
+        session = session_of(request.headers, self.agent_headers)
         prefix = None if session else self._prefix_key(request.path, req)   # a session wins
+        live = session or prefix or self._admission_key(request.path, req)
+        # Before the pick: nothing may await between the pick and the slot it takes.
+        held = live is not None and not await self._admitted(live)
         # The control plane's reads skip admission: the dashboard must still see
         # a saturated fleet answering. Its playground chats are real load: capped.
         cap = 0 if admin and request.method == "GET" else self.max_inflight
-        target = self.fleet.pick(session, prefix=prefix, cap=cap)
+        target = None if held else self.fleet.pick(session, prefix=prefix, cap=cap,
+                                                    size=len(body))
         self.num_requests += 1
         if counts is not None:
             counts.requests += 1
         if target is None:
+            if held:
+                self.num_kv_held += 1
+            else:
+                self.num_overloaded += 1
             return self._overloaded(entry, counts)
+        if self.admission is not None and live is not None:
+            self.admission.saw(live, target, len(body))
         prices = (self.prices.for_tier(entry.tier)
                   if self.prices is not None and counts is not None else None)
         upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), body,
@@ -581,6 +604,33 @@ class Gateway:
         if not self.prefix_chars or len(self.fleet.targets) < 2:
             return None
         return prefix_key(path, req, chars=self.prefix_chars)
+
+    def _admission_key(self, path: str, req: object) -> str | None:
+        """The session KV-pressure admission knows a request without a session header
+        by when prefix routing has no key for it (one replica, or routing off): its
+        prefix key all the same. None when admission is off."""
+        if self.admission is None:
+            return None
+        return prefix_key(path, req, chars=self.prefix_chars or PREFIX_CHARS)
+
+    async def _admitted(self, session: str) -> bool:
+        """Whether a request of `session` may be routed now: always, unless admission
+        is on and it is a new session that found every replica under KV pressure for
+        its hold time (admission.py)."""
+        if self.admission is None or not self.admission.is_new(session):
+            return True
+        waited = 0.0
+        while self.admission.pressed(self._routable()):
+            if waited >= self.admission.hold_s:
+                return False
+            await asyncio.sleep(POLL_S)
+            waited += POLL_S
+        return True
+
+    def _routable(self) -> list[str]:
+        """The routable targets a pick would choose from: the healthy ones, else all."""
+        targets = self.fleet.targets
+        return [t for t in targets if self.fleet.healthy[t]] or targets
 
     def _refused(self, counts: Counts | None, response: web.Response) -> web.Response:
         """`response`, for a request refused before reaching a backend: counted in
@@ -612,8 +662,7 @@ class Gateway:
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
         """The 429 for a request every replica is too full to take (it is already
-        counted as a request)."""
-        self.num_overloaded += 1
+        counted as a request, and as refused for capacity or for KV pressure)."""
         if entry.rpm_limit is not None:
             self.rate.refund(entry.key_id)   # refused before any work: no request spent
         if counts is not None:
@@ -670,7 +719,7 @@ class Gateway:
         query = request.rel_url.raw_query_string
         url = URL(f"{target}{request.path}{'?' if query else ''}{query}", encoded=True)
         counts = up.counts
-        flight = self.fleet.begin(target)
+        flight = self.fleet.begin(target, len(up.body))
         resp: web.StreamResponse | None = None
         try:
             async with flight.deadline:
@@ -807,6 +856,7 @@ class Gateway:
             "retries": self.num_retries,
             "overloaded": self.num_overloaded,
             "rate_limited": self.num_rate_limited,
+            "kv_held": self.num_kv_held,
             "max_inflight_per_target": self.max_inflight,
         })
 
@@ -857,6 +907,22 @@ class Gateway:
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return None
 
+    async def read_capacity(self) -> None:
+        """Each target's KV capacity, from its /metrics (KV-pressure admission). One
+        that does not answer keeps what it said last."""
+        assert self.admission is not None
+        for t in self.fleet.targets:
+            if (text := await self._scrape(t)) is not None and (tokens := kv_capacity(text)):
+                self.admission.set_capacity(t, tokens)
+
+    async def _capacity_loop(self) -> None:
+        while True:
+            try:
+                await self.read_capacity()
+            except Exception:   # never let the reader die
+                logger.exception("reading KV capacity failed")
+            await asyncio.sleep(_CAPACITY_EVERY_S)
+
     def _router_metrics(self, targets: list[str]) -> str:
         """The gateway's own counters, per replica where they have one."""
         def per_replica(name: str, kind: str, help_: str, value) -> list[str]:
@@ -892,7 +958,9 @@ class Gateway:
                     f'panofabric_gateway_rejected_total{{reason="blocked"}} '
                     f"{self.num_blocked}",
                     f'panofabric_gateway_rejected_total{{reason="bad_request"}} '
-                    f"{self.num_bad_request}"),
+                    f"{self.num_bad_request}",
+                    f'panofabric_gateway_rejected_total{{reason="kv_pressure"}} '
+                    f"{self.num_kv_held}"),
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
                     f"panofabric_gateway_draining {len(self.fleet.draining)}"),
@@ -976,9 +1044,13 @@ class Gateway:
 
         async def _start_prober(app_):
             app_["prober"] = asyncio.create_task(self.fleet.health_loop())
+            if self.admission is not None:
+                app_["capacity"] = asyncio.create_task(self._capacity_loop())
 
         async def _stop_prober(app_):
             app_["prober"].cancel()
+            if "capacity" in app_:
+                app_["capacity"].cancel()
             await self.close()
 
         async def _stamp_request_id(request: web.Request,

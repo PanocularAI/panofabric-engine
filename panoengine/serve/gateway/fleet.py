@@ -23,10 +23,14 @@
 #     preamble), which every replica caches after one request; it gains nothing
 #     from one home and would pile up there;
 #   - and the home has room and at most PREFIX_SLACK more requests in flight than
-#     the least-loaded target that has room (at pick time: in-flight counts, not
-#     the work each request is).
+#     the least-loaded target that has room (at pick time).
 # Otherwise, and for every other request, the least-loaded one takes it, taking
 # turns when equally loaded. A retry is never sent by prefix (its home just failed).
+# Load is requests in flight, or with load by "size" the bytes of their bodies: the
+# gateway does not tokenize, and a body's size stands in for its prompt's length (the
+# prefill it may cost, the KV cache it holds while it runs). The slack is then
+# PREFIX_SLACK times the request's own size: a longer prompt has more cache to lose by
+# going elsewhere. The admission cap counts requests either way.
 # `POST /gateway/targets` may name targets to DRAIN: they take no new requests and
 # are dropped once their in-flight count reaches 0, or after 120 s (what is still
 # in flight then is ended, as it is for a target a push leaves out).
@@ -40,6 +44,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import Literal
 
 import aiohttp
 
@@ -54,11 +59,12 @@ _DEAD_AFTER_PROBES = 3
 _STALLED_S = 15.0
 PROBE_TIMEOUT_S = 4.0
 
-SESSION_HEADER = "X-Session-ID"
 DRAIN_S = 120.0
 # How many more requests than the least-loaded target a prefix's home may have in
 # flight and still take one (see the module comment).
 PREFIX_SLACK = 4
+# What a target's load counts (see the module comment).
+LoadBy = Literal["requests", "size"]
 
 
 def _rendezvous(session: str, target: str) -> bytes:
@@ -71,12 +77,14 @@ def _rendezvous(session: str, target: str) -> bytes:
 @dataclass(eq=False)
 class InFlight:
     """One request in flight to a target: the deadline that ends it early (see
-    Fleet._end_requests), when it was sent and when its backend last sent it a byte."""
+    Fleet._end_requests), when it was sent, when its backend last sent it a byte, and
+    its size (its body's bytes: see the module comment)."""
 
     target: str
     deadline: asyncio.Timeout
     started: float
     last_byte: float
+    size: int = 0
 
 
 class Fleet:
@@ -85,14 +93,17 @@ class Fleet:
 
     def __init__(self, targets: list[str], *, drain_s: float, health_interval_s: float,
                  clock: Callable[[], float],
-                 probe_http: Callable[[], aiohttp.ClientSession]) -> None:
+                 probe_http: Callable[[], aiohttp.ClientSession],
+                 load_by: LoadBy = "requests") -> None:
         self.drain_s = drain_s
+        self.load_by = load_by
         self.health_interval_s = health_interval_s
         self._clock = clock   # monotonic seconds: drain deadlines, last bytes
         self._probe_http = probe_http   # the gateway's session for probes
         self.targets: list[str] = []
         # Every known target, routable or draining: in-flight count, health.
         self.inflight: dict[str, int] = {}
+        self.inflight_bytes: dict[str, int] = {}   # their bodies' bytes
         self.healthy: dict[str, bool] = {}
         # Draining target -> when it is dropped whatever is still in flight.
         self.draining: dict[str, float] = {}
@@ -134,6 +145,7 @@ class Fleet:
         known = [*clean, *self.draining]
         gone = [t for t in self.inflight if t not in known]
         self.inflight = {t: self.inflight.get(t, 0) for t in known}
+        self.inflight_bytes = {t: self.inflight_bytes.get(t, 0) for t in known}
         self.healthy = {t: self.healthy.get(t, False) for t in known}
         self.targets = clean
         for t in gone:
@@ -148,6 +160,7 @@ class Fleet:
                 continue
             del self.draining[t]
             self.inflight.pop(t, None)
+            self.inflight_bytes.pop(t, None)
             self.healthy.pop(t, None)
             self._forget(t)
             logger.info("target %s drained", t)
@@ -161,7 +174,8 @@ class Fleet:
     # ---------------------------- routing ---------------------------- #
 
     def pick(self, session: str | None = None, *, prefix: str | None = None,
-             exclude: frozenset[str] = frozenset(), cap: int = 0) -> str | None:
+             exclude: frozenset[str] = frozenset(), cap: int = 0,
+             size: int = 0) -> str | None:
         """The target for a request: among the healthy routable targets not in
         `exclude` (all of them if none is healthy — cold start, or every target
         flapped — so we forward and let the real error surface instead of
@@ -169,25 +183,30 @@ class Fleet:
         those, a session's rendezvous-hash winner, else the `prefix` key's home
         while its load allows (counted as a hit or a miss), else the least-loaded,
         taking turns among equally loaded ones (an idle fleet would otherwise send
-        every request to its first replica). None when nothing is left to try
-        or every candidate is full."""
+        every request to its first replica). `size` is the request's body's bytes
+        (load by size). None when nothing is left to try or every candidate is full."""
         room = self._room(exclude, cap)
         if not room:
             return None
         if session:
             return max(room, key=lambda t: _rendezvous(session, t))
         if prefix:
-            return self._by_prefix(prefix, room)
+            return self._by_prefix(prefix, room, size)
         return self._least_loaded(room)
 
-    def _by_prefix(self, prefix: str, room: list[str]) -> str:
+    def _load(self, target: str) -> int:
+        """`target`'s load (see the module comment)."""
+        return self.inflight_bytes[target] if self.load_by == "size" else self.inflight[target]
+
+    def _by_prefix(self, prefix: str, room: list[str], size: int) -> str:
         """The prefix's home when its key has nothing in flight and the home is in
-        `room` within PREFIX_SLACK of the least-loaded there; else the least-loaded
+        `room` within the slack of the least-loaded there; else the least-loaded
         (see the module comment). A hit when the pick is the home."""
         home = max(self._room(frozenset(), 0), key=lambda t: _rendezvous(prefix, t))
-        low = min(self.inflight[t] for t in room)
+        low = min(self._load(t) for t in room)
+        slack = PREFIX_SLACK * (size if self.load_by == "size" else 1)
         if (not self._keyed[prefix] and home in room
-                and self.inflight[home] <= low + PREFIX_SLACK):
+                and self._load(home) <= low + slack):
             pick = home
         else:
             pick = self._least_loaded(room)
@@ -213,8 +232,8 @@ class Fleet:
 
     def _least_loaded(self, room: list[str]) -> str:
         """The least-loaded target in `room`, taking turns among equally loaded ones."""
-        low = min(self.inflight[t] for t in room)
-        ties = [t for t in room if self.inflight[t] == low]
+        low = min(self._load(t) for t in room)
+        ties = [t for t in room if self._load(t) == low]
         self._turn += 1
         return ties[self._turn % len(ties)]
 
@@ -226,11 +245,13 @@ class Fleet:
 
     # ------------------------ requests in flight ------------------------ #
 
-    def begin(self, target: str) -> InFlight:
-        """A request to `target` is in flight from now: counted against its cap."""
+    def begin(self, target: str, size: int = 0) -> InFlight:
+        """A request of `size` bytes to `target` is in flight from now: counted
+        against its cap."""
         self.inflight[target] = self.inflight.get(target, 0) + 1
+        self.inflight_bytes[target] = self.inflight_bytes.get(target, 0) + size
         now = self._clock()
-        return InFlight(target, asyncio.timeout(None), started=now, last_byte=now)
+        return InFlight(target, asyncio.timeout(None), started=now, last_byte=now, size=size)
 
     def observe(self, flight: InFlight, kind: Kind) -> None:
         """`flight`'s answer took until its latest byte (see latency.py), unless its
@@ -252,6 +273,7 @@ class Fleet:
         self._requests.get(target, set()).discard(flight)
         if target in self.inflight:
             self.inflight[target] = max(0, self.inflight[target] - 1)
+            self.inflight_bytes[target] = max(0, self.inflight_bytes[target] - flight.size)
             self.finish_drains()
 
     # ---------------------------- health ----------------------------- #

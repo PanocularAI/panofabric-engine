@@ -14,9 +14,8 @@
 #
 #   GENERATION_ROUTES     chat and text completions, Anthropic-style messages and
 #                         responses: the model APIs clients use. Their streams are
-#                         asked for usage (metering.py), chat and completions are
-#                         routed by prefix (prefix.py), and their answers are timed
-#                         (latency.py).
+#                         asked for usage (metering.py), they are routed by prefix
+#                         (prefix.py), and their answers are timed (latency.py).
 #   BODY_PRIORITY_ROUTES  vLLM's batched chat and generative scoring: generation that
 #                         answers whole, with its usage.
 #   _READ_ROUTES          the tokenizer and the model list: no generation.

@@ -63,6 +63,11 @@
 #
 # Rewrites (rewrite.py): the priority a key's tier sets, and which adapter a request is
 # metered under.
+#
+# Stored responses: the replicas keep none (vLLM stores Responses only when started
+# with VLLM_ENABLE_RESPONSES_API_STORE=1, which the engine never sets, and then in one
+# server's memory), so a Responses request naming `previous_response_id` gets a 400
+# saying so from the gateway, not a 404 from whichever replica it reached.
 
 from __future__ import annotations
 
@@ -540,6 +545,9 @@ class Gateway:
         except ValueError:
             return self._refused(counts_for(self.served_name), self._unreadable())
         counts = counts_for(self.rewrites.metered_model(req, self.served_name))
+        if request.path == "/v1/responses" and isinstance(req, dict) \
+                and req.get("previous_response_id") is not None:
+            return self._refused(counts, self._keeps_no_responses())
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE
@@ -591,6 +599,16 @@ class Gateway:
             {"error": {"message": "The request body is not valid JSON, or is nested "
                                   "too deeply to read.",
                        "type": "invalid_request_error"}}, status=400)
+
+    def _keeps_no_responses(self) -> web.Response:
+        """The 400 for a Responses request naming an earlier response: the replicas keep
+        none (see the module comment), so every one would answer that it does not exist."""
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": "This endpoint keeps no responses, so previous_response_id "
+                                  "cannot name one: send the whole conversation in input.",
+                       "type": "invalid_request_error", "param": "previous_response_id"}},
+            status=400)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
         """The 429 for a request every replica is too full to take (it is already

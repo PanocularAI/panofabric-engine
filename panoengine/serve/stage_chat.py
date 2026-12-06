@@ -134,6 +134,10 @@ def chat_handler(server, *, tool_parser: str, reasoning_parser: str):
         # answers in prose (as the control plane runs every vLLM replica)
         "exclude_tools_when_tool_choice_none": True,
         "tool_parser": tool_parser or None,
+        # every call held to its function's schema, as if each were strict (as
+        # the control plane runs every vLLM replica): vLLM's default holds a
+        # forced call to its markup and name only
+        "tool_strict_level": "parameter" if tool_parser else None,
     }
     renderer = OnlineRenderer(client.model_config, client.renderer,
                               request_logger=None,

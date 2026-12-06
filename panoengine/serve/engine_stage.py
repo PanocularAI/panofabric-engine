@@ -308,10 +308,17 @@ class EngineStage:
             # A grammar (structured outputs, a forced tool call) starts where the
             # model's reasoning ends: the engine finds that end with this parser.
             kwargs["reasoning_parser"] = reasoning_parser
+        # One grammar backend, whatever the first request: vLLM refuses a
+        # request that resolves to another backend than the engine's first,
+        # inside the engine core, so under `auto` a schema only guidance
+        # compiles, sent first, would refuse every tool call after it.
+        # Pinned, the front end refuses such a schema before any stage sees it.
         self.llm = LLM(model=str(stage_dir), enforce_eager=True,
                        gpu_memory_utilization=gpu_memory_utilization,
                        max_model_len=max_model_len, dtype="bfloat16",
-                       disable_log_stats=True, **kwargs)
+                       disable_log_stats=True,
+                       structured_outputs_config={"backend": "xgrammar"},
+                       **kwargs)
         compile_grammars_on_step_thread(self.llm)
         self._hooks = []
 

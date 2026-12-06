@@ -107,3 +107,28 @@ def test_what_a_splice_cannot_answer_is_refused_before_any_stage_sees_it(params)
     with pytest.raises(ValueError, match="one choice and no logprobs"):
         _generate(server, params)
     assert server.admits == []
+
+
+@pytest.mark.parametrize(("parser", "level"), [("hermes", "parameter"), ("", None)])
+def test_a_splice_holds_every_tool_call_to_its_functions_schema(monkeypatch, parser, level):
+    """vLLM 0.34 holds a forced call to its markup and name only: the splice's chat
+    serving pins the arguments too, as the control plane's vLLM replicas do."""
+    import vllm.entrypoints.openai.chat_completion.serving as chat_serving
+    import vllm.entrypoints.openai.models.serving as models_serving
+    import vllm.renderers.online_renderer as online_renderer
+
+    from panoengine.serve.stage_chat import chat_handler
+
+    built = {}
+
+    def record(name):
+        return lambda *a, **kw: built.setdefault(name, kw)
+
+    monkeypatch.setattr(chat_serving, "OpenAIServingChat", record("serving"))
+    monkeypatch.setattr(online_renderer, "OnlineRenderer", record("renderer"))
+    monkeypatch.setattr(models_serving, "OpenAIServingModels", record("models"))
+    server = _Server([])
+    server.model_name, server.stage = "m", SimpleNamespace(stage_dir="/m")
+    chat_handler(server, tool_parser=parser, reasoning_parser="")
+    assert built["serving"]["tool_strict_level"] == level
+    assert built["renderer"]["tool_strict_level"] == level

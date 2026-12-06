@@ -646,3 +646,30 @@ def test_a_stream_is_relayed_whole():
 
     events = ['data: {"choices": [{"delta": {"content": "hi"}}]}\n\n', "data: [DONE]\n\n"]
     assert asyncio.run(_relay(events)) == (200, "".join(events))
+
+
+def test_a_stage_engine_runs_one_grammar_backend_whatever_its_first_request(
+        tmp_path, monkeypatch):
+    """vLLM refuses, inside the engine core, a request whose grammar resolves to
+    another backend than the engine's first one: under `auto` a schema only
+    guidance compiles, sent first, would refuse every tool call after it. Every
+    stage's engine is pinned to xgrammar."""
+    pytest.importorskip("torch")
+    import json
+    import sys
+    from types import ModuleType
+
+    from panoengine.serve import engine_stage
+
+    built = []
+    fake = ModuleType("vllm")
+    fake.LLM = lambda **kw: built.append(kw)
+    monkeypatch.setitem(sys.modules, "vllm", fake)
+    monkeypatch.setattr(engine_stage, "compile_grammars_on_step_thread",
+                        lambda llm: None)
+    (tmp_path / "config.json").write_text(json.dumps({"panofabric_stage": {
+        "engine_mode": True, "layer_start": 0, "layer_end": 2,
+        "num_source_layers": 2}}))
+    engine_stage.EngineStage(tmp_path, reasoning_parser="qwen3")
+    assert built[0]["structured_outputs_config"] == {"backend": "xgrammar"}
+    assert built[0]["reasoning_parser"] == "qwen3"

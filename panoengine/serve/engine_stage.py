@@ -1110,10 +1110,13 @@ class SpliceServer:
         # the waiting queues must be masked too: the scheduler may defer an
         # admit past its own wave's step (budget, prefill throttling), and the
         # NEXT wave's schedule() would otherwise pull it into the wrong wave.
-        # A request with a grammar starts in skipped_waiting, which is
-        # scheduled first.
-        stashed = [(q, self._stash_other_waves(q, wave))
-                   for q in (sched.waiting, sched.skipped_waiting)]
+        # Every waiting queue the scheduler has: vLLM 0.34 keeps waiting,
+        # kv_holding_waiting and async_kv_waiting; older ones waiting and
+        # skipped_waiting (a request with a grammar started there).
+        queues = [q for name in ("waiting", "skipped_waiting", "kv_holding_waiting",
+                                 "async_kv_waiting")
+                  if (q := getattr(sched, name, None)) is not None]
+        stashed = [(q, self._stash_other_waves(q, wave)) for q in queues]
         sched.running = mine
         self.stage.current_wave = wave
         try:

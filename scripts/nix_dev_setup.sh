@@ -148,11 +148,12 @@ clone_fork "$torchft_dir" "$torchft_url" "$torchft_ref"
 
 uv_pip -r "$torchtitan_dir/requirements.txt"
 if [ "$pf_dev_forks" = "1" ]; then
-	uv_pip -e "$torchtitan_dir" -e "$torchft_dir"
+	uv_pip -e "$torchtitan_dir" -e "$torchft_dir" "opentelemetry-sdk<1.46"
 else
 	uv_pip "$torchtitan_dir"
-	uv_pip "$torchft_dir"
+	uv_pip "$torchft_dir" "opentelemetry-sdk<1.46"
 fi
+# The opentelemetry-sdk cap keeps torchft importable: the Makefile's install-torchtt-ft.
 # transformers: torchtitan's transformers_modeling_backend imports it without declaring
 # it anywhere -- see the Makefile's own install-torchtt-ft comment.
 uv_pip transformers

@@ -63,6 +63,7 @@ RUN uv venv --python /usr/bin/python${PYTHON_VERSION} ${VIRTUAL_ENV}
 # `transformers` is torchtitan's undeclared transformers_modeling_backend dep, which
 # panoengine.train.pretrain.hf_transformers imports (see the Makefile for the long version).
 # Qwen3.5's GatedDeltaNet kernels come from attn-gym[linear], a declared torchtitan dep.
+# The opentelemetry-sdk cap keeps torchft importable (the Makefile says why).
 #
 # THIS repo's code is deliberately NOT in this venv: the venv becomes one ~6.6 GB layer,
 # and anything in it that changes forces a rebuild and re-upload of all of it. panoengine
@@ -72,7 +73,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,from=torchft,target=/src/torchft,rw \
     uv pip install -r /src/torchtitan/requirements.txt \
     && uv pip install /src/torchtitan \
-    && uv pip install /src/torchft \
+    && uv pip install /src/torchft "opentelemetry-sdk<1.46" \
     && uv pip install transformers
 
 # install-torch LAST + --force-reinstall so the backend-matched torch NIGHTLY wins over

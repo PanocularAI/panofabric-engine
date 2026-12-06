@@ -147,13 +147,16 @@ forks:
 # Engine hackers: the forks installed EDITABLE, so a change in ../torchtitan is
 # live without a reinstall. This is what replaced `git submodule update --init`.
 dev-forks: forks
-	$(UV_PIP_CMD) -e $(TORCHTITAN_DIR) -e $(TORCHFT_DIR)
+	$(UV_PIP_CMD) -e $(TORCHTITAN_DIR) -e $(TORCHFT_DIR) "opentelemetry-sdk<1.46"
 
 install-torchtt-ft: export VIRTUAL_ENV := $(abspath $(VENV))
 install-torchtt-ft: forks
 	$(UV_PIP_CMD) -r $(TORCHTITAN_DIR)/requirements.txt
 	$(UV_PIP_CMD) $(TORCHTITAN_DIR)
-	$(UV_PIP_CMD) $(TORCHFT_DIR)
+	# The cap: torchft.otel imports LoggingHandler from opentelemetry.sdk._logs, which
+	# opentelemetry-sdk 1.46 removed, and torchft declares only >=1.39. Drop it once
+	# the fork stops importing it.
+	$(UV_PIP_CMD) $(TORCHFT_DIR) "opentelemetry-sdk<1.46"
 	# transformers: required by panoengine.train.pretrain.hf_transformers (the
 	# HF-architecture backend glue) — torchtitan's transformers_modeling_backend
 	# imports it but declares it in neither its pyproject nor requirements.txt, so

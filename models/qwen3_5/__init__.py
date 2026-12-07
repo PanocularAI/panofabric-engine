@@ -20,15 +20,17 @@ dependency since upstream #4389); ``flash-linear-attention`` is no longer needed
 """
 
 import dataclasses
-import json
 import logging
-import os
 from dataclasses import dataclass
 
 import torch
 
 from torchtitan.experiments.torchft.diloco import fragment_llm
-from torchtitan.models.qwen3_5 import model_registry as _qwen35_registry, Qwen35Model
+from torchtitan.models.qwen3_5 import (
+    build_model_config as _build,
+    Qwen35Model,
+    Qwen35MultimodalModel,
+)
 from torchtitan.models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter
 
 from panoengine.train.config import fault_tolerant
@@ -69,24 +71,15 @@ class VerifyingQwen35StateDictAdapter(Qwen35StateDictAdapter):
     "Missing key in checkpoint state_dict: model.visual.blocks.0.attn.proj.bias"),
     so this branch is a backstop, not the thing that makes a vision-free
     checkpoint work. The published Qwen3.5 checkpoints all ship the tower.
+
+    The base adapter now reads the checkpoint's own key prefix, so a text-only
+    flavor loads a published (multimodal) checkpoint: the decoder sits under
+    ``model.language_model.*``.
     """
 
     def __init__(self, model_config, hf_assets_path):
         super().__init__(model_config, hf_assets_path)
         self._expected: frozenset[str] | None = None
-        # Upstream keys a model WITHOUT a vision tower as a text-only checkpoint
-        # (``model.*``). Every published Qwen3.5 checkpoint is multimodal
-        # (``model.language_model.*`` + ``model.visual.*``), and our presets drop
-        # the tower, so loading one would ask for keys that do not exist. Key the
-        # decoder the way the checkpoint on disk does.
-        if model_config.vision_encoder is None and _checkpoint_is_multimodal(
-            hf_assets_path
-        ):
-            self.hf_language_model_prefix = "model.language_model"
-            self.from_hf_map = {
-                (f"model.language_model.{k[len('model.'):]}" if k.startswith("model.") else k): v
-                for k, v in self.from_hf_map.items()
-            }
 
     def _expected_params(self) -> frozenset[str]:
         """Parameter names of this config, from a meta build (allocates nothing)."""
@@ -96,8 +89,8 @@ class VerifyingQwen35StateDictAdapter(Qwen35StateDictAdapter):
             self._expected = frozenset(n for n, _ in model.named_parameters())
         return self._expected
 
-    def from_hf(self, hf_state_dict):
-        tt_state_dict = super().from_hf(hf_state_dict)
+    def from_hf(self, hf_state_dict, **kwargs):
+        tt_state_dict = super().from_hf(hf_state_dict, **kwargs)
         if _is_vllm_side(self.model_config):
             # The RL generator's copy: torchtitan's vLLM wrapper swaps in layers
             # that register themselves with vLLM when built, so a second (meta)
@@ -137,33 +130,17 @@ class VerifyingQwen35StateDictAdapter(Qwen35StateDictAdapter):
 
 def _is_vllm_side(model_config) -> bool:
     """Whether ``model_config`` is torchtitan's vLLM-generator rewrite of a
-    Qwen3.5 config (its GatedDeltaNet inner modules are vLLM layers)."""
-    return any(
-        type(getattr(getattr(layer, "delta_net", None), "inner_gated_delta_net", None))
-        .__module__.startswith("torchtitan.rl.")
-        for layer in model_config.layers
-    )
+    Qwen3.5 config: the generator swaps each layer's attention (or its inner
+    module) for a ``torchtitan.rl.generator`` class."""
 
+    def rl_class(cfg, depth: int = 0) -> bool:
+        if type(cfg).__module__.startswith("torchtitan.rl."):
+            return True
+        return depth < 2 and dataclasses.is_dataclass(cfg) and any(
+            rl_class(getattr(cfg, f.name), depth + 1) for f in dataclasses.fields(cfg)
+        )
 
-def _checkpoint_is_multimodal(hf_assets_path: str | None) -> bool:
-    """Whether the HF checkpoint at ``hf_assets_path`` keys its decoder under
-    ``model.language_model.`` -- read from the safetensors index, or from the
-    single file's header. No checkpoint (random init) means nothing to match."""
-    if not hf_assets_path:
-        return False
-    index = os.path.join(hf_assets_path, "model.safetensors.index.json")
-    if os.path.exists(index):
-        with open(index) as f:
-            keys = json.load(f)["weight_map"]
-    else:
-        single = os.path.join(hf_assets_path, "model.safetensors")
-        if not os.path.exists(single):
-            return False
-        from safetensors import safe_open
-
-        with safe_open(single, framework="pt") as f:
-            keys = f.keys()
-    return any(k.startswith("model.language_model.") for k in keys)
+    return any(rl_class(getattr(layer, "attention", None)) for layer in model_config.layers)
 
 
 class FaultTolerantQwen35Model(Qwen35Model):
@@ -178,35 +155,29 @@ class FaultTolerantQwen35Model(Qwen35Model):
     state_dict_adapter_cls = VerifyingQwen35StateDictAdapter
 
 
-def model_registry(
-    flavor: str,
-    *,
-    text_only: bool = True,
-    enable_sp: bool = True,
-    **kwargs,
-) -> FaultTolerantQwen35Model.Config:
+class FaultTolerantQwen35MultimodalModel(Qwen35MultimodalModel):
+    """The ``*_mm`` flavors' model (with the vision tower), with the same hooks."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Qwen35MultimodalModel.Config):
+        pass
+
+    _fragment = staticmethod(fragment_llm)
+    state_dict_adapter_cls = VerifyingQwen35StateDictAdapter
+
+
+def build_model_config(flavor: str, **kwargs) -> FaultTolerantQwen35Model.Config:
     """A Qwen3.5 flavor, fault-tolerant. ``kwargs`` go to torchtitan's qwen3_5
-    ``model_registry`` (``seq_len``, ``attn_backend``, ``moe_comm_backend``).
+    ``build_model_config`` (``parallelism``, ``seq_len``, ``attn_backend``).
 
-    ``enable_sp`` must match ``parallelism.enable_sequence_parallel`` (default
-    True): it picks the projection classes the sharding plan expects.
-
-    ``text_only`` (the default) drops the vision tower. Every published Qwen3.5
-    flavor carries one, and for a text workload it is pure cost: ~0.4B of the 9B
-    in parameters and optimizer state, and bytes on the wire at every HeLoCo
-    boundary, for a tower that never sees an image. Dropping it also avoids a
-    hard blocker -- ``apply_fsdp_to_vision_encoder`` cannot shard the tower on
-    this stack ("When dp_mesh_dims is provided, all parameters must be DTensors
-    on the full SPMD mesh"), which makes ANY multi-GPU Qwen3.5 run fail while
-    the tower is attached.
-
-    The checkpoint's 57 vision tensors are then simply unused: the loader plans
-    from the model's own parameters, so it never asks for them.
-
-    Pass ``text_only=False`` for a multimodal run, which also needs the
-    multimodal dataloader and tokenizer (see config_registry).
+    The flavors without ``_mm`` are text-only: no vision tower. For a text
+    workload the tower is pure cost (~0.4B of the 9B in parameters and optimizer
+    state, and bytes on the wire at every HeLoCo boundary), and the loader plans
+    from the model's own parameters, so a published checkpoint's vision tensors
+    are simply never read. A ``*_mm`` flavor keeps it, for a multimodal run, which
+    also needs the multimodal dataloader and tokenizer.
     """
-    config = _qwen35_registry(flavor, enable_sp=enable_sp, **kwargs)
-    if text_only:
-        config = dataclasses.replace(config, vision_encoder=None)
+    config = _build(flavor, **kwargs)
+    if isinstance(config, Qwen35MultimodalModel.Config):
+        return fault_tolerant(FaultTolerantQwen35MultimodalModel, config)
     return fault_tolerant(FaultTolerantQwen35Model, config)

@@ -703,12 +703,12 @@ def main() -> None:
     parser.add_argument("--hf_assets_path", type=str, default=None)
     args = parser.parse_args()
 
-    from torchtitan.config.manager import ConfigManager
+    from panoengine.train.cli import EngineConfigLoader
 
     cfg_args = ["--module", args.module, "--config", args.config]
     if args.hf_assets_path:
         cfg_args.append(f"--hf_assets_path={args.hf_assets_path}")
-    replica_cfg = ConfigManager().parse_args(cfg_args)
+    replica_cfg = EngineConfigLoader().load(cfg_args)
     model = build_global_model(replica_cfg.model, replica_cfg.hf_assets_path)
     param_names, _, _ = param_metadata(model)
 

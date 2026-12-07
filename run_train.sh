@@ -16,7 +16,7 @@ export LOG_RANK=${LOG_RANK:-0}
 export PYTHONSAFEPATH=${PYTHONSAFEPATH:-1}
 MODULE=${MODULE:-"models.llama3"} # module containing config_registry.py
 CONFIG_NAME=${CONFIG_NAME:-"llama3_debugmodel"} # function in config_registry.py returning the run config
-TRAIN_FILE=${TRAIN_FILE:-"torchtitan.train"} # entry point module passed to torchrun -m; points directly to torchtitan's trainer
+TRAIN_FILE=${TRAIN_FILE:-"panoengine.train.cli"} # entry point module passed to torchrun -m: torchtitan's trainer behind the engine's flag loader
 
 TORCHFT_LIGHTHOUSE=${TORCHFT_LIGHTHOUSE:-"http://localhost:29510"}
 
@@ -29,7 +29,7 @@ TORCHFT_LIGHTHOUSE=${TORCHFT_LIGHTHOUSE:-"http://localhost:29510"}
 # stay byte-identical to upstream — nothing in it is fork-specific.
 #
 # You can also pass the same flags directly (skypilot/worker.yaml does); do one or
-# the other, not both, or tyro sees each flag twice.
+# the other, not both, or the loader sees each flag twice.
 FT_ENABLE=${FT_ENABLE:-"false"}
 FT_FLAGS=()
 if [ "${FT_ENABLE,,}" == "true" ]; then

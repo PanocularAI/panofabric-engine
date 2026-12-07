@@ -12,7 +12,7 @@ selected by preset rather than by a ``semi_sync_method`` flag. Nothing under
 
 WHERE THE STRATEGY IS ACTUALLY CHOSEN — two answers, depending on who launches:
 
-    Standalone (``./run_train.sh``, ``python -m torchtitan.train``): whatever
+    Standalone (``./run_train.sh``, ``python -m panoengine.train.cli``): whatever
     the preset built here. ``semi_sync(method="heloco")`` really does run
     HeLoCo — but see the function docstring, that path also needs a parameter
     server process and its URLs in the environment.
@@ -22,7 +22,7 @@ WHERE THE STRATEGY IS ACTUALLY CHOSEN — two answers, depending on who launches
 
         --fault_tolerance.semi_sync_method=<diloco | local_sgd | heloco>
 
-    derived from ``workload.strategy``, and tyro applies it on top. controld
+    derived from ``workload.strategy``, and the engine's loader applies it on top. controld
     also stands up whatever plane that strategy needs — for heloco that is
     ``HeLoCoPretrainHub``: a parameter server AND a lighthouse (the trainer
     derives its dataloader shard from the FT manager, so with fault tolerance
@@ -56,7 +56,7 @@ private ``_StreamingDiLoCoFragment``) and the additive ``manager.py`` /
 
 import sys
 
-from torchtitan.components.optimizer import AdamW, OptimizersContainer
+from torchtitan.components.optim import AdamW, OptimizersContainer
 from torchtitan.experiments.torchft.config.job_config import FaultTolerance
 from torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainer
 
@@ -84,10 +84,10 @@ def semi_sync(
 
     ``method`` picks the algorithm. It is a real parameter — a preset CAN pin a
     strategy, and a standalone launch (``./run_train.sh``, ``python -m
-    torchtitan.train``) will run whatever it says. Under controld it is only a
+    panoengine.train.cli``) will run whatever it says. Under controld it is only a
     default: the launcher always emits an explicit
     ``--fault_tolerance.semi_sync_method=...`` derived from ``workload.strategy``,
-    and tyro applies that on top. Which is why every preset in this repo just
+    and the engine's loader applies that on top. Which is why every preset in this repo just
     calls ``semi_sync()`` and lets the launcher decide.
 
     Picking ``"heloco"`` here is not sufficient on its own: that path POSTs
@@ -140,18 +140,18 @@ def adamw(lr: float = 8e-4, **kwargs) -> OptimizersContainer.Config:
     One catch-all ``AdamW`` (``kwargs`` are ``AdamW.Config`` fields; its defaults are
     betas (0.9, 0.95), eps 1e-8, weight_decay 0.1), in a ``TorchFTOptimizersContainer``
     unless the run is centralized. The FT trainer
-    picks that container purely from the config TYPE
-    (``experiments/torchft/trainer.py``: ``isinstance(config.optimizer,
-    TorchFTOptimizersContainer.Config)``). Its ``__init__`` then reads
-    ``ft_manager.manager``, which ASSERTS when fault tolerance is off -- so a preset
-    that hardcodes the FT optimizer cannot run centralized at all. A centralized
-    island should be plain torchtitan: no manager, no torchft optimizer wrapper.
+    configures that container purely by its TYPE (``experiments/torchft/trainer.py``:
+    ``isinstance(self.optim.optimizers, TorchFTOptimizersContainer)``), and its
+    ``configure_fault_tolerance`` reads ``ft_manager.use_async_quorum``, which a
+    DISABLED manager never sets -- so a preset that hardcodes the FT optimizer
+    cannot run centralized at all. A centralized island should be plain torchtitan:
+    no manager, no torchft optimizer wrapper.
 
-    The preset cannot be handed that decision as a parameter: ``ConfigManager``
-    strips only ``--module``/``--config``, calls this registry function with no
-    arguments, and lets tyro apply the remaining CLI on top of what it returns. So
-    the flag is read here from the very argv tyro is about to parse. That is a real
-    contract, not a guess -- controld always emits one of the two spellings.
+    The preset is not handed that decision as a parameter: the engine's loader
+    calls this registry function and then applies the remaining flags to what it
+    returns. So the flag is read here from the argv the loader is about to apply.
+    That is a real contract, not a guess -- the control plane always emits one of
+    the two spellings.
 
     Standalone (``./run_train.sh`` with no FT flags) keeps the FT optimizer, which
     is what the presets' ``semi_sync()`` block expects.

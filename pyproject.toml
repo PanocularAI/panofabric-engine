@@ -76,7 +76,7 @@ Homepage = "https://github.com/PanocularAI/panofabric-engine"
 # No [project.scripts] yet. `panofabric` is taken by the private control-plane
 # CLI, and the repo-root launch.py this would have wrapped was an unfinished stub
 # (its num_nodes/rank/master_addr were literal `...`), so there is nothing to
-# wrap. `run_train.sh` and `python -m torchtitan.train` are the entry points
+# wrap. `run_train.sh` and `python -m panoengine.train.cli` are the entry points
 # until a real one is written. See the plan's Q2.
 
 [tool.setuptools.packages.find]

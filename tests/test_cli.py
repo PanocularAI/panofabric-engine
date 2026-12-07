@@ -1,0 +1,68 @@
+"""The engine's loader (panoengine.train.cli): the control plane's flag format on
+upstream's recipe configs."""
+import logging
+
+import pytest
+
+from panoengine.train.cli import EngineConfigLoader, parse_flags
+from panoengine.train.metrics import StdoutJsonLogger
+
+BASE = ["--module", "models.llama3", "--config", "llama3_debugmodel"]
+
+
+def _load(*flags):
+    return EngineConfigLoader().load([*BASE, *flags])
+
+
+def test_parse_flags_reads_every_spelling():
+    assert parse_flags(["--a.b=1", "--a.c", "2", "--a.d", "--a-e=x"]) == [
+        ("a.b", "1"), ("a.c", "2"), ("a.d", None), ("a_e", "x"),
+    ]
+    with pytest.raises(ValueError, match="unexpected argument"):
+        parse_flags(["stray"])
+
+
+def test_control_plane_flags_land_on_the_config():
+    cfg = _load(
+        "--training.steps=3", "--optim.max_norm=0.5", "--debug.seed=7",
+        "--metrics.log_freq", "2", "--fault_tolerance.no_enable",
+        "--optim.lr_scheduler.warmup_steps=5",
+    )
+    assert cfg.training.steps == 3 and cfg.optim.max_norm == 0.5
+    assert cfg.debug.seed == 7 and cfg.metrics.log_freq == 2
+    assert cfg.fault_tolerance.enable is False
+    assert cfg.optim.lr_scheduler.warmup_steps == 5
+
+
+def test_seq_len_reaches_the_recipe_so_the_model_follows():
+    cfg = _load("--seq_len=1024")
+    assert cfg.model.max_context_length == 1024
+    assert cfg.training.num_tokens_per_microbatch_per_dp_rank == 8 * 1024
+
+
+def test_parallelism_reaches_the_recipe_so_the_model_follows():
+    """The model copies sequence parallelism while the recipe builds it, so
+    setting the flag on the finished config alone would leave it stale."""
+    on = _load("--parallelism.tensor_parallel_degree=2",
+               "--parallelism.enable_sequence_parallel=true")
+    off = _load("--parallelism.tensor_parallel_degree=2",
+                "--parallelism.enable_sequence_parallel=false")
+    assert on.parallelism.tensor_parallel_degree == 2
+    assert on.parallelism.enable_sequence_parallel is True
+    assert off.parallelism.enable_sequence_parallel is False
+    assert on.model != off.model
+
+
+def test_unknown_or_unset_paths_are_refused():
+    with pytest.raises(ValueError, match="has no field 'stepz'"):
+        _load("--training.stepz=3")
+    with pytest.raises(ValueError, match="not a int"):
+        _load("--training.steps=three")
+
+
+def test_every_run_prints_pfmetrics_lines(caplog):
+    cfg = _load()
+    assert sum(isinstance(c, StdoutJsonLogger.Config) for c in cfg.metrics.loggers) == 1
+    with caplog.at_level(logging.INFO):
+        StdoutJsonLogger(StdoutJsonLogger.Config()).log({"loss": 1.5}, step=4)
+    assert 'PFMETRICS {"loss": 1.5, "step": 4}' in caplog.text

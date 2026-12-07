@@ -7,7 +7,7 @@
 from dataclasses import dataclass
 
 from torchtitan.experiments.torchft.diloco import fragment_llm
-from torchtitan.models.gpt_oss import GptOssModel, model_registry as _gptoss_registry
+from torchtitan.models.gpt_oss import build_model_config as _build, GptOssModel
 
 from panoengine.train.config import fault_tolerant
 
@@ -22,7 +22,7 @@ class FaultTolerantGptOssModel(GptOssModel):
     _fragment = staticmethod(fragment_llm)
 
 
-def model_registry(flavor: str, **kwargs) -> FaultTolerantGptOssModel.Config:
-    """A GPT-OSS flavor, fault-tolerant. ``kwargs`` go to torchtitan's gpt_oss
-    ``model_registry`` (``seq_len``, ``moe_comm_backend``, ``attn_backend``)."""
-    return fault_tolerant(FaultTolerantGptOssModel, _gptoss_registry(flavor, **kwargs))
+def build_model_config(flavor: str, **kwargs) -> FaultTolerantGptOssModel.Config:
+    """A gpt_oss flavor, fault-tolerant. ``kwargs`` go to torchtitan's gpt_oss
+    ``build_model_config`` (``parallelism``, ``seq_len``, ``attn_backend``)."""
+    return fault_tolerant(FaultTolerantGptOssModel, _build(flavor, **kwargs))

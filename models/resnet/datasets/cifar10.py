@@ -25,6 +25,26 @@ from torchtitan.components.data import (
     SingleDatasetConfig,
     TrainingMicrobatch,
 )
+from torchtitan.components.tokenizer import BaseTokenizer
+
+
+class NoTokenizer(BaseTokenizer):
+    """Images have no tokenizer, but the trainer always builds one."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseTokenizer.Config):
+        pass
+
+    def __init__(self, config: Config, *, tokenizer_path: str = "") -> None:
+        super().__init__()
+
+    def encode(self, *args, **kwargs) -> list[int]:
+        raise NotImplementedError("an image dataset has no tokenizer")
+
+    decode = encode
+
+    def get_vocab_size(self) -> int:
+        return 0
 
 
 @dataclass(kw_only=True, slots=True)

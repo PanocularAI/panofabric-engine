@@ -6,6 +6,6 @@
 
 # torchtitan's own fault-tolerant llama3: the native model plus the `_fragment`
 # hook DiLoCo splits it with. Re-exported so every recipe is `models.<pkg>`.
-from torchtitan.experiments.torchft.llama3 import model_registry
+from torchtitan.experiments.torchft.llama3 import build_model_config
 
-__all__ = ["model_registry"]
+__all__ = ["build_model_config"]

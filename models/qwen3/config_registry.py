@@ -4,60 +4,54 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
+from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.components.loss import CrossEntropyLoss
-from torchtitan.components.optimizer import LRSchedulersContainer
-from torchtitan.observability.metrics import MetricsProcessor
+from torchtitan.components.optim import LRSchedulersContainer, Optim
 from torchtitan.config import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.activation_checkpoint import FullAC, SelectiveAC
+from torchtitan.distributed.activation_remat import (
+    DefaultActivationRematConfig,
+    FullActivationRematConfig,
+)
 from torchtitan.experiments.torchft.checkpoint import TorchFTCheckpointManager
 from torchtitan.models.common.config_utils import decoder_vocab_size
-from panoengine.train.config import EngineTrainer
-from panoengine.train.strategies import adamw, semi_sync
-from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
-from torchtitan.hf_datasets.text_datasets import DATASETS
+from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.observability.profiler import Profiler
 
-from . import model_registry
+from panoengine.train.config import EngineTrainer
+from panoengine.train.strategies import adamw, semi_sync
+
+from . import build_model_config
 
 
-def qwen3_0_6b() -> EngineTrainer.Config:
-    model = model_registry("0.6B", seq_len=4096)
+def qwen3_0_6b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> EngineTrainer.Config:
+    parallelism = parallelism or ParallelismConfig()
+    model = build_model_config("0.6B", seq_len=seq_len, parallelism=parallelism)
     return EngineTrainer.Config(
         loss=CrossEntropyLoss.Config(global_vocab_size=decoder_vocab_size(model)),
         hf_assets_path="./assets/hf/Qwen3-0.6B",
         dump_folder="./outputs",
-        profiler=Profiler.Config(
-            enable_profiling=False,
-            save_traces_folder="profile_trace",
-            profile_freq=100,
-        ),
-        metrics=MetricsProcessor.Config(
-            log_freq=1,
-            enable_tensorboard=False,
-            save_tb_folder="tb",
-        ),
+        profiler=Profiler.Config(),
+        metrics=MetricsProcessor.Config(log_freq=1),
         model=model,
-        optimizer=adamw(lr=3e-4),
-        lr_scheduler=LRSchedulersContainer.Config(
-            warmup_steps=2,
+        optim=Optim.Config(
+            optimizer=adamw(lr=3e-4),
+            lr_scheduler=LRSchedulersContainer.Config(
+                warmup_steps=2,
+            ),
+            max_norm=1.0,
         ),
         training=TrainingConfig(
-            num_tokens_per_microbatch_per_dp_rank=4 * 4096,
-            max_context_length=4096,
-            max_norm=1.0,
+            num_tokens_per_microbatch_per_dp_rank=4 * model.max_context_length,
             steps=1000,
         ),
         dataloader=GrainDataLoader.Config(
             dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4"]),
         ),
-        parallelism=ParallelismConfig(
-            data_parallel_replicate_degree=1,
-            data_parallel_shard_degree=-1,
-            tensor_parallel_degree=1,
-            pipeline_parallel_degree=1,
-            context_parallel_degree=1,
-        ),
+        parallelism=parallelism,
         checkpointer=TorchFTCheckpointManager.Config(
             enable_ft_dataloader_checkpoints=False,
             folder="checkpoint",
@@ -65,48 +59,38 @@ def qwen3_0_6b() -> EngineTrainer.Config:
             last_save_model_only=False,
             export_dtype="float16",
         ),
-        activation_checkpoint=SelectiveAC.Config(),
+        activation_remat=DefaultActivationRematConfig(),
         fault_tolerance=semi_sync(),
     )
 
 
-def qwen3_1_7b() -> EngineTrainer.Config:
-    model = model_registry("1.7B", seq_len=4096)
+def qwen3_1_7b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> EngineTrainer.Config:
+    parallelism = parallelism or ParallelismConfig()
+    model = build_model_config("1.7B", seq_len=seq_len, parallelism=parallelism)
     return EngineTrainer.Config(
         loss=CrossEntropyLoss.Config(global_vocab_size=decoder_vocab_size(model)),
         hf_assets_path="./assets/hf/Qwen3-1.7B",
         dump_folder="./outputs",
-        profiler=Profiler.Config(
-            enable_profiling=False,
-            save_traces_folder="profile_trace",
-            profile_freq=100,
-        ),
-        metrics=MetricsProcessor.Config(
-            log_freq=10,
-            enable_tensorboard=False,
-            save_tb_folder="tb",
-        ),
+        profiler=Profiler.Config(),
+        metrics=MetricsProcessor.Config(log_freq=10),
         model=model,
-        optimizer=adamw(lr=8e-4),
-        lr_scheduler=LRSchedulersContainer.Config(
-            warmup_steps=20,
+        optim=Optim.Config(
+            optimizer=adamw(lr=8e-4),
+            lr_scheduler=LRSchedulersContainer.Config(
+                warmup_steps=20,
+            ),
+            max_norm=1.0,
         ),
         training=TrainingConfig(
-            num_tokens_per_microbatch_per_dp_rank=4 * 4096,
-            max_context_length=4096,
-            max_norm=1.0,
+            num_tokens_per_microbatch_per_dp_rank=4 * model.max_context_length,
             steps=1000,
         ),
         dataloader=GrainDataLoader.Config(
             dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4"]),
         ),
-        parallelism=ParallelismConfig(
-            data_parallel_replicate_degree=1,
-            data_parallel_shard_degree=-1,
-            tensor_parallel_degree=1,
-            pipeline_parallel_degree=1,
-            context_parallel_degree=1,
-        ),
+        parallelism=parallelism,
         checkpointer=TorchFTCheckpointManager.Config(
             enable_ft_dataloader_checkpoints=False,
             folder="checkpoint",
@@ -114,49 +98,39 @@ def qwen3_1_7b() -> EngineTrainer.Config:
             last_save_model_only=False,
             export_dtype="float16",
         ),
-        activation_checkpoint=SelectiveAC.Config(),
+        activation_remat=DefaultActivationRematConfig(),
         fault_tolerance=semi_sync(),
     )
 
 
-def qwen3_32b() -> EngineTrainer.Config:
+def qwen3_32b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> EngineTrainer.Config:
     # Preset for 8 H100 GPUs with 96 GiB memory
-    model = model_registry("32B", seq_len=4096)
+    parallelism = parallelism or ParallelismConfig()
+    model = build_model_config("32B", seq_len=seq_len, parallelism=parallelism)
     return EngineTrainer.Config(
         loss=CrossEntropyLoss.Config(global_vocab_size=decoder_vocab_size(model)),
         hf_assets_path="./assets/hf/Qwen3-32B",
         dump_folder="./outputs",
-        profiler=Profiler.Config(
-            enable_profiling=False,
-            save_traces_folder="profile_trace",
-            profile_freq=100,
-        ),
-        metrics=MetricsProcessor.Config(
-            log_freq=10,
-            enable_tensorboard=False,
-            save_tb_folder="tb",
-        ),
+        profiler=Profiler.Config(),
+        metrics=MetricsProcessor.Config(log_freq=10),
         model=model,
-        optimizer=adamw(lr=8e-4),
-        lr_scheduler=LRSchedulersContainer.Config(
-            warmup_steps=600,
+        optim=Optim.Config(
+            optimizer=adamw(lr=8e-4),
+            lr_scheduler=LRSchedulersContainer.Config(
+                warmup_steps=600,
+            ),
+            max_norm=1.0,
         ),
         training=TrainingConfig(
-            num_tokens_per_microbatch_per_dp_rank=2 * 4096,
-            max_context_length=4096,
-            max_norm=1.0,
+            num_tokens_per_microbatch_per_dp_rank=2 * model.max_context_length,
             steps=3000,
         ),
         dataloader=GrainDataLoader.Config(
             dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4"]),
         ),
-        parallelism=ParallelismConfig(
-            data_parallel_replicate_degree=1,
-            data_parallel_shard_degree=-1,
-            tensor_parallel_degree=1,
-            pipeline_parallel_degree=1,
-            context_parallel_degree=1,
-        ),
+        parallelism=parallelism,
         checkpointer=TorchFTCheckpointManager.Config(
             enable_ft_dataloader_checkpoints=False,
             folder="checkpoint",
@@ -164,49 +138,38 @@ def qwen3_32b() -> EngineTrainer.Config:
             last_save_model_only=False,
             export_dtype="float16",
         ),
-        activation_checkpoint=FullAC.Config(),
+        activation_remat=FullActivationRematConfig(),
         fault_tolerance=semi_sync(),
     )
 
 
-def qwen3_moe_debug() -> EngineTrainer.Config:
-    model = model_registry("debugmodel_moe", seq_len=4096)
+def qwen3_moe_debug(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> EngineTrainer.Config:
+    parallelism = parallelism or ParallelismConfig()
+    model = build_model_config("debugmodel_moe", seq_len=seq_len, parallelism=parallelism)
     return EngineTrainer.Config(
         loss=CrossEntropyLoss.Config(global_vocab_size=decoder_vocab_size(model)),
         hf_assets_path="./tests/assets/tokenizer",
         dump_folder="./outputs",
-        profiler=Profiler.Config(
-            enable_profiling=False,
-            save_traces_folder="profile_trace",
-            profile_freq=100,
-        ),
-        metrics=MetricsProcessor.Config(
-            log_freq=1,
-            enable_tensorboard=False,
-            save_tb_folder="tb",
-        ),
+        profiler=Profiler.Config(),
+        metrics=MetricsProcessor.Config(log_freq=1),
         model=model,
-        optimizer=adamw(lr=3e-4),
-        lr_scheduler=LRSchedulersContainer.Config(
-            warmup_steps=2,
+        optim=Optim.Config(
+            optimizer=adamw(lr=3e-4),
+            lr_scheduler=LRSchedulersContainer.Config(
+                warmup_steps=2,
+            ),
+            max_norm=1.0,
         ),
         training=TrainingConfig(
-            num_tokens_per_microbatch_per_dp_rank=4 * 4096,
-            max_context_length=4096,
-            max_norm=1.0,
+            num_tokens_per_microbatch_per_dp_rank=4 * model.max_context_length,
             steps=10,
         ),
         dataloader=GrainDataLoader.Config(
             dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4_test"]),
         ),
-        parallelism=ParallelismConfig(
-            data_parallel_replicate_degree=1,
-            data_parallel_shard_degree=-1,
-            tensor_parallel_degree=1,
-            pipeline_parallel_degree=1,
-            context_parallel_degree=1,
-            expert_parallel_degree=1,
-        ),
+        parallelism=parallelism,
         checkpointer=TorchFTCheckpointManager.Config(
             enable_ft_dataloader_checkpoints=False,
             folder="checkpoint",
@@ -214,6 +177,6 @@ def qwen3_moe_debug() -> EngineTrainer.Config:
             last_save_model_only=False,
             export_dtype="float16",
         ),
-        activation_checkpoint=SelectiveAC.Config(),
+        activation_remat=DefaultActivationRematConfig(),
         fault_tolerance=semi_sync(),
     )

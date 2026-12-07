@@ -634,16 +634,17 @@ def trainer_config(trainer_args: list[str]):
     every flag the control plane gave the trainer), as the trainer itself resolves it:
     the model, dump folder, checkpoint folder and assets are the run's, not the preset's
     defaults."""
-    from torchtitan.config import ConfigManager
-
+    from panoengine.train.cli import EngineConfigLoader
     from panoengine.train.config import apply_cli_knobs
 
     try:
-        config = ConfigManager().parse_args(trainer_args)
-    except SystemExit as e:  # the parser exits on a bad flag, having printed why
+        config = EngineConfigLoader().load(trainer_args)
+    except SystemExit as e:  # argparse exits on a bad launch option, having printed why
         raise ValueError(
             "the run's trainer arguments did not parse; the export's log says why"
         ) from e
+    except ValueError as e:  # a bad field flag
+        raise ValueError(f"the run's trainer arguments did not parse: {e}") from e
     return apply_cli_knobs(config)
 
 

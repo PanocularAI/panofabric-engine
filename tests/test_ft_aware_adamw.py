@@ -1,15 +1,15 @@
 """A centralized run must get a PLAIN optimizer, not the torchft container.
 
-The FT trainer picks TorchFTOptimizersContainer purely from the config type, and that
-container's __init__ reads ft_manager.manager -- which asserts when fault tolerance is
-off. So a preset hardcoding default_ft_adamw cannot run centralized at all.
+The FT trainer wires a TorchFTOptimizersContainer to its manager purely from the config
+type, reading ft_manager.use_async_quorum -- which a disabled manager never sets
+(AttributeError). So a preset hardcoding the FT container cannot run centralized at all.
 """
 import sys
 
 import pytest
 
 from panoengine.train.strategies import adamw
-from torchtitan.components.optimizer import OptimizersContainer
+from torchtitan.components.optim import OptimizersContainer
 from torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainer
 
 FLAG = "--fault_tolerance.no_enable"
@@ -17,7 +17,7 @@ FLAG = "--fault_tolerance.no_enable"
 
 @pytest.fixture(autouse=True)
 def _clean_argv(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["torchtitan.train", "--module", "models.qwen3"])
+    monkeypatch.setattr(sys, "argv", ["panoengine.train.cli", "--module", "models.qwen3"])
 
 
 def test_centralized_run_gets_a_plain_container():
@@ -39,7 +39,7 @@ def test_standalone_launch_keeps_the_ft_container():
 
 def test_lr_and_kwargs_reach_both_paths():
     for extra in ([FLAG], ["--fault_tolerance.enable"]):
-        sys.argv[:] = ["torchtitan.train", *extra]
+        sys.argv[:] = ["panoengine.train.cli", *extra]
         opt = adamw(lr=1.5e-4, eps=1e-9).optimizers[0]
         assert opt.lr == 1.5e-4
         assert opt.eps == 1e-9

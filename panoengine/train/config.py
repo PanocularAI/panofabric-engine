@@ -1,25 +1,27 @@
-"""The engine's trainer: torchtitan's FaultTolerantTrainer plus the knobs controld sets.
+"""The engine's trainer: torchtitan's FaultTolerantTrainer plus the knobs the control plane sets.
 
-Upstream torchtitan configures data and optimizers in Python only. GrainDataLoader's
-``dataset`` and OptimizersContainer's ``optimizers`` are ``tyro.conf.Suppress``-ed, and a
-checkpointer is on exactly when it is not None. The control plane still has to choose a
-dataset, a learning rate and checkpointing per run from the command line, so the engine
-owns those four flags:
+Upstream torchtitan configures data and optimizers in Python only, and a
+checkpointer is on exactly when it is not None. The control plane still chooses a
+dataset, a learning rate and checkpointing per run from the command line, so the
+engine owns those flags:
 
     --dataset=<DATASETS key>   --dataset_path=<dir | HF repo>
     --lr=<float>               --enable_checkpoint
 
-It also keeps the control plane's batch shape -- sequences of ``seq_len`` tokens -- which
-upstream replaced with token counts:
+It also keeps the control plane's batch shape, in samples, which upstream replaced
+with token counts:
 
-    --local_batch_size=<seqs>  --global_batch_size=<seqs>  --seq_len=<tokens>
+    --local_batch_size=<samples>   --global_batch_size=<samples>
 
-Only the engine can translate those, because a batch in tokens is ``batch x seq_len`` and
-the control plane does not know each preset's own ``seq_len``.
+Only the engine can translate those, because a batch in tokens is ``samples x
+tokens per sample``, and the control plane does not know a preset's context
+length. ``--seq_len`` is not a knob here: a preset takes ``seq_len`` as a
+parameter and builds its model, its RoPE cache and its batch from it
+(``panoengine.train.cli``).
 
-They are applied in ``EngineTrainer.__init__``, i.e. after tyro has parsed the CLI --
-not in ``Config.__post_init__``, which also runs on the preset itself: nulling the
-checkpointer there would remove every ``--checkpointer.*`` flag from the CLI.
+They are applied in ``EngineTrainer.__init__``, not in ``Config.__post_init__``,
+which also runs on the preset itself: nulling the checkpointer there would leave
+no ``checkpointer`` for ``--checkpointer.*`` flags to set.
 
 Every recipe under ``models/`` returns an ``EngineTrainer.Config`` (or a subclass).
 """
@@ -28,13 +30,9 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from typing import Annotated
 
-import tyro
-
+from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
-from torchtitan.hf_datasets.text_datasets import DATASETS
-from torchtitan.protocols.module import Module
 
 from panoengine.train.export import install_from_env
 
@@ -60,21 +58,16 @@ class EngineTrainer(FaultTolerantTrainer):
         supplies everything else (folder, interval, HF load)."""
 
         local_batch_size: int | None = None
-        """Sequences per microbatch per DP rank. Sets
-        ``training.num_tokens_per_microbatch_per_dp_rank`` to this x ``seq_len``."""
+        """Samples per microbatch per DP rank. Sets
+        ``training.num_tokens_per_microbatch_per_dp_rank``."""
 
         global_batch_size: int | None = None
-        """Sequences per optimizer step over all DP ranks. Sets
-        ``training.num_tokens_per_train_step`` to this x ``seq_len``."""
+        """Samples per optimizer step over all DP ranks. Sets
+        ``training.num_tokens_per_train_step``."""
 
-        seq_len: int | None = None
-        """Tokens per sequence: ``training.max_context_length``. Given alone, the
-        preset's batch (in sequences) is kept, so its token budget scales with it
-        -- what ``training.seq_len`` used to do."""
-
-        tokens_per_sample: Annotated[int | None, tyro.conf.Suppress] = None
-        """Tokens one sample counts as, for the batch knobs above. None means
-        ``seq_len`` (a text sequence); ResNet sets 1 (one image)."""
+        tokens_per_sample: int | None = None
+        """Tokens one sample counts as, for the batch knobs above. None means the
+        model's context length (a text sequence); ResNet sets 1 (one image)."""
 
     def __init__(self, config: Config):
         config = apply_cli_knobs(config)
@@ -99,63 +92,38 @@ def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:
             config.dataloader, config.dataset, config.dataset_path
         )
     if config.lr is not None:
-        changes["optimizer"] = dataclasses.replace(
-            config.optimizer,
-            optimizers=[
-                dataclasses.replace(o, lr=config.lr) for o in config.optimizer.optimizers
-            ],
+        optimizer = config.optim.optimizer
+        changes["optim"] = dataclasses.replace(
+            config.optim,
+            optimizer=dataclasses.replace(
+                optimizer,
+                optimizers=[
+                    dataclasses.replace(o, lr=config.lr) for o in optimizer.optimizers
+                ],
+            ),
         )
     if not config.enable_checkpoint:
         changes["checkpointer"] = None
     training = _with_batch_shape(config)
     if training is not config.training:
         changes["training"] = training
-    # A preset binds its model's context (the RoPE cache) to its own seq_len; a
-    # longer run must not index past it.
-    _cover_context(config.model, training.max_context_length)
     return dataclasses.replace(config, **changes) if changes else config
 
 
 def _with_batch_shape(config: EngineTrainer.Config):
-    """``config.training`` with the batch-of-sequences knobs turned into tokens."""
+    """``config.training`` with the batch-in-samples knobs turned into tokens."""
     training = config.training
-    if config.local_batch_size is None and config.global_batch_size is None and (
-        config.seq_len is None
-    ):
+    if config.local_batch_size is None and config.global_batch_size is None:
         return training
-    preset_len = training.max_context_length
-    seq_len = config.seq_len or preset_len
-    per_sample = config.tokens_per_sample or seq_len
-    # The preset's own batch in samples, so --seq_len alone scales it like before.
-    local = config.local_batch_size or (
-        training.num_tokens_per_microbatch_per_dp_rank
-        // (config.tokens_per_sample or preset_len)
-    )
-    changes = {
-        "max_context_length": seq_len,
-        "num_tokens_per_microbatch_per_dp_rank": local * per_sample,
-    }
+    per_sample = config.tokens_per_sample or config.model.max_context_length
+    changes = {}
+    if config.local_batch_size is not None:
+        changes["num_tokens_per_microbatch_per_dp_rank"] = (
+            config.local_batch_size * per_sample
+        )
     if config.global_batch_size is not None:
         changes["num_tokens_per_train_step"] = config.global_batch_size * per_sample
-    elif training.num_tokens_per_train_step != -1:
-        changes["num_tokens_per_train_step"] = (
-            training.num_tokens_per_train_step
-            // (config.tokens_per_sample or preset_len)
-            * per_sample
-        )
     return dataclasses.replace(training, **changes)
-
-
-def _cover_context(model_config, max_context_length: int) -> None:
-    """Raise every ``max_context_length`` in the model config tree (the decoder's
-    and each RoPE's) to at least ``max_context_length``, in place."""
-    configs = [model_config] + [
-        cfg for _, cfg, *_ in model_config.traverse(Module.Config, recurse=True)
-    ] if hasattr(model_config, "traverse") else [model_config]
-    for cfg in configs:
-        current = getattr(cfg, "max_context_length", None)
-        if isinstance(current, int) and current < max_context_length:
-            cfg.max_context_length = max_context_length
 
 
 def _with_dataset(dataloader, name: str | None, path: str | None):

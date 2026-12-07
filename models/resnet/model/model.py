@@ -3,10 +3,10 @@ from typing import Any, Self
 import torch
 from torch import nn
 
-from torchtitan.config import TrainingConfig
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.parallelism_context import ParallelismContext
-from torchtitan.protocols import BaseModel
+from torchtitan.models.base.model import BaseModel
 
 from ..infra.parallelize import parallelize_resnet
 from .args import ResNetModelArgs
@@ -158,28 +158,26 @@ class ResNetModel(BaseModel):
 
     def preprocess_inputs(
         self, input_dict: dict[str, Any], **kwargs: Any
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
-        return input_dict["input"], input_dict["labels"], {}
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any], dict[str, Any]]:
+        return input_dict["input"], input_dict["labels"], {}, {}
 
     def parallelize(
         self,
         *,
         parallelism_context: ParallelismContext,
-        training: TrainingConfig,
+        precision: PrecisionConfig,
         parallelism: ParallelismConfig,
-        skip_dp: bool = False,
         **kwargs: Any,
     ) -> Self:
-        """Data parallelism only, as before the port: activation checkpointing
-        and compile are not applied. (The base lifecycle would also reject the
-        plain ``nn`` layers, which carry no ShardingConfig.)"""
-        if not skip_dp:
-            with parallelism_context.activate_spmd():
-                self._apply_fsdp(
-                    parallelism_context=parallelism_context,
-                    training=training,
-                    parallelism=parallelism,
-                )
+        """Data parallelism only: activation remat and compile are not applied.
+        (The base lifecycle would also reject the plain ``nn`` layers, which
+        carry no ShardingConfig.)"""
+        with parallelism_context.activate_spmd():
+            self._apply_fsdp(
+                parallelism_context=parallelism_context,
+                precision=precision,
+                parallelism=parallelism,
+            )
         return self
 
     def _apply_fsdp(self, **kwargs: Any) -> None:

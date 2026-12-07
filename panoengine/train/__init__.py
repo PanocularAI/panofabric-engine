@@ -2,7 +2,7 @@
 
 The recipes live in the top-level ``models`` package, one per model
 (``models.llama3``, ``models.lora``, ``models.resnet``, ...). That is the path a
-run spec stores and the one torchtitan's ConfigManager resolves for ``--module``.
+run spec stores and the one the engine's loader (``cli``) resolves for ``--module``.
 
 What is here is what a recipe builds ON:
 

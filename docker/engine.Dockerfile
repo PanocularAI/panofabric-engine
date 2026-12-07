@@ -63,6 +63,7 @@ RUN uv venv --python /usr/bin/python${PYTHON_VERSION} ${VIRTUAL_ENV}
 # `transformers` is torchtitan's undeclared transformers_modeling_backend dep, which
 # panoengine.train.pretrain.hf_transformers imports (see the Makefile for the long version).
 # Qwen3.5's GatedDeltaNet kernels come from attn-gym[linear], a declared torchtitan dep.
+# The opentelemetry-sdk cap keeps torchft importable (the Makefile says why).
 #
 # THIS repo's code is deliberately NOT in this venv: the venv becomes one ~6.6 GB layer,
 # and anything in it that changes forces a rebuild and re-upload of all of it. panoengine
@@ -72,7 +73,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,from=torchft,target=/src/torchft,rw \
     uv pip install -r /src/torchtitan/requirements.txt \
     && uv pip install /src/torchtitan \
-    && uv pip install /src/torchft \
+    && uv pip install /src/torchft "opentelemetry-sdk<1.46" \
     && uv pip install transformers
 
 # install-torch LAST + --force-reinstall so the backend-matched torch NIGHTLY wins over
@@ -80,10 +81,17 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # TORCH_VERSION (e.g. 2.14.0.dev20260804) pins the exact nightly for reproducible
 # rebuilds — and for derived images that must layer wheels matched to this exact
 # torch build on top without reinstalling it. Unset = newest nightly (old behavior).
+# A pinned nightly is installed by its wheel URL: the index stops listing a build a few
+# weeks after publishing it, though the file stays (scripts/pf_nightly_wheel.sh).
 ARG TORCH_VERSION=
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --pre "torch${TORCH_VERSION:+==${TORCH_VERSION}+${CUDA_TAG}}" \
-    --index-url "${PYTORCH_BASE_URL}/${CUDA_TAG}" --force-reinstall
+    --mount=type=bind,source=scripts/pf_nightly_wheel.sh,target=/tmp/pf_nightly_wheel.sh \
+    set -eu; index="${PYTORCH_BASE_URL}/${CUDA_TAG}"; torch_spec=torch; \
+    if [ -n "${TORCH_VERSION}" ]; then \
+      torch_spec="torch @ $(sh /tmp/pf_nightly_wheel.sh "$index" torch "${TORCH_VERSION}" \
+        "${VIRTUAL_ENV}/bin/python")"; \
+    fi; \
+    uv pip install --pre "$torch_spec" --index-url "$index" --force-reinstall
 
 # ---------------------------------------------------------------------------
 # runtime — slim: CUDA runtime libs + the baked dependencies, no toolchain. Shared base of
@@ -195,19 +203,24 @@ COPY --from=uv /uv /usr/local/bin/uv
 #
 # The dates are NOT all equal: torchvision's nightly of day D pins the torch of day D-1,
 # so it rides one day AHEAD of the torch/vllm pair. Defaults come from the Makefile's
-# RL_* vars via the build script — bump them THERE, not here.
+# RL_* vars via the build script — bump them THERE, not here. All three install by wheel
+# URL (scripts/pf_nightly_wheel.sh): the index stops listing a nightly a few weeks after
+# publishing it, though the file stays.
 ARG TORCH_VERSION=
 ARG TORCHVISION_VERSION
 ARG VLLM_VERSION
 RUN --mount=type=cache,target=/root/.cache/uv \
-    set -eu; \
-    if [ -n "${TORCH_VERSION}" ]; then torch_spec="torch==${TORCH_VERSION}+${CUDA_TAG}"; \
-    else torch_spec="torch"; fi; \
-    uv pip install --python ${VIRTUAL_ENV}/bin/python --pre \
+    --mount=type=bind,source=scripts/pf_nightly_wheel.sh,target=/tmp/pf_nightly_wheel.sh \
+    set -eu; py="${VIRTUAL_ENV}/bin/python"; index="${PYTORCH_BASE_URL}/${CUDA_TAG}"; \
+    torch_spec=torch; \
+    if [ -n "${TORCH_VERSION}" ]; then \
+      torch_spec="torch @ $(sh /tmp/pf_nightly_wheel.sh "$index" torch "${TORCH_VERSION}" "$py")"; \
+    fi; \
+    uv pip install --python "$py" --pre \
       "$torch_spec" \
-      "torchvision==${TORCHVISION_VERSION}+${CUDA_TAG}" \
-      "vllm==${VLLM_VERSION}+${CUDA_TAG}" \
-      --extra-index-url "${PYTORCH_BASE_URL}/${CUDA_TAG}" \
+      "torchvision @ $(sh /tmp/pf_nightly_wheel.sh "$index" torchvision "${TORCHVISION_VERSION}" "$py")" \
+      "vllm @ $(sh /tmp/pf_nightly_wheel.sh "$index" vllm "${VLLM_VERSION}" "$py" cp38-abi3)" \
+      --extra-index-url "$index" \
       --index-strategy unsafe-best-match
 
 # The RL runtime. All four are hand-pinned because none is resolvable the obvious way:

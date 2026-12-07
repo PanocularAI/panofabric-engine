@@ -123,7 +123,9 @@ cu130 | rocm7.2 | cpu) index_url="https://download.pytorch.org/whl/nightly/$back
 *) die "unknown backend $backend" ;;
 esac
 if [ "$pf_rl" = "1" ] && [ "$backend" = "cu130" ]; then
-	torch_spec="torch==${TORCH_VERSION}+${backend}"
+	# By wheel URL: the nightly index no longer lists a pin this old.
+	torch_spec="torch @ $(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" torch \
+		"$TORCH_VERSION" "$venv/bin/python")"
 else
 	torch_spec="torch"
 fi
@@ -146,11 +148,12 @@ clone_fork "$torchft_dir" "$torchft_url" "$torchft_ref"
 
 uv_pip -r "$torchtitan_dir/requirements.txt"
 if [ "$pf_dev_forks" = "1" ]; then
-	uv_pip -e "$torchtitan_dir" -e "$torchft_dir"
+	uv_pip -e "$torchtitan_dir" -e "$torchft_dir" "opentelemetry-sdk<1.46"
 else
 	uv_pip "$torchtitan_dir"
-	uv_pip "$torchft_dir"
+	uv_pip "$torchft_dir" "opentelemetry-sdk<1.46"
 fi
+# The opentelemetry-sdk cap keeps torchft importable: the Makefile's install-torchtt-ft.
 # transformers: torchtitan's transformers_modeling_backend imports it without declaring
 # it anywhere -- see the Makefile's own install-torchtt-ft comment.
 uv_pip transformers
@@ -159,10 +162,14 @@ uv_pip transformers
 if [ "$pf_rl" = "1" ]; then
 	[ "$backend" = "cu130" ] || die "RL runtime is CUDA-only; backend=$backend"
 	test_index_url="https://download.pytorch.org/whl/test/$backend"
+	torchvision_url=$(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" torchvision \
+		"$RL_TORCHVISION_VERSION" "$venv/bin/python")
+	vllm_url=$(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" vllm \
+		"$RL_VLLM_VERSION" "$venv/bin/python" cp38-abi3)
 	log "RL runtime: vllm+torchvision from $index_url"
 	uv_pip --pre \
-		"torchvision==${RL_TORCHVISION_VERSION}+${backend}" \
-		"vllm==${RL_VLLM_VERSION}+${backend}" \
+		"torchvision @ $torchvision_url" \
+		"vllm @ $vllm_url" \
 		--extra-index-url "$index_url" --index-strategy unsafe-best-match
 	uv_pip "torchmonarch==${RL_TORCHMONARCH_VERSION}" \
 		"renderers==${RL_RENDERERS_VERSION}" pygtrie portpicker \

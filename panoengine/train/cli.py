@@ -75,7 +75,31 @@ def parse_flags(argv: list[str]) -> list[tuple[str, str | None]]:
 def apply_flags(config: Any, flags: list[tuple[str, str | None]]) -> None:
     """Set each flag's field on ``config``, in order."""
     for path, value in flags:
-        _set(config, path, value)
+        if path == "activation_checkpoint.mode":
+            _set_activation_remat(config, value, path)
+        else:
+            _set(config, path, value)
+
+
+def _set_activation_remat(config: Any, raw: str | None, path: str) -> None:
+    """``--activation_checkpoint.mode``, torchtitan's spelling before activation
+    remat, picks the remat policy: the control plane's planner writes it, and
+    stored runs carry it."""
+    from torchtitan.distributed.activation_remat import (
+        DefaultActivationRematConfig,
+        FullActivationRematConfig,
+    )
+
+    policies = {
+        "none": None,
+        "selective": DefaultActivationRematConfig,
+        "full": FullActivationRematConfig,
+    }
+    if raw not in policies:
+        raise ValueError(f"--{path}={raw}: one of {list(policies)}")
+    _field_type(config, "activation_remat", path)
+    policy = policies[raw]
+    config.activation_remat = policy() if policy is not None else None
 
 
 def _set(config: Any, path: str, raw: str | None) -> None:

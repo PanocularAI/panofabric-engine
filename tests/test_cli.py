@@ -34,6 +34,27 @@ def test_control_plane_flags_land_on_the_config():
     assert cfg.optim.lr_scheduler.warmup_steps == 5
 
 
+def test_the_activation_checkpoint_mode_picks_the_remat_policy():
+    """The control plane's planner spells the policy as torchtitan did before
+    activation remat."""
+    from torchtitan.distributed.activation_remat import (
+        DefaultActivationRematConfig,
+        FullActivationRematConfig,
+    )
+
+    assert isinstance(
+        _load("--activation_checkpoint.mode=full").activation_remat,
+        FullActivationRematConfig,
+    )
+    assert isinstance(
+        _load("--activation_checkpoint.mode=selective").activation_remat,
+        DefaultActivationRematConfig,
+    )
+    assert _load("--activation_checkpoint.mode=none").activation_remat is None
+    with pytest.raises(ValueError, match="one of"):
+        _load("--activation_checkpoint.mode=memory_budget")
+
+
 def test_seq_len_reaches_the_recipe_so_the_model_follows():
     cfg = _load("--seq_len=1024")
     assert cfg.model.max_context_length == 1024

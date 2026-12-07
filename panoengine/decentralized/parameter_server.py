@@ -109,7 +109,11 @@ def build_server(
         (``nesterov_period`` controls how often the momentum correction applies;
         set >= number of workers).
     """
-    model = model.to(device="cpu", dtype=torch.float32)
+    model = model.to(device="cpu")
+    # fp32 parameters only: torchtitan Modules refuse to recast a buffer (the
+    # complex RoPE cache keeps complex64).
+    for p in model.parameters():
+        p.data = p.data.float()
     extra_kwargs = {}
     # Concurrency cap = MEMORY cap. Each in-flight push materializes
     # whole-model-sized buffers on this CPU process (2.2 GiB per copy at 0.6B,
@@ -246,7 +250,7 @@ def build_global_model(model_config, hf_assets_path: str) -> nn.Module:
                 hf_assets_path,
             )
 
-    return model.to(dtype=torch.float32)
+    return model  # build_server casts the parameters to fp32
 
 
 async def _consistent_snapshot(

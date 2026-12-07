@@ -64,6 +64,16 @@ def test_batch_shape_knobs_are_sequences_of_seq_len_tokens():
     assert cfg.model.max_context_length == 4096
 
 
+def test_document_capacity_follows_the_final_batch():
+    """Accelerator graphs need dataloader.max_num_documents; it is sized from
+    the token budget the batch knobs leave, by upstream's estimate."""
+    assert _parse().dataloader.max_num_documents == 32  # 8 x 2048 tokens
+    cfg = apply_cli_knobs(_training("--local_batch_size=2", "--seq_len=1024"))
+    assert cfg.dataloader.max_num_documents == 16  # the floor
+    cfg = apply_cli_knobs(_training("--dataloader.max_num_documents=5"))
+    assert cfg.dataloader.max_num_documents == 5  # an explicit value stands
+
+
 def test_seq_len_alone_keeps_the_presets_batch_in_sequences():
     t = apply_cli_knobs(_training("--seq_len=4096")).training
     assert t.num_tokens_per_microbatch_per_dp_rank == 8 * 4096  # was 8 x 2048

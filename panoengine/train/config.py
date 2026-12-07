@@ -33,6 +33,7 @@ from dataclasses import dataclass
 
 from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
+from torchtitan_recipes.data import c4_document_capacity
 
 from panoengine.train.export import install_from_env
 
@@ -68,6 +69,17 @@ class EngineTrainer(FaultTolerantTrainer):
         tokens_per_sample: int | None = None
         """Tokens one sample counts as, for the batch knobs above. None means the
         model's context length (a text sequence); ResNet sets 1 (one image)."""
+
+        def __post_init__(self) -> None:
+            # Accelerator graphs (on by default) need a fixed document capacity
+            # per microbatch, and upstream's validation refuses a config without
+            # one on a GPU host. Upstream's recipes size it from their token
+            # budget; the engine's presets leave it None and get that estimate.
+            if self.dataloader.max_num_documents is None:
+                self.dataloader.max_num_documents = c4_document_capacity(
+                    self.training.num_tokens_per_microbatch_per_dp_rank
+                )
+            super(EngineTrainer.Config, self).__post_init__()
 
     def __init__(self, config: Config):
         config = apply_cli_knobs(config)
@@ -107,6 +119,16 @@ def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:
     training = _with_batch_shape(config)
     if training is not config.training:
         changes["training"] = training
+        # A capacity still at the estimate for the preset's budget follows the
+        # new one; a value set any other way stands.
+        old, new = (
+            t.num_tokens_per_microbatch_per_dp_rank for t in (config.training, training)
+        )
+        dataloader = changes.get("dataloader", config.dataloader)
+        if dataloader.max_num_documents == c4_document_capacity(old):
+            changes["dataloader"] = dataclasses.replace(
+                dataloader, max_num_documents=c4_document_capacity(new)
+            )
     return dataclasses.replace(config, **changes) if changes else config
 
 

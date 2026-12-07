@@ -625,7 +625,12 @@ def test_saved_steps_skips_incomplete_saves(tmp_path):
         if complete:
             (tmp_path / f"step-{step}" / ".metadata").write_text("")
     (tmp_path / "step-x").mkdir()
-    assert ex.saved_steps(tmp_path) == [3, 6]
+    # the final model-only save lands in exports/
+    (tmp_path / "exports" / "step-12").mkdir(parents=True)
+    (tmp_path / "exports" / "step-12" / ".metadata").write_text("")
+    assert ex.saved_steps(tmp_path) == {
+        3: tmp_path / "step-3", 6: tmp_path / "step-6", 12: tmp_path / "exports" / "step-12",
+    }
 
 
 def test_prune_keeps_the_newest_and_the_export_just_written(tmp_path):

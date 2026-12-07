@@ -600,13 +600,16 @@ def install_from_env(
 # ---------------------------------------------------------------- from a save on disk
 
 
-def saved_steps(folder: Path) -> list[int]:
-    """The steps saved COMPLETELY under ``folder`` (DCP writes .metadata last)."""
-    return sorted(
-        s
-        for d in folder.glob("step-*")
+def saved_steps(folder: Path) -> dict[int, Path]:
+    """The steps saved COMPLETELY under ``folder`` (DCP writes .metadata last), in
+    order, each with its directory. A run's final model-only save is in
+    ``exports/step-N``; the others are ``step-N``."""
+    found = {
+        s: d
+        for d in [*folder.glob("step-*"), *(folder / "exports").glob("step-*")]
         if (s := _step_of(d)) is not None and (d / ".metadata").exists()
-    )
+    }
+    return dict(sorted(found.items()))
 
 
 def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) -> None:
@@ -701,9 +704,9 @@ def main(argv: list[str] | None = None, *, report: Emit = emit) -> int:
         if not saved:
             raise FileNotFoundError(f"no completed checkpoint save under {folder}")
         if step < 0:
-            step = saved[-1]
+            step = max(saved)
         elif step not in saved:
-            raise FileNotFoundError(f"step {step} was not saved (saved steps: {saved})")
+            raise FileNotFoundError(f"step {step} was not saved (saved steps: {list(saved)})")
         publisher = Publisher(
             ExportSettings("final", args.out_root, args.hub_repo, args.keep),
             hf_assets=Path(cfg.hf_assets_path),
@@ -716,7 +719,7 @@ def main(argv: list[str] | None = None, *, report: Emit = emit) -> int:
             return 0
         tracked(step, "exporting")
         tmp = publisher.workdir(step)
-        export_from_dcp(folder / f"step-{step}", tmp, cfg.model, Path(cfg.hf_assets_path))
+        export_from_dcp(saved[step], tmp, cfg.model, Path(cfg.hf_assets_path))
     except (Exception, CheckpointException) as e:  # noqa: BLE001  CLI boundary: the outcome line carries the cause
         if tmp is not None:
             shutil.rmtree(tmp, ignore_errors=True)

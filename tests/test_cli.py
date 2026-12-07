@@ -74,6 +74,15 @@ def test_parallelism_reaches_the_recipe_so_the_model_follows():
     assert on.model != off.model
 
 
+def test_context_parallel_swaps_in_cp_attention():
+    from torchtitan.models.common.attention import InnerAttention
+    from torchtitan.models.common.attention.cp_attention import CPInnerAttention
+
+    config = _load("--parallelism.context_parallel_degree=2")
+    inner = {type(c)._owner for _, c, _, _ in config.model.layers[0].traverse(InnerAttention.Config)}
+    assert inner and all(issubclass(t, CPInnerAttention) for t in inner)
+
+
 def test_unknown_or_unset_paths_are_refused():
     with pytest.raises(ValueError, match="has no field 'stepz'"):
         _load("--training.stepz=3")

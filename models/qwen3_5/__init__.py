@@ -33,7 +33,7 @@ from torchtitan.models.qwen3_5 import (
 )
 from torchtitan.models.qwen3_5.state_dict_adapter import Qwen35StateDictAdapter
 
-from panoengine.train.config import fault_tolerant
+from panoengine.train.config import context_parallel, fault_tolerant
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +177,7 @@ def build_model_config(flavor: str, **kwargs) -> FaultTolerantQwen35Model.Config
     are simply never read. A ``*_mm`` flavor keeps it, for a multimodal run, which
     also needs the multimodal dataloader and tokenizer.
     """
-    config = _build(flavor, **kwargs)
+    config = context_parallel(_build(flavor, **kwargs), kwargs.get("parallelism"))
     if isinstance(config, Qwen35MultimodalModel.Config):
         return fault_tolerant(FaultTolerantQwen35MultimodalModel, config)
     return fault_tolerant(FaultTolerantQwen35Model, config)

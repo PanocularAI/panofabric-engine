@@ -191,3 +191,32 @@ def fault_tolerant(model_cls, config):
     return model_cls.Config(
         **{f.name: getattr(config, f.name) for f in dataclasses.fields(config)}
     )
+
+
+def context_parallel(model, parallelism):
+    """``model`` with context-parallel attention when ``parallelism`` shards the
+    context, which upstream leaves to the recipe. KV all-gather, the scheme the
+    control plane's cost model prices; an attention type without one (Qwen3.5's
+    Gated DeltaNet) is refused here, at load."""
+    if parallelism is None or parallelism.context_parallel_degree <= 1:
+        return model
+    from torchtitan.config.transform import (
+        ContextParallelTransform,
+        transform_model_config_,
+    )
+    from torchtitan.models.common import attention as attn
+    from torchtitan.models.common.attention import cp_attention as cp
+
+    kv_all_gather = {
+        attn.VarlenInnerAttention: cp.AllGatherKVVarlenInnerAttention,
+        attn.SlidingWindowVarlenInnerAttention: (
+            cp.AllGatherKVSlidingWindowVarlenInnerAttention
+        ),
+        attn.FlexInnerAttention: cp.AllGatherKVFlexInnerAttention,
+        attn.SlidingWindowFlexInnerAttention: (
+            cp.AllGatherKVSlidingWindowFlexInnerAttention
+        ),
+    }
+    transform = ContextParallelTransform(inner_attention_map=kv_all_gather)
+    transform_model_config_(model, [transform])
+    return model

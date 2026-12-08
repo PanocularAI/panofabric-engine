@@ -218,6 +218,7 @@ ARG TORCHVISION_VERSION
 ARG VLLM_VERSION
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=scripts/pf_nightly_wheel.sh,target=/tmp/pf_nightly_wheel.sh \
+    --mount=type=bind,source=scripts/pf_patch_vllm.py,target=/tmp/pf_patch_vllm.py \
     set -eu; py="${VIRTUAL_ENV}/bin/python"; index="${PYTORCH_BASE_URL}/${CUDA_TAG}"; \
     torch_spec=torch; \
     if [ -n "${TORCH_VERSION}" ]; then \
@@ -231,7 +232,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --python "$py" "$torch_spec" "$torchvision_spec" "vllm==${VLLM_VERSION}" \
       --override /tmp/rl-overrides.txt --constraint /tmp/rl-constraints.txt \
       --extra-index-url "$index" --index-strategy unsafe-best-match \
-    && uv pip uninstall --python "$py" tilelang
+    && uv pip uninstall --python "$py" tilelang \
+    && "$py" /tmp/pf_patch_vllm.py
 
 # The RL runtime, pinned in the Makefile (which says why each is installed the way it is):
 #   - torchmonarch (the actor mesh) and verifiers (bring-your-own agent harnesses) from PyPI.

@@ -233,6 +233,7 @@ install-rl:
 	$(UV_PIP_CMD) "torchvision @ $$torchvision_url" "vllm==$(RL_VLLM_VERSION)" \
 	  --override "$$VIRTUAL_ENV/rl-overrides.txt" --constraint "$$VIRTUAL_ENV/rl-constraints.txt" \
 	  --extra-index-url "$$index_url" --index-strategy unsafe-best-match; \
+	"$$py" scripts/pf_patch_vllm.py; \
 	$(UV_PIP_CMD) "torchmonarch==$(RL_TORCHMONARCH_VERSION)" pygtrie portpicker \
 	  opentelemetry-sdk opentelemetry-exporter-otlp-proto-http \
 	  "math-verify==$(RL_MATH_VERIFY_VERSION)" "verifiers==$(RL_VERIFIERS_VERSION)" \

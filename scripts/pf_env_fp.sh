@@ -71,7 +71,7 @@ src=$(
 			\( -type f \( -name '*.py' -o -name '*.rs' -o -name '*.toml' \
 				-o -name '*.txt' -o -name '*.cfg' -o -name '*.lock' \
 				-o -name '*.in' \) -print0 \) 2>/dev/null
-		printf 'pyproject.toml\0uv.lock\0Makefile\0'
+		printf 'pyproject.toml\0uv.lock\0Makefile\0scripts/pf_patch_vllm.py\0'
 	} | xargs -0 sha256sum 2>/dev/null | awk '{ print $1 }' | sort |
 		sha256sum | cut -c1-64
 )

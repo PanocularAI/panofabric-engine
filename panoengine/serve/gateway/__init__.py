@@ -10,6 +10,7 @@
 #   fleet_metrics.py  the fleet's merged Prometheus metrics
 #   latency.py        how long each replica takes to answer, streamed and whole apart
 #   prefix.py         prefix routing's key: the head of a prompt, digested
+#   sessions.py       which requests are one session: X-Session-ID, coding agents' headers
 #   cost.py           per-token prices, and the cost each answer reports
 #   rewrite.py        a request's priority by its key's tier, and the adapter it is
 #                     metered under
@@ -25,7 +26,6 @@ from panoengine.serve.gateway.app import (
 )
 from panoengine.serve.gateway.cli import main
 from panoengine.serve.gateway.colocated import split_backend_argv
-from panoengine.serve.gateway.fleet import SESSION_HEADER
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,
@@ -37,6 +37,7 @@ from panoengine.serve.gateway.keys import (
     parse_key_set,
     upstream_key_middleware,
 )
+from panoengine.serve.gateway.sessions import SESSION_HEADER
 
 __all__ = [
     "ADMIN_KEY_ID",

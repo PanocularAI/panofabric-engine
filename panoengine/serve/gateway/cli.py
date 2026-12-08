@@ -23,8 +23,10 @@ from dataclasses import dataclass
 from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
 from panoengine.serve.gateway.colocated import serve_with_backend, split_backend_argv
 from panoengine.serve.gateway.cost import PRICES_ENV, Prices, parse_prices
+from panoengine.serve.gateway.fleet import LoadBy
 from panoengine.serve.gateway.prefix import PREFIX_CHARS
 from panoengine.serve.gateway.rewrite import Rewrites, rewrites_from
+from panoengine.serve.gateway.sessions import AGENT_HEADERS
 from panoengine.serve.gateway.tls import (
     TLS_CHAIN_ENV,
     TLS_KEY_ENV,
@@ -38,6 +40,35 @@ logger = logging.getLogger(__name__)
 
 _MODE_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING"
 _CHARS_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS"
+_AGENTS_ENV = "PANOFABRIC_GATEWAY_AGENT_SESSIONS"
+_LOAD_ENV = "PANOFABRIC_GATEWAY_LOAD_BY"
+
+
+def _setting(env: Mapping[str, str], name: str, flag_value: str, flag: str) -> tuple[str, str]:
+    """(a setting's value, where it came from): the environment's when set, else the
+    flag's."""
+    return (env[name], name) if env.get(name) else (flag_value, flag)
+
+
+def _agent_headers(p: argparse.ArgumentParser, args: argparse.Namespace,
+                   env: Mapping[str, str]) -> tuple[tuple[str, str | None], ...]:
+    """The coding agents' session headers the gateway reads (sessions.py): all of
+    them when agent sessions are on, none when off."""
+    mode, where = _setting(env, _AGENTS_ENV, args.agent_sessions, "--agent-sessions")
+    if mode not in ("on", "off"):
+        p.error(f"{where} must be on or off, not {mode!r}")
+    return AGENT_HEADERS if mode == "on" else ()
+
+
+def _load_by(p: argparse.ArgumentParser, args: argparse.Namespace,
+             env: Mapping[str, str]) -> LoadBy:
+    """What a replica's load counts (fleet.py): requests or size."""
+    mode, where = _setting(env, _LOAD_ENV, args.load_by, "--load-by")
+    if mode == "requests":
+        return "requests"
+    if mode == "size":
+        return "size"
+    p.error(f"{where} must be requests or size, not {mode!r}")
 
 
 def _prefix_chars(p: argparse.ArgumentParser, args: argparse.Namespace,
@@ -141,6 +172,13 @@ def _parser() -> argparse.ArgumentParser:
                    help="characters from each end of a leading message (from the "
                         "start of a completions prompt) that make a request's prefix "
                         "(env PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS)")
+    p.add_argument("--agent-sessions", default="off",
+                   help="on: a coding agent's session headers (Claude Code, Codex, "
+                        "OpenCode) keep its requests on one replica, as X-Session-ID "
+                        "does (env PANOFABRIC_GATEWAY_AGENT_SESSIONS)")
+    p.add_argument("--load-by", default="requests",
+                   help="what a replica's load counts when routing: requests in flight, "
+                        "or their size (body bytes) (env PANOFABRIC_GATEWAY_LOAD_BY)")
     return p
 
 
@@ -180,6 +218,8 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         rewrites=rewrites,
         tls=_served(p, env),
         upstream_tls=upstream_from(env),
+        agent_headers=_agent_headers(p, args, env),
+        load_by=_load_by(p, args, env),
     )
     return Launch(args.host, args.port, gw, backend)
 

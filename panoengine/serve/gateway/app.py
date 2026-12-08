@@ -56,6 +56,9 @@
 # Prefix routing (on unless `--prefix-routing off`): a request without a session
 # goes to the replica that holds its prompt prefix while that replica's load allows
 # (prefix.py for the key, fleet.py for the rule), so the backend's prefix cache hits.
+# Sessions: X-Session-ID, and with agent sessions on the headers coding agents send
+# (sessions.py). Load is requests in flight, or their bodies' bytes with load by size
+# (fleet.py).
 #
 # Cost: with prices (cost.py), a metered answer's usage record says what it cost, at
 # the prices its key's tier pays. A non-streaming JSON answer is then read whole before
@@ -89,12 +92,7 @@ from aiohttp import web
 from yarl import URL
 
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
-from panoengine.serve.gateway.fleet import (
-    DRAIN_S,
-    SESSION_HEADER,
-    Fleet,
-    InFlight,
-)
+from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,
@@ -112,6 +110,7 @@ from panoengine.serve.gateway.routes import (
     forwarded,
     scheduled,
 )
+from panoengine.serve.gateway.sessions import session_of
 from panoengine.serve.gateway.tls import MAX_CHAIN_BYTES, ServedCert
 from panoengine.serve.metering import (
     Counts,
@@ -363,6 +362,8 @@ class Gateway:
                  read_timeout_s: float = READ_TIMEOUT_S, prefix_chars: int = PREFIX_CHARS,
                  prices: Prices | None = None, rewrites: Rewrites = Rewrites(),
                  tls: ServedCert | None = None, upstream_tls: ssl.SSLContext | None = None,
+                 agent_headers: tuple[tuple[str, str | None], ...] = (),
+                 load_by: LoadBy = "requests",
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -393,6 +394,8 @@ class Gateway:
                              else CAPABILITIES)
         self.prices = prices   # None: answers carry no cost
         self.rewrites = rewrites
+        # The coding agents' session headers read (sessions.py; empty: X-Session-ID only).
+        self.agent_headers = agent_headers
         # Without an upstream key the client's bearer is the backend's own credential.
         self._client_headers = (CLIENT_HEADERS if upstream_key
                                 else CLIENT_HEADERS | {"authorization"})
@@ -406,7 +409,7 @@ class Gateway:
         # Each replica's last good /metrics text (see handle_metrics).
         self._last_metrics: dict[str, str] = {}
         self.fleet = Fleet(targets, drain_s=drain_s, health_interval_s=health_interval_s,
-                           clock=clock, probe_http=self.probe_http)
+                           clock=clock, probe_http=self.probe_http, load_by=load_by)
 
     # The fleet's state and routing, as callers of the gateway reach them.
 
@@ -556,12 +559,12 @@ class Gateway:
             body, strip = ask_for_stream_usage(request.path, req, body)
         if edited is not None and strip == Strip.NONE:
             body = compact_json(req)
-        session = request.headers.get(SESSION_HEADER) or None
+        session = session_of(request.headers, self.agent_headers)
         prefix = None if session else self._prefix_key(request.path, req)   # a session wins
         # The control plane's reads skip admission: the dashboard must still see
         # a saturated fleet answering. Its playground chats are real load: capped.
         cap = 0 if admin and request.method == "GET" else self.max_inflight
-        target = self.fleet.pick(session, prefix=prefix, cap=cap)
+        target = self.fleet.pick(session, prefix=prefix, cap=cap, size=len(body))
         self.num_requests += 1
         if counts is not None:
             counts.requests += 1
@@ -670,7 +673,7 @@ class Gateway:
         query = request.rel_url.raw_query_string
         url = URL(f"{target}{request.path}{'?' if query else ''}{query}", encoded=True)
         counts = up.counts
-        flight = self.fleet.begin(target)
+        flight = self.fleet.begin(target, len(up.body))
         resp: web.StreamResponse | None = None
         try:
             async with flight.deadline:

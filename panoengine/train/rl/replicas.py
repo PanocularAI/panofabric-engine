@@ -28,17 +28,6 @@ from dataclasses import dataclass
 
 import torch
 
-from panoengine.train.rl.actors import (
-    DiLoCoManagerTrainer,
-    HeLoCoPolicyTrainer,
-    ServingExportTrainer,
-    SnapshotPolicyTrainer,
-)
-from panoengine.train.rl.controller import (
-    PureLearnerReplica,
-    RLControllerMixin,
-    RLTrainer,
-)
 from panoengine.decentralized.parameter_server import (
     HeLoCoRLClient,
     param_metadata,
@@ -47,7 +36,16 @@ from panoengine.decentralized.relay import RelayClient
 from panoengine.decentralized.rollout_queue import (
     RolloutQueuePopClient,
 )
-from torchtitan.rl import controller as _rl_controller_mod
+from panoengine.train.rl.actors import (
+    DiLoCoManagerTrainer,
+    HeLoCoPolicyTrainer,
+    SnapshotPolicyTrainer,
+)
+from panoengine.train.rl.controller import (
+    PureLearnerReplica,
+    RLControllerMixin,
+    RLTrainer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,21 +85,6 @@ class SoloRLReplica(RLControllerMixin, RLTrainer):
                     "train_seconds (time-bound run); got num_outer_steps="
                     f"{self.num_outer_steps}, train_seconds={self.train_seconds}"
                 )
-
-
-    async def setup_async(self, *, trainer_mesh, generator_meshes):
-        """The inherited Controller.setup_async resolves the trainer actor class
-        from rl.controller's globals at spawn time: point it at
-        ServingExportTrainer for the spawn (the same scoped swap the DiLoCo and
-        HeLoCo replicas use for their trainers)."""
-        orig = _rl_controller_mod.TrainerActor
-        _rl_controller_mod.TrainerActor = ServingExportTrainer
-        try:
-            await super().setup_async(
-                trainer_mesh=trainer_mesh, generator_meshes=generator_meshes
-            )
-        finally:
-            _rl_controller_mod.TrainerActor = orig
 
 
 class DiLoCoRLReplica(RLControllerMixin, RLTrainer):
@@ -164,28 +147,19 @@ class DiLoCoRLReplica(RLControllerMixin, RLTrainer):
                     f"{self.num_outer_steps}, train_seconds={self.train_seconds}"
                 )
 
-    async def setup_async(self, *, trainer_mesh, generator_meshes):
-        """Spawn DiLoCoManagerTrainer (not the base TrainerActor) and enter the
-        DiLoCo context so subsequent ``optimizer_step`` calls sync automatically."""
+    trainer_actor = DiLoCoManagerTrainer
+
+    async def setup_async(self):
+        """Spawn DiLoCoManagerTrainer (``trainer_actor``) and enter the DiLoCo
+        context so subsequent optimizer steps sync automatically."""
         cfg = self.config
         if not cfg.lighthouse_address:
             raise ValueError(
                 "lighthouse_address is required (set $DILOCO_LIGHTHOUSE_ADDR)"
             )
+        await super().setup_async()
 
-        # The inherited Controller.setup_async resolves the trainer actor class
-        # from the rl.controller module globals at spawn time; scope-patch that
-        # symbol so the base spawns DiLoCoManagerTrainer.
-        orig = _rl_controller_mod.TrainerActor
-        _rl_controller_mod.TrainerActor = DiLoCoManagerTrainer
-        try:
-            await super().setup_async(
-                trainer_mesh=trainer_mesh, generator_meshes=generator_meshes
-            )
-        finally:
-            _rl_controller_mod.TrainerActor = orig
-
-        await self.trainer.setup_diloco.call(
+        await self.trainer.all_ranks.setup_diloco.call(
             lighthouse_address=cfg.lighthouse_address,
             replica_id=cfg.replica_id,
             num_replicas=cfg.num_replicas,
@@ -205,7 +179,9 @@ class DiLoCoRLReplica(RLControllerMixin, RLTrainer):
         inner-optimizer post-step hook); just report the Manager's view as an
         extra detail line (kept off the primary window line so analyze.py's
         WINDOW_RE -- shared verbatim across all controllers -- still matches)."""
-        info = self._get_rank_0_value(await self.trainer.diloco_step_info.call())
+        info = self._get_rank_0_value(
+            await self.trainer.all_ranks.diloco_step_info.call()
+        )
         return (
             f"diloco_step={info['current_step']} "
             f"participants={info['num_participants']}"
@@ -213,7 +189,8 @@ class DiLoCoRLReplica(RLControllerMixin, RLTrainer):
 
     async def close(self):
         try:
-            await self.trainer.close_diloco.call()
+            if self.trainer is not None:
+                await self.trainer.all_ranks.close_diloco.call()
         except Exception:
             logger.exception(
                 "[replica %d] error closing DiLoCo", self.config.replica_id
@@ -311,36 +288,22 @@ class HeLoCoRLReplica(RLControllerMixin, RLTrainer):
         self._frag_inflight: "asyncio.Task | None" = None
         self._frag_t0: float = 0.0
 
-    async def setup_async(self, *, trainer_mesh, generator_meshes):
-        """Spawn actors (HeLoCoPolicyTrainer) and connect the torchft client.
+    trainer_actor = HeLoCoPolicyTrainer
 
-        Reuses the base setup verbatim but (1) swaps in the HeLoCo trainer
-        subclass via a scoped monkeypatch of the symbol setup_async spawns, and
-        (2) after setup, builds the torchft client and adopts the server's shared
-        theta so all replicas start from the same global weights.
-        """
+    async def setup_async(self):
+        """Spawn actors (HeLoCoPolicyTrainer, ``trainer_actor``) and connect the
+        parameter-server client, then adopt the server's shared theta so all
+        replicas start from the same global weights."""
         cfg = self.config
         if not cfg.server_address:
             raise ValueError("server_address is required (set $DILOCO_SERVER_ADDR)")
+        await super().setup_async()
 
-        # Spawn HeLoCoPolicyTrainer instead of the base TrainerActor. The
-        # inherited Controller.setup_async resolves the trainer actor class from
-        # the rl.controller module globals at spawn time, so scope-patch that
-        # symbol for the duration of the base setup.
-        orig = _rl_controller_mod.TrainerActor
-        _rl_controller_mod.TrainerActor = HeLoCoPolicyTrainer
-        try:
-            await super().setup_async(
-                trainer_mesh=trainer_mesh, generator_meshes=generator_meshes
-            )
-        finally:
-            _rl_controller_mod.TrainerActor = orig
-
-        # Build the torchft client. Parameter names/shapes come from a throwaway
-        # meta model built from the SAME model config as the server's global model,
+        # Build the client. Parameter names/shapes come from a throwaway meta
+        # model built from the SAME model config as the server's global model,
         # so both agree on name ordering without a runtime handshake.
         with torch.device("meta"):
-            meta_model = cfg.model.build()
+            meta_model = cfg.trainer.model.build()
         names, shapes, dtypes = param_metadata(meta_model)
         del meta_model
         self.client = HeLoCoRLClient(
@@ -354,11 +317,11 @@ class HeLoCoRLReplica(RLControllerMixin, RLTrainer):
         )
         self.client.start_heartbeat()
 
-        # Adopt the server's shared theta, then refresh the generator from it.
+        # Adopt the server's shared theta, then refresh the generators from it.
         global_sd = self.client.pull()
-        await self.trainer.load_full_state_dict_cpu.call(global_sd)
-        await self.trainer.push_model_state_dict.call()
-        await self.generator_router.pull_model_state_dict.call_one(0)
+        await self.trainer.all_ranks.load_full_state_dict_cpu.call(global_sd)
+        await self.trainer.all_ranks.push_model_state_dict.call()
+        await self.generator_router.pull_model_state_dict.call_one(self.start_step)
         self._frag_t0 = time.perf_counter()
         logger.info(
             "[replica %d] connected to server; adopted global theta", cfg.replica_id
@@ -380,7 +343,7 @@ class HeLoCoRLReplica(RLControllerMixin, RLTrainer):
         if task is None:
             return
         merged = await task  # push errors propagate, like the legacy path
-        await self.trainer.load_full_state_dict_cpu.call(
+        await self.trainer.all_ranks.load_full_state_dict_cpu.call(
             merged, clear_optimizer=clear_optimizer
         )
 
@@ -394,7 +357,7 @@ class HeLoCoRLReplica(RLControllerMixin, RLTrainer):
         self._frag_idx = (fragment + 1) % self.config.num_fragments
         names = self.client.frag_names(fragment)
         theta_frag = self._get_rank_0_value(
-            await self.trainer.get_full_state_dict_cpu.call(names=names)
+            await self.trainer.all_ranks.get_full_state_dict_cpu.call(names=names)
         )
         now = time.perf_counter()
         frag_window = self._sync_every // self.config.num_fragments
@@ -437,18 +400,20 @@ class HeLoCoRLReplica(RLControllerMixin, RLTrainer):
         num_fragments = self.config.num_fragments
         if num_fragments <= 1:
             theta_local = self._get_rank_0_value(
-                await self.trainer.get_full_state_dict_cpu.call()
+                await self.trainer.all_ranks.get_full_state_dict_cpu.call()
             )
             speed = self._sync_every / max(time.perf_counter() - t0, 1e-6)
             new_global = self.client.push(theta_local, speed=speed)
-            await self.trainer.load_full_state_dict_cpu.call(new_global)
+            await self.trainer.all_ranks.load_full_state_dict_cpu.call(new_global)
         else:
             await self._adopt_inflight_fragment(clear_optimizer=False)
             merged = await self._push_fragment(background=False)
-            await self.trainer.load_full_state_dict_cpu.call(
+            await self.trainer.all_ranks.load_full_state_dict_cpu.call(
                 merged, clear_optimizer=True
             )
-        await self.trainer.push_model_state_dict.call()
+        # The merged weights go to the generators before the next window's
+        # rollouts are admitted (train() resumes the buffer after this).
+        await self.trainer.all_ranks.push_model_state_dict.call()
         await self.generator_router.pull_model_state_dict.call_one(
             self._policy_version
         )
@@ -512,10 +477,10 @@ class AsyncInferenceReplica(PureLearnerReplica):
         "http://localhost:8765,http://localhost:8766"). Required -- every
         published checkpoint version is uploaded to all of them. Launch
         plumbing (usually from $ASYNC_INFERENCE_RELAY_ADDRS via train.py), so
-        it's checked in setup_async rather than __post_init__ (ConfigManager
-        calls the --config function with zero args before overlaying CLI
-        flags, so a required-with-empty-default field can't be validated at
-        __post_init__ time without breaking the CLI path)."""
+        it's checked in setup_async rather than __post_init__ (the config is
+        built before train.py overlays the environment, so a
+        required-with-empty-default field can't be validated at
+        __post_init__ time)."""
         num_shards: int = 4
         """Shards per published checkpoint (SHARDCAST-style checkpoint-
         transfer sharding; unrelated to model/optimizer sharding)."""
@@ -543,8 +508,10 @@ class AsyncInferenceReplica(PureLearnerReplica):
         self._window_published = 0
         self._version_base = 0
 
-    async def setup_async(self, *, trainer_mesh, generator_meshes):
-        """Spawn only the SnapshotPolicyTrainer actor (one learner GPU), build
+    trainer_actor = SnapshotPolicyTrainer
+
+    async def setup_async(self):
+        """Spawn only the SnapshotPolicyTrainer actor (``trainer_actor``), build
         the rollout-queue pop client, and publish the initial checkpoint so the
         worker pool can bootstrap before the first window."""
         cfg = self.config
@@ -574,17 +541,15 @@ class AsyncInferenceReplica(PureLearnerReplica):
                 cfg.replica_id, latest, self._weights_version(),
             )
 
-        await self._spawn_trainer_only(
-            trainer_mesh=trainer_mesh,
-            generator_meshes=generator_meshes,
-            policy_trainer_cls=SnapshotPolicyTrainer,
-        )
+        await self._spawn_trainer_only()
 
         # Publish the initial (HF-initialized) weights and WAIT for them: the
         # remote workers have nothing to generate from until they land, so
         # the trainer would only starve at window 0 otherwise.
         await self._publish()
-        reports = self._get_rank_0_value(await self.trainer.wait_relay_publish.call())
+        reports = self._get_rank_0_value(
+            await self.trainer.all_ranks.wait_relay_publish.call()
+        )
         if any("error" in r for r in self._log_publishes(reports or [])):
             raise RuntimeError("the initial relay publish failed; see the warning above")
 
@@ -621,7 +586,7 @@ class AsyncInferenceReplica(PureLearnerReplica):
         upload unless its previous one is still running, and reports the
         uploads that finished since the last offer."""
         status = self._get_rank_0_value(
-            await self.trainer.publish_to_relay.call(
+            await self.trainer.all_ranks.publish_to_relay.call(
                 version=self._weights_version(),
                 relay_urls=self._relay_urls,
                 num_shards=self.config.num_shards,
@@ -711,10 +676,9 @@ class HeLoCoAsyncInferenceReplica(PureLearnerReplica):
         """The shared rollout-queue process's base URL (e.g.
         "http://localhost:8767"), usually from $ROLLOUT_QUEUE_ADDR. Required
         -- launch plumbing, so it's checked in setup_async rather than
-        __post_init__ (ConfigManager calls the --config function with zero
-        args before overlaying CLI flags, so a required-with-empty-default
-        field can't be validated at __post_init__ time without breaking the
-        CLI path)."""
+        __post_init__ (the config is built before train.py overlays the
+        environment, so a required-with-empty-default field can't be
+        validated at __post_init__ time)."""
 
     def __init__(self, config: "HeLoCoAsyncInferenceReplica.Config"):
         super().__init__(config)
@@ -722,9 +686,11 @@ class HeLoCoAsyncInferenceReplica(PureLearnerReplica):
         self._queue_client: RolloutQueuePopClient | None = None
         self._last_known_revision = 0
 
-    async def setup_async(self, *, trainer_mesh, generator_meshes):
-        """Spawn only the HeLoCoPolicyTrainer actor (one learner GPU), connect
-        the torchft client, and adopt the server's shared theta."""
+    trainer_actor = HeLoCoPolicyTrainer
+
+    async def setup_async(self):
+        """Spawn only the HeLoCoPolicyTrainer actor (``trainer_actor``), connect
+        the parameter-server client, and adopt the server's shared theta."""
         cfg = self.config
         if not cfg.server_address:
             raise ValueError("server_address is required (set $DILOCO_SERVER_ADDR)")
@@ -733,17 +699,13 @@ class HeLoCoAsyncInferenceReplica(PureLearnerReplica):
                 "rollout_queue_address is required (set $ROLLOUT_QUEUE_ADDR)"
             )
 
-        await self._spawn_trainer_only(
-            trainer_mesh=trainer_mesh,
-            generator_meshes=generator_meshes,
-            policy_trainer_cls=HeLoCoPolicyTrainer,
-        )
+        await self._spawn_trainer_only()
 
-        # Build the torchft client from a throwaway meta model built from the
-        # SAME model config as the server's global model, so both agree on
+        # Build the client from a throwaway meta model built from the SAME
+        # model config as the server's global model, so both agree on
         # parameter name ordering without a runtime handshake.
         with torch.device("meta"):
-            meta_model = cfg.model.build()
+            meta_model = cfg.trainer.model.build()
         names, shapes, dtypes = param_metadata(meta_model)
         del meta_model
         self.client = HeLoCoRLClient(
@@ -760,7 +722,7 @@ class HeLoCoAsyncInferenceReplica(PureLearnerReplica):
         # to refresh and no TorchStore push -- the hub publishes the global
         # model to the relay for the worker pool.
         global_sd = self.client.pull()
-        await self.trainer.load_full_state_dict_cpu.call(global_sd)
+        await self.trainer.all_ranks.load_full_state_dict_cpu.call(global_sd)
         self._queue_client = RolloutQueuePopClient(cfg.rollout_queue_address)
         # +1: the hub publishes checkpoint versions as server revision + 1
         # (see parameter_server.py::_watch_and_publish for why), so this reference must
@@ -804,11 +766,11 @@ class HeLoCoAsyncInferenceReplica(PureLearnerReplica):
         adoption -- the pseudo-gradient/baseline contract -- only the event
         loop is freed.)"""
         theta_local = self._get_rank_0_value(
-            await self.trainer.get_full_state_dict_cpu.call()
+            await self.trainer.all_ranks.get_full_state_dict_cpu.call()
         )
         speed = self._sync_every / max(time.perf_counter() - t0, 1e-6)
         new_global = await asyncio.to_thread(self.client.push, theta_local, speed=speed)
-        await self.trainer.load_full_state_dict_cpu.call(new_global)
+        await self.trainer.all_ranks.load_full_state_dict_cpu.call(new_global)
         if self.client.last_dylu_steps > 0:
             self._sync_every = self.client.last_dylu_steps
         self._last_known_revision = self.client.revision + 1

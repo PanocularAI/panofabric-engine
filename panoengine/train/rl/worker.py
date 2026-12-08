@@ -2,13 +2,12 @@
 #
 # Standalone inference-worker process for the async-inference relay swarm.
 #
-# This role has NO trainer actor at all. `torchtitan.rl.controller
-# .Controller.setup_async` always spawns a `TrainerActor` and binds
-# TorchStore's storage volumes to the trainer mesh -- a coupling this role
-# deliberately doesn't have, so it can't reuse that setup path. This spawns
-# just a generator actor and binds TorchStore to ITS OWN mesh instead; weight
-# updates arrive exclusively through the relay tier (panoengine.train.rl.relay),
-# never through a local trainer push.
+# This role has NO trainer actor at all. upstream's Controller.setup_async
+# always spawns a trainer and stores weights from its mesh -- a coupling this
+# role deliberately doesn't have, so it can't reuse that setup path. This
+# spawns just generator actors and binds TorchStore to THEIR mesh instead;
+# weight updates arrive exclusively through the relay tier
+# (panoengine.train.rl.relay), never through a local trainer push.
 #
 # This worker fetches weights via the relay tier (panoengine.train.rl.relay)
 # and pushes its generated rollouts to the standalone rollout-queue process
@@ -16,46 +15,54 @@
 # so this is a plain push/queue.
 
 
+# Run as the worker entry point, the RL process environment (the CUDA
+# allocator config) must be in place before anything imports torch; the actor
+# processes re-apply it at bootstrap. Imported (the registry, a parameter
+# server) it is not this module's to change.
+if __name__ == "__main__":
+    from torchtitan.rl._env import apply_env_defaults
+
+    apply_env_defaults()
+
 import asyncio
 import itertools
 import logging
+import math
 import os
 import time
-from dataclasses import dataclass, field, replace
-from typing import Annotated
+from dataclasses import asdict, dataclass, field
 
-import tyro
-
-# Must be set before torch is imported (transitively, below).
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
-import torchstore as ts  # noqa: E402
-
-from torchtitan.observability.logging import init_logger  # noqa: E402
-
-from torchtitan.config import CompileConfig  # noqa: E402
-from panoengine.decentralized.relay import RelayClient  # noqa: E402
-from panoengine.decentralized.rollout_queue import (
-    RolloutQueuePushClient,
-)  # noqa: E402
-
-from panoengine.train.rl.train import (
-    _bootstrap_generator,
-    _ensure_cuda_toolchain,
+import torchstore as ts
+from monarch.actor import default_bootstrap_cmd, this_host
+from renderers import Qwen3RendererConfig
+from torchtitan.components.renderer import RendererConfig, from_renderers
+from torchtitan.components.tokenizer import HuggingFaceTokenizer
+from torchtitan.config import Configurable, PrecisionConfig
+from torchtitan.observability.logging import init_logger
+from torchtitan.rl.actors.monarch.generator import GeneratorActor
+from torchtitan.rl.actors.monarch.provisioning import (
     PerHostProvisioner,
-    setup_mesh_elastic_env,
-    spawn_gpu_procs,
-)  # noqa: E402
-from renderers import Qwen3RendererConfig  # noqa: E402
-from torchtitan.components.renderer import from_renderers, RendererConfig  # noqa: E402
-from torchtitan.components.tokenizer import HuggingFaceTokenizer  # noqa: E402
-from torchtitan.models.common.decoder import Decoder  # noqa: E402
-from torchtitan.rl.distributed.actors.generator import VLLMGeneratorActor  # noqa: E402
-from torchtitan.rl.generator import VLLMGenerator  # noqa: E402
-from torchtitan.rl.rollout.rollouter import Rollouter  # noqa: E402
-from torchtitan.rl.train import (
-    _compute_generator_world_size as _compute_world_size,
-)  # noqa: E402
+    _bootstrap_generator,
+    compute_generator_world_size,
+    spawn_cpu_procs,
+)
+from torchtitan.rl.actors.monarch.router import InterGeneratorRouterActor
+from torchtitan.rl.actors.monarch.system import MonarchActorSystem
+from torchtitan.rl.actors.monarch.torch_elastic import setup_torch_elastic_env
+from torchtitan.rl.actors.system import ServiceHandle
+from torchtitan.rl.generator.generator import Generator
+from torchtitan.rl.generator.types import RequestSampling
+from torchtitan.rl.rollout.rollouter import Rollouter
+from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
+from torchtitan.tools.utils import get_visible_devices_env_var
+
+from panoengine.decentralized.relay import RelayClient
+from panoengine.decentralized.rollout_queue import RolloutQueuePushClient
+from panoengine.train.rl.train import (
+    _ensure_cuda_toolchain,
+    load_config,
+    run_main,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,21 +81,39 @@ def _site_relay_cache() -> str | None:
     return os.path.join(root, "relay") if root else None
 
 
-class AsyncInferenceWorker:
+def _max_num_seqs(config: "AsyncInferenceWorker.Config") -> int:
+    """vLLM's max_num_seqs per generator DP rank, sized as upstream sizes it
+    (``Controller.Config.max_num_seqs_per_generator_dp_rank``) for the
+    rollouts this worker keeps in flight: twice the even share, a power of two
+    within [token budget / 64, token budget]. The rounding is not cosmetic:
+    vLLM's memory profile splits the budget over max_num_seqs, and FlashAttention
+    2 writes out of bounds past 64 tokens each."""
+    budget = config.generator.max_num_batched_tokens or 2048
+    share = math.ceil(
+        config.groups_per_round
+        * config.group_size
+        / config.generator.parallelism.data_parallel_degree
+    )
+    return min(2 ** math.ceil(math.log2(max(2 * share, budget / 64))), budget)
+
+
+class AsyncInferenceWorker(Configurable):
     """Inference-only node in the async-inference relay swarm (see module
     docstring for the trainer-less design and rollout-feedback scope
     boundary)."""
 
     @dataclass(kw_only=True, slots=True)
-    class Config:
-        # Set by the presets, not the CLI -- the same as Controller.Config.model.
-        # The concrete `X | None` annotations matter: with a bare `object`, tyro
-        # narrows to the default instance's type and recurses anyway, Suppress
-        # notwithstanding.
-        model: Annotated[Decoder.Config | None, tyro.conf.Suppress] = None
+    class Config(Configurable.Config):
         hf_assets_path: str = ""
-        generator: VLLMGenerator.Config = field(default_factory=VLLMGenerator.Config)
-        rollouter: Annotated[Rollouter.Config | None, tyro.conf.Suppress] = None
+        generator: Generator.Config
+        """The generator; its ``model`` is the trainer preset's generator model."""
+        precision: PrecisionConfig = field(default_factory=PrecisionConfig)
+        """The trainer preset's precision: the generator computes in its
+        ``param_dtype``."""
+        num_topk_logprobs: int = 0
+        """The trainer's top-k logprobs per generated token (its loss reads
+        them), so a group generated here trains like one generated there."""
+        rollouter: Rollouter.Config | None = None
         tokenizer: HuggingFaceTokenizer.Config = field(
             default_factory=HuggingFaceTokenizer.Config
         )
@@ -97,20 +122,14 @@ class AsyncInferenceWorker:
                 Qwen3RendererConfig(enable_thinking=False)
             )
         )
-        compile: Annotated[CompileConfig | None, tyro.conf.AvoidSubcommands] = None
         group_size: int = 8
         """Rollouts per group (mirrors the trainer configs' group_size)."""
         groups_per_round: int = 2
-        """Rollout groups generated (and pushed to the trainer) per
-        checkpoint load."""
+        """Rollout groups kept in flight (and pushed to the trainer) per round."""
         relay_addresses: str = ""
-        """Comma-separated relay server base URLs. Required -- launch
-        plumbing (usually from $ASYNC_INFERENCE_RELAY_ADDRS), so -- like
-        AsyncInferenceReplica.relay_addresses -- it's checked at construction time
-        (RelayClient itself raises on an empty list) rather than here:
-        ConfigManager calls the --config function with zero args before
-        overlaying CLI flags, so validating a required-with-empty-default
-        field in __post_init__ would break the CLI path."""
+        """Comma-separated relay server base URLs. Required -- launch plumbing
+        (usually from $ASYNC_INFERENCE_RELAY_ADDRS), set after the preset is
+        built, so RelayClient checks it rather than __post_init__."""
         rollout_queue_address: str = ""
         """The standalone rollout-queue process's base URL (e.g.
         "http://localhost:8767"), usually from
@@ -130,7 +149,7 @@ class AsyncInferenceWorker:
         This is the benchmark's hetero knob -- slow generators simply
         contribute fewer (and staler) rollouts to the shared pool while the
         trainer never waits on them. 1.0 = no slowdown."""
-        dump_folder: str = ""
+        dump_folder: str = "outputs/rl_worker"
 
         def __post_init__(self):
             if self.group_size < 1:
@@ -144,6 +163,11 @@ class AsyncInferenceWorker:
                     "round_slowdown_factor must be >= 1.0, got "
                     f"{self.round_slowdown_factor}"
                 )
+            if self.generator.model_state_dict_load_mode != "cpu_prefetch":
+                raise ValueError(
+                    "a worker loads relay checkpoints by prefetch: "
+                    'generator.model_state_dict_load_mode must be "cpu_prefetch"'
+                )
 
     def __init__(self, config: "AsyncInferenceWorker.Config"):
         self.config = config
@@ -155,60 +179,85 @@ class AsyncInferenceWorker:
             config.rollout_queue_address
         )
         self._version = 0
-        self.generator = None
-        self._proc_mesh = None
-        self._rollouter = config.rollouter.build()
+        self.generator_router = None
+        self._meshes = []
+        self._rollouter = config.rollouter.build(
+            max_rollouts_in_flight=config.groups_per_round * config.group_size
+        )
+        # Only the rollout worker pool: the generator is spawned here, and
+        # there is no trainer.
+        self._actor_system = MonarchActorSystem(MonarchActorSystem.Config())
 
-    async def setup_async(self, *, generator_mesh) -> None:
+    async def setup_async(self) -> None:
+        """Spawn one generator on this host's visible GPUs and upstream's
+        generator router over it, as ``MonarchActorSystem`` does for a
+        controller, and the TorchStore that relay checkpoints reach it through."""
         cfg = self.config
-        self._proc_mesh = generator_mesh
-        await setup_mesh_elastic_env(generator_mesh)
-
-        self.generator = generator_mesh.spawn(
+        world_size = compute_generator_world_size(cfg.generator.parallelism)
+        visible = os.environ.get(get_visible_devices_env_var())
+        devices = visible.split(",") if visible else [str(i) for i in range(world_size)]
+        generator_mesh = this_host().spawn_procs(
+            per_host={"gpus": world_size},
+            bootstrap=_bootstrap_generator,
+            bootstrap_command=default_bootstrap_cmd().with_env(
+                PerHostProvisioner(devices).allocate(world_size)
+            ),
+        )
+        self._meshes.append(generator_mesh)
+        await setup_torch_elastic_env(generator_mesh)
+        k = cfg.num_topk_logprobs
+        generator = generator_mesh.spawn(
             "generator",
-            VLLMGeneratorActor,
+            GeneratorActor,
             cfg.generator,
-            model_config=cfg.model,
+            precision=cfg.precision,
             model_path=cfg.hf_assets_path,
-            compile_config=cfg.compile,
-            max_num_seqs=cfg.groups_per_round * cfg.group_size,
+            max_num_seqs=_max_num_seqs(cfg),
+            max_num_topk_logprobs=k + 2 if k > 0 else 0,
             output_dir=cfg.dump_folder,
         )
-        # No trainer mesh exists to host TorchStore's storage volumes (there
-        # is no trainer here); this worker's own generator mesh hosts them.
-        # LocalRankStrategy resolves ITS CALLER's client id from $RANK/
-        # $LOCAL_RANK (torchstore/strategy.py); every other TorchStore caller
-        # in this package puts/pulls through a Monarch actor endpoint, whose
-        # process gets those env vars from setup_mesh_elastic_env
-        # above. This driver calls ts.put_state_dict directly (below, in
-        # _load_checkpoint -- there's no trainer actor to delegate to), so it
-        # needs its OWN client id: a lone, unreplicated coordinator is rank 0
-        # of 1.
+        router_mesh = spawn_cpu_procs(1)
+        self._meshes.append(router_mesh)
+        self.generator_router = router_mesh.spawn(
+            "generator_router",
+            InterGeneratorRouterActor,
+            InterGeneratorRouter.Config(),
+            generators=[
+                ServiceHandle(
+                    all_ranks=generator, rank0=generator.flatten("rank").slice(rank=0)
+                )
+            ],
+        )
+        # No trainer mesh exists to host TorchStore's storage volumes; the
+        # generator's own mesh does, in TorchStore's plain (non-routing) mode:
+        # this process puts each relay checkpoint itself (_load_checkpoint),
+        # and the generator's prefetch reads it with its default client. The
+        # put resolves this process's client id from $RANK: a lone
+        # coordinator is rank 0 of 1.
         os.environ.setdefault("RANK", "0")
         await ts.initialize(mesh=generator_mesh, strategy=ts.LocalRankStrategy())
 
         tokenizer = cfg.tokenizer.build(tokenizer_path=cfg.hf_assets_path)
-        self.renderer = cfg.renderer.build(tokenizer=tokenizer)
-        # The rollouter drives its envs in its own CPU worker pool.
+        renderer = cfg.renderer.build(tokenizer=tokenizer)
         await self._rollouter.setup_async(
+            actor_system=self._actor_system,
             tokenizer_config=cfg.tokenizer,
             renderer_config=cfg.renderer,
             hf_assets_path=cfg.hf_assets_path,
         )
-        self._sampling = replace(
-            cfg.generator.sampling,
-            stop_token_ids=list(self.renderer.get_stop_token_ids()),
+        self._sampling = RequestSampling(
+            **asdict(cfg.generator.sampling),
+            stop_token_ids=list(renderer.get_stop_token_ids()),
+            num_topk_logprobs=k,
+            seed=cfg.generator.debug.seed,
         )
-        # Start the vLLM engine loop before any pull_model_state_dict: the
-        # generator now guards weight pulls on a running engine loop (the
-        # controller starts it via generator_router.start_engine_loop;
-        # this worker has a single generator actor and must do the same).
-        await self.generator.start_engine_loop.call()
+        # Every generator rank runs its engine loop before any generate or load.
+        await self.generator_router.start_engine_loop.call_one()
 
     async def _load_checkpoint(self, version: int, state_dict: dict) -> None:
-        """Push the relay-fetched state dict into TorchStore under the same
-        key `Trainer.push_model_state_dict` uses, then pull it into the
-        local engine through the generator's existing, unmodified endpoint.
+        """Put the relay-fetched state dict into TorchStore under the key
+        `Trainer.push_model_state_dict` uses, then pull it into the generator
+        through the router, as a controller does after a trainer push.
 
         Takes ownership of ``state_dict`` and empties it once TorchStore holds
         the weights: the put copies them into shared memory before returning,
@@ -218,7 +267,7 @@ class AsyncInferenceWorker:
         segment cache, where a repeated put otherwise reuses them in place."""
         await ts.put_state_dict(state_dict, "model_state_dict")
         state_dict.clear()
-        await self.generator.pull_model_state_dict.call(version)
+        await self.generator_router.pull_model_state_dict.call_one(version)
         self._version = version
         logger.info(
             "[worker %d] loaded checkpoint v%d via relay",
@@ -231,51 +280,32 @@ class AsyncInferenceWorker:
         version is the checkpoint the group was SPAWNED under -- the send must
         tag it with that, not with whatever the worker holds at send time (a
         checkpoint may swap while the group is in flight). Mirrors the
-        controller's _make_generate_fn wiring (same rollouter.run_group_rollouts
-        contract), minus the training-batch plumbing this role has no use for --
-        the trainer assembles training batches from these groups itself once
-        they land in its buffer.
+        controller's _rollout_loop body, minus the training-batch plumbing this
+        role has no use for -- the trainer assembles training batches from these
+        groups itself once they land in its buffer.
 
         round_slowdown_factor (heterogeneous-hardware emulation) stretches the
         group's own duration, keeping its concurrency slot occupied the way a
         slower inference GPU would."""
 
-        # The rollouter ships generate_fn to its CPU rollout-worker process, so
-        # the closure must capture the generator handle, not `self`: pickling
-        # the whole worker (datasets, relay and queue clients) took ~0.8 s of
-        # event-loop time per group, which starved the relay download -- a
-        # 1.5 GB checkpoint took minutes and generation ran 3-4 versions stale.
-        generator = self.generator
-
-        async def generate_fn(
-            prompt_token_ids,
-            *,
-            request_id,
-            routing_session_id=None,
-            sampling_config=None,
-        ):
-            result = await generator.generate.call(
-                prompt_token_ids,
-                request_id=request_id,
-                # VLLMGenerator.generate requires this for its intra-mesh DP
-                # routing (the rollouter now passes it through GenerateFn).
-                routing_session_id=routing_session_id,
-                sampling_config=sampling_config,
-                metrics_prefix="generator",
-            )
-            return result.get(0)
-
         version = self._version
+        group_id = self.config.worker_id * 1_000_000_000 + index
         t0 = time.perf_counter()
-        group = await self._rollouter.run_group_rollouts(
-            generate_fn=generate_fn,
-            sample=self._rollouter.get_training_sample(),
-            # An int (the batcher sorts on it), unique per worker; the version
-            # travels alongside the group, not in its id.
-            group_id=self.config.worker_id * 1_000_000_000 + index,
-            group_size=self.config.group_size,
-            sampling=self._sampling,
-        )
+        _, sample = self._rollouter.get_training_sample()
+        try:
+            group = await self._rollouter.run_group_rollouts(
+                generate_fn=self._generate_fn,
+                release_session_fn=self._release_session_fn,
+                sample=sample,
+                # An int, unique per worker; the version travels alongside the
+                # group, not in its id.
+                group_id=group_id,
+                group_size=self.config.group_size,
+                sampling=self._sampling,
+            )
+        finally:
+            # The group makes no more generation calls: drop its cache salts.
+            await self.generator_router.release_groups.call_one([group_id])
         factor = self.config.round_slowdown_factor
         if factor > 1.0:
             await asyncio.sleep((factor - 1.0) * (time.perf_counter() - t0))
@@ -358,61 +388,97 @@ class AsyncInferenceWorker:
                     task.cancel()
             await asyncio.gather(fetch, *inflight, return_exceptions=True)
 
+    @property
+    def _generate_fn(self):
+        """Upstream's GenerateFn over this worker's router. It is shipped to
+        the rollout worker processes, so it captures the router handle, never
+        ``self``: pickling the whole worker (datasets, relay and queue clients)
+        once took ~0.8 s of event-loop time per group."""
+        return _make_generate_fn(self.generator_router)
+
+    @property
+    def _release_session_fn(self):
+        return _make_release_session_fn(self.generator_router)
+
     async def close(self) -> None:
+        # Generators first, so in-flight rollouts fail fast (Rollouter.close).
+        if self.generator_router is not None:
+            try:
+                await self.generator_router.close_generators.call_one()
+            except Exception:
+                logger.exception("closing the generator failed")
         await self._rollouter.close()
-        if self.generator is not None:
-            await self.generator.close.call()
-        if self._proc_mesh is not None:
-            await self._proc_mesh.stop()
+        for mesh in self._meshes:
+            try:
+                await mesh.stop()
+            except Exception:
+                logger.exception("stopping a proc mesh failed")
+        self._meshes = []
 
 
-async def _main() -> None:
-    _ensure_cuda_toolchain()
-    # Give THIS process a stdout handler. init_logger() is called inside the
-    # actor processes (rl/actors/trainer.py, .../generator.py) and by pretrain's
-    # torchtitan/train.py, but never by the replica/worker mains -- so their root
-    # logger had no handler and Python's `lastResort` fallback (level WARNING)
-    # silently dropped every logger.info.
-    #
-    # That is not cosmetic: `_run_window` logs "[replica %d] step: %d" as the
-    # documented progress contract an external supervisor greps for, and
-    # controld's SkyPilot handle greps exactly that to drive its readiness gate.
-    # With the message discarded, progress() always returned 0, quorum never
-    # advanced past "ready 0/1", and healthy 4B decoupled runs were killed at the
-    # quorum deadline -- six of them, over ~10,700 captured log lines with not a
-    # single step line between them, while the trainer was in fact training
-    # (verified locally: reward_mean=0.094, finite loss, PS applied_pushes=1).
-    init_logger()
-    from torchtitan.config import ConfigManager
+def _make_generate_fn(generator_router):
+    """``Controller._make_generate_fn`` for a router handle: reserve a
+    generator (sticky on the routing session), generate, release."""
 
-    config = ConfigManager().parse_args()
-    for field_name, env_name, cast in (
-        ("relay_addresses", "ASYNC_INFERENCE_RELAY_ADDRS", str),
-        ("rollout_queue_address", "ASYNC_INFERENCE_ROLLOUT_QUEUE_ADDR", str),
-        ("worker_id", "ASYNC_INFERENCE_WORKER_ID", int),
-        ("round_slowdown_factor", "ASYNC_INFERENCE_ROUND_SLOWDOWN", float),
+    async def generate(
+        prompt, *, request_id, group_id, routing_session_id=None, sampling_config
     ):
-        if os.environ.get(env_name):
-            setattr(config, field_name, cast(os.environ[env_name]))
+        generator = await generator_router.reserve.call_one(
+            request_id, routing_session_id=routing_session_id
+        )
+        try:
+            return await generator.generate.call_one(
+                prompt,
+                request_id=request_id,
+                group_id=group_id,
+                routing_session_id=routing_session_id,
+                sampling_config=sampling_config,
+            )
+        finally:
+            generator_router.release_reservation.broadcast(request_id)
 
-    worker = AsyncInferenceWorker(config)
-    generator_ws = _compute_world_size(config.generator.parallelism)
-    provisioner = PerHostProvisioner(total_gpus=generator_ws)
-    generator_mesh = spawn_gpu_procs(
-        generator_ws,
-        provisioner.allocate(generator_ws),
-        bootstrap=_bootstrap_generator,
-    )
+    return generate
+
+
+def _make_release_session_fn(generator_router):
+    """``Controller._make_release_session_fn`` for a router handle."""
+
+    async def release_session(*, routing_session_id):
+        try:
+            await generator_router.release_session.call_one(
+                routing_session_id=routing_session_id
+            )
+        except Exception:
+            # A failed release shouldn't fail the rollout.
+            logger.exception("releasing routing session %s failed", routing_session_id)
+
+    return release_session
+
+
+_ENV_OVERRIDES = {
+    "relay_addresses": (("ASYNC_INFERENCE_RELAY_ADDRS",), str),
+    "rollout_queue_address": (("ASYNC_INFERENCE_ROLLOUT_QUEUE_ADDR",), str),
+    "worker_id": (("ASYNC_INFERENCE_WORKER_ID",), int),
+    "round_slowdown_factor": (("ASYNC_INFERENCE_ROUND_SLOWDOWN",), float),
+}
+
+
+async def _main():
+    _ensure_cuda_toolchain()
+    # A stdout handler for this process's logger.info lines (see train.main).
+    init_logger()
+    worker = load_config(_ENV_OVERRIDES).build()
     try:
-        await worker.setup_async(generator_mesh=generator_mesh)
+        await worker.setup_async()
         await worker.run()
     finally:
         await worker.close()
+    return worker._actor_system
 
 
 def run_worker() -> None:
     """Entrypoint body for `python -m panoengine.train.rl.worker`."""
-    asyncio.run(_main())
+    run_main(_main)
 
 
 if __name__ == "__main__":

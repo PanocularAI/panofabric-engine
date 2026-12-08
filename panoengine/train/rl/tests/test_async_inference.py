@@ -10,14 +10,14 @@
 # is faked.
 
 import asyncio
+import itertools
 import os
+import pickle
 import socket
 import subprocess
 import tempfile
 import threading
 import time
-import itertools
-import pickle
 from types import SimpleNamespace
 
 import aiohttp
@@ -27,18 +27,18 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import panoengine.decentralized.relay as relay_mod
+import panoengine.decentralized.rollout_queue as rollout_queue_mod
 import panoengine.train.rl.worker as worker_mod
 from panoengine.decentralized.relay import (
     BackgroundPublisher,
-    build_manifest,
-    reassemble_state_dict,
     RelayClient,
     RelayServer,
-    shard_state_dict,
     ShardIntegrityError,
+    build_manifest,
+    reassemble_state_dict,
+    shard_state_dict,
     verify_shard,
 )
-import panoengine.decentralized.rollout_queue as rollout_queue_mod
 from panoengine.decentralized.rollout_queue import (
     VERSION_HEADER,
     WORKER_ID_HEADER,
@@ -53,6 +53,11 @@ from panoengine.train.rl.worker import AsyncInferenceWorker
 def _ep(fn):
     """A Monarch-endpoint stand-in: exposes .call(...)."""
     return SimpleNamespace(call=fn)
+
+
+def _ep_one(fn):
+    """A Monarch-endpoint stand-in for a single actor: exposes .call_one(...)."""
+    return SimpleNamespace(call_one=fn)
 
 
 def _state_dict():
@@ -278,6 +283,7 @@ def test_site_cache_recovers_from_stale_claims_and_bad_shards(tmp_path, monkeypa
     """A claim whose holder died is taken over once idle past the timeout, and a
     cached shard that fails its checksum is fetched again rather than trusted."""
     import os
+
     import panoengine.decentralized.relay as relay_mod
     monkeypatch.setattr(relay_mod, "_SITE_POLL_S", 0.01)
 
@@ -646,7 +652,9 @@ def make_async_inference_replica():
         r.upload_done = False
         return {0: {"started": True, "reports": reports}}
 
-    r.trainer = SimpleNamespace(publish_to_relay=_ep(publish_to_relay))
+    r.trainer = SimpleNamespace(
+        all_ranks=SimpleNamespace(publish_to_relay=_ep(publish_to_relay))
+    )
     r._buffer = asyncio.Queue()
     r._num_dropped = 0
     return r
@@ -725,10 +733,10 @@ class _FakeRollouter:
         self.groups_run = []
 
     def get_training_sample(self):
-        return "sample"
+        return 0, "sample"
 
     async def run_group_rollouts(
-        self, *, generate_fn, sample, group_id, group_size, sampling
+        self, *, generate_fn, release_session_fn, sample, group_id, group_size, sampling
     ):
         self.groups_run.append(group_id)
         return group_id  # stands in for a real RolloutGroup
@@ -761,9 +769,13 @@ def make_worker(monkeypatch, results, *, num_rounds=0, groups_per_round=1):
     monkeypatch.setattr(worker_mod, "ts", fake_ts)
 
     pull_calls = []
+    released = []
 
     async def fake_pull(version):
         pull_calls.append(version)
+
+    async def fake_release_groups(group_ids):
+        released.extend(group_ids)
 
     w = object.__new__(AsyncInferenceWorker)
     w.config = SimpleNamespace(
@@ -777,10 +789,13 @@ def make_worker(monkeypatch, results, *, num_rounds=0, groups_per_round=1):
     w._version = 0
     w._relay_client = _FakeRelayClient(results)
     w._rollout_queue_client = _FakeRolloutQueueClient()
-    w.generator = SimpleNamespace(pull_model_state_dict=_ep(fake_pull))
+    w.generator_router = SimpleNamespace(
+        pull_model_state_dict=_ep_one(fake_pull),
+        release_groups=_ep_one(fake_release_groups),
+    )
     w._rollouter = _FakeRollouter()
     w._sampling = None
-    w.renderer = None
+    w._released_groups = released
     return w, fake_ts, pull_calls
 
 
@@ -807,6 +822,8 @@ def test_worker_free_runs_without_a_newer_checkpoint(monkeypatch):
     # TorchStore keeps its copy (a repeated put reuses its segments in place).
     assert results_dict == {} and "model_state_dict/w" in fake_ts.store
     assert len(w._rollouter.groups_run) == 3  # 1 group/round x 3 rounds
+    # Each group's cache salts are released once it is done generating.
+    assert w._released_groups == w._rollouter.groups_run
     sent = w._rollout_queue_client.sent
     assert [(wid, ver, len(g)) for wid, ver, g in sent] == [
         (0, 1, 1),
@@ -823,28 +840,30 @@ def _group(num_tokens=4, reward=0.5):
 
 
 def _packed(min_policy_versions):
-    """What the packing Batcher returns for a group under the current pipeline:
-    ``(batch, group_is_trainable)``, the batch being one microbatch, a
-    valid-token count, and the per-sample generator policy versions the
-    staleness panel reads."""
+    """What the training batch builder returns for a group: ``(batch,
+    group_is_trainable)``, the batch being one DP rank's microbatch grid, its
+    token counts, and the per-sample generator policy versions the staleness
+    panel reads."""
     return SimpleNamespace(
-        microbatches=["mb"],
-        num_global_valid_tokens=4,
+        microbatch_groups=[[["mb"]]],  # group -> row -> DP rank
+        global_loss_token_counts=[4],
+        global_routing_token_counts=[4],
         min_policy_versions=list(min_policy_versions),
+        group_ids=[0],
     ), True
 
 
 def _passthrough_pipeline(r, *, min_policy_versions=(0,)):
-    """Wire the current rollout->sample->batch pipeline onto a fake replica:
-    the training-sample builder passes each RolloutGroup through unchanged, and
-    the batcher returns one packed batch per group it's given."""
-    r._training_sample_builder = SimpleNamespace(
-        build_from_group=lambda *, rollout_group: rollout_group
-    )
-    r._batcher = SimpleNamespace(
-        add_training_samples=lambda *, training_sample_group: _packed(
-            min_policy_versions
-        )
+    """Wire a fake training batch builder actor onto a fake replica: it packs
+    one batch per group it's given."""
+
+    async def add_group(*, rollout_group):
+        return _packed(min_policy_versions)
+
+    r.training_batch_builder = SimpleNamespace(
+        add_group=_ep_one(add_group),
+        maybe_release_oldest_batch=SimpleNamespace(broadcast=lambda: None),
+        sync_log_step=SimpleNamespace(broadcast=lambda step: None),
     )
 
 
@@ -875,6 +894,8 @@ def make_replica(*, max_staleness=4, policy_version=9):
     r._num_dropped = 0
     r._policy_version = policy_version  # reference = policy_version + 1
     r._version_base = 0
+    r.generator_router = None  # as Controller.__init__ leaves it: a pure learner spawns none
+    r._producers_started = False
     return r
 
 
@@ -932,8 +953,9 @@ def test_batch_staleness_is_steps_since_the_generating_weights():
 def test_collect_and_build_drops_groups_more_steps_stale_than_the_bound():
     async def scenario():
         r = make_replica(max_staleness=4, policy_version=9)
-        r.trainer = SimpleNamespace(sync_log_step=_ep(lambda step: _noop()))
-        r.trainer_dp_degree = 1
+        r.trainer = SimpleNamespace(
+            all_ranks=SimpleNamespace(sync_log_step=_ep(lambda step: _noop()))
+        )
         _passthrough_pipeline(r, min_policy_versions=[8])
         r._remote_consumer_task = asyncio.create_task(asyncio.sleep(30))
         await r._buffer.put((_group(num_tokens=5), 3))  # 10-3=7 > 4 -> dropped
@@ -964,8 +986,9 @@ def test_restarted_trainer_numbers_above_the_relay_and_drops_old_rollouts():
         r = make_replica(max_staleness=30, policy_version=0)
         r._version_base = 85 + 30 + 1
         assert r._weights_version() == 117
-        r.trainer = SimpleNamespace(sync_log_step=_ep(lambda step: _noop()))
-        r.trainer_dp_degree = 1
+        r.trainer = SimpleNamespace(
+            all_ranks=SimpleNamespace(sync_log_step=_ep(lambda step: _noop()))
+        )
         _passthrough_pipeline(r, min_policy_versions=[117])
         r._remote_consumer_task = asyncio.create_task(asyncio.sleep(30))
         await r._buffer.put((_group(num_tokens=5), 85))   # old attempt's: dropped
@@ -1020,6 +1043,11 @@ def test_train_end_to_end_pure_learner_on_fakes():
         r._num_dropped = 0
         r._relay_urls = ["http://relay"]
         r._latest_published = r._window_published = 0
+        # As Controller.__init__ leaves them: a pure learner spawns no generator.
+        r.generator_router = None
+        r._producers_started = False
+        r._pull_task = None
+        r._rollouter = SimpleNamespace(state_dict=dict)
         # Rollouts arrive tagged v1 (the initial weights); 4 steps later they
         # are 4 steps stale, still within max_staleness=4 -> nothing dropped.
         r._queue_client = _InfiniteQueueClient(version=1)
@@ -1031,21 +1059,26 @@ def test_train_end_to_end_pure_learner_on_fakes():
             offered.append(version)
             return {"started": True, "reports": []}
 
+        fwd_bwd = []
+
+        async def forward_backward(columns, loss_token_counts, routing_token_counts):
+            fwd_bwd.append(columns)
+            return {0: {"loss/mean": 0.25}}
+
         r.trainer = SimpleNamespace(
-            sync_log_step=_ep(_noop),
-            forward_backward_steps=_ep(lambda mbs, n: _return({"loss/mean": 0.25})),
-            optimizer_step=_ep(
-                lambda: _return(SimpleNamespace(policy_version=next(versions)))
+            all_ranks=SimpleNamespace(
+                sync_log_step=_ep(_noop),
+                optim_step=_ep(
+                    lambda resume_state: _return(
+                        SimpleNamespace(policy_version=next(versions))
+                    )
+                ),
+                publish_to_relay=_ep(publish_to_relay),
+                finish_export=_ep(_noop),
             ),
-            publish_to_relay=_ep(publish_to_relay),
-            finish_export=_ep(_noop),
+            by_dp_rank=[SimpleNamespace(forward_backward=_ep(forward_backward))],
         )
         r._get_rank_0_value = lambda x: x
-        r.trainer_dp_degree = 1
-        # The current pipeline builds the training-sample builder + batcher from
-        # config in _build_sync_pipeline; on this fake replica there is no real
-        # config to build from, so no-op it and wire passthrough fakes instead.
-        r._build_sync_pipeline = lambda: None
         _passthrough_pipeline(r, min_policy_versions=[r._policy_version])
         r._aggregate_validation = lambda metrics: {}
 
@@ -1053,10 +1086,12 @@ def test_train_end_to_end_pure_learner_on_fakes():
 
         assert r._policy_version == 4  # 2 windows x sync_every=2 optim steps
         assert offered == [2, 3, 4, 5]  # each step offered its weights as step + 1
+        # Each step's rank got its column of the microbatch grid.
+        assert fwd_bwd == [[["mb"]]] * 4
         assert r._remote_consumer_task.done()  # cleaned up
-        # Never spawned a generator: the attribute was never set, and nothing
-        # touched it (else AttributeError would have failed train()).
-        assert not hasattr(r, "generator_router")
+        # Never spawned a generator (nothing set it; a weight refresh would
+        # have called into it and failed train()).
+        assert r.generator_router is None
 
     asyncio.run(scenario())
 
@@ -1126,8 +1161,9 @@ def test_collect_and_build_drops_rollouts_from_the_future():
 
     async def scenario():
         r = make_replica(max_staleness=50, policy_version=0)  # its weights: v1
-        r.trainer = SimpleNamespace(sync_log_step=_ep(lambda step: _noop()))
-        r.trainer_dp_degree = 1
+        r.trainer = SimpleNamespace(
+            all_ranks=SimpleNamespace(sync_log_step=_ep(lambda step: _noop()))
+        )
         _passthrough_pipeline(r, min_policy_versions=[1])
         r._remote_consumer_task = asyncio.create_task(asyncio.sleep(30))
         await r._buffer.put((_group(num_tokens=5), 33))  # another run's: dropped

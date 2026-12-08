@@ -25,7 +25,9 @@ def test_window_sync_reports_manager_step_info():
     async def diloco_step_info():
         return {"current_step": 3, "num_participants": 2}
 
-    replica.trainer = SimpleNamespace(diloco_step_info=_ep(diloco_step_info))
+    replica.trainer = SimpleNamespace(
+        all_ranks=SimpleNamespace(diloco_step_info=_ep(diloco_step_info))
+    )
 
     detail = asyncio.run(replica._window_sync(t0=0.0))
     assert detail == "diloco_step=3 participants=2"
@@ -49,7 +51,9 @@ def test_close_swallows_diloco_teardown_errors(monkeypatch):
     async def close_diloco():
         raise RuntimeError("manager shutdown failed")
 
-    replica.trainer = SimpleNamespace(close_diloco=_ep(close_diloco))
+    replica.trainer = SimpleNamespace(
+        all_ranks=SimpleNamespace(close_diloco=_ep(close_diloco))
+    )
 
     asyncio.run(replica.close())
     assert base_close_called == [True]
@@ -60,9 +64,12 @@ def test_diloco_state_dict_round_trip():
     failed all-reduce) restores exactly the model + inner-optimizer state
     _diloco_state_dict captured -- not a full trainer checkpoint."""
     actor = object.__new__(DiLoCoManagerTrainer)
-    actor.model = nn.Linear(2, 2)
-    optimizer = torch.optim.SGD(actor.model.parameters(), lr=0.1, momentum=0.9)
-    actor.engine = SimpleNamespace(optimizers=SimpleNamespace(optimizers=[optimizer]))
+    model = nn.Linear(2, 2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1, momentum=0.9)
+    actor.engine = SimpleNamespace(
+        model_parts=[model],
+        optim=SimpleNamespace(optimizers=SimpleNamespace(optimizers=[optimizer])),
+    )
 
     # Take a step so the optimizer has real momentum state to round-trip.
     actor.model(torch.randn(1, 2)).sum().backward()

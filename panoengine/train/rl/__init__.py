@@ -1,17 +1,15 @@
 """RL post-training: the presets, and the decentralized coordinators they name.
 
-The RL *implementation* is NOT here. It stays in the torchtitan fork, at
-``torchtitan.experiments.rl``, and is imported from there — it was briefly
-vendored into this package and that copy was deleted, because duplicating a
-directory the fork already carries means every upstream rebase improves one copy
-and not the other. See FORK-DELTA.md.
+The RL *implementation* is NOT here. It is torchtitan's ``torchtitan.rl``
+package, imported from there — it was briefly vendored into this package and
+that copy was deleted, because duplicating a directory torchtitan already
+carries means every upstream update improves one copy and not the other.
 
 What lives here is what builds on it:
 
-* ``config_registry`` — the presets. Reachable as ``--module decentralized_rl``
-  (a stored-spec shorthand torchtitan's ConfigManager resolves through its
-  experiment registry, which the fork answers with a re-export shim), or by its
-  own fully-qualified path.
+* ``config_registry`` — the presets, loaded by ``panoengine.train.cli``'s
+  ``EngineConfigLoader`` as ``--module panoengine.train.rl --config <preset>``
+  (controld rewrites a stored spec's ``decentralized_rl`` to this path).
 * ``controller`` — ``RLTrainer`` (synchronous orchestration over torchtitan's
   ``Controller``) and ``RLControllerMixin``: the outer train loop, the
   sync_every-step window runner, and the optional LlamaRL-style
@@ -34,17 +32,17 @@ What lives here is what builds on it:
 
 * ``actors`` — the strategies' Monarch trainer actors (``DiLoCoManagerTrainer``,
   ``HeLoCoPolicyTrainer``, ``SnapshotPolicyTrainer``), each subclassing
-  torchtitan's ``PolicyTrainer``.
+  torchtitan's ``TrainerActor``; ``controller.EngineActorSystem`` spawns them
+  in its place.
 * ``train`` / ``worker`` — launch entry points. ``python -m
   panoengine.train.rl.train`` starts a worker for any strategy (the --config
-  picks it, mirroring ``torchtitan.experiments.rl.train``); ``worker`` is the
+  picks it, mirroring ``torchtitan.rl.train``); ``worker`` is the
   async-inference generator role, which spawns no trainer.
 
-Those classes subclass torchtitan's experimental ``PolicyTrainer`` and
-``Controller`` across the package boundary. They override nothing — every method
-they define is an addition — so an ordinary cross-package subclass is all they
-need. The cost is that upstream's experimental-API drift surfaces here; it is
-bounded by this repo's SHA pin on the fork.
+Those classes subclass torchtitan's ``TrainerActor`` and ``Controller`` across
+the package boundary, mostly adding methods; the training step mirrors
+``Controller._trainer_loop``'s body. The cost is that upstream's RL-API drift
+surfaces here; it is bounded by this repo's SHA pin on the fork.
 
 Deliberately no re-exports: importing a coordinator pulls the RL stack including
 vLLM (~10s), and nothing should pay that just for importing the package. Import

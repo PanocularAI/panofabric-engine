@@ -101,4 +101,4 @@ def test_rl_lr_reaches_every_trainer_optimizer():
     cfg = EngineConfigLoader().load(["--module", "panoengine.train.rl.config_registry",
                                      "--config", "rl_heloco_qwen3_0_6b", "--lr=5e-6"])
     apply_lr(cfg)
-    assert [o.lr for o in cfg.trainer.optimizer.optimizers] == [5e-6]
+    assert [o.lr for o in cfg.trainer.optim.optimizer.optimizers] == [5e-6]

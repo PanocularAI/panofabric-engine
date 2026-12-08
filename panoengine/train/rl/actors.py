@@ -27,18 +27,17 @@ from datetime import timedelta
 import torch
 import torch.distributed as dist
 from monarch.actor import concurrent_endpoint
-from torch.distributed.tensor import distribute_tensor, DTensor
-
+from torch.distributed.tensor import DTensor, distribute_tensor
 from torchft.checkpointing.http_transport import HTTPTransport
 from torchft.local_sgd import DiLoCo
 from torchft.manager import Manager
 from torchft.process_group import ProcessGroupGloo
+from torchtitan.components.checkpointer.utils import canonical_fqn
+from torchtitan.config import TORCH_DTYPE_MAP
+from torchtitan.rl.actors.monarch.trainer import TrainerActor
 
 from panoengine.decentralized.relay import BackgroundPublisher
 from panoengine.train.export import install_from_env
-from torchtitan.components.checkpointer.utils import canonical_fqn
-from torchtitan.config import TORCH_DTYPE_MAP
-from torchtitan.rl.distributed.actors.trainer import TrainerActor
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +77,21 @@ class ServingExportTrainer(TrainerActor):
         super().__init__(*args, **kwargs)
         self._serving_export = install_from_env(self.engine, kwargs.get("hf_assets_path"))
 
+    @property
+    def model(self) -> torch.nn.Module:
+        """The trainer's model. These strategies run no pipeline parallelism,
+        so it is the engine's only model part."""
+        (model,) = self.engine.model_parts
+        return model
+
+    def _clear_inner_optimizer(self) -> None:
+        """Drop gradients and optimizer state after a discontinuous weight jump
+        (stale momentum would bias the next window)."""
+        optimizers = self.engine.optim.optimizers
+        optimizers.zero_grad(set_to_none=True)
+        for opt in optimizers:
+            opt.state.clear()
+
     @concurrent_endpoint
     async def finish_export(self) -> None:
         """Export the state training ended on (unless already exported) and wait for
@@ -115,12 +129,12 @@ class DiLoCoManagerTrainer(ServingExportTrainer):
         # behind after a failed all-reduce). Not exercised in a clean run.
         return {
             "model": self.model.state_dict(),
-            "inner_optim": self.engine.optimizers.optimizers[0].state_dict(),
+            "inner_optim": self.engine.optim.optimizers.optimizers[0].state_dict(),
         }
 
     def _diloco_load_state_dict(self, state_dict: dict) -> None:
         self.model.load_state_dict(state_dict["model"])
-        self.engine.optimizers.optimizers[0].load_state_dict(state_dict["inner_optim"])
+        self.engine.optim.optimizers.optimizers[0].load_state_dict(state_dict["inner_optim"])
 
     @concurrent_endpoint
     async def setup_diloco(
@@ -168,7 +182,7 @@ class DiLoCoManagerTrainer(ServingExportTrainer):
             init_sync=False,
         )
 
-        inner_optimizer = self.engine.optimizers.optimizers[0]
+        inner_optimizer = self.engine.optim.optimizers.optimizers[0]
         outer_optimizer = torch.optim.SGD(
             self.model.parameters(),
             lr=outer_lr,
@@ -294,7 +308,7 @@ class HeLoCoPolicyTrainer(ServingExportTrainer):
         mid-cycle fragment adopts, keeping the once-per-full-cycle clearing
         cadence the whole-model path has.
         """
-        train_dtype = TORCH_DTYPE_MAP[self.config.training.dtype]
+        train_dtype = TORCH_DTYPE_MAP[self.engine.precision.dtype]
         # Copy the incoming global theta straight into named_parameters() (same
         # keying as param_metadata / get_full_state_dict_cpu), redistributing
         # each full CPU tensor onto its param's mesh/placement. Avoids DCP
@@ -311,11 +325,11 @@ class HeLoCoPolicyTrainer(ServingExportTrainer):
                 if isinstance(ref, DTensor):
                     v = distribute_tensor(v, ref.device_mesh, ref.placements)
                 ref.copy_(v)
+        # The next push must read these weights, not the last step's.
+        self._mark_model_state_dict_ready_for_push()
 
         if clear_optimizer:
-            self.engine.optimizers.zero_grad(set_to_none=True)
-            for opt in self.engine.optimizers:
-                opt.state.clear()
+            self._clear_inner_optimizer()
         logger.info(
             "HeLoCoPolicyTrainer loaded global theta (policy_version=%d)",
             self.policy_version,
@@ -348,23 +362,22 @@ class SnapshotPolicyTrainer(ServingExportTrainer):
         Returns rank 0's ``{"started": bool, "reports": [...]}`` -- the uploads
         that finished since the last call -- and None on the other ranks.
 
-        Uses ``self.model.state_dict()`` — the SAME source ``push_model_state_dict``
-        stages for the generators — so the relay-published weights carry the exact
-        keys the worker's vLLM engine consumes on pull. In particular FusedQKVLinear's
-        state_dict hooks split the fused ``wqkv`` back into ``wq``/``wk``/``wv``,
-        the layout the generator load path expects; a ``named_parameters()`` dump
-        would instead emit the fused key and the worker would load mismatched
-        attention weights. DCP ``get_model_state_dict`` can't be used here — it
-        trips on FusedQKVLinear's synthetic keys during FQN resolution — so unshard
-        each DTensor with ``full_tensor()`` directly.
+        Publishes what ``push_model_state_dict`` would hand a co-located
+        generator (``_trainable_model_state_dict``), so the relay checkpoint
+        carries the exact keys the worker's engine loads. DCP
+        ``get_model_state_dict`` can't be used here -- it trips on synthetic
+        state-dict keys during FQN resolution -- so each DTensor is unsharded
+        with ``full_tensor()`` directly.
 
-        bf16 over the wire: halves every publish and every worker download.
-        Safe because relay checkpoints are a dead end -- workers use them only
-        as the generation behavior policy (the engine runs bf16 anyway) and
-        never train on or push back these weights, so unlike the trainer<->server
-        DiLoCo channel the cast can't compound. The IS-corrected loss stays
-        consistent: the recorded behavior logprobs come from the bf16 model that
-        actually generated. Cast before the gather, so it moves half the bytes."""
+        bf16 over the wire, except the keys the trainer's own push keeps in
+        their dtype (buffers, and parameters such as an fp32 lm_head): halves
+        every publish and every worker download. Safe because relay
+        checkpoints are a dead end -- workers use them only as the generation
+        behavior policy and never train on or push back these weights, so
+        unlike the trainer<->server DiLoCo channel the cast can't compound. The
+        IS-corrected loss stays consistent: the recorded behavior logprobs come
+        from the model that actually generated. Cast before the gather, so it
+        moves half the bytes."""
         keep = _replies_with_full_copy()
         if getattr(self, "_relay_publisher", None) is None:
             self._relay_publisher = BackgroundPublisher()
@@ -374,8 +387,12 @@ class SnapshotPolicyTrainer(ServingExportTrainer):
             dist.broadcast(busy, src=0)
         if busy.item():
             return {"started": False, "reports": publisher.take_reports()} if keep else None
-        for name, tensor in self.model.state_dict().items():
-            tensor = tensor.detach().to(torch.bfloat16)
+        state_dict = self._trainable_model_state_dict()
+        keep_dtype = self._preserve_dtype_keys(state_dict)
+        for name, tensor in state_dict.items():
+            tensor = tensor.detach()
+            if name not in keep_dtype:
+                tensor = tensor.to(torch.bfloat16)
             if isinstance(tensor, DTensor):
                 tensor = tensor.full_tensor()
             if keep:
@@ -411,7 +428,7 @@ class SnapshotPolicyTrainer(ServingExportTrainer):
         the inner optimizer state (stale momentum would bias the next window) but
         leave ``policy_version`` monotone so staleness tracking stays correct.
         """
-        train_dtype = TORCH_DTYPE_MAP[self.config.training.dtype]
+        train_dtype = TORCH_DTYPE_MAP[self.engine.precision.dtype]
         ref_sd = self.model.state_dict()
         to_load = {}
         for k, v in global_sd.items():
@@ -423,10 +440,8 @@ class SnapshotPolicyTrainer(ServingExportTrainer):
                 v = distribute_tensor(v, ref.device_mesh, ref.placements)
             to_load[k] = v
         self.model.load_state_dict(to_load, strict=False)
-
-        self.engine.optimizers.zero_grad(set_to_none=True)
-        for opt in self.engine.optimizers:
-            opt.state.clear()
+        self._mark_model_state_dict_ready_for_push()
+        self._clear_inner_optimizer()
         logger.info(
             "SnapshotPolicyTrainer loaded full theta (policy_version=%d)",
             self.policy_version,

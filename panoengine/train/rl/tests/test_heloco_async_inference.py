@@ -12,19 +12,18 @@
 # is faked.
 
 import asyncio
+import itertools
 import json
 import logging
-import itertools
 from types import SimpleNamespace
 
 import pytest
 import torch
 from aiohttp.test_utils import TestServer
 
-from panoengine.train.rl.config_registry import base_rl_config, wrap_replica
-
-from panoengine.decentralized.relay import RelayClient, RelayServer
 from panoengine.decentralized.parameter_server import _watch_and_publish
+from panoengine.decentralized.relay import RelayClient, RelayServer
+from panoengine.train.rl.config_registry import base_rl_config, wrap_replica
 from panoengine.train.rl.replicas import HeLoCoAsyncInferenceReplica
 
 
@@ -155,6 +154,8 @@ def make_replica():
     r._buffer = asyncio.Queue()
     r._num_dropped = 0
     r._last_known_revision = 10
+    r.generator_router = None  # as Controller.__init__ leaves it
+    r._producers_started = False
     return r
 
 
@@ -180,8 +181,10 @@ def test_window_sync_pushes_pseudograd_and_updates_revision_without_touching_gen
             loaded.append(sd)
 
         r.trainer = SimpleNamespace(
-            get_full_state_dict_cpu=_ep(get_full),
-            load_full_state_dict_cpu=_ep(load_full),
+            all_ranks=SimpleNamespace(
+                get_full_state_dict_cpu=_ep(get_full),
+                load_full_state_dict_cpu=_ep(load_full),
+            )
         )
         r._get_rank_0_value = lambda x: x
 
@@ -229,8 +232,10 @@ def test_window_sync_does_not_block_the_event_loop():
             del sd
 
         r.trainer = SimpleNamespace(
-            get_full_state_dict_cpu=_ep(get_full),
-            load_full_state_dict_cpu=_ep(load_full),
+            all_ranks=SimpleNamespace(
+                get_full_state_dict_cpu=_ep(get_full),
+                load_full_state_dict_cpu=_ep(load_full),
+            )
         )
         r._get_rank_0_value = lambda x: x
 
@@ -268,10 +273,10 @@ def test_window_sync_does_not_block_the_event_loop():
 
 # --------------------------------------------------------------------- #
 # End-to-end controller loop on fakes (mirrors the GPU smoke's shape) for
-# the PURE-LEARNER trainer: no generator, no generator_router, no
-# push_model_state_dict. Those attributes are deliberately never set, so if
-# any code path tried to touch a generator the test would AttributeError --
-# i.e. the test proves the trainer runs zero generation.
+# the PURE-LEARNER trainer: no generator router, and no
+# push_model_state_dict on the fake trainer -- if any code path tried to
+# refresh a generator the test would fail, i.e. it proves the trainer runs
+# zero generation.
 # --------------------------------------------------------------------- #
 
 
@@ -311,6 +316,11 @@ def test_train_end_to_end_pure_learner_on_fakes(caplog):
             rollout_stall_timeout_s=0,
         )
         r._policy_version = 0
+        # As Controller.__init__ leaves them: a pure learner spawns no generator.
+        r.generator_router = None
+        r._producers_started = False
+        r._pull_task = None
+        r._rollouter = SimpleNamespace(state_dict=dict)
         # Rollouts arrive tagged v1; the trainer's freshness reference is v1
         # too, so nothing is dropped for staleness.
         r._last_known_revision = 1
@@ -327,35 +337,47 @@ def test_train_end_to_end_pure_learner_on_fakes(caplog):
             loaded.append(sd)
 
         r.trainer = SimpleNamespace(
-            sync_log_step=_ep(lambda step: _areturn(None)),
-            forward_backward_steps=_ep(lambda mbs, n: _areturn({"loss/mean": 0.25})),
-            optimizer_step=_ep(
-                lambda: _areturn(SimpleNamespace(policy_version=next(versions)))
+            all_ranks=SimpleNamespace(
+                sync_log_step=_ep(lambda step: _areturn(None)),
+                optim_step=_ep(
+                    lambda resume_state: _areturn(
+                        SimpleNamespace(policy_version=next(versions))
+                    )
+                ),
+                get_full_state_dict_cpu=_ep(get_full),
+                load_full_state_dict_cpu=_ep(load_full),
+                finish_export=_ep(lambda: _areturn(None)),
             ),
-            get_full_state_dict_cpu=_ep(get_full),
-            load_full_state_dict_cpu=_ep(load_full),
-            finish_export=_ep(lambda: _areturn(None)),
+            by_dp_rank=[
+                SimpleNamespace(
+                    forward_backward=_ep(
+                        lambda columns, loss_counts, routing_counts: _areturn(
+                            {0: {"loss/mean": 0.25}}
+                        )
+                    )
+                )
+            ],
         )
         r._get_rank_0_value = lambda x: x
-        r.trainer_dp_degree = 1
-        # The current pipeline builds the training-sample builder + batcher from
-        # config in _build_sync_pipeline; this fake replica has no real config to
-        # build from, so no-op it and wire passthrough fakes: the builder passes
-        # each RolloutGroup through and the batcher returns one packed batch per
-        # group (one microbatch, valid-token count, generator policy versions).
-        r._build_sync_pipeline = lambda: None
-        r._training_sample_builder = SimpleNamespace(
-            build_from_group=lambda *, rollout_group: rollout_group
-        )
-        r._batcher = SimpleNamespace(
-            add_training_samples=lambda *, training_sample_group: (
-                SimpleNamespace(
-                    microbatches=["mb"],
-                    num_global_valid_tokens=4,
-                    min_policy_versions=[0],
-                ),
-                True,
-            )
+        # The training batch builder actor packs one batch per group (one
+        # microbatch grid, its token counts, the generator policy versions).
+        r.training_batch_builder = SimpleNamespace(
+            add_group=SimpleNamespace(
+                call_one=lambda *, rollout_group: _areturn(
+                    (
+                        SimpleNamespace(
+                            microbatch_groups=[[["mb"]]],
+                            global_loss_token_counts=[4],
+                            global_routing_token_counts=[4],
+                            min_policy_versions=[0],
+                            group_ids=[0],
+                        ),
+                        True,
+                    )
+                )
+            ),
+            maybe_release_oldest_batch=SimpleNamespace(broadcast=lambda: None),
+            sync_log_step=SimpleNamespace(broadcast=lambda step: None),
         )
 
         class _FakeClient:
@@ -396,9 +418,8 @@ def test_train_end_to_end_pure_learner_on_fakes(caplog):
         # The remote-rollout consumer ran and was cleaned up.
         assert r._queue_client.pops > 0
         assert r._remote_consumer_task.done()
-        # Never spawned a generator: the attribute was never set, and nothing
-        # touched it (else AttributeError would have failed train()).
-        assert not hasattr(r, "generator_router")
+        # Never spawned a generator.
+        assert r.generator_router is None
 
     asyncio.run(scenario())
 

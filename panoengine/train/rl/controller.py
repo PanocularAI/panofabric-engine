@@ -14,13 +14,11 @@
 #   RLTrainer            -- synchronous orchestration base. Subclasses the
 #                           async rl/ Controller to reuse its actor setup,
 #                           validation, and teardown, but replaces the 4-loop
-#                           run() with synchronous single-step primitives
+#                           run() with single-step primitives
 #                           (_collect_training_batch / _apply_training_batch)
-#                           for the windowed outer loops below. Trainer-actor
-#                           injection seam: Controller.setup_async resolves
-#                           the name ``TrainerActor`` from rl.controller's
-#                           module globals at spawn time, so replicas rebind
-#                           it (scoped monkeypatch) to spawn their subclass.
+#                           for the windowed outer loops below. The trainer
+#                           actor class is ``trainer_actor``, which replicas
+#                           override (EngineActorSystem spawns it).
 #   RLControllerMixin    -- the shared windowed train loop: LlamaRL-style
 #                           one-step-ahead generation/training overlap
 #                           (arXiv:2505.24034; safe under the IS-corrected
@@ -35,23 +33,21 @@
 
 import asyncio
 import dataclasses
-import itertools
 import json
 import logging
 import math
 import time
 from dataclasses import dataclass
 
-from panoengine.train.rl.train import setup_mesh_elastic_env
-from torchtitan.rl.distributed.weight_sync import WeightSyncManager
-from torchtitan.rl.controller import Controller
-from torchtitan.rl.observability.controller import compute_rollout_metrics
+from torchtitan.models.common.multimodal import MultimodalModel
+from torchtitan.rl.actors.monarch import system as _monarch_system
+from torchtitan.rl.actors.monarch.system import MonarchActorSystem
+from torchtitan.rl.controller.controller import Controller
 
-# Re-exported so config_registry keeps a single import site for the loss it
-# used to get from ``rl.trainer``; it now lives in the shared ``rl/losses``.
-from torchtitan.rl.losses import GRPOLoss  # noqa: F401  re-export: presets
-# and stored specs named this path back when the losses lived in the fork's RL tree.
-from torchtitan.rl.rollout import RolloutGroup
+# Re-exported: presets and stored specs import the loss from here.
+from torchtitan.rl.trainer.losses import GRPOLoss  # noqa: F401
+
+from panoengine.train.rl.actors import ServingExportTrainer
 
 logger = logging.getLogger(__name__)
 
@@ -60,11 +56,31 @@ def apply_lr(config) -> None:
     """Fold ``config.lr`` (if set) into every trainer optimizer, in place."""
     if getattr(config, "lr", None) is None:
         return
-    optimizer = config.trainer.optimizer
-    config.trainer.optimizer = dataclasses.replace(
-        optimizer,
-        optimizers=[dataclasses.replace(o, lr=config.lr) for o in optimizer.optimizers],
+    container = config.trainer.optim.optimizer
+    config.trainer.optim.optimizer = dataclasses.replace(
+        container,
+        optimizers=[dataclasses.replace(o, lr=config.lr) for o in container.optimizers],
     )
+
+
+class EngineActorSystem(MonarchActorSystem):
+    """Monarch's actor system, spawning ``trainer_actor`` as the trainer.
+
+    ``MonarchActorSystem.spawn_trainer`` spawns its module's ``TrainerActor``;
+    the strategies need their own subclass (export, DiLoCo and HeLoCo
+    endpoints), so the name is swapped for that one spawn."""
+
+    def __init__(self, config, *, trainer_actor, host_meshes=None):
+        super().__init__(config, host_meshes=host_meshes)
+        self._trainer_actor = trainer_actor
+
+    async def spawn_trainer(self, config, *, dp_degree, **kwargs):
+        upstream = _monarch_system.TrainerActor
+        _monarch_system.TrainerActor = self._trainer_actor
+        try:
+            return await super().spawn_trainer(config, dp_degree=dp_degree, **kwargs)
+        finally:
+            _monarch_system.TrainerActor = upstream
 
 
 class RLTrainer(Controller):
@@ -72,159 +88,188 @@ class RLTrainer(Controller):
 
     Reuses ``Controller.__init__`` (metrics/tokenizer/renderer/sampling/rollouter/recorder),
     ``Controller.setup_async`` (actor spawn + initial weight sync),
-    ``Controller.validate``, and ``Controller.close``. Adds synchronous
-    single-step primitives the windowed ``RLControllerMixin`` loop drives; the
-    async ``Controller.run`` is intentionally unused by decentralized_rl.
+    ``Controller.validate``, and ``Controller.close``. Adds single-step
+    primitives the windowed ``RLControllerMixin`` loop drives; the async
+    ``Controller.run`` is intentionally unused by decentralized_rl.
     """
+
+    #: The trainer actor this strategy spawns. Every strategy's trainer has the
+    #: serving export, which train() calls at the end.
+    trainer_actor = ServingExportTrainer
 
     @dataclass(kw_only=True, slots=True)
     class Config(Controller.Config):
         """decentralized_rl replicas subclass this."""
 
         lr: float | None = None
-        """Learning rate for every trainer optimizer. The control plane's knob:
-        upstream hides the optimizer list from the CLI (``tyro.conf.Suppress``)."""
+        """Learning rate for every trainer optimizer: the control plane's knob,
+        since a preset's optimizer list is no flag-settable field."""
 
     def __init__(self, config: "RLTrainer.Config"):
         apply_lr(config)
         super().__init__(config)
-
-    def _build_sync_pipeline(self) -> None:
-        """Build the rollout→sample→batch pipeline components used by the
-        synchronous loop. Mirrors what ``Controller.run`` builds inline for the
-        async loops, but stores them on ``self`` so the windowed loop can call
-        them one step at a time. Must run after ``setup_async`` (needs
-        ``self.trainer_dp_degree``)."""
-        async_loop = self.config.async_loop
-        self._training_sample_builder = async_loop.training_sample_builder.build()
-        training = self.config.trainer.training
-        self._batcher = async_loop.batcher.build(
-            num_tokens_per_microbatch_per_dp_rank=(
-                training.num_tokens_per_microbatch_per_dp_rank
-            ),
-            max_context_length=training.max_context_length,
-            num_prompts_per_train_step=async_loop.num_prompts_per_train_step,
-            dp_degree=self.trainer_dp_degree,
-            pad_id=self.tokenizer.eos_id,
-        )
-        self._generate_fn = self._make_generate_fn(metrics_prefix="generator")
-        self._group_counter = itertools.count()
-        # Local-generation replicas source groups from the upstream async
-        # producer pipeline (RolloutGroupWorkBuffer + one rollout worker per
-        # slot + data input) instead of the serial one-group-at-a-time path:
-        # serial collection left the vLLM engines at group_size sequences in
-        # flight (~2% of the sized rollout_concurrency budget) and paid
-        # sum(group latencies) per step where the pipeline pays max().
-        # Pure learners (num_generators == 0) have no local generation to
-        # pipeline; they keep consuming their remote queue.
+        # Whether the rollout producers run, and the previous step's weight
+        # pull into the generators (None before the first step).
         self._producers_started = False
+        self._pull_task: asyncio.Task | None = None
+
+    async def _build_actor_system(self):
+        return EngineActorSystem(
+            self.config.actor_system, trainer_actor=self.trainer_actor
+        )
 
     def _start_producers_if_local_generation(self) -> None:
         """Start the rollout producer pipeline (after pre-training validation,
-        so validation runs on idle engines, matching Controller.run's order)."""
+        so validation runs on idle engines, matching Controller.run's order).
+        Pure learners (num_generators == 0) consume a remote queue instead."""
         # getattr: pure-learner fakes in the tests carry a bare namespace config.
         if getattr(self.config, "num_generators", 0) > 0:
             self._start_rollout_producers()
-            # Overlaps each step's weight handoff (push -> pull -> slot
-            # release) with the next step's fwd/bwd, as upstream's
-            # _trainer_loop does.
-            self._weight_sync = WeightSyncManager(
-                trainer=self.trainer,
-                generator_router=self.generator_router,
-                group_buffer=self._group_buffer,
-                num_prompts_per_train_step=(
-                    self.config.async_loop.num_prompts_per_train_step
-                ),
-            )
             self._producers_started = True
 
     async def _stop_producers_if_started(self) -> None:
-        # getattr: pure learners override _build_sync_pipeline and never set
-        # the flag, and there is nothing to stop for them.
-        if getattr(self, "_producers_started", False):
+        if self._producers_started:
             self._producers_started = False
-            # Land the last step's overlapped handoff first: its release
-            # touches the buffer this is about to close.
-            await self._weight_sync.wait_inflight_push_pull()
+            # Land the last step's pull first: its slot release touches the
+            # buffer this is about to close.
+            await self._settle_weight_sync()
             await self._stop_rollout_producers()
 
-    async def _rollout_one_group(self, *, sampling, step: int) -> RolloutGroup:
-        """Generate + score one rollout group synchronously (the synchronous
-        analogue of ``Controller._rollout_loop``'s body). Records the raw group
-        for inspection before any downstream drop."""
-        async_loop = self.config.async_loop
-        group = await self._rollouter.run_group_rollouts(
-            generate_fn=self._generate_fn,
-            sample=self._rollouter.get_training_sample(),
-            group_id=next(self._group_counter),
-            group_size=async_loop.num_samples_per_prompt,
-            sampling=sampling,
-        )
-        group.metrics = compute_rollout_metrics(
-            prefix="rollout", rollouts=group.rollouts
-        )
-        self.rollout_recorder.record(is_validation=False, rollout_groups=[group])
-        return group
-
     async def _collect_training_batch(self, step: int):
-        """Collect rollout groups and pack exactly one ``TrainingBatch``.
+        """Take finished rollout groups off the shared buffer and pack exactly
+        one ``TrainingBatch``. Returns ``(packed_batch, rollout_groups)``; the
+        groups are kept for the reward metric in the per-window log line.
 
-        Feeds each group through ``TrainingSampleBuilder`` and the packing
-        ``Batcher`` (main's pipeline) until the batcher yields a batch — that
-        happens once ``num_prompts_per_train_step`` trainable groups have
-        accumulated. Returns ``(packed_batch, rollout_groups)``; the groups are
-        kept for the reward metric in the per-window log line.
-
-        With the producer pipeline running, groups come out of the shared
-        ``RolloutGroupWorkBuffer`` (windowed FIFO, generated concurrently by
-        the rollout workers); the serial ``_rollout_one_group`` path remains
-        only as the no-pipeline fallback. Untrainable groups release their
-        buffer slot immediately (upstream ``_batcher_loop`` contract); trained
-        slots are released after the post-step generator refresh, preserving
-        the born-fresh invariant.
-        """
-        rollout_groups: list[RolloutGroup] = []
+        Groups come out of upstream's ``RolloutGroupWorkBuffer`` (windowed
+        FIFO, generated concurrently by its rollout loops) and go through the
+        training batch builder actor, which packs once
+        ``num_prompts_per_train_step`` trainable groups have accumulated.
+        Untrainable groups release their buffer slot at once (upstream's
+        _training_batch_builder_loop contract); trained slots are released
+        after the next weight pull, preserving born-fresh."""
+        del step
+        rollout_groups = []
         packed = None
         while packed is None:
-            if self._producers_started:
-                group = await self._group_buffer.take_finalized()
-                if group is None:
-                    raise RuntimeError(
-                        "rollout group buffer closed while a training batch "
-                        "was still being collected"
-                    )
-            else:
-                group = await self._rollout_one_group(
-                    sampling=self._sampling, step=step
+            group = await self._group_buffer.take_finalized()
+            if group is None:
+                raise RuntimeError(
+                    "rollout group buffer closed while a training batch "
+                    "was still being collected"
                 )
             rollout_groups.append(group)
-            training_sample_group = self._training_sample_builder.build_from_group(
+            packed, trainable = await self.training_batch_builder.add_group.call_one(
                 rollout_group=group
             )
-            packed, trainable = self._batcher.add_training_samples(
-                training_sample_group=training_sample_group
-            )
-            if self._producers_started and not trainable:
+            if not trainable:
                 await self._group_buffer.release_active_groups(
                     1, reason="untrainable_group"
                 )
         return packed, rollout_groups
 
-    async def _apply_training_batch(self, packed):
-        """Run fwd/bwd over the step's microbatches, then the optimizer step.
-        Returns the rank-0 optim result (``.policy_version``, ``.metrics``) plus
-        the step's mean loss for the divergence guard / log line."""
-        fwd_bwd = self._get_rank_0_value(
-            await self.trainer.forward_backward_steps.call(
-                packed.microbatches, packed.num_global_valid_tokens
+    async def _forward_backward(self, packed) -> float:
+        """One training batch's forward/backward on every DP rank (each gets
+        its column of the microbatch grid, as upstream's _trainer_loop sends
+        it). Returns the mean loss."""
+        try:
+            results = await asyncio.gather(
+                *(
+                    trainer_at_dp_rank.forward_backward.call(
+                        [[row[dp_rank] for row in group] for group in packed.microbatch_groups],
+                        packed.global_loss_token_counts,
+                        packed.global_routing_token_counts,
+                    )
+                    for dp_rank, trainer_at_dp_rank in enumerate(self.trainer.by_dp_rank)
+                )
+            )
+        finally:
+            # Every rank has read its column (or the step failed).
+            self.training_batch_builder.maybe_release_oldest_batch.broadcast()
+        # Under PP only the last stage's ranks compute the loss.
+        metrics = next(r for r in results[0].values() if r is not None)
+        return metrics["loss/mean"]
+
+    async def _optim_step(self):
+        """The optimizer step; returns rank 0's output (``.policy_version``,
+        ``.metrics``). The rollouter's state rides the checkpoint it may save."""
+        return self._get_rank_0_value(
+            await self.trainer.all_ranks.optim_step.call(
+                resume_state=self._rollouter.state_dict()
             )
         )
-        if getattr(self, "_producers_started", False):
-            # The previous step's overlapped weight push must land before this
-            # optimizer step mutates the weights (upstream _trainer_loop order).
-            await self._weight_sync.wait_prev_push()
-        optim_output = self._get_rank_0_value(await self.trainer.optimizer_step.call())
-        return optim_output, fwd_bwd["loss/mean"]
+
+    async def _apply_training_batch(self, packed):
+        """Forward/backward, then the optimizer step unless the loss diverged.
+        Returns ``(optim_output or None, loss)``."""
+        loss = await self._forward_backward(packed)
+        if not math.isfinite(loss):
+            return None, loss  # never step on a non-finite loss (upstream breaks here too)
+        if self._producers_started:
+            # Consumed groups may be left out of the next checkpoint's replay.
+            self._rollouter.commit_training_sample_ids(packed.group_ids)
+        return await self._optim_step(), loss
+
+    async def _pull_and_release(self, version: int) -> None:
+        """Load ``version`` into every generator, then admit the next rollout
+        groups: a new rollout starts on the current policy (born-fresh)."""
+        await self.generator_router.pull_model_state_dict.call_one(version)
+        await self._group_buffer.release_active_groups(
+            self.config.async_loop.num_prompts_per_train_step, reason="trained"
+        )
+
+    async def _settle_weight_sync(self) -> None:
+        """Wait for the in-flight weight pull, if any."""
+        task, self._pull_task = self._pull_task, None
+        if task is not None:
+            await task
+
+    async def _refresh_generators(self, version: int) -> None:
+        """Hand the just-updated policy to this replica's generators, as
+        upstream's _trainer_loop does: the previous pull must land before the
+        push overwrites what it reads; the push is awaited; the pull and the
+        slot release then overlap the next step's forward/backward."""
+        await self._settle_weight_sync()
+        await self.trainer.all_ranks.push_model_state_dict.call()
+        self._pull_task = asyncio.create_task(self._pull_and_release(version))
+
+    async def _sync_log_step(self, step: int) -> None:
+        """Tell every actor which step its logs belong to."""
+        await self.trainer.all_ranks.sync_log_step.call(step)
+        # Not awaited: it would wait behind an in-flight add_group.
+        self.training_batch_builder.sync_log_step.broadcast(step)
+        if self.generator_router is not None:
+            await self.generator_router.sync_log_step.call_one(step)
+            await self._rollouter.sync_log_step(step)
+
+    def _training_batch_builder_kwargs(self) -> dict:
+        """What ``Controller.setup_async`` builds the training batch builder
+        with, for a strategy that spawns it without the rest of that setup."""
+        config = self.config
+        parallelism = config.trainer.parallelism
+        model = config.trainer.model
+        return {
+            "num_tokens_per_microbatch_per_dp_rank": (
+                config.trainer.training.num_tokens_per_microbatch_per_dp_rank
+            ),
+            "max_context_length": model.max_context_length,
+            "num_prompts_per_train_step": config.async_loop.num_prompts_per_train_step,
+            "dp_degree": self.trainer_dp_degree,
+            "num_pp_microbatches": (
+                parallelism.num_pp_microbatches
+                if parallelism.pipeline_parallel_degree > 1
+                else 1
+            ),
+            "pad_id": self.tokenizer.eos_id,
+            "temperature": self._sampling.temperature,
+            "num_topk_logprobs": config.num_topk_logprobs,
+            "replays_kept_sets": config.generator.sampling.filters_vocab,
+            "build_mrope_positions": (
+                isinstance(model, MultimodalModel.Config) and model.uses_mrope_positions
+            ),
+            "output_dir": config.dump_folder,
+            "enable_structured_logging": config.trainer.debug.enable_structured_logging,
+            "vision_processor": config.vision_processor,
+        }
 
 
 # Why an RL run that stopped on a diverged loss has no export of its last state (shown
@@ -258,38 +303,22 @@ class RLControllerMixin:
         work only; no trainer-mesh fwd/bwd). Launched one step ahead of the
         previous step's trainer-mesh work by _run_window's pipeline.
 
-        Uses the upstream rollout→sample→batch pipeline (RolloutGroup ->
-        TrainingSampleBuilder -> Batcher.add_training_samples) provided by the
-        RLTrainer base as ``_collect_training_batch``. Returns
-        ``(packed_batch, rollout_groups)``; the groups are kept for the reward
-        metric in the per-window log line."""
-        await self.trainer.sync_log_step.call(step)
-        # InterGeneratorRouter is a monarch Actor: reach it through its
-        # @concurrent_endpoint (a single-actor mesh, hence call_one), never by
-        # calling the implementation directly. Upstream privatized those to
-        # _fanout/_pull_model_state_dict when it actorized the router, and an
-        # ActorEndpoint has no __call__ -- a direct call raises
-        # "ActorEndpoint object is not callable" at the first co-located step.
-        # The endpoint also sets the router process's own step counter, which
-        # _fanout alone skipped.
-        await self.generator_router.sync_log_step.call_one(step)
+        Returns ``(packed_batch, rollout_groups)`` from the RLTrainer base's
+        ``_collect_training_batch``; the groups are kept for the reward metric
+        in the per-window log line."""
+        await self._sync_log_step(step)
         return await self._collect_training_batch(step)
 
     async def _train_on(self, packed, rollout_groups) -> dict:
-        """forward_backward_steps + optimizer_step + generator weight refresh
-        (trainer-mesh work)."""
+        """forward/backward + optimizer step + generator weight refresh
+        (trainer-mesh work). A non-finite loss skips the step and the refresh;
+        the window loop stops on it."""
         pre_optim_policy_version = self._policy_version
 
         optim_output, last_loss = await self._apply_training_batch(packed)
-        self._policy_version = optim_output.policy_version
-        if getattr(self, "_producers_started", False):
-            # Overlap this step's push -> pull -> buffer-slot release with the
-            # next step's fwd/bwd (upstream _trainer_loop's WeightSyncManager
-            # pattern; the manager's release-after-pull keeps born-fresh).
-            await self._weight_sync.wait_prev_pull()
-            self._weight_sync.start_async_push_pull(version=self._policy_version)
-        else:
-            await self._refresh_generators()
+        if optim_output is not None:
+            self._policy_version = optim_output.policy_version
+            await self._refresh_generators(self._policy_version)
 
         rewards = [
             r.reward for g in rollout_groups for r in g.rollouts if r.reward is not None
@@ -323,16 +352,6 @@ class RLControllerMixin:
             pre_optim_policy_version - min(min_policy_versions)
             if min_policy_versions
             else 0
-        )
-
-    async def _refresh_generators(self) -> None:
-        """Bring this replica's generators up to the just-updated local policy:
-        stage the trainer weights, then drain-and-pull every engine. Overridden
-        by controllers that decouple the pull from the train step
-        (AsyncInferenceReplica stages only; its producers pull per-round)."""
-        await self.trainer.push_model_state_dict.call()
-        await self.generator_router.pull_model_state_dict.call_one(
-            self._policy_version
         )
 
     # ------------------------------------------------------------------ #
@@ -396,19 +415,10 @@ class RLControllerMixin:
     # Validation on a fixed eval set.
     # ------------------------------------------------------------------ #
 
-    def _reset_validation_set(self) -> None:
-        """Rebuild the validation dataset so every pass scores the same fixed
-        prompts. Without this, the iterator draws fresh random samples each
-        call, making the validation curve reflect prompt difficulty rather
-        than learning progress."""
-        self._rollouter._validation_dataset = (
-            self.config.rollouter.validation_dataset.build()
-        )
-
     async def _validate_fixed(self, step: int):
-        """validate() on the fixed eval set. Greedy reward on this set is the
-        metric that should trend up; train rollout reward is noisy/exploratory."""
-        self._reset_validation_set()
+        """validate() on the held-out set; upstream rebuilds it on every call,
+        so every pass scores the same prompts. Greedy reward on this set is
+        the metric that should trend up; train rollout reward is noisy."""
         return await self.validate(step=step)
 
     def _aggregate_validation(self, metrics) -> dict:
@@ -475,10 +485,6 @@ class RLControllerMixin:
         rid = cfg.replica_id
         self._sync_every = cfg.sync_every
 
-        # Build the synchronous rollout->sample->batch pipeline now that
-        # setup_async has run (it needs self.trainer_dp_degree).
-        self._build_sync_pipeline()
-
         logger.info("[replica %d] pre-training validation", rid)
         pre_acc = self._aggregate_validation(await self._validate_fixed(0))
 
@@ -532,8 +538,8 @@ class RLControllerMixin:
                     if getattr(self, "_producers_started", False):
                         await self._group_buffer.pause()
                         # The merge reads/replaces trainer weights: the last
-                        # step's overlapped push/pull must settle first.
-                        await self._weight_sync.wait_inflight_push_pull()
+                        # step's overlapped pull must settle first.
+                        await self._settle_weight_sync()
                     extra = await self._window_sync(t0)
                     sync_failures = 0
                 except Exception:
@@ -612,12 +618,12 @@ class RLControllerMixin:
                 # The state it stopped on is not to be served: its checkpoint says
                 # so, unless that step's export already ran (a no-op unless the
                 # control plane asked for exports). Producers are idle by now.
-                await self.trainer.stop_export.call(STOPPED_ON_DIVERGENCE)
+                await self.trainer.all_ranks.stop_export.call(STOPPED_ON_DIVERGENCE)
                 return
             await self._train_teardown()
             # The serving export of the state training ended on (a no-op unless the
             # control plane asked for one): every strategy's trainer actor has it.
-            await self.trainer.finish_export.call()
+            await self.trainer.all_ranks.finish_export.call()
             logger.info("[replica %d] post-training validation", rid)
             post_acc = self._aggregate_validation(
                 await self._validate_fixed(global_step)
@@ -636,7 +642,7 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
     implement ``_next_rollout_batch`` (the queue source), ``_staleness_reference``
     (the version this replica compares consumed rollouts against), and
     ``_window_sync`` (their coordination), and call ``_spawn_trainer_only`` from
-    their ``setup_async``."""
+    their ``setup_async``, with ``trainer_actor`` set to their trainer class."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(RLTrainer.Config):
@@ -678,19 +684,8 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
         def __post_init__(self):
             # A pure learner runs no local generator, so the base Controller
             # config's generator-centric validations (num_generators>=1,
-            # generator checkpoint/hot_swap/cudagraph/batch_invariant-generator)
-            # don't apply. Do the trainer-side essential the base would
-            # otherwise do: the SP-divisibility check.
-            if self.trainer.parallelism.enable_sequence_parallel:
-                sp_degree = self.trainer.parallelism.tensor_parallel_degree
-                max_context_length = self.trainer.training.max_context_length
-                if sp_degree > 1 and max_context_length % sp_degree != 0:
-                    raise ValueError(
-                        "training.max_context_length "
-                        f"({max_context_length}) must be divisible "
-                        f"by sequence parallel degree ({sp_degree})."
-                    )
-
+            # sampling, the weight transport) don't apply; the trainer's model
+            # is validated when the trainer builds it.
             if self.sync_every < 1:
                 raise ValueError(f"sync_every must be >= 1, got {self.sync_every}")
             if (self.num_outer_steps > 0) == (self.train_seconds > 0):
@@ -714,38 +709,34 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
     # Generator-less actor spawn.
     # ------------------------------------------------------------------ #
 
-    async def _spawn_trainer_only(
-        self, *, trainer_mesh, generator_meshes, policy_trainer_cls
-    ):
-        """Spawn ONLY the trainer actor (one learner GPU, ``policy_trainer_cls``)
-        -- no generator mesh, no GeneratorRouter, no TorchStore. ``generator_meshes``
-        must be empty (train.py spawns none when num_generators=0); it's accepted
-        only to match the launcher's setup_async signature. ``generator_router``
-        stays None (from RLTrainer.__init__), which close() tolerates."""
+    async def _spawn_trainer_only(self) -> None:
+        """Spawn ONLY the trainer actor (``trainer_actor``) and the training
+        batch builder -- no generators, no router, no weight transport.
+        ``generator_router`` stays None, which close() tolerates."""
         cfg = self.config
-        if generator_meshes:
-            raise ValueError(
-                "a pure learner spawns no generators, but "
-                f"{len(generator_meshes)} generator mesh(es) were provisioned; "
-                "set num_generators=0"
-            )
-        trainer_parallelism = cfg.trainer.parallelism
-        dp_shard = max(trainer_parallelism.data_parallel_shard_degree, 1)
-        self.trainer_dp_degree = (
-            trainer_parallelism.data_parallel_replicate_degree * dp_shard
+        parallelism = cfg.trainer.parallelism
+        self.trainer_dp_degree = parallelism.data_parallel_replicate_degree * max(
+            parallelism.data_parallel_shard_degree, 1
         )
-        self._proc_meshes = [trainer_mesh]
-        await setup_mesh_elastic_env(trainer_mesh)
-        self.trainer = trainer_mesh.spawn(
-            "trainer",
-            policy_trainer_cls,
+        self.actor_system = await self._build_actor_system()
+        await self.actor_system.provision(
+            trainer_parallelism=parallelism,
+            generator_parallelism=cfg.generator.parallelism,
+            num_generators=0,
+        )
+        self.trainer = await self.actor_system.spawn_trainer(
             cfg.trainer,
-            model_config=cfg.model,
+            dp_degree=self.trainer_dp_degree,
+            precision=cfg.precision,
             hf_assets_path=cfg.hf_assets_path,
-            generator_dtype=cfg.generator.model_dtype,
-            compile_config=cfg.compile,
-            max_num_documents=cfg.async_loop.batcher.max_num_documents,
+            max_num_documents=cfg.async_loop.training_batch_builder.max_num_documents,
             output_dir=cfg.dump_folder,
+        )
+        self.training_batch_builder = (
+            await self.actor_system.spawn_training_batch_builder(
+                cfg.async_loop.training_batch_builder,
+                **self._training_batch_builder_kwargs(),
+            )
         )
 
     # ------------------------------------------------------------------ #
@@ -838,11 +829,9 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
         _run_window's always-on pipeline overlaps this pop+build+batch with
         training instead of driving local generation.
 
-        Uses the upstream pipeline (TrainingSampleBuilder -> Batcher) provided
-        by the RLTrainer base: each surviving remote group is built into a
-        training-sample group and fed to the packing batcher until it yields a
-        batch. Returns ``(packed_batch, rollout_groups)``."""
-        await self.trainer.sync_log_step.call(step)
+        Each surviving remote group goes to the training batch builder actor
+        until it packs a batch. Returns ``(packed_batch, rollout_groups)``."""
+        await self._sync_log_step(step)
         rollout_groups = []
         packed = None
         # Silent-hang guard (training_sample_builder's own TODO(robustness)): if
@@ -879,11 +868,8 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
                 self._warn_if_starved(step, seen, stale, untrainable)
                 continue
             rollout_groups.append(group)
-            training_sample_group = self._training_sample_builder.build_from_group(
+            packed, trainable = await self.training_batch_builder.add_group.call_one(
                 rollout_group=group
-            )
-            packed, trainable = self._batcher.add_training_samples(
-                training_sample_group=training_sample_group
             )
             if not trainable:
                 untrainable += 1
@@ -955,7 +941,7 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
             else 0
         )
 
-    async def _refresh_generators(self) -> None:
+    async def _refresh_generators(self, version: int) -> None:
         """No-op: there is no local generator to refresh (the remote workers
         pull weights from the relay tier, out of band from the train step)."""
 

@@ -180,6 +180,12 @@ def _has_weights(assets_path: str | None) -> bool:
     return any(next(d.glob(g), None) is not None for g in _WEIGHT_GLOBS)
 
 
+def global_model_config(replica_config):
+    """The model config of the replicas a parameter server serves: an RL
+    replica's is its trainer's, a pretrain one's is top-level."""
+    return getattr(replica_config, "trainer", replica_config).model
+
+
 def build_global_model(model_config, hf_assets_path: str) -> nn.Module:
     """Build the authoritative *unsharded fp32 CPU* global model.
 
@@ -713,7 +719,9 @@ def main() -> None:
     if args.hf_assets_path:
         cfg_args.append(f"--hf_assets_path={args.hf_assets_path}")
     replica_cfg = EngineConfigLoader().load(cfg_args)
-    model = build_global_model(replica_cfg.model, replica_cfg.hf_assets_path)
+    model = build_global_model(
+        global_model_config(replica_cfg), replica_cfg.hf_assets_path
+    )
     param_names, _, _ = param_metadata(model)
 
     server = build_server(

@@ -27,17 +27,17 @@ import sys
 from typing import Any
 
 import verifiers.v1 as vf
-from verifiers.v1.dialects.chat import message_to_wire
-
-from torchtitan.rl.examples.verifiers import (
-    GenerationServer,
+from torchtitan.rl.examples.verifiers.data import VerifiersTaskDataset
+from torchtitan.rl.examples.verifiers.generation_server import GenerationServer
+from torchtitan.rl.examples.verifiers.rollouter import (
     RewardFromVerifiers,
-    VerifiersEnvServer,
-    VerifiersRollouter,
-    VerifiersTaskDataset,
+    VerifiersRolloutWorker,
 )
-from torchtitan.rl.examples.verifiers.data import register_local_taskset_alias
-from torchtitan.rl.rubric import Rubric
+from torchtitan.rl.examples.verifiers.worker_setup import register_local_taskset_alias
+from torchtitan.rl.rollout.data import IterableRolloutDataLoader
+from torchtitan.rl.rollout.rollouter import Rollouter
+from torchtitan.rl.rollout.rubric import Rubric
+from verifiers.v1.dialects.chat import message_to_wire
 
 
 class AgentHarness(vf.Harness[vf.HarnessConfig]):
@@ -86,8 +86,8 @@ def _local(taskset: vf.TasksetConfig) -> vf.TasksetConfig:
 
     Verifiers resolves a taskset (and the harness it exports) by a plain module
     name; an overlay's ``models.<pkg>.<mod>`` is dotted, which its lookup
-    rejects. torchtitan registers the alias here and again in the env-server
-    process it spawns.
+    rejects. torchtitan registers the alias here and again in each rollout
+    worker process, which loads the environment.
 
     The module must also export a Harness: Verifiers falls back to its built-in
     ``bash`` harness for a taskset that ships none, which hands the model a
@@ -110,29 +110,34 @@ def verifiers_rollouter(
     max_rollout_tokens: int,
     validation_taskset: vf.TasksetConfig | None = None,
     max_turns: int | None = None,
-    num_env_workers: int = 1,
-    max_concurrent: int | None = None,
     error_reward: float = 0.0,
-) -> VerifiersRollouter.Config:
+) -> Rollouter.Config:
     """A rollouter whose episodes run in your taskset's harness.
 
     ``taskset`` is your ``vf.TasksetConfig`` subclass instance; its module must
     export the Taskset and the AgentHarness. ``max_rollout_tokens`` bounds a
     prompt (the whole conversation so far) -- keep it within the preset's
-    ``seq_len``. ``validation_taskset`` defaults to ``taskset`` in fixed order.
-    ``num_env_workers`` / ``max_concurrent`` size Verifiers' env-server pool:
-    episodes run concurrently on asyncio inside each worker, so raise them only
-    when the agent loop itself is CPU-bound.
+    ``seq_len``. ``validation_taskset`` defaults to ``taskset`` in fixed order;
+    it must share the training taskset's task class and config, because each
+    rollout worker loads one environment, built from ``taskset``. Episodes run
+    concurrently inside the rollout worker processes.
     """
     train = _local(taskset)
     validation = _local(validation_taskset or taskset)
-    return VerifiersRollouter.Config(
-        train_dataset=VerifiersTaskDataset.Config(verifiers_taskset=train, seed=42),
+    return Rollouter.Config(
+        training_dataloader=IterableRolloutDataLoader.Config(
+            dataset=VerifiersTaskDataset.Config(verifiers_taskset=train, seed=42)
+        ),
         validation_dataset=VerifiersTaskDataset.Config(
             verifiers_taskset=validation, seed=99, shuffle=False
         ),
-        verifiers_env_server=VerifiersEnvServer.Config(
+        worker=VerifiersRolloutWorker.Config(
+            rubric=Rubric.Config(
+                reward_fns=[RewardFromVerifiers.Config(weight=1.0)],
+                error_reward=error_reward,
+            ),
             environment=vf.SingleAgentEnvConfig(
+                taskset=train,
                 agent=vf.AgentConfig(
                     # The harness runs in-process, but every episode still gets
                     # a runtime; the default (Prime) would provision a cloud box.
@@ -142,15 +147,8 @@ def verifiers_rollouter(
                     harness=None,
                 ),
             ),
-            serve=vf.ServeConfig(
-                pool=vf.StaticPoolConfig(num_workers=num_env_workers),
-                address="tcp://127.0.0.1:0",
-                max_concurrent=max_concurrent,
+            generation_server=GenerationServer.Config(
+                max_rollout_tokens=max_rollout_tokens
             ),
         ),
-        rubric=Rubric.Config(
-            reward_fns=[RewardFromVerifiers.Config(weight=1.0)],
-            error_reward=error_reward,
-        ),
-        generation_server=GenerationServer.Config(max_rollout_tokens=max_rollout_tokens),
     )

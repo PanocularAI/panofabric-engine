@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from panoengine.train.cli import EngineConfigLoader, parse_flags
+from panoengine.train.cli import EngineConfigLoader, parse_flags, preset_flags, presets
 from panoengine.train.metrics import StdoutJsonLogger
 
 BASE = ["--module", "models.llama3", "--config", "llama3_debugmodel"]
@@ -96,3 +96,19 @@ def test_every_run_prints_pfmetrics_lines(caplog):
     with caplog.at_level(logging.INFO):
         StdoutJsonLogger(StdoutJsonLogger.Config()).log({"loss": 1.5}, step=4)
     assert 'PFMETRICS {"loss": 1.5, "step": 4}' in caplog.text
+
+
+def test_preset_flags_lists_what_the_loader_takes():
+    assert presets("models.llama3") == ["llama3_8b", "llama3_debugmodel"]
+    flags = preset_flags("models.llama3", "llama3_debugmodel")
+    for flag in (
+        "training.steps", "optim.max_norm", "optim.lr_scheduler.warmup_steps",
+        "parallelism", "activation_remat",  # a section takes none
+        "seq_len",  # a recipe parameter
+        "activation_checkpoint.mode", "activation_remat.*",
+        "output-dir", "resume-step",  # launch options
+    ):
+        assert flag in flags, flag
+    assert "training.max_norm" not in flags  # optim.max_norm upstream
+    _load("--seq_len=64", "--optim.max_norm=0.5", "--activation_remat=none")
+

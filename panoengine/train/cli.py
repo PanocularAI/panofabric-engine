@@ -34,6 +34,7 @@ import json
 import sys
 import types
 import typing
+from collections.abc import Iterator
 from typing import Any, Literal
 
 from torchtitan.config import ConfigLoader, Configurable
@@ -41,7 +42,14 @@ from torchtitan.config.override import OverrideConfig, parse_cli_imports
 
 from panoengine.train.metrics import StdoutJsonLogger
 
-__all__ = ["EngineConfigLoader", "apply_flags", "main", "parse_flags"]
+__all__ = [
+    "EngineConfigLoader",
+    "apply_flags",
+    "main",
+    "parse_flags",
+    "preset_flags",
+    "presets",
+]
 
 _TRUE = {"true", "1", "yes", "on"}
 _FALSE = {"false", "0", "no", "off"}
@@ -285,6 +293,62 @@ def _add_stdout_metrics(config: Any) -> None:
         isinstance(c, StdoutJsonLogger.Config) for c in loggers
     ):
         loggers.append(StdoutJsonLogger.Config())
+
+
+def presets(module: str) -> list[str]:
+    """The presets in ``module``'s config registry: its own public functions
+    that need no arguments."""
+    registry = _registry(module)
+    imported = importlib.import_module(registry)
+    return sorted(
+        name
+        for name, fn in inspect.getmembers(imported, inspect.isfunction)
+        if not name.startswith("_")
+        and fn.__module__ == registry
+        and not any(
+            p.default is p.empty and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+            for p in inspect.signature(fn).parameters.values()
+        )
+    )
+
+
+def preset_flags(
+    module: str, name: str, inputs: list[tuple[str, str | None]] | None = None
+) -> list[str]:
+    """Every flag this loader takes for preset ``name`` of ``module``: the
+    launch options, the recipe's parameters, and each field path of the
+    config the recipe builds (a section's own path too, which takes ``none``).
+    ``activation_remat.*`` stands for the fields of whichever policy
+    ``--activation_checkpoint.mode`` picks.
+
+    A caller that cannot import the engine checks flags against this list.
+    ``inputs`` are flags the build itself needs, such as ``--hf_model`` for a
+    preset that reads its model from an HF repo.
+    """
+    registry = _registry(module)
+    params = inspect.signature(_config_fn(registry, name)).parameters.values()
+    config, _ = _build(registry, name, inputs or [])
+    flags = {
+        *(
+            option[2:]
+            for action in EngineConfigLoader._parser()._actions
+            for option in action.option_strings
+            if option.startswith("--")
+        ),
+        *(p.name for p in params if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)),
+        *_field_paths(config),
+    }
+    if _has_field(config, "activation_remat"):
+        flags |= {"activation_checkpoint.mode", "activation_remat.*"}
+    return sorted(flags)
+
+
+def _field_paths(obj: Any, prefix: str = "") -> Iterator[str]:
+    for field in dataclasses.fields(obj):
+        value = getattr(obj, field.name)
+        yield prefix + field.name
+        if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            yield from _field_paths(value, f"{prefix}{field.name}.")
 
 
 def main() -> None:

@@ -174,6 +174,7 @@ if [ "$pf_rl" = "1" ]; then
 	uv_pip "torchvision @ $torchvision_url" "vllm==${RL_VLLM_VERSION}" \
 		--override "$venv/rl-overrides.txt" --constraint "$venv/rl-constraints.txt" \
 		--extra-index-url "$index_url" --index-strategy unsafe-best-match
+	"$venv/bin/python" "$repo/scripts/pf_patch_vllm.py" # the Makefile's install-rl does too
 	uv_pip "torchmonarch==${RL_TORCHMONARCH_VERSION}" pygtrie portpicker \
 		opentelemetry-sdk opentelemetry-exporter-otlp-proto-http \
 		"math-verify==${RL_MATH_VERIFY_VERSION}" "verifiers==${RL_VERIFIERS_VERSION}" \

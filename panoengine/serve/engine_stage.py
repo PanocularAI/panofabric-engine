@@ -308,10 +308,17 @@ class EngineStage:
             # A grammar (structured outputs, a forced tool call) starts where the
             # model's reasoning ends: the engine finds that end with this parser.
             kwargs["reasoning_parser"] = reasoning_parser
+        # The grammar backend, named: xgrammar, which the grammar warm-up
+        # (warm_grammar_backend) already selects on every rank under `auto`.
+        # Named, a schema only another backend compiles is refused as
+        # unsupported when the request is validated, rather than by
+        # grammar_init's one-backend-per-engine check.
         self.llm = LLM(model=str(stage_dir), enforce_eager=True,
                        gpu_memory_utilization=gpu_memory_utilization,
                        max_model_len=max_model_len, dtype="bfloat16",
-                       disable_log_stats=True, **kwargs)
+                       disable_log_stats=True,
+                       structured_outputs_config={"backend": "xgrammar"},
+                       **kwargs)
         compile_grammars_on_step_thread(self.llm)
         self._hooks = []
 
@@ -674,6 +681,23 @@ def compile_grammars_on_step_thread(llm) -> None:
     manager._use_async_grammar_compilation = False
 
 
+# The scheduler's waiting queues, every one of which a wave step masks.
+WAITING_QUEUES = ("waiting", "kv_holding_waiting", "async_kv_waiting")
+
+
+def require_waiting_queues(sched) -> None:
+    """Refuse a scheduler without every queue in WAITING_QUEUES. A vLLM that
+    renamed or moved one would leave its requests unmasked, and a wave's step
+    would schedule other waves' requests: wave mode fails the stage at boot
+    rather than corrupting answers."""
+    missing = [name for name in WAITING_QUEUES if not hasattr(sched, name)]
+    if missing:
+        raise RuntimeError(
+            f"this vLLM's scheduler has no {', '.join(missing)}: a wave step masks "
+            f"other waves' requests in {', '.join(WAITING_QUEUES)}; run the vLLM "
+            "this engine is built against, or serve without --waves")
+
+
 def _scheduler(llm):
     """The verified V1 in-process access chain to the Scheduler (the wave
     driver masks its running queue around each subset step)."""
@@ -718,6 +742,8 @@ class SpliceServer:
         # wave j while wave i's frames are on the wire, instead of the whole
         # pipeline idling through every ring traversal. 0 = legacy lockstep.
         self.waves = waves
+        if waves:
+            require_waiting_queues(_scheduler(stage.llm))
         self.wave_of: dict[str, int] = {}       # rid -> wave (every stage)
         self._aborts_by_wave: dict[int, list[str]] = {}
         self.inbox: "_q.Queue" = _q.Queue()      # admits (see submit)
@@ -1110,10 +1136,10 @@ class SpliceServer:
         # the waiting queues must be masked too: the scheduler may defer an
         # admit past its own wave's step (budget, prefill throttling), and the
         # NEXT wave's schedule() would otherwise pull it into the wrong wave.
-        # A request with a grammar starts in skipped_waiting, which is
-        # scheduled first.
+        # Every one of them (WAITING_QUEUES); a scheduler without one fails the
+        # stage at boot (require_waiting_queues).
         stashed = [(q, self._stash_other_waves(q, wave))
-                   for q in (sched.waiting, sched.skipped_waiting)]
+                   for q in (getattr(sched, name) for name in WAITING_QUEUES)]
         sched.running = mine
         self.stage.current_wave = wave
         try:

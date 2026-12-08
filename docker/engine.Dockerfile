@@ -237,8 +237,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 #     with its real deps pygtrie/portpicker by hand.
 #   - nixl, the default backend of torchtitan's trainer -> generator weight transport;
 #     --no-deps because `nixl` also requires the CUDA 12 build.
-#   - flash-attn-3: the RL trainer imports flash_attn_interface on Hopper. One CUDA 13
-#     wheel on the stable ABI, served by the nightly index.
+#   - flash-attn-3 / flash-attn-4: torchtitan's varlen attention (the RL trainer) needs
+#     FA3 on Hopper and FA4 on Blackwell. FA3 is one CUDA 13 wheel on the stable ABI,
+#     served by the nightly index.
 #   - math-verify: the dapo_math example's rubric dep (torchtitan's setuptools config does
 #     not package model.requirements, so it is baked here).
 # Bump these together with TORCH_VERSION in the Makefile, and re-run an RL smoke.
@@ -246,6 +247,7 @@ ARG TORCHMONARCH_VERSION
 ARG TORCHSTORE_SHA
 ARG NIXL_VERSION
 ARG FLASH_ATTN_3_VERSION
+ARG FLASH_ATTN_4_VERSION
 ARG MATH_VERIFY_VERSION
 ARG VERIFIERS_VERSION
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -261,6 +263,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
       "torchstore @ https://github.com/meta-pytorch/torchstore/archive/${TORCHSTORE_SHA}.tar.gz" \
       "nixl==${NIXL_VERSION}" "nixl-cu13==${NIXL_VERSION}" \
     && uv pip install --python "$py" "flash-attn-3==${FLASH_ATTN_3_VERSION}" \
+      "flash-attn-4[cu13]==${FLASH_ATTN_4_VERSION}" \
       --extra-index-url "$index" --index-strategy unsafe-best-match
 
 # panoengine itself, plus the serving plane's declared deps (aiohttp/safetensors/hf-hub/
@@ -278,7 +281,7 @@ COPY --chmod=755 run_train.sh /opt/panoengine/run_train.sh
 # rust bindings only resolve libtorch symbols at import, so a mismatched pin sails through
 # installation and dies on the node.
 RUN python -c "import torch, torchtitan, torchft, vllm, panoengine.serve; print('torch', torch.__version__)" \
- && python -c "import torchstore, renderers, nixl, flash_attn_interface, math_verify; \
+ && python -c "import torchstore, renderers, nixl, flash_attn_interface, flash_attn.cute, math_verify; \
 from monarch.actor import ProcMesh; from monarch.spmd import setup_torch_elastic_env_async; \
 import panoengine.train.rl.train, panoengine.train.rl.harness; print('rl stack ok')"
 

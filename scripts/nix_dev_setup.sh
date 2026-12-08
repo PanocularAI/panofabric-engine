@@ -65,6 +65,7 @@ RL_TORCHMONARCH_VERSION=$(mk_var RL_TORCHMONARCH_VERSION)
 RL_TORCHSTORE_SHA=$(mk_var RL_TORCHSTORE_SHA)
 RL_NIXL_VERSION=$(mk_var RL_NIXL_VERSION)
 RL_FLASH_ATTN_3_VERSION=$(mk_var RL_FLASH_ATTN_3_VERSION)
+RL_FLASH_ATTN_4_VERSION=$(mk_var RL_FLASH_ATTN_4_VERSION)
 RL_VLLM_VERSION=$(mk_var RL_VLLM_VERSION)
 RL_TORCHVISION_VERSION=$(mk_var RL_TORCHVISION_VERSION)
 RL_MATH_VERIFY_VERSION=$(mk_var RL_MATH_VERIFY_VERSION)
@@ -75,7 +76,7 @@ pf_dev_forks="${PF_DEV_FORKS:-1}"
 
 if [ "$pf_rl" = "1" ]; then
 	for v in TORCH_VERSION RL_TORCHMONARCH_VERSION RL_TORCHSTORE_SHA RL_NIXL_VERSION \
-		RL_FLASH_ATTN_3_VERSION RL_VLLM_VERSION RL_TORCHVISION_VERSION \
+		RL_FLASH_ATTN_3_VERSION RL_FLASH_ATTN_4_VERSION RL_VLLM_VERSION RL_TORCHVISION_VERSION \
 		RL_MATH_VERIFY_VERSION RL_VERIFIERS_VERSION; do
 		eval "val=\${$v}"
 		[ -n "$val" ] || die "PF_RL=1 but couldn't parse $v out of the Makefile"
@@ -181,6 +182,7 @@ if [ "$pf_rl" = "1" ]; then
 		"torchstore @ https://github.com/meta-pytorch/torchstore/archive/${RL_TORCHSTORE_SHA}.tar.gz" \
 		"nixl==${RL_NIXL_VERSION}" "nixl-cu13==${RL_NIXL_VERSION}"
 	uv_pip "flash-attn-3==${RL_FLASH_ATTN_3_VERSION}" \
+		"flash-attn-4[cu13]==${RL_FLASH_ATTN_4_VERSION}" \
 		--extra-index-url "$index_url" --index-strategy unsafe-best-match
 	VIRTUAL_ENV="$venv" uv pip uninstall tilelang
 fi

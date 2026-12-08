@@ -189,9 +189,10 @@ install-torchtt-ft: forks
 #     --no-deps from a pinned source tarball; its real deps (pygtrie, portpicker) by hand.
 #   - nixl is the default backend of torchtitan's model-state-dict transport (trainer ->
 #     generator weight pushes); --no-deps because `nixl` also requires the CUDA 12 build.
-#   - flash-attn-3 (SM90; the RL trainer imports flash_attn_interface on Hopper) is one
-#     CUDA 13 wheel on the stable ABI, served by the nightly index. FA4 (SM100+) is not
-#     installed.
+#   - torchtitan's varlen attention (the RL trainer) needs flash-attn-3 on Hopper (SM90)
+#     and flash-attn-4 on Blackwell (SM100+), and raises without it; older GPUs use
+#     torch's built-in kernels. FA3 is one CUDA 13 wheel on the stable ABI, served by the
+#     nightly index; FA4 is a PyPI pre-release, as torchtitan's RL install takes it.
 #   - math-verify is the dapo_math example rubric's dep; cheap and pure-python, so it
 #     rides here rather than needing model.requirements (whose file is not packaged).
 #   - verifiers runs bring-your-own agent harnesses (panoengine.train.rl.harness, on
@@ -206,6 +207,7 @@ RL_TORCHMONARCH_VERSION ?= 0.8.1
 RL_TORCHSTORE_SHA ?= 2820319a08c481d094b055a0cbddd6e8f373af5d
 RL_NIXL_VERSION ?= 1.5.0
 RL_FLASH_ATTN_3_VERSION ?= 3.0.1
+RL_FLASH_ATTN_4_VERSION ?= 4.0.0b42
 RL_MATH_VERIFY_VERSION ?= 0.9.0
 RL_VERIFIERS_VERSION ?= 0.4.1
 
@@ -239,6 +241,7 @@ install-rl:
 	  "torchstore @ https://github.com/meta-pytorch/torchstore/archive/$(RL_TORCHSTORE_SHA).tar.gz" \
 	  "nixl==$(RL_NIXL_VERSION)" "nixl-cu13==$(RL_NIXL_VERSION)"; \
 	$(UV_PIP_CMD) "flash-attn-3==$(RL_FLASH_ATTN_3_VERSION)" \
+	  "flash-attn-4[cu13]==$(RL_FLASH_ATTN_4_VERSION)" \
 	  --extra-index-url "$$index_url" --index-strategy unsafe-best-match; \
 	$(UV) pip uninstall tilelang; \
 	set +x; \

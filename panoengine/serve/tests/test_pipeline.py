@@ -432,29 +432,9 @@ class _Queue(list):
         self.append(r)
 
 
-def test_a_wave_step_hides_other_waves_requests_waiting_for_their_grammar():
-    """A request with a grammar waits in the scheduler's skipped_waiting queue, which
-    is scheduled first: another wave's step must not see it."""
-    from types import SimpleNamespace
-
-    from panoengine.serve.engine_stage import SpliceServer
-
-    mine, theirs = (SimpleNamespace(external_req_id=r) for r in ("a", "b"))
-    sched = SimpleNamespace(running=[], waiting=_Queue(), skipped_waiting=_Queue([theirs, mine]))
-    seen = []
-    srv = SpliceServer.__new__(SpliceServer)
-    srv._sched, srv.wave_of = sched, {"a": 0, "b": 1}
-    srv.stage = SimpleNamespace(current_wave=None)
-    srv.eng = SimpleNamespace(step=lambda: seen.extend(sched.skipped_waiting) or [])
-    srv._step_wave(0)
-    assert seen == [mine]
-    assert sorted(r.external_req_id for r in sched.skipped_waiting) == ["a", "b"]
-
-
-def test_a_wave_step_hides_other_waves_requests_in_every_waiting_queue_of_vllm_0_34():
-    """vLLM 0.34 has no skipped_waiting: its waiting requests sit in waiting,
-    kv_holding_waiting or async_kv_waiting, and another wave's step must see none of
-    theirs in any."""
+def test_a_wave_step_hides_other_waves_requests_in_every_waiting_queue():
+    """A waiting request sits in waiting, kv_holding_waiting or async_kv_waiting: a
+    wave's step must see no other wave's request in any of them."""
     from types import SimpleNamespace
 
     from panoengine.serve.engine_stage import SpliceServer
@@ -475,6 +455,25 @@ def test_a_wave_step_hides_other_waves_requests_in_every_waiting_queue_of_vllm_0
     srv._step_wave(0)
     assert seen == [reqs["a"]]
     assert sorted(r.external_req_id for q in queues for r in q) == ["a", "b", "c", "d"]
+
+
+def test_a_vllm_without_the_waiting_queues_a_wave_step_masks_fails_wave_mode_at_boot():
+    """A waiting queue a wave step does not mask would let it schedule other waves'
+    requests: wave mode refuses to serve on such a scheduler rather than corrupt
+    answers. Lockstep never masks a queue."""
+    from types import SimpleNamespace
+
+    from panoengine.serve.engine_stage import SpliceServer
+
+    def stage(*queues):
+        sched = SimpleNamespace(**{q: _Queue() for q in queues})
+        return SimpleNamespace(llm=SimpleNamespace(llm_engine=SimpleNamespace(
+            engine_core=SimpleNamespace(scheduler=sched))))
+
+    SpliceServer(stage("waiting", "kv_holding_waiting", "async_kv_waiting"), None, waves=2)
+    SpliceServer(stage("waiting"), None, waves=0)
+    with pytest.raises(RuntimeError, match="no kv_holding_waiting, async_kv_waiting"):
+        SpliceServer(stage("waiting"), None, waves=2)
 
 
 def test_a_vllm_without_the_grammar_switch_fails_the_stage_at_boot():

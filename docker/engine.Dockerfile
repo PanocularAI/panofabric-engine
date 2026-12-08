@@ -130,10 +130,13 @@ ENV PATH=/opt/panoengine/.venv/bin:$PATH
 # InfiniBand fabric (network_tier=best, /dev/infiniband passed into the
 # container) still synced over Ethernet. ibverbs-providers carries libmlx5, the driver
 # for the Mellanox NICs those fabrics use. The cudnn-runtime base ships none of them.
+#
+# numactl: torch's NUMA binding runs the CLI, and without it torch logs "numactl CLI
+# is required for NUMA binding" and runs every rank unbound.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python${PYTHON_VERSION} python${PYTHON_VERSION}-dev build-essential \
         openssh-server rsync \
-        libgomp1 libssl3 ca-certificates iproute2 \
+        libgomp1 libssl3 ca-certificates iproute2 numactl \
         libibverbs1 ibverbs-providers librdmacm1t64 \
     && rm -rf /var/lib/apt/lists/*
 

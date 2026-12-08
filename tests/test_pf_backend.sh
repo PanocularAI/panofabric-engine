@@ -37,20 +37,20 @@ check() {  # $1 = label, $2 = expected token
 
 # r580 (V100 nodes): the old header format.
 stub_nvidia_smi '| NVIDIA-SMI 580.173.02  Driver Version: 580.173.02  CUDA Version: 13.0 |' '580.173.02'
-check "r580 old header" cu130
+check "r580 old header" cu132
 
 # r610 (H100 nodes): renamed fields -- THE REGRESSION. No "CUDA Version:" anywhere.
 stub_nvidia_smi '| NVIDIA-SMI 610.43.02  KMD Version: 610.43.02  CUDA UMD Version: 13.3 |' '610.43.02'
-check "r610 renamed header" cu130
+check "r610 renamed header" cu132
 
 # A future driver whose header we cannot parse AND whose query fails: still CUDA.
 # Downgrading a working GPU to `cpu` is never the right answer.
 stub_nvidia_smi '| totally unknown future format |' ''
-check "unparseable driver" cu130
+check "unparseable driver" cu132
 
-# Pre-r580 driver: still cu130, but must warn about forward-compat.
+# Pre-r580 driver: still cu132, but must warn about forward-compat.
 stub_nvidia_smi '| NVIDIA-SMI 550.54.15  Driver Version: 550.54.15  CUDA Version: 12.4 |' '550.54.15'
-check "pre-r580 driver" cu130
+check "pre-r580 driver" cu132
 if sh "$script" 2>&1 >/dev/null | grep -q "predates r580"; then
 	echo "ok   pre-r580 warns"
 else

@@ -72,7 +72,7 @@ def _ensure_cuda_toolchain() -> None:
     vLLM's FlashInfer sampler JIT-compiles with nvcc, found through CUDA_HOME and
     then PATH, so the Monarch-spawned generator subprocess inherits whatever is
     set here. A system /usr/bin/nvcc may be too old, or another CUDA major than
-    the one torch was built for (a cu130 torch cannot use a CUDA 12 toolkit), so
+    the one torch was built for (a CUDA 13 torch cannot use a CUDA 12 toolkit), so
     prefer an explicit CUDA_HOME, then the newest /usr/local/cuda-<major>*.
 
     Only direct launches need this. controld sets VLLM_USE_FLASHINFER_SAMPLER=0

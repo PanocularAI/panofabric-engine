@@ -44,8 +44,8 @@ command -v docker >/dev/null 2>&1 || { echo "ERROR: docker not found on PATH" >&
 REGISTRY="${REGISTRY:-ghcr.io/panocularai}"
 IMAGE_NAME="${IMAGE_NAME:-panofabric-engine}"
 TARGETS="${TARGETS:-train full}"     # subset to build; `full` carries the unsuffixed tag
-CUDA_TAG="${CUDA_TAG:-cu130}"                 # torch nightly index (cu130/cpu/rocm7.0; CUDA 12 unsupported)
-CUDA_VERSION="${CUDA_VERSION:-13.0.3}"        # nvidia/cuda base image tag; keep aligned with CUDA_TAG
+CUDA_TAG="${CUDA_TAG:-cu132}"                 # torch nightly index (cu132/cpu/rocm7.2; CUDA 12 unsupported)
+CUDA_VERSION="${CUDA_VERSION:-13.0.3}"        # nvidia/cuda base: the oldest CUDA 13 (the Dockerfile says why)
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
 PROTOC_VERSION="${PROTOC_VERSION:-32.0}"
 PYTORCH_BASE_URL="${PYTORCH_BASE_URL:-https://download.pytorch.org/whl/nightly}"
@@ -121,14 +121,14 @@ mk_var() {  # <NAME> -> the Makefile's `NAME ?= value`
   [[ -n "$v" ]] || { echo "ERROR: $1 not found in Makefile" >&2; exit 1; }
   echo "$v"
 }
-# The torch nightly must be the one the vllm/torchvision wheels were built against.
+# The torch nightly the RL pins were resolved with (the Makefile's install-rl).
 TORCH_VERSION="${TORCH_VERSION:-$(mk_var TORCH_VERSION)}"
 RL_ARGS=(
   --build-arg TORCHVISION_VERSION="$(mk_var RL_TORCHVISION_VERSION)"
   --build-arg VLLM_VERSION="$(mk_var RL_VLLM_VERSION)"
   --build-arg TORCHMONARCH_VERSION="$(mk_var RL_TORCHMONARCH_VERSION)"
   --build-arg TORCHSTORE_SHA="$(mk_var RL_TORCHSTORE_SHA)"
-  --build-arg RENDERERS_VERSION="$(mk_var RL_RENDERERS_VERSION)"
+  --build-arg NIXL_VERSION="$(mk_var RL_NIXL_VERSION)"
   --build-arg FLASH_ATTN_3_VERSION="$(mk_var RL_FLASH_ATTN_3_VERSION)"
   --build-arg MATH_VERIFY_VERSION="$(mk_var RL_MATH_VERIFY_VERSION)"
   --build-arg VERIFIERS_VERSION="$(mk_var RL_VERIFIERS_VERSION)"

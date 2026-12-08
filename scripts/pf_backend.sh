@@ -1,5 +1,5 @@
 #!/bin/sh
-# Print THIS node's torch backend token: cu130 | rocm7.2 | cpu.
+# Print THIS node's torch backend token: cu132 | rocm7.2 | cpu.
 # `sh scripts/pf_backend.sh compat-dir` instead prints the CUDA forward-compat lib dir
 # when one is resolvable (else nothing) — a diagnostic for setting up old-driver clusters.
 #
@@ -7,10 +7,12 @@
 # URL from it) and the env-cache fingerprint (scripts/pf_env_fp.sh / the Makefile `ensure`
 # target), so the cache KEY and the actual torch INSTALL can never disagree.
 #
-# WHY EVERY NVIDIA NODE GETS cu130: torchtitan tracks PyTorch main, published only for
-# CUDA 13 (cu128 wheels froze at torch 2.12 nightly, whose fused kernels are broken with
-# current torchtitan — tested 2026-07-28, unfixable without forking the engine). CUDA 13
-# needs an r580+ driver OR NVIDIA's forward-compat userspace driver (datacenter GPUs):
+# WHY EVERY NVIDIA NODE GETS cu132: torchtitan tracks PyTorch main, whose nightlies are
+# published only for CUDA 13.2 since 2026-11-02, when the cu130 ones stopped (cu128 wheels
+# froze at torch 2.12 nightly, whose fused kernels are broken with current torchtitan --
+# tested 2026-07-28, unfixable without forking the engine). CUDA 13.x runs on any r580+
+# driver (CUDA minor-version compatibility) OR on NVIDIA's forward-compat userspace driver
+# (datacenter GPUs):
 # put its lib dir on LD_LIBRARY_PATH before torch starts. On PanoFabric that is the
 # cluster's "Worker environment" setting (compute page → Slurm settings → worker_envs);
 # baking venv symlinks does NOT work — the loader resolves the system libcuda first.
@@ -72,7 +74,7 @@ elif command -v nvidia-smi >/dev/null 2>&1; then
 		fi
 		;;
 	esac
-	printf 'cu130'
+	printf 'cu132'
 else
 	printf 'cpu'
 fi

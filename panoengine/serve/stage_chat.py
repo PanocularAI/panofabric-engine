@@ -134,9 +134,15 @@ def chat_handler(server, *, tool_parser: str, reasoning_parser: str):
         # answers in prose (as the control plane runs every vLLM replica)
         "exclude_tools_when_tool_choice_none": True,
         "tool_parser": tool_parser or None,
-        # every call held to its function's schema, as if each were strict (as
-        # the control plane runs every vLLM replica): vLLM's default holds a
-        # forced call to its markup and name only
+        # every tool call held to its function's schema, as if each function
+        # set `strict: true` (as the control plane runs every vLLM replica):
+        # vLLM's default holds a forced call (required, named) to its markup
+        # and name only, and puts no grammar on `auto`. With a parser that
+        # has a structural tag (hermes does), this also puts one on every
+        # `auto` request with tools (before 0.34, only on one with a
+        # `strict: true` tool); a caller's `strict: false` does not loosen it,
+        # and a tool schema xgrammar cannot compile is a 400 under any
+        # tool_choice but `none`
         "tool_strict_level": "parameter" if tool_parser else None,
     }
     renderer = OnlineRenderer(client.model_config, client.renderer,

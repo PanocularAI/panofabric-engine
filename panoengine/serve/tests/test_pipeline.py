@@ -647,12 +647,10 @@ def test_a_stream_is_relayed_whole():
     assert asyncio.run(_relay(events)) == (200, "".join(events))
 
 
-def test_a_stage_engine_runs_one_grammar_backend_whatever_its_first_request(
-        tmp_path, monkeypatch):
-    """vLLM refuses, inside the engine core, a request whose grammar resolves to
-    another backend than the engine's first one: under `auto` a schema only
-    guidance compiles, sent first, would refuse every tool call after it. Every
-    stage's engine is pinned to xgrammar."""
+def test_every_stage_engine_names_xgrammar_its_grammar_backend(tmp_path, monkeypatch):
+    """Every stage's engine names xgrammar, the backend its grammar warm-up selects
+    under `auto` anyway: a schema only another backend compiles is refused as
+    unsupported when the request is validated."""
     pytest.importorskip("torch")
     import json
     import sys

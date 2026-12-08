@@ -12,6 +12,7 @@ where the code moved it fails, so the build says when this file can go. Used by 
 Makefile (install-rl), scripts/nix_dev_setup.sh and docker/engine.Dockerfile.
 """
 
+import os
 import sys
 from importlib.metadata import distribution
 
@@ -34,24 +35,31 @@ NEW = LOAD + (
     "                else:\n"
     "                    accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]\n"
 )
-FIXED = "                        accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale\n"
+FIXED = (
+    "                        accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale\n"
+)
 
 
 def main() -> int:
     dist = distribution("vllm")
     path = dist.locate_file(FILE)
-    src = path.read_text()
+    src = path.read_text() if path.is_file() else ""
     if FIXED in src:
         print(f"[pf_patch_vllm] vllm {dist.version} already has fix #66274")
         return 0
     if src.count(OLD) != 1:
         print(
-            f"[pf_patch_vllm] vllm {dist.version}: {FILE} has neither the code fix #66274 "
-            "replaces nor the fix; drop scripts/pf_patch_vllm.py if this vLLM is fixed",
+            f"[pf_patch_vllm] vllm {dist.version}: {FILE} has neither the fix #66274 nor "
+            "exactly one copy of the code it replaces; drop scripts/pf_patch_vllm.py if "
+            "this vLLM is fixed",
             file=sys.stderr,
         )
         return 1
-    path.write_text(src.replace(OLD, NEW))
+    # A new file, not a write into the old one: uv hardlinks installed files to its cache,
+    # so writing in place would patch the cache and every venv installed from it.
+    tmp = path.with_name(path.name + ".pf_patch")
+    tmp.write_text(src.replace(OLD, NEW))
+    os.replace(tmp, path)
     print(f"[pf_patch_vllm] vllm {dist.version}: applied fix #66274 to {FILE}")
     return 0
 

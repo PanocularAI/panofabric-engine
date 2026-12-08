@@ -45,14 +45,15 @@ def _module(tmp_path, monkeypatch, name, exports):
 def test_rollouter_runs_the_tasksets_own_harness_locally(tmp_path, monkeypatch):
     mod = _module(tmp_path, monkeypatch, "pf_lookup_ok", '["LookupTaskset", "LookupHarness"]')
     cfg = verifiers_rollouter(mod.LookupConfig(), max_rollout_tokens=2048)
-    agent = cfg.verifiers_env_server.environment.agent
+    env = cfg.worker.environment
     # Unset = the taskset module's own harness; the runtime is local, never
     # Verifiers' default cloud sandbox.
-    assert agent.harness is None
-    assert isinstance(agent.runtime, vf.SubprocessConfig)
-    assert cfg.train_dataset.verifiers_taskset.id == "pf_lookup_ok"
+    assert env.agent.harness is None
+    assert isinstance(env.agent.runtime, vf.SubprocessConfig)
+    assert env.taskset.id == "pf_lookup_ok"
+    assert cfg.training_dataloader.dataset.verifiers_taskset.id == "pf_lookup_ok"
     assert cfg.validation_dataset.shuffle is False
-    assert cfg.generation_server.max_rollout_tokens == 2048
+    assert cfg.worker.generation_server.max_rollout_tokens == 2048
 
 
 def test_rollouter_refuses_a_taskset_without_a_harness(tmp_path, monkeypatch):

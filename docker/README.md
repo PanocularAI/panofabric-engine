@@ -6,7 +6,7 @@ on every run. Cold provisioning drops from **~10 min to ~1**.
 
 What's baked (mirrors `make all`, once at build time):
 
-- the torch **nightly** for a chosen CUDA build (`cu130` by default),
+- the torch **nightly** for a chosen CUDA build (`cu132` by default),
 - **torchtitan** + **torchft**, built from the *sibling fork clones* (so the image matches
   the exact SHAs you have checked out; the torchft Rust extension is compiled here, once),
 - **panofabric-engine** itself, for the `panoengine.train.*` recipe registries
@@ -43,12 +43,12 @@ label cannot describe them.
 
 Each build produces two tags:
 
-- `…:cu130-abc1234-tt89ef012-ft3456789-0123456789ab` — immutable; CUDA build, the short
+- `…:cu132-abc1234-tt89ef012-ft3456789-0123456789ab` — immutable; CUDA build, the short
   SHA of all three sources (this repo, torchtitan, torchft), and the first 12 characters
   of the image ID. A build from any dirty tree gets `-dirty` before the image ID. Because
   the image ID comes from the contents, an unchanged rebuild (a full cache hit) keeps the
   same tag, and with `PUSH=1` a tag the registry already has is not pushed again.
-- `…:cu130` — moving "latest for this CUDA" pointer.
+- `…:cu132` — moving "latest for this CUDA" pointer.
 - `…-train` on either of the above — the training-only variant (`--target train`): no
   vllm, no RL runtime, no serving plane, ~6 GB smaller. Pretrain islands only.
   `--engine-image` is daemon-wide, so a deployment points at the unsuffixed tag.
@@ -60,8 +60,8 @@ Each build produces two tags:
 | `REGISTRY` | `ghcr.io/panocularai` | where to push |
 | `IMAGE_NAME` | `panofabric-engine` | one repository; the train variant is a `-train` tag, not a second name |
 | `TARGETS` | `train full` | which stages to build/tag |
-| `CUDA_TAG` | `cu130` | torch nightly index: `cu130`/`cpu`/`rocm7.0`. CUDA 12 (`cu128`/`cu129`) is unsupported — torch>=2.13 is CUDA-13-only and the engine needs it |
-| `CUDA_VERSION` | `13.0.3` | `nvidia/cuda` base tag — keep aligned with `CUDA_TAG` |
+| `CUDA_TAG` | `cu132` | torch nightly index: `cu132`/`cpu`/`rocm7.2`. CUDA 12 (`cu128`/`cu129`) is unsupported — torch>=2.13 is CUDA-13-only and the engine needs it |
+| `CUDA_VERSION` | `13.0.3` | `nvidia/cuda` base tag: the oldest CUDA 13, so r580 hosts pass the container runtime's driver check (torch's wheels bring the 13.2 runtime) |
 | `PYTHON_VERSION` | `3.12` | matches the ubuntu 24.04 base |
 | `PUSH` | `0` | `1` to push after building |
 

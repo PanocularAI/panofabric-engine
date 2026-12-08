@@ -1,7 +1,7 @@
 # Copyright (c) Panocular AI.
 #
-# Config entry points for the decentralized_rl coordination strategies, discoverable
-# by torchtitan's ConfigManager via ``--module decentralized_rl --config
+# Config entry points for the decentralized_rl coordination strategies, loaded
+# by the engine's EngineConfigLoader via ``--module decentralized_rl --config
 # <function_name>`` (or the fully-qualified ``--module
 # panoengine.train.rl``).
 #
@@ -12,36 +12,58 @@
 # points are generated at the bottom of this file, one per strategy x model
 # (x task) -- see "Presets" there.
 #
-# Adding a new RL model: add it to ``_MODEL_REGISTRY_BY_MODEL`` and
+# Adding a new RL model: add it to ``_MODEL_BUILDERS`` and
 # ``_RENDERER_BY_MODEL`` below, and its checkpoint to ``_DEFAULT_HF_ASSETS_PATH``
-# (which is also what gives it named presets). GPU count is not fixed either:
-# trainer/generator tensor_parallel_degree are real parameters here (default
-# 1), and num_replicas / GPUS_PER_REPLICA (launch script arg) flow through
-# independently.
+# (which is also what gives it named presets).
 #
-# ConfigManager calls the ``--config`` function with NO arguments (CLI flags
-# then overlay onto the resulting dataclass's fields), so a size/flavor/model
-# switch needs its own named entry point to be reachable from the CLI.
+# Every preset takes ``trainer_parallelism`` and ``generator_parallelism``:
+# upstream derives the model configs from them while it builds them, so the
+# loader passes ``--trainer.parallelism.*`` / ``--generator.parallelism.*``
+# flags in as those parameters rather than setting fields afterwards. Any other
+# flag sets a field of the returned config, so a size/flavor/model switch needs
+# its own named entry point to be reachable from the command line.
 
+import copy
 import dataclasses
 import functools
 import inspect
 import os
 
-from renderers import DefaultRendererConfig, Qwen35RendererConfig, Qwen3RendererConfig
-
+from renderers import DefaultRendererConfig, Qwen3RendererConfig, Qwen35RendererConfig
 from torchtitan import rl as _rl_pkg
 from torchtitan.components.checkpointer import CheckpointManager
 from torchtitan.components.loss import ChunkedLossWrapper
-from torchtitan.components.optimizer import (
+from torchtitan.components.optim import (
     AdamW,
     LRSchedulersContainer,
+    Optim,
     OptimizersContainer,
 )
 from torchtitan.components.renderer import from_renderers
-from torchtitan.config import CompileConfig, DebugConfig, TrainingConfig
+from torchtitan.config import DebugConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import LMHeadCastConverter
+from torchtitan.models.common.config_utils import decoder_vocab_size
+from torchtitan.models.llama3 import build_model_config as _build_llama3
+from torchtitan.models.qwen3 import build_model_config as _build_qwen3
+from torchtitan.rl.controller.controller import AsyncLoopConfig, ValidationConfig
+from torchtitan.rl.generator.generator import Generator
+from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
+from torchtitan.rl.generator.types import SamplingConfig
+from torchtitan.rl.observability.metrics import MetricsProcessor
+from torchtitan.rl.rollout.data import IterableRolloutDataLoader
+from torchtitan.rl.rollout.rollouter import MessageEnvRolloutWorker, Rollouter
+from torchtitan.rl.rollout.rubric import Rubric
+from torchtitan.rl.rollout.token_env import TokenEnv
+from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
+from torchtitan.rl.routing.strategies import (
+    LeastLoadedRoutingStrategy,
+    RoundRobinRoutingStrategy,
+)
+from torchtitan.rl.trainer.losses import DAPOLoss, GRPOLoss
+from torchtitan.rl.trainer.trainer import Trainer
+from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
+from torchtitan_recipes.rl.model_configs import build_rl_model_configs
+
 from panoengine.train.rl.controller import RLTrainer
 from panoengine.train.rl.replicas import (
     AsyncInferenceReplica,
@@ -51,49 +73,27 @@ from panoengine.train.rl.replicas import (
     SoloRLReplica,
 )
 from panoengine.train.rl.worker import AsyncInferenceWorker
-from torchtitan.rl.generator import SamplingConfig, VLLMGenerator
-from torchtitan.rl.trainer import Trainer
-from torchtitan.rl.components.batcher import Batcher
-from torchtitan.rl.controller import AsyncLoopConfig, ValidationConfig
-from torchtitan.rl.rollout.environment import TokenEnv
-from torchtitan.rl.rollout.rollouter import Rollouter, RolloutWorker
-from torchtitan.rl.rubric import Rubric
-from torchtitan.rl.losses import DAPOLoss, GRPOLoss
-from torchtitan.rl.distributed.parallelism import InferenceParallelismConfig
-from torchtitan.rl.observability.metrics import MetricsProcessor
-from torchtitan.rl.distributed.routing.inter_generator import InterGeneratorRouter
-from torchtitan.rl.distributed.routing.strategies import (
-    LeastLoadedRoutingStrategy,
-    RoundRobinRoutingStrategy,
-)
-from torchtitan.models.common.config_utils import decoder_vocab_size
-from torchtitan.models.llama3 import model_registry as _llama3_model_registry
-from torchtitan.models.qwen3 import model_registry as _qwen3_model_registry
 
 
-def _qwen3_5_model_registry(flavor: str, *, seq_len: int, attn_backend: str):
+def _build_qwen3_5(flavor: str, **kwargs):
     """Qwen3.5 through the engine's own ``models.qwen3_5``, not torchtitan's
-    registry: that wrapper drops the vision tower (nothing to train or sync for
-    a text task) and loads through the adapter that reads the published
-    checkpoints' ``model.language_model.*`` keys -- torchtitan's adapter keys a
-    text-only model as ``model.*`` and would load nothing. The lm_head runs in
-    fp32 as in upstream's Qwen3.5 RL presets: GRPO's ratio compares trainer and
-    generator logprobs. Lazy import: the wrapper pulls in the FT trainer stack."""
-    from models.qwen3_5 import model_registry
+    builder: its text flavors drop the vision tower (nothing to train or sync
+    for a text task), and its adapter refuses a load that leaves decoder
+    weights at their init. Lazy import: the wrapper pulls in the FT stack."""
+    from models.qwen3_5 import build_model_config
 
-    return model_registry(
-        flavor,
-        seq_len=seq_len,
-        attn_backend=attn_backend,
-        converters=[LMHeadCastConverter.Config()],
-    )
+    return build_model_config(flavor, **kwargs)
 
 
-#: Entries share one signature: (flavor, *, seq_len, attn_backend).
-_MODEL_REGISTRY_BY_MODEL = {
-    "qwen3": _qwen3_model_registry,
-    "llama3": _llama3_model_registry,
-    "qwen3_5": _qwen3_5_model_registry,
+#: Model -> its ``build_model_config(flavor, *, parallelism, seq_len,
+#: attn_backend)``. ``build_rl_model_configs`` builds the trainer's and the
+#: generator's configs from it, each for its own parallelism, with the RL
+#: defaults (fp32 lm_head logits: GRPO's ratio compares trainer and generator
+#: logprobs).
+_MODEL_BUILDERS = {
+    "qwen3": _build_qwen3,
+    "llama3": _build_llama3,
+    "qwen3_5": _build_qwen3_5,
 }
 
 #: Chat template per model (the `renderers` package). llama3 keeps the generic
@@ -110,10 +110,9 @@ _RENDERER_BY_MODEL = {
 
 _EXAMPLE_CHECKPOINT_DIR = os.path.join(_rl_pkg.__path__[0], "example_checkpoint")
 
-#: Default hf_assets_path per (model, flavor). "qwen3"/"0.6B" ships inside
-#: torchtitan's rl package (no download needed); the rest are conventional
-#: paths under the same example_checkpoint dir that the caller downloads a
-#: checkpoint into, or pass hf_assets_path explicitly.
+#: Default hf_assets_path per (model, flavor): conventional paths under an
+#: example_checkpoint dir the caller downloads a checkpoint into. The control
+#: plane always passes --hf_assets_path.
 _DEFAULT_HF_ASSETS_PATH = {
     ("qwen3", "0.6B"): os.path.join(_EXAMPLE_CHECKPOINT_DIR, "Qwen3-0.6B"),
     ("qwen3", "1.7B"): os.path.join(_EXAMPLE_CHECKPOINT_DIR, "Qwen3-1.7B"),
@@ -128,25 +127,31 @@ _DEFAULT_HF_ASSETS_PATH = {
 _SEQ_LEN = 2048
 
 
-def _alphabet_sort_rollouter() -> Rollouter.Config:
+def _alphabet_sort_rollouter(max_rollout_tokens: int) -> Rollouter.Config:
     """The alphabet-sort example task (torchtitan's own rollouter wiring)."""
     from torchtitan.rl.examples.alphabet_sort.data import AlphabetSortDataset
     from torchtitan.rl.examples.alphabet_sort.env import AlphabetSortEnv
     from torchtitan.rl.examples.alphabet_sort.rubric import RewardAlphabetSort
 
     return Rollouter.Config(
-        train_dataset=AlphabetSortDataset.Config(seed=42),
+        training_dataloader=IterableRolloutDataLoader.Config(
+            dataset=AlphabetSortDataset.Config(seed=42)
+        ),
         validation_dataset=AlphabetSortDataset.Config(seed=99),
-        worker=RolloutWorker.Config(
+        worker=MessageEnvRolloutWorker.Config(
             rubric=Rubric.Config(reward_fns=[RewardAlphabetSort.Config(weight=1.0)]),
             message_env=AlphabetSortEnv.Config(),
+            token_env=TokenEnv.Config(max_rollout_tokens=max_rollout_tokens),
         ),
     )
 
 
-def _adamw(lr: float, **kwargs) -> OptimizersContainer.Config:
-    return OptimizersContainer.Config(
-        optimizers=[AdamW.Config(pattern=r".*", lr=lr, **kwargs)]
+def _optim(lr: float, scheduler: LRSchedulersContainer.Config, **adamw) -> Optim.Config:
+    return Optim.Config(
+        optimizer=OptimizersContainer.Config(
+            optimizers=[AdamW.Config(pattern=r".*", lr=lr, **adamw)]
+        ),
+        lr_scheduler=scheduler,
     )
 
 
@@ -155,42 +160,39 @@ def base_rl_config(
     *,
     model: str = "qwen3",
     flavor: str = "0.6B",
-    trainer_tensor_parallel_degree: int = 1,
-    generator_tensor_parallel_degree: int = 1,
+    trainer_parallelism: ParallelismConfig | None = None,
+    generator_parallelism: InferenceParallelismConfig | None = None,
     rollouter=None,
     seq_len: int = _SEQ_LEN,
 ) -> RLTrainer.Config:
-    """Shared base RLTrainer config: stock GRPO loss, wandb off.
+    """Shared base RLTrainer config: stock GRPO loss, no metric backends.
 
-    ``model``/``flavor`` select the model spec (via ``_MODEL_REGISTRY_BY_MODEL``)
-    and the default checkpoint path (via ``_DEFAULT_HF_ASSETS_PATH``);
-    hf_assets_path overrides the default (e.g. for a fine-tuned checkpoint of
-    the same flavor, or any (model, flavor) with no default).
+    ``model``/``flavor`` select the model (via ``_MODEL_BUILDERS``) and the
+    default checkpoint path (via ``_DEFAULT_HF_ASSETS_PATH``); hf_assets_path
+    overrides the default (e.g. for a fine-tuned checkpoint of the same flavor,
+    or any (model, flavor) with no default).
+
+    ``trainer_parallelism``/``generator_parallelism`` default to one GPU per
+    role; the model configs are built for them. The GPU mesh the replica
+    spawns (and so the GPU count a launch needs) scales with them.
 
     vLLM's KV-cache budget is deliberately NOT pinned here: it stays at
-    VLLMGenerator.Config.gpu_memory_limit's own default. These presets used to
-    force 0.35 so a generator would coexist with other tenants of a shared dev
-    box, but every generator actor already owns a disjoint GPU slice, so on a
-    provisioned island that only threw the rest of the card away -- measured on
-    a decoupled H100 generator: 9.4 GiB used of 79, and vLLM capped at ~3.2
-    concurrent full-length requests while ~68 GiB sat idle. It was also a
-    preset KWARG, which ConfigManager cannot reach from argv, so no spec could
-    raise it. Tune it per run instead: `--generator.gpu_memory_limit=0.35`
-    (spec `overrides`), which is how a shared box should ask for less.
-    trainer/generator tensor_parallel_degree default to 1; raise either for a
-    model too large to fit one GPU per role -- the GPU mesh spawned by
-    panoengine.train.rl.train (and therefore the GPU count a
-    launch script needs to provision) scales with these automatically.
+    ``Generator.Config.gpu_memory_limit``'s own default. Every generator owns a
+    disjoint GPU slice, so a lower pin only threw the rest of the card away --
+    measured on a decoupled H100 generator: 9.4 GiB used of 79, and vLLM capped
+    at ~3.2 concurrent full-length requests while ~68 GiB sat idle. Tune it per
+    run instead: `--generator.gpu_memory_limit=0.35` (spec `overrides`), which
+    is how a shared box should ask for less.
+
     ``rollouter`` is the task bundle (dataset + reward rubric + environment, a
-    ``Rollouter.Config`` subclass instance); it defaults to the alphabet-sort
-    example task and flows through ``wrap_replica`` unchanged, so a different
-    task/reward needs no coordinator changes.
+    ``Rollouter.Config``); it defaults to the alphabet-sort example task and
+    flows through ``wrap_replica`` unchanged, so a different task/reward needs
+    no coordinator changes.
     """
-    if model not in _MODEL_REGISTRY_BY_MODEL:
+    if model not in _MODEL_BUILDERS:
         raise ValueError(
-            f"unknown RL model {model!r} (known: "
-            f"{sorted(_MODEL_REGISTRY_BY_MODEL)}); add it to "
-            "_MODEL_REGISTRY_BY_MODEL/_RENDERER_BY_MODEL in this file"
+            f"unknown RL model {model!r} (known: {sorted(_MODEL_BUILDERS)}); add "
+            "it to _MODEL_BUILDERS/_RENDERER_BY_MODEL in this file"
         )
     resolved_hf_assets_path = hf_assets_path or _DEFAULT_HF_ASSETS_PATH.get(
         (model, flavor)
@@ -201,25 +203,31 @@ def base_rl_config(
             "_DEFAULT_HF_ASSETS_PATH in this file or pass hf_assets_path "
             "explicitly"
         )
-    model_config = _MODEL_REGISTRY_BY_MODEL[model](
-        flavor, seq_len=seq_len, attn_backend="varlen"
+    if trainer_parallelism is None:
+        trainer_parallelism = ParallelismConfig(data_parallel_shard_degree=1)
+    if generator_parallelism is None:
+        generator_parallelism = InferenceParallelismConfig()
+    trainer_model, generator_model = build_rl_model_configs(
+        _MODEL_BUILDERS[model],
+        flavor,
+        trainer_parallelism=trainer_parallelism,
+        generator_parallelism=generator_parallelism,
+        seq_len=seq_len,
+        attn_backend="varlen",
     )
-    compile_config = CompileConfig(backend="aot_eager")
-    loss = GRPOLoss.Config(global_vocab_size=decoder_vocab_size(model_config))
+    loss = GRPOLoss.Config(global_vocab_size=decoder_vocab_size(trainer_model))
     if model == "qwen3_5":
-        # Upstream's Qwen3.5 RL recipe: eager, and the loss chunked over the
-        # sequence -- the fp32 lm_head over a 248K vocab is ~1 GB of logits per
-        # 1K tokens otherwise.
-        compile_config = None
+        # Upstream's Qwen3.5 RL recipe chunks the loss over the sequence: the
+        # fp32 lm_head over a 248K vocab is ~1 GB of logits per 1K tokens.
         loss = ChunkedLossWrapper.Config(num_chunks=8, loss_fn=loss)
+    no_traces = DebugConfig(enable_structured_logging=False)
     return RLTrainer.Config(
-        model=model_config,
         hf_assets_path=resolved_hf_assets_path,
         async_loop=AsyncLoopConfig(
             num_training_steps=10,
             num_prompts_per_train_step=5,
             num_samples_per_prompt=8,
-            # decentralized_rl replicas drive a SYNCHRONOUS windowed loop
+            # decentralized_rl replicas drive a windowed loop
             # (RLControllerMixin), so no off-policy buffering: target 0 sizes the
             # active buffer to exactly one step's groups, whose slots free only
             # after the post-step weight pull, so every group is generated under
@@ -227,38 +235,40 @@ def base_rl_config(
             # (None would be greedy, taking any finished group).
             target_offpolicy_steps=0,
             windowed_fifo_batches=1,
-            batcher=Batcher.Config(),
-            validation=ValidationConfig(num_samples=20),
+            # Training batches reach the trainer inside Monarch messages, not
+            # over RDMA: an island may have no RDMA NIC, and the builder runs on
+            # the trainer's own host.
+            training_batch_builder=TrainingBatchBuilder.Config(
+                rdma_min_tensor_bytes=None
+            ),
+            # Greedy, on a fixed set: the curve that should trend up.
+            validation=ValidationConfig(steps=20, temperature=0.0),
         ),
-        compile=compile_config,
-        rollouter=rollouter if rollouter is not None else _alphabet_sort_rollouter(),
+        rollouter=(
+            rollouter if rollouter is not None else _alphabet_sort_rollouter(seq_len)
+        ),
         renderer=from_renderers(_RENDERER_BY_MODEL[model]()),
         generator_router=InterGeneratorRouter.Config(
             strategy=RoundRobinRoutingStrategy.Config()
         ),
-        metrics=MetricsProcessor.Config(enable_wandb=False),
+        metrics=MetricsProcessor.Config(),
         trainer=Trainer.Config(
+            model=trainer_model,
             # Structured-logging JSONL traces are a debugging aid that costs
             # real disk (hundreds of MB/hour per actor); off by default here
             # since decentralized_rl runs are typically many-hour, many-actor swarms.
-            debug=DebugConfig(enable_structured_logging=False),
-            optimizer=_adamw(lr=2e-6),
-            lr_scheduler=LRSchedulersContainer.Config(
-                warmup_steps=2,
-                decay_type="linear",
+            debug=no_traces,
+            optim=_optim(
+                2e-6, LRSchedulersContainer.Config(warmup_steps=2, decay_type="linear")
             ),
             training=TrainingConfig(
                 # Packed RL batches change their varlen metadata every step, which
-                # CUDA-graph capture cannot replay (upstream's RL presets all
+                # graph capture cannot replay (upstream's RL presets all
                 # disable it too).
-                disable_cuda_graphs=True,
+                disable_accelerator_graphs=True,
                 num_tokens_per_microbatch_per_dp_rank=2 * seq_len,
-                max_context_length=seq_len,
             ),
-            parallelism=ParallelismConfig(
-                data_parallel_shard_degree=1,
-                tensor_parallel_degree=trainer_tensor_parallel_degree,
-            ),
+            parallelism=trainer_parallelism,
             checkpointer=CheckpointManager.Config(
                 initial_load_in_hf=True,
                 interval=10,
@@ -272,19 +282,14 @@ def base_rl_config(
             ),
             loss=loss,
         ),
-        generator=VLLMGenerator.Config(
-            debug=DebugConfig(enable_structured_logging=False),
-            model_dtype="bfloat16",
-            parallelism=InferenceParallelismConfig(
-                data_parallel_degree=1,
-                tensor_parallel_degree=generator_tensor_parallel_degree,
-            ),
+        generator=Generator.Config(
+            model=generator_model,
+            debug=copy.deepcopy(no_traces),
+            parallelism=generator_parallelism,
             checkpointer=None,
-            sampling=SamplingConfig(
-                temperature=0.8,
-                top_p=0.95,
-                max_tokens=700,
-            ),
+            # Full-vocabulary sampling: top-p needs a top-k (the loss replays
+            # each token's kept set), and upstream's recipe samples this way.
+            sampling=SamplingConfig(temperature=0.8, max_tokens=700),
         ),
     )
 
@@ -332,9 +337,11 @@ def wrap_replica(cls, base: RLTrainer.Config, **kwargs):
 # tables below rather than written out per strategy x model x task. One preset
 # exists per strategy and per _DEFAULT_HF_ASSETS_PATH entry.
 #
-# A preset takes keyword overrides from Python (ConfigManager passes none): any
-# base_rl_config argument (seq_len, hf_assets_path, flavor, ...) or any field
-# of the strategy's Config (sync_every, num_outer_steps, group_size, ...).
+# A preset takes keyword overrides from Python: any base_rl_config argument
+# (seq_len, hf_assets_path, flavor, trainer_parallelism, ...) or any field of
+# the strategy's Config (sync_every, num_outer_steps, group_size, ...). From
+# the command line only the two parallelism parameters are reachable; every
+# other flag sets a field of the returned config.
 
 #: Strategy segment -> (Config class, role, values that differ from that
 #: Config's own defaults). The classes' docstrings describe each strategy.
@@ -374,7 +381,12 @@ _STRATEGIES = {
 #: only applies to colocated islands; a decoupled launch sets the trainer's TP
 #: from the island's GPU count (controld), so this is only its default.
 _LAYOUT = {
-    ("qwen3_5", "9B"): {"trainer_tensor_parallel_degree": 4, "num_generators": 4},
+    ("qwen3_5", "9B"): {
+        "trainer_parallelism": ParallelismConfig(
+            data_parallel_shard_degree=1, tensor_parallel_degree=4
+        ),
+        "num_generators": 4,
+    },
 }
 
 #: DAPO-Math budgets: 8K response inside a 10K packed context.
@@ -388,17 +400,19 @@ def _dapo_math_rollouter(max_total_tokens: int) -> Rollouter.Config:
     Math-Verify reward, single-turn rollouts within ``max_total_tokens``."""
     # Lazy: the rubric imports math_verify at module level. A top-level import
     # here would take the WHOLE registry down without it -- every preset,
-    # alphabet-sort included -- and ConfigManager reports that as the baffling
-    # "config function not found".
+    # alphabet-sort included -- and the loader reports that as a missing
+    # preset.
     from torchtitan.rl.examples.dapo_math.data import AIME2025Dataset, DapoMathDataset
     from torchtitan.rl.examples.dapo_math.env import DapoMathEnv
     from torchtitan.rl.examples.dapo_math.rubric import RewardMathVerify
     from torchtitan.rl.rollout.advantage import AdvantageEstimator
 
     return Rollouter.Config(
-        train_dataset=DapoMathDataset.Config(),
+        training_dataloader=IterableRolloutDataLoader.Config(
+            dataset=DapoMathDataset.Config()
+        ),
         validation_dataset=AIME2025Dataset.Config(num_samples=30),
-        worker=RolloutWorker.Config(
+        worker=MessageEnvRolloutWorker.Config(
             rubric=Rubric.Config(
                 reward_fns=[RewardMathVerify.Config(weight=1.0)],
                 error_reward=0.0,
@@ -414,10 +428,9 @@ def _dapo_math_rollouter(max_total_tokens: int) -> Rollouter.Config:
 
 def _apply_dapo_math(cfg: RLTrainer.Config, *, colocated: bool) -> None:
     """Overlay the single-node DAPO-Math reference recipe
-    (torchtitan/experiments/rl/examples/dapo_math/config_registry.py, the
-    ``rl_dapo_qwen3_*_math_*`` presets) onto a base_rl_config, in place, so
-    ``rl_heloco_dapo_math_qwen3_4b`` is upstream's ``rl_dapo_qwen3_4b_math_8k``
-    run on N replicas with no override pile.
+    (torchtitan_recipes/rl/dapo_math.py, the Qwen3-4B presets) onto a
+    base_rl_config, in place, so ``rl_heloco_dapo_math_qwen3_4b`` is
+    upstream's recipe run on N replicas with no override pile.
 
     Everything the reference sets that is not a single-node topology choice is
     here: the task (DAPO-Math-17k train / AIME 2025 validation, math-verify
@@ -428,12 +441,12 @@ def _apply_dapo_math(cfg: RLTrainer.Config, *, colocated: bool) -> None:
 
     Not carried over: ``num_generators`` and the trainer's tensor-parallel
     degree (topology, owned by the launcher and the island's GPU count), and
-    the reference's fp32-lm-head converter / vLLM cudagraph capture (memory and
-    warmup tradeoffs that are not the recipe).
+    the reference's vLLM cudagraph capture (a memory and warmup tradeoff that
+    is not the recipe).
 
     Needs math-verify on every island that scores rollouts (and the hub).
     """
-    seq_len = cfg.trainer.training.max_context_length
+    seq_len = cfg.trainer.model.max_context_length
     cfg.rollouter = _dapo_math_rollouter(seq_len)
     cfg.renderer = from_renderers(Qwen3RendererConfig(enable_thinking=True))
     cfg.generator.sampling.temperature = 1.0
@@ -445,7 +458,7 @@ def _apply_dapo_math(cfg: RLTrainer.Config, *, colocated: bool) -> None:
     # checkpointing in this config). base_rl_config's 2x is sized for
     # alphabet-sort's 2048-token budget, not a 10K one.
     cfg.trainer.training.num_tokens_per_microbatch_per_dp_rank = seq_len
-    cfg.async_loop.validation.num_samples = 30  # all of AIME 2025
+    cfg.async_loop.validation.steps = 30  # all of AIME 2025
     # The reference train step: 8 prompt groups x 16 samples = 128 rollouts.
     # A worker preset takes this as its group_size (see _build).
     cfg.async_loop.num_prompts_per_train_step = 8
@@ -455,14 +468,16 @@ def _apply_dapo_math(cfg: RLTrainer.Config, *, colocated: bool) -> None:
         loss_fn=DAPOLoss.Config(
             ratio_clip_low=0.2,
             ratio_clip_high=0.28,
-            global_vocab_size=decoder_vocab_size(cfg.model),
+            global_vocab_size=decoder_vocab_size(cfg.trainer.model),
         ),
     )
     # 1e-6 held CONSTANT (warmup 0, floor factor 1.0) -- base_rl_config's
     # 2e-6 warmup+linear-decay is alphabet-sort's schedule, not this recipe's.
-    cfg.trainer.optimizer = _adamw(lr=1e-6, betas=(0.9, 0.98), weight_decay=0.1)
-    cfg.trainer.lr_scheduler = LRSchedulersContainer.Config(
-        warmup_steps=0, min_lr_factor=1.0
+    cfg.trainer.optim = _optim(
+        1e-6,
+        LRSchedulersContainer.Config(warmup_steps=0, min_lr_factor=1.0),
+        betas=(0.9, 0.98),
+        weight_decay=0.1,
     )
     if not colocated:
         # A pure learner consumes the shared queue, where lag is bounded by
@@ -492,7 +507,8 @@ def _build(strategy: str, model: str, flavor: str, task: str | None, **kwargs):
     Config. ``kwargs`` win over every table default."""
     cls, role, overrides = _STRATEGIES[strategy]
     kwargs = {"model": model, "flavor": flavor, **overrides, **kwargs}
-    kwargs = {**_LAYOUT.get((kwargs["model"], kwargs["flavor"]), {}), **kwargs}
+    layout = copy.deepcopy(_LAYOUT.get((kwargs["model"], kwargs["flavor"]), {}))
+    kwargs = {**layout, **kwargs}
     if task == "dapo_math":
         kwargs.setdefault("seq_len", _DAPO_MATH_SEQ_LEN)
     if role != "colocated":
@@ -507,9 +523,10 @@ def _build(strategy: str, model: str, flavor: str, task: str | None, **kwargs):
         # cannot use groups of any other size.
         kwargs.setdefault("group_size", base.async_loop.num_samples_per_prompt)
         return AsyncInferenceWorker.Config(
-            model=base.model,
             hf_assets_path=base.hf_assets_path,
             generator=base.generator,
+            precision=base.precision,
+            num_topk_logprobs=base.num_topk_logprobs,
             rollouter=base.rollouter,
             renderer=base.renderer,
             **kwargs,
@@ -525,8 +542,15 @@ def _register(namespace: dict, strategy, model, flavor, task, build, apply=None)
     size = flavor.lower().replace(".", "_")
     name = "_".join(filter(None, (strategy, task, model, size)))
 
-    def preset(**kwargs):
-        cfg = build(**kwargs)
+    def preset(*, trainer_parallelism=None, generator_parallelism=None, **kwargs):
+        # Named parameters, so the loader can see them and pass the
+        # --trainer.parallelism.* / --generator.parallelism.* flags in here: the
+        # model configs are built for them.
+        layout = {
+            "trainer_parallelism": trainer_parallelism,
+            "generator_parallelism": generator_parallelism,
+        }
+        cfg = build(**{k: v for k, v in layout.items() if v is not None}, **kwargs)
         return apply(cfg) if apply else cfg
 
     preset.__name__ = preset.__qualname__ = name

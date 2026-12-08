@@ -7,7 +7,7 @@ needs is a collator that stacks images instead of packing tokens.
 
 One "token" is one image: the collator takes
 ``training.num_tokens_per_microbatch_per_dp_rank`` rows per microbatch, and
-``num_valid_tokens`` is the image count the summed loss is divided by.
+``loss_token_counts`` is the image count the summed loss is divided by.
 """
 
 from collections.abc import Sequence
@@ -25,6 +25,26 @@ from torchtitan.components.data import (
     SingleDatasetConfig,
     TrainingMicrobatch,
 )
+from torchtitan.components.tokenizer import BaseTokenizer
+
+
+class NoTokenizer(BaseTokenizer):
+    """Images have no tokenizer, but the trainer always builds one."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseTokenizer.Config):
+        pass
+
+    def __init__(self, config: Config, *, tokenizer_path: str = "") -> None:
+        super().__init__()
+
+    def encode(self, *args, **kwargs) -> list[int]:
+        raise NotImplementedError("an image dataset has no tokenizer")
+
+    decode = encode
+
+    def get_vocab_size(self) -> int:
+        return 0
 
 
 @dataclass(kw_only=True, slots=True)
@@ -33,7 +53,8 @@ class ImageMicrobatch(TrainingMicrobatch):
 
     input: torch.Tensor
     labels: torch.Tensor
-    num_valid_tokens: int
+    loss_token_counts: torch.Tensor
+    routing_token_counts: torch.Tensor  # one routing depth, as Flux does
 
     def as_input_dict(self) -> dict[str, Any]:
         return {"input": self.input, "labels": self.labels}
@@ -58,7 +79,8 @@ class ImageCollator(Collator):
         return ImageMicrobatch(
             input=torch.from_numpy(images).permute(0, 3, 1, 2).contiguous().float() / 255.0,
             labels=torch.tensor([row["label"] for row in rows]),
-            num_valid_tokens=len(rows),
+            loss_token_counts=torch.tensor(len(rows)),
+            routing_token_counts=torch.tensor([len(rows)]),
         )
 
 

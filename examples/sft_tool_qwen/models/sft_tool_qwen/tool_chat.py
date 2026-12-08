@@ -37,7 +37,7 @@ from datasets import Dataset, Features, Value, load_dataset
 from torchtitan.components.data import TextSequence
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.components.tokenizer import BaseTokenizer
-from torchtitan.hf_datasets.text_datasets import ChatProcessor
+from torchtitan.components.data.text_datasets import ChatProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +132,7 @@ class ToolChatProcessor(ChatProcessor):
             logger.warning(
                 f"dropping sample: {len(tokens)} tokens > max_context_length "
                 f"{self._max_context_length} (tool schemas are expensive -- raise "
-                f"training.max_context_length)"
+                f"--seq_len)"
             )
             return None
 

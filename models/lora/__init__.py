@@ -10,5 +10,5 @@ weights into hf_assets_path before launch — preset names here and map keys
 there must match 1:1).
 
 The torchtitan-heavy presets live in .config_registry, imported lazily by
-torchtitan's ConfigManager.
+the engine's loader.
 """

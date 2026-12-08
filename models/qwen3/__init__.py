@@ -7,9 +7,9 @@
 from dataclasses import dataclass
 
 from torchtitan.experiments.torchft.diloco import fragment_llm
-from torchtitan.models.qwen3 import model_registry as _qwen3_registry, Qwen3Model
+from torchtitan.models.qwen3 import build_model_config as _build, Qwen3Model
 
-from panoengine.train.config import fault_tolerant
+from panoengine.train.config import context_parallel, fault_tolerant
 
 
 class FaultTolerantQwen3Model(Qwen3Model):
@@ -22,7 +22,8 @@ class FaultTolerantQwen3Model(Qwen3Model):
     _fragment = staticmethod(fragment_llm)
 
 
-def model_registry(flavor: str, **kwargs) -> FaultTolerantQwen3Model.Config:
+def build_model_config(flavor: str, **kwargs) -> FaultTolerantQwen3Model.Config:
     """A qwen3 flavor, fault-tolerant. ``kwargs`` go to torchtitan's qwen3
-    ``model_registry`` (``seq_len``, ``attn_backend``, ``moe_comm_backend``)."""
-    return fault_tolerant(FaultTolerantQwen3Model, _qwen3_registry(flavor, **kwargs))
+    ``build_model_config`` (``parallelism``, ``seq_len``, ``attn_backend``)."""
+    config = context_parallel(_build(flavor, **kwargs), kwargs.get("parallelism"))
+    return fault_tolerant(FaultTolerantQwen3Model, config)

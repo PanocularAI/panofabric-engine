@@ -49,9 +49,9 @@
         # single prefix flashinfer assumes and `lib64 -> lib` lands its
         # hardcoded suffix on the real libraries. Pinned here rather than
         # taken from the host's system-wide CUDA_PATH (cuda-merged-12.9 on this
-        # cluster) so nvcc's version matches the torch wheels: 13.0 is what
-        # scripts/pf_backend.sh's `cu130` backend (and the RL pins built
-        # against it) use. Bump alongside that backend.
+        # cluster) so nvcc shares the torch wheels' CUDA major (torch's
+        # cpp_extension refuses another major and only warns on a minor): 13.0
+        # for scripts/pf_backend.sh's `cu132` backend. Bump alongside it.
         #
         # Multi-output components must be listed output by output: a bare
         # `libcurand` contributes only its default output (no headers).

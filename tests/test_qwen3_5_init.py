@@ -21,6 +21,14 @@ import pytest
 torch = pytest.importorskip("torch")
 
 
+def _model_config(flavor: str):
+    from torchtitan.config.parallelism import ParallelismConfig
+
+    from models.qwen3_5 import build_model_config
+
+    return build_model_config(flavor, parallelism=ParallelismConfig())
+
+
 def test_gated_deltanet_params_are_initialised():
     from models.qwen3_5.config_registry import qwen35_debugmodel
 
@@ -100,7 +108,7 @@ def test_generator_side_load_skips_the_meta_rebuild():
     "Duplicate GDN layer name". It must not rebuild there (those layers add no
     parameters, and the load the guard protects is the trainer's)."""
     pytest.importorskip("vllm")
-    from torchtitan.rl.model.vllm_wrapper import _replace_vllm_layer_configs
+    from torchtitan.rl.generator.vllm.model_wrapper import _replace_vllm_layer_configs
 
     from models.qwen3_5 import VerifyingQwen35StateDictAdapter, _is_vllm_side
     from models.qwen3_5.config_registry import qwen35_debugmodel
@@ -118,14 +126,14 @@ def test_generator_side_load_skips_the_meta_rebuild():
 def test_missing_vision_weights_only_warn(caplog):
     """On a MULTIMODAL build, an absent tower warns rather than raises.
 
-    Needs text_only=False explicitly: the presets are text-only now, so the
-    default config has no tower and there would be nothing to report. In a real
+    Needs a ``_mm`` flavor: the presets are text-only, so their config has no
+    tower and there would be nothing to report. In a real
     run DCP raises before this branch is reached (it plans from the model's
     params and finds the checkpoint short); this keeps the backstop honest.
     """
-    from models.qwen3_5 import VerifyingQwen35StateDictAdapter, model_registry
+    from models.qwen3_5 import VerifyingQwen35StateDictAdapter
 
-    config = model_registry("debugmodel", text_only=False)
+    config = _model_config("debugmodel_mm")
     adapter = VerifyingQwen35StateDictAdapter(config, hf_assets_path=None)
     with torch.device("meta"):
         model = config.build()
@@ -140,35 +148,31 @@ def test_text_only_drops_the_vision_tower_by_default():
     """A text workload should not carry the tower: it is ~0.45B of the 9B in
     params and optimizer state, and bytes on the wire at every HeLoCo boundary,
     for a module that never sees an image."""
-    from models.qwen3_5 import model_registry
-
     with torch.device("meta"):
-        model = model_registry("debugmodel").build()
+        model = _model_config("debugmodel").build()
     names = [n for n, _ in model.named_parameters()]
     assert not any(n.startswith("vision_encoder.") for n in names)
-    assert model.vision_encoder is None
+    assert getattr(model, "vision_encoder", None) is None
 
 
-def test_text_only_false_keeps_it_for_multimodal():
-    from models.qwen3_5 import model_registry
-
+def test_mm_flavor_keeps_it_for_multimodal():
     with torch.device("meta"):
-        model = model_registry("debugmodel", text_only=False).build()
+        model = _model_config("debugmodel_mm").build()
     assert model.vision_encoder is not None
     assert any(n.startswith("vision_encoder.") for n, _ in model.named_parameters())
 
 
 def test_text_only_model_reads_a_multimodal_checkpoint(tmp_path):
     """Every published Qwen3.5 checkpoint keys its decoder model.language_model.*
-    (it ships a vision tower). Upstream keys a tower-less model as a text-only
-    checkpoint (model.*), which asks the published 9B for 426 of its 427 decoder
-    keys under names that do not exist. The verifying adapter keys it the way the
-    checkpoint on disk does."""
+    (it ships a vision tower). Keying a tower-less model as a text-only
+    checkpoint (model.*) would ask the published 9B for 426 of its 427 decoder
+    keys under names that do not exist. The adapter keys it the way the
+    checkpoint on disk does (upstream's adapter now reads the index for this)."""
     import json
 
-    from models.qwen3_5 import model_registry, VerifyingQwen35StateDictAdapter
+    from models.qwen3_5 import VerifyingQwen35StateDictAdapter
 
-    config = model_registry("debugmodel")  # text-only
+    config = _model_config("debugmodel")  # text-only
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps(
         {"weight_map": {"model.language_model.norm.weight": "model-00001-of-00002.safetensors"}}
     ))

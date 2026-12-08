@@ -12,7 +12,8 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from safetensors import safe_open
 from torchtitan.components.checkpointer import ModelWrapper
-from torchtitan.models.qwen3 import model_registry
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.models.qwen3 import build_model_config
 
 from panoengine.train import export as ex
 
@@ -608,7 +609,7 @@ def _save_dcp(model_config, step_dir: Path) -> dict:
 
 
 def test_export_from_dcp_writes_hf_weights(tmp_path):
-    cfg = model_registry("debugmodel", seq_len=64)
+    cfg = build_model_config("debugmodel", seq_len=64, parallelism=ParallelismConfig())
     state = _save_dcp(cfg, tmp_path / "ckpt" / "step-2")
     out = tmp_path / "out"
     ex.export_from_dcp(tmp_path / "ckpt" / "step-2", out, cfg, _base_repo(tmp_path))
@@ -624,7 +625,12 @@ def test_saved_steps_skips_incomplete_saves(tmp_path):
         if complete:
             (tmp_path / f"step-{step}" / ".metadata").write_text("")
     (tmp_path / "step-x").mkdir()
-    assert ex.saved_steps(tmp_path) == [3, 6]
+    # the final model-only save lands in exports/
+    (tmp_path / "exports" / "step-12").mkdir(parents=True)
+    (tmp_path / "exports" / "step-12" / ".metadata").write_text("")
+    assert ex.saved_steps(tmp_path) == {
+        3: tmp_path / "step-3", 6: tmp_path / "step-6", 12: tmp_path / "exports" / "step-12",
+    }
 
 
 def test_prune_keeps_the_newest_and_the_export_just_written(tmp_path):
@@ -647,7 +653,7 @@ _CLI = ["--out_root", "exports", "--", *_TRAINER]
 def test_cli_rebuilds_the_run_s_own_config():
     cfg = ex.trainer_config([*_TRAINER, "--hf_assets_path=/base", "--seq_len=128"])
     assert (cfg.checkpointer.folder, cfg.hf_assets_path) == ("checkpoint/r1/replica-0", "/base")
-    assert cfg.training.max_context_length == 128
+    assert cfg.model.max_context_length == 128
 
 
 def test_cli_needs_the_trainer_args():
@@ -719,12 +725,14 @@ def test_cli_skips_a_step_already_exported(tmp_path, monkeypatch):
 
 _TINY_REGISTRY = """
 import dataclasses
-from models.qwen3 import model_registry
+from torchtitan.config.parallelism import ParallelismConfig
+from models.qwen3 import build_model_config
 from models.qwen3.config_registry import qwen3_moe_debug
 
 def tiny():
     return dataclasses.replace(
-        qwen3_moe_debug(), model=model_registry("debugmodel", seq_len=64)
+        qwen3_moe_debug(),
+        model=build_model_config("debugmodel", seq_len=64, parallelism=ParallelismConfig()),
     )
 """
 

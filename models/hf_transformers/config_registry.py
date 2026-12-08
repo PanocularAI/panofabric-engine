@@ -1,74 +1,64 @@
-# Config-as-code presets for FT training of HF-architecture models, mirroring
-# models/llama3/config_registry.py. Selected by torchtitan's
-# ConfigManager: --module models.hf_transformers --config <fn>.
-# The HF repo id is NOT baked into presets — it arrives via the --hf_model
-# CLI overlay (RunSpec.model.hf_model), so two presets cover all models.
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+# All rights reserved.
+#
+# This source code is licensed under the BSD-style license found in the
+# LICENSE file in the root directory of this source tree.
 
-from dataclasses import dataclass
+# The HF repo id is NOT baked into presets — it arrives as the ``hf_model``
+# parameter (``--hf_model``, from RunSpec.model.hf_model), so two presets cover
+# all models. The backend reads that repo's config.json while the preset builds.
 
+from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
+from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.components.loss import CrossEntropyLoss
-from torchtitan.components.optimizer import LRSchedulersContainer
-from torchtitan.observability.metrics import MetricsProcessor
-from torchtitan.distributed.activation_checkpoint import SelectiveAC
+from torchtitan.components.optim import LRSchedulersContainer, Optim
 from torchtitan.config import CommConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.experiments.torchft.checkpoint import TorchFTCheckpointManager
+from torchtitan.observability.metrics import MetricsProcessor
+from torchtitan.observability.profiler import KinetoTraceProfiler, Profiler
+
 from panoengine.train.config import EngineTrainer
 from panoengine.train.strategies import adamw, semi_sync
-from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
-from torchtitan.hf_datasets.text_datasets import DATASETS
-from torchtitan.observability.profiler import Profiler
 
-from . import model_registry
+from . import build_model_config
 
 
-@dataclass(kw_only=True, slots=True)
-class HFFTConfig(EngineTrainer.Config):
-    hf_model: str = ""
-    """HuggingFace repo id (e.g. 'Qwen/Qwen2.5-7B'); architecture only, random init."""
-
-
-def hf_debugmodel() -> HFFTConfig:
-    return HFFTConfig(
-        # Architecture donor for smoke tests; the debugmodel flavor re-applies
-        # tiny dims (dim=256, 2 layers) after the HF config load.
-        hf_model="Qwen/Qwen3-0.6B",
+def hf_debugmodel(
+    seq_len: int = 2048,
+    *,
+    hf_model: str = "Qwen/Qwen3-0.6B",
+    parallelism: ParallelismConfig | None = None,
+) -> EngineTrainer.Config:
+    # hf_model is the architecture donor for smoke tests; the debugmodel flavor
+    # re-applies tiny dims (dim=256, 2 layers) after the HF config load.
+    model = build_model_config("debugmodel", seq_len=seq_len, hf_model=hf_model)
+    return EngineTrainer.Config(
         loss=CrossEntropyLoss.Config(),
         hf_assets_path="tests/assets/tokenizer",
         dump_folder="./outputs",
-        profiler=Profiler.Config(
-            enable_profiling=False,
-        ),
-        metrics=MetricsProcessor.Config(
-            log_freq=1,
-            enable_tensorboard=False,
-            save_tb_folder="tb",
-            enable_wandb=False,
-        ),
-        model=model_registry("debugmodel", seq_len=2048),
-        optimizer=adamw(lr=8e-4, eps=1e-8),
-        lr_scheduler=LRSchedulersContainer.Config(
-            warmup_steps=2,
-            decay_ratio=0.8,
-            decay_type="linear",
-            min_lr_factor=0.0,
+        profiler=Profiler.Config(),
+        metrics=MetricsProcessor.Config(log_freq=1),
+        model=model,
+        optim=Optim.Config(
+            optimizer=adamw(lr=8e-4, eps=1e-8),
+            lr_scheduler=LRSchedulersContainer.Config(
+                warmup_steps=2,
+                decay_ratio=0.8,
+                decay_type="linear",
+                min_lr_factor=0.0,
+            ),
+            max_norm=1.0,
         ),
         training=TrainingConfig(
-            num_tokens_per_microbatch_per_dp_rank=8 * 2048,
-            max_context_length=2048,
-            max_norm=1.0,
+            num_tokens_per_microbatch_per_dp_rank=8 * seq_len,
             steps=100,
         ),
         dataloader=GrainDataLoader.Config(
             dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4_test"]),
         ),
-        parallelism=ParallelismConfig(
-            data_parallel_replicate_degree=1,
-            data_parallel_shard_degree=-1,
-            tensor_parallel_degree=1,
-            pipeline_parallel_degree=1,
-            context_parallel_degree=1,
-        ),
+        parallelism=parallelism or ParallelismConfig(),
         checkpointer=TorchFTCheckpointManager.Config(
             enable_ft_dataloader_checkpoints=False,
             folder="checkpoint",
@@ -76,50 +66,43 @@ def hf_debugmodel() -> HFFTConfig:
             last_save_model_only=False,
             export_dtype="float32",
         ),
-        activation_checkpoint=SelectiveAC.Config(),
+        activation_remat=DefaultActivationRematConfig(),
         comm=CommConfig(train_timeout_seconds=15),
         fault_tolerance=semi_sync(num_fragments=1),  # no fragment_fn: whole-model DiLoCo
     )
 
 
-def hf_full() -> HFFTConfig:
-    return HFFTConfig(
-        hf_model="",  # required: set via --hf_model (RunSpec.model.hf_model)
+def hf_full(
+    seq_len: int = 8192,
+    *,
+    hf_model: str = "",
+    parallelism: ParallelismConfig | None = None,
+) -> EngineTrainer.Config:
+    # hf_model is required (RunSpec.model.hf_model); hf_assets_path too, which
+    # the launcher derives (--hf_assets_path).
+    model = build_model_config("full", seq_len=seq_len, hf_model=hf_model)
+    return EngineTrainer.Config(
         loss=CrossEntropyLoss.Config(),
-        hf_assets_path="",  # required: set via --hf_assets_path (auto-derived by the launcher)
+        hf_assets_path="",
         dump_folder="./outputs",
         profiler=Profiler.Config(
-            enable_profiling=True,
-            save_traces_folder="profile_trace",
-            profile_freq=100,
+            trace=KinetoTraceProfiler.Config(save_folder="profile_trace", freq=100),
         ),
-        metrics=MetricsProcessor.Config(
-            log_freq=10,
-            enable_tensorboard=False,
-            save_tb_folder="tb",
-            enable_wandb=False,
-        ),
-        model=model_registry("full", seq_len=8192),
-        optimizer=adamw(lr=3e-4, eps=1e-8),
-        lr_scheduler=LRSchedulersContainer.Config(
-            warmup_steps=200,
+        metrics=MetricsProcessor.Config(log_freq=10),
+        model=model,
+        optim=Optim.Config(
+            optimizer=adamw(lr=3e-4, eps=1e-8),
+            lr_scheduler=LRSchedulersContainer.Config(warmup_steps=200),
+            max_norm=1.0,
         ),
         training=TrainingConfig(
-            num_tokens_per_microbatch_per_dp_rank=1 * 8192,
-            max_context_length=8192,
-            max_norm=1.0,
+            num_tokens_per_microbatch_per_dp_rank=1 * seq_len,
             steps=1000,
         ),
         dataloader=GrainDataLoader.Config(
             dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4"]),
         ),
-        parallelism=ParallelismConfig(
-            data_parallel_replicate_degree=1,
-            data_parallel_shard_degree=-1,
-            tensor_parallel_degree=1,
-            pipeline_parallel_degree=1,
-            context_parallel_degree=1,
-        ),
+        parallelism=parallelism or ParallelismConfig(),
         checkpointer=TorchFTCheckpointManager.Config(
             enable_ft_dataloader_checkpoints=False,
             folder="checkpoint",
@@ -127,25 +110,28 @@ def hf_full() -> HFFTConfig:
             last_save_model_only=True,
             export_dtype="float32",
         ),
-        activation_checkpoint=SelectiveAC.Config(),
+        activation_remat=DefaultActivationRematConfig(),
         fault_tolerance=semi_sync(num_fragments=1),  # no fragment_fn: whole-model DiLoCo
     )
 
 
-def hf_finetune() -> HFFTConfig:
+def hf_finetune(
+    seq_len: int = 8192,
+    *,
+    hf_model: str = "",
+    parallelism: ParallelismConfig | None = None,
+) -> EngineTrainer.Config:
     """Full-parameter FINE-TUNING of any dense CausalLM repo: hf_full's
     architecture (the repo's real dims from config.json) plus the repo's
     pretrained safetensors loaded at startup via the backend's state-dict
-    adapter. The scheduler fetches the weights into hf_assets_path before
-    launch (see panofabric.spec.runspec.hf_fetch_plan); the launcher scopes
-    the checkpoint folder per run/replica like the LoRA presets."""
-    # hf_full already uses the "full" flavor = the repo's real dims from
-    # config.json, so fine-tuning just adds pretrained-weight loading on top.
-    config = hf_full()
+    adapter. The control plane fetches the weights into hf_assets_path before
+    launch; the launcher scopes the checkpoint folder per run/replica like the
+    LoRA presets."""
+    config = hf_full(seq_len, hf_model=hf_model, parallelism=parallelism)
     # Full fine-tuning moves every weight: ~10x cooler than the pretrain
     # schedule (3e-4) or gradients shear the pretrained features off.
-    config.optimizer = adamw(lr=2e-5, eps=1e-8)
-    config.lr_scheduler.warmup_steps = 20
+    config.optim.optimizer = adamw(lr=2e-5, eps=1e-8)
+    config.optim.lr_scheduler.warmup_steps = 20
     config.enable_checkpoint = True                  # the initial HF-weight load is gated on it
     config.checkpointer.initial_load_in_hf = True   # pretrained safetensors from hf_assets_path
     return config

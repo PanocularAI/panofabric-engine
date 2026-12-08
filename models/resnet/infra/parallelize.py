@@ -4,7 +4,7 @@ from typing import Any
 import torch.nn as nn
 from torch.distributed.fsdp import CPUOffloadPolicy, fully_shard, MixedPrecisionPolicy
 
-from torchtitan.config import TORCH_DTYPE_MAP, TrainingConfig
+from torchtitan.config import TORCH_DTYPE_MAP, PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.fsdp import (
     disable_fsdp_gradient_division,
@@ -21,7 +21,7 @@ def parallelize_resnet(
     model: nn.Module,
     *,
     parallelism_context: ParallelismContext,
-    training: TrainingConfig,
+    precision: PrecisionConfig,
     parallelism: ParallelismConfig,
 ):
     """FSDP2 over each stage in ``model.layers``, then the root.
@@ -38,13 +38,13 @@ def parallelize_resnet(
     fsdp_config: dict[str, Any] = {
         "mesh": dp_mesh,
         "mp_policy": MixedPrecisionPolicy(
-            param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
-            reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
+            param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
+            reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
         ),
     }
     if dp_mesh_dims is not None:
         fsdp_config["dp_mesh_dims"] = dp_mesh_dims
-    if training.enable_cpu_offload:
+    if parallelism.fsdp_enable_cpu_offloading:
         fsdp_config["offload_policy"] = CPUOffloadPolicy()
 
     reshard_after_forward = get_fsdp_reshard_after_forward_policy(
@@ -61,5 +61,5 @@ def parallelize_resnet(
         logger.info("Applied HSDP to the model")
     else:
         logger.info("Applied FSDP to the model")
-    if training.enable_cpu_offload:
+    if parallelism.fsdp_enable_cpu_offloading:
         logger.info("Applied CPU Offloading to the model")

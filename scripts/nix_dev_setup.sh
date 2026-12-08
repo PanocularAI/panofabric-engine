@@ -63,8 +63,9 @@ mk_var() { # $1 = variable name
 TORCH_VERSION=$(mk_var TORCH_VERSION)
 RL_TORCHMONARCH_VERSION=$(mk_var RL_TORCHMONARCH_VERSION)
 RL_TORCHSTORE_SHA=$(mk_var RL_TORCHSTORE_SHA)
-RL_RENDERERS_VERSION=$(mk_var RL_RENDERERS_VERSION)
+RL_NIXL_VERSION=$(mk_var RL_NIXL_VERSION)
 RL_FLASH_ATTN_3_VERSION=$(mk_var RL_FLASH_ATTN_3_VERSION)
+RL_FLASH_ATTN_4_VERSION=$(mk_var RL_FLASH_ATTN_4_VERSION)
 RL_VLLM_VERSION=$(mk_var RL_VLLM_VERSION)
 RL_TORCHVISION_VERSION=$(mk_var RL_TORCHVISION_VERSION)
 RL_MATH_VERIFY_VERSION=$(mk_var RL_MATH_VERIFY_VERSION)
@@ -74,8 +75,8 @@ pf_rl="${PF_RL:-0}"
 pf_dev_forks="${PF_DEV_FORKS:-1}"
 
 if [ "$pf_rl" = "1" ]; then
-	for v in TORCH_VERSION RL_TORCHMONARCH_VERSION RL_TORCHSTORE_SHA RL_RENDERERS_VERSION \
-		RL_FLASH_ATTN_3_VERSION RL_VLLM_VERSION RL_TORCHVISION_VERSION \
+	for v in TORCH_VERSION RL_TORCHMONARCH_VERSION RL_TORCHSTORE_SHA RL_NIXL_VERSION \
+		RL_FLASH_ATTN_3_VERSION RL_FLASH_ATTN_4_VERSION RL_VLLM_VERSION RL_TORCHVISION_VERSION \
 		RL_MATH_VERIFY_VERSION RL_VERIFIERS_VERSION; do
 		eval "val=\${$v}"
 		[ -n "$val" ] || die "PF_RL=1 but couldn't parse $v out of the Makefile"
@@ -115,14 +116,14 @@ uv_pip() {
 
 # --- torch (LAST relative to the project's own deps, matching install-torch's own
 # comment: an unconstrained resolve can pull a stable torch over this backend-matched
-# nightly). When PF_RL=1 on cu130, pin to the exact nightly date the RL pins below were
+# nightly). When PF_RL=1 on cu132, pin to the exact nightly date the RL pins below were
 # resolved against (cf. docker/engine.Dockerfile's TORCH_VERSION handling) instead of
 # whatever the day's unpinned nightly happens to be. --------------------------
 case "$backend" in
-cu130 | rocm7.2 | cpu) index_url="https://download.pytorch.org/whl/nightly/$backend" ;;
+cu132 | rocm7.2 | cpu) index_url="https://download.pytorch.org/whl/nightly/$backend" ;;
 *) die "unknown backend $backend" ;;
 esac
-if [ "$pf_rl" = "1" ] && [ "$backend" = "cu130" ]; then
+if [ "$pf_rl" = "1" ] && [ "$backend" = "cu132" ]; then
 	# By wheel URL: the nightly index no longer lists a pin this old.
 	torch_spec="torch @ $(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" torch \
 		"$TORCH_VERSION" "$venv/bin/python")"
@@ -135,7 +136,7 @@ uv_pip --pre "$torch_spec" --index-url "$index_url" --force-reinstall
 # --- forks: clone as siblings if absent, same "never touch an existing clone" rule as
 # the Makefile's `forks` target (it's the engine hacker's working tree) ------
 clone_fork() { # $1=dir $2=url $3=ref
-	if [ -d "$1/.git" ]; then
+	if [ -e "$1/.git" ]; then # .git is a file in a worktree
 		log "$1 exists at $(git -C "$1" rev-parse --short HEAD) (left untouched)"
 	else
 		log "cloning $2 -> $1 @ $3"
@@ -158,28 +159,32 @@ fi
 # it anywhere -- see the Makefile's own install-torchtt-ft comment.
 uv_pip transformers
 
-# --- RL runtime (PF_RL=1): vllm, torchmonarch, torchstore, flash-attn-3, ... ----------
+# --- RL runtime (PF_RL=1): the Makefile's install-rl, which says why each step is ----
 if [ "$pf_rl" = "1" ]; then
-	[ "$backend" = "cu130" ] || die "RL runtime is CUDA-only; backend=$backend"
-	test_index_url="https://download.pytorch.org/whl/test/$backend"
+	[ "$backend" = "cu132" ] || die "RL runtime is CUDA-only; backend=$backend"
+	torch_url=$(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" torch \
+		"$TORCH_VERSION" "$venv/bin/python")
 	torchvision_url=$(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" torchvision \
-		"$RL_TORCHVISION_VERSION" "$venv/bin/python")
-	vllm_url=$(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" vllm \
-		"$RL_VLLM_VERSION" "$venv/bin/python" cp38-abi3)
-	log "RL runtime: vllm+torchvision from $index_url"
-	uv_pip --pre \
-		"torchvision @ $torchvision_url" \
-		"vllm @ $vllm_url" \
+		"$RL_TORCHVISION_VERSION" "$venv/bin/python" py3-none)
+	printf '%s\n' "torch @ $torch_url" "torchvision @ $torchvision_url" \
+		'torchaudio; sys_platform == "never"' 'torchcodec; sys_platform == "never"' \
+		>"$venv/rl-overrides.txt"
+	printf 'opentelemetry-sdk<1.46\n' >"$venv/rl-constraints.txt"
+	log "RL runtime: vllm $RL_VLLM_VERSION over torch+torchvision from $index_url"
+	uv_pip "torchvision @ $torchvision_url" "vllm==${RL_VLLM_VERSION}" \
+		--override "$venv/rl-overrides.txt" --constraint "$venv/rl-constraints.txt" \
 		--extra-index-url "$index_url" --index-strategy unsafe-best-match
-	uv_pip "torchmonarch==${RL_TORCHMONARCH_VERSION}" \
-		"renderers==${RL_RENDERERS_VERSION}" pygtrie portpicker \
+	uv_pip "torchmonarch==${RL_TORCHMONARCH_VERSION}" pygtrie portpicker \
 		opentelemetry-sdk opentelemetry-exporter-otlp-proto-http \
-		"math-verify==${RL_MATH_VERIFY_VERSION}"
-	printf 'mcp>=1.24,<2\n' >"$venv/rl-overrides.txt"
-	uv_pip "verifiers==${RL_VERIFIERS_VERSION}" --override "$venv/rl-overrides.txt"
+		"math-verify==${RL_MATH_VERIFY_VERSION}" "verifiers==${RL_VERIFIERS_VERSION}" \
+		--constraint "$venv/rl-constraints.txt"
 	uv_pip --no-deps \
-		"torchstore @ https://github.com/meta-pytorch/torchstore/archive/${RL_TORCHSTORE_SHA}.tar.gz"
-	uv_pip "flash-attn-3==${RL_FLASH_ATTN_3_VERSION}" --extra-index-url "$test_index_url"
+		"torchstore @ https://github.com/meta-pytorch/torchstore/archive/${RL_TORCHSTORE_SHA}.tar.gz" \
+		"nixl==${RL_NIXL_VERSION}" "nixl-cu13==${RL_NIXL_VERSION}"
+	uv_pip "flash-attn-3==${RL_FLASH_ATTN_3_VERSION}" \
+		"flash-attn-4[cu13]==${RL_FLASH_ATTN_4_VERSION}" \
+		--extra-index-url "$index_url" --index-strategy unsafe-best-match
+	VIRTUAL_ENV="$venv" uv pip uninstall tilelang
 fi
 
 "$venv/bin/python" -c "$verify"

@@ -11,6 +11,10 @@
 # so they are not inside this repo's build context); docker/build-engine-image.sh wires
 # them up. To refresh: check the forks out where you want them and rebuild.
 
+# The nvidia/cuda BASE stays on 13.0 while torch is built for CUDA_TAG (cu132): torch's
+# wheels bring their own CUDA 13.2 runtime, and the base image's NVIDIA_REQUIRE_CUDA is
+# what the container runtime checks against the host driver -- a 13.2 base would refuse
+# r580 hosts, which run the 13.2 wheels fine (CUDA minor-version compatibility).
 ARG CUDA_VERSION=13.0.3
 ARG UBUNTU_VERSION=24.04
 ARG PYTHON_VERSION=3.12
@@ -28,7 +32,7 @@ FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu${UBUNTU_VERSION} AS builder
 
 ARG PYTHON_VERSION
 ARG PROTOC_VERSION=32.0
-ARG CUDA_TAG=cu130
+ARG CUDA_TAG=cu132
 ARG PYTORCH_BASE_URL=https://download.pytorch.org/whl/nightly
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -164,7 +168,7 @@ COPY --chmod=755 run_train.sh /opt/panoengine/run_train.sh
 ARG ENGINE_SHA=unknown
 ARG TORCHTITAN_SHA=unknown
 ARG TORCHFT_SHA=unknown
-ARG CUDA_TAG=cu130
+ARG CUDA_TAG=cu132
 LABEL org.opencontainers.image.title="panofabric-engine (train)" \
       org.opencontainers.image.source="https://github.com/PanocularAI/panofabric-engine" \
       org.opencontainers.image.description="Training-only stage: torch nightly + torchtitan + torchft + panoengine. No vllm, no RL runtime, no serving plane — published as :<tag>-train." \
@@ -182,30 +186,30 @@ LABEL org.opencontainers.image.title="panofabric-engine (train)" \
 # =============================================================================
 FROM runtime AS full
 
-ARG CUDA_TAG=cu130
+ARG CUDA_TAG=cu132
 ARG PYTORCH_BASE_URL=https://download.pytorch.org/whl/nightly
 
 # The runtime stage ships no installer (uv lived only in the builder).
 COPY --from=uv /uv /usr/local/bin/uv
 
-# vLLM FIRST (the slow, rarely-changing, ~3 GB layer). All three EXACT-pinned to one
-# nightly date so the vllm wheel matches the torch it was compiled against (torchtitan
-# rl/README §4: build numbers must match; torchvision only because vllm's kernel warmup
-# imports it). Do NOT unpin: an unpinned resolve here backtracked past every nightly to
-# the vllm 0.2.5 SDIST from PyPI and tried to compile it (no nvcc in this runtime stage).
-# unsafe-best-match is still needed so uv consults the nightly index for the pins while
-# vllm's ordinary deps resolve from PyPI.
+# vLLM FIRST (the slow, rarely-changing, ~3 GB layer), the way the Makefile's install-rl
+# does it (bump the pins THERE; the build script passes them in). torch and torchvision
+# are the nightlies by wheel URL (scripts/pf_nightly_wheel.sh): the index stops listing a
+# nightly a few weeks after publishing it, though the file stays. vLLM is the PyPI
+# RELEASE torchtitan's RL generator targets; it pins an older torch but its kernels use
+# only torch's stable ABI, so the override keeps our nightlies over its pins (and drops
+# torchaudio/torchcodec, audio/video inputs only). unsafe-best-match lets uv consult the
+# nightly index for torch's own deps while vllm's resolve from PyPI.
 #
 # NO --force-reinstall, and TORCH_VERSION must equal the train stage's own pin: torch is
 # then already satisfied and this layer holds ONLY vllm+torchvision+deps. If they drift
-# apart the pin still forces the matched torch — correct, but the layer silently
+# apart the override still forces the pinned torch -- correct, but the layer silently
 # re-fattens by ~5 GB of duplicated torch stack.
 #
-# The dates are NOT all equal: torchvision's nightly of day D pins the torch of day D-1,
-# so it rides one day AHEAD of the torch/vllm pair. Defaults come from the Makefile's
-# RL_* vars via the build script — bump them THERE, not here. All three install by wheel
-# URL (scripts/pf_nightly_wheel.sh): the index stops listing a nightly a few weeks after
-# publishing it, though the file stays.
+# The opentelemetry-sdk cap keeps torchft importable (the Makefile says why); vLLM needs
+# >=1.45.1, so it is a constraint here and on the RL layer, not an override. vLLM also
+# brings tilelang, removed as torchtitan's RL CI does (attn-gym provides the
+# linear-attention kernels).
 ARG TORCH_VERSION=
 ARG TORCHVISION_VERSION
 ARG VLLM_VERSION
@@ -216,53 +220,51 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     if [ -n "${TORCH_VERSION}" ]; then \
       torch_spec="torch @ $(sh /tmp/pf_nightly_wheel.sh "$index" torch "${TORCH_VERSION}" "$py")"; \
     fi; \
-    uv pip install --python "$py" --pre \
-      "$torch_spec" \
-      "torchvision @ $(sh /tmp/pf_nightly_wheel.sh "$index" torchvision "${TORCHVISION_VERSION}" "$py")" \
-      "vllm @ $(sh /tmp/pf_nightly_wheel.sh "$index" vllm "${VLLM_VERSION}" "$py" cp38-abi3)" \
-      --extra-index-url "$index" \
-      --index-strategy unsafe-best-match
+    torchvision_spec="torchvision @ $(sh /tmp/pf_nightly_wheel.sh "$index" torchvision "${TORCHVISION_VERSION}" "$py" py3-none)"; \
+    printf '%s\n' "$torch_spec" "$torchvision_spec" \
+      'torchaudio; sys_platform == "never"' 'torchcodec; sys_platform == "never"' \
+      > /tmp/rl-overrides.txt; \
+    printf 'opentelemetry-sdk<1.46\n' > /tmp/rl-constraints.txt; \
+    uv pip install --python "$py" "$torch_spec" "$torchvision_spec" "vllm==${VLLM_VERSION}" \
+      --override /tmp/rl-overrides.txt --constraint /tmp/rl-constraints.txt \
+      --extra-index-url "$index" --index-strategy unsafe-best-match \
+    && uv pip uninstall --python "$py" tilelang
 
-# The RL runtime. All four are hand-pinned because none is resolvable the obvious way:
-#   - torchstore's PyPI release pins torch==2.9.0 + torchmonarch==0.1.2 and would drag the
-#     whole stack backwards, so it is installed --no-deps from a pinned SOURCE TARBALL
-#     (a git+https URL needs a `git` binary, which this runtime stage does not ship) with
-#     its two real runtime deps added by hand.
-#   - torchmonarch is the stable release (see the Makefile's RL pins for why): it is
-#     built against an older torch, which only monarch.gradient cares about, and
-#     nothing in the RL stack imports that.
-#   - flash-attn-3 comes from the pytorch TEST index, not the nightly one (upstream
-#     torchtitan rl/README §2). The RL trainer imports `flash_attn_interface`
-#     UNCONDITIONALLY on Hopper+ and dies without it; pre-Hopper falls back to FA2.
-#   - math-verify is the dapo_math example's rubric dep. It SHOULD ride
-#     model.requirements, but torchtitan's setuptools config has no package-data entry so
-#     the file is absent from the installed wheel; baking it keeps RL runs unblocked.
-#   - verifiers runs bring-your-own agent harnesses (panoengine.train.rl.harness, on
-#     torchtitan's rl/examples/verifiers bridge). 0.3.1 is the version that bridge
-#     targets; it needs mcp<2 (its taskset package imports mcp.server.fastmcp, gone in
-#     2.x) while this vLLM nightly DECLARES mcp>=2. vLLM only imports mcp lazily for
-#     --tool-server, through APIs mcp 1.x has, so the override takes verifiers' side.
-# Bump these together with TORCH_VERSION in the Makefile, and re-run the alphabet_sort
-# smoke test.
+# The RL runtime, pinned in the Makefile (which says why each is installed the way it is):
+#   - torchmonarch (the actor mesh) and verifiers (bring-your-own agent harnesses) from PyPI.
+#   - torchstore --no-deps from a pinned SOURCE TARBALL (its PyPI release pins an old torch
+#     and monarch; a git+https URL needs a `git` binary this runtime stage does not ship),
+#     with its real deps pygtrie/portpicker by hand.
+#   - nixl, the default backend of torchtitan's trainer -> generator weight transport;
+#     --no-deps because `nixl` also requires the CUDA 12 build.
+#   - flash-attn-3 / flash-attn-4: torchtitan's varlen attention (the RL trainer) needs
+#     FA3 on Hopper and FA4 on Blackwell. FA3 is one CUDA 13 wheel on the stable ABI,
+#     served by the nightly index.
+#   - math-verify: the dapo_math example's rubric dep (torchtitan's setuptools config does
+#     not package model.requirements, so it is baked here).
+# Bump these together with TORCH_VERSION in the Makefile, and re-run an RL smoke.
 ARG TORCHMONARCH_VERSION
 ARG TORCHSTORE_SHA
-ARG RENDERERS_VERSION
+ARG NIXL_VERSION
 ARG FLASH_ATTN_3_VERSION
+ARG FLASH_ATTN_4_VERSION
 ARG MATH_VERIFY_VERSION
 ARG VERIFIERS_VERSION
 RUN --mount=type=cache,target=/root/.cache/uv \
-    printf 'mcp>=1.24,<2\n' > /tmp/rl-overrides.txt \
-    && uv pip install --python ${VIRTUAL_ENV}/bin/python \
+    set -eu; py="${VIRTUAL_ENV}/bin/python"; index="${PYTORCH_BASE_URL}/${CUDA_TAG}"; \
+    printf 'opentelemetry-sdk<1.46\n' > /tmp/rl-constraints.txt; \
+    uv pip install --python "$py" \
       "torchmonarch==${TORCHMONARCH_VERSION}" \
-      "renderers==${RENDERERS_VERSION}" \
       "math-verify==${MATH_VERIFY_VERSION}" \
-      "verifiers==${VERIFIERS_VERSION}" --override /tmp/rl-overrides.txt \
+      "verifiers==${VERIFIERS_VERSION}" \
       pygtrie portpicker opentelemetry-sdk opentelemetry-exporter-otlp-proto-http \
-    && uv pip install --python ${VIRTUAL_ENV}/bin/python --no-deps \
+      --constraint /tmp/rl-constraints.txt \
+    && uv pip install --python "$py" --no-deps \
       "torchstore @ https://github.com/meta-pytorch/torchstore/archive/${TORCHSTORE_SHA}.tar.gz" \
-    && uv pip install --python ${VIRTUAL_ENV}/bin/python \
-      "flash-attn-3==${FLASH_ATTN_3_VERSION}" \
-      --extra-index-url "${PYTORCH_BASE_URL%/nightly}/test/${CUDA_TAG}"
+      "nixl==${NIXL_VERSION}" "nixl-cu13==${NIXL_VERSION}" \
+    && uv pip install --python "$py" "flash-attn-3==${FLASH_ATTN_3_VERSION}" \
+      "flash-attn-4[cu13]==${FLASH_ATTN_4_VERSION}" \
+      --extra-index-url "$index" --index-strategy unsafe-best-match
 
 # panoengine itself, plus the serving plane's declared deps (aiohttp/safetensors/hf-hub/
 # numpy/transformers). They come free with vllm where versions matter, but the extra makes
@@ -279,7 +281,7 @@ COPY --chmod=755 run_train.sh /opt/panoengine/run_train.sh
 # rust bindings only resolve libtorch symbols at import, so a mismatched pin sails through
 # installation and dies on the node.
 RUN python -c "import torch, torchtitan, torchft, vllm, panoengine.serve; print('torch', torch.__version__)" \
- && python -c "import torchstore, renderers, flash_attn_interface, math_verify; \
+ && python -c "import torchstore, renderers, nixl, flash_attn_interface, flash_attn.cute, math_verify; \
 from monarch.actor import ProcMesh; from monarch.spmd import setup_torch_elastic_env_async; \
 import panoengine.train.rl.train, panoengine.train.rl.harness; print('rl stack ok')"
 

@@ -3,13 +3,15 @@
 ``models.<pkg>`` is the canonical path — it is the default value of
 ``RunSpec.model.module`` in the panofabric control plane, it is what that plane
 validates against (``^models\\.<pkg>$``, spec/runspec.py) and stores in every run
-spec, and it is what torchtitan's ConfigManager resolves for ``--module``. The
+spec, and it is what the engine's loader (``panoengine.train.cli``) resolves for
+``--module``. The
 recipes live here rather than under ``panoengine.train`` so that path is the real
 one instead of a re-export of it.
 
-Each ``models/<pkg>/`` holds whatever that recipe needs: a ``model_registry``
-returning a ``FaultTolerantModelSpec`` (``__init__.py``), the zero-arg preset
-functions (``config_registry.py``), and for non-LLM recipes the model itself
+Each ``models/<pkg>/`` holds whatever that recipe needs: a ``build_model_config``
+returning a fault-tolerant model config (``__init__.py``), the preset functions
+(``config_registry.py``, whose ``seq_len``/``parallelism`` parameters the loader
+fills from flags), and for non-LLM recipes the model itself
 (see ``resnet/``, which carries its own model, loss, dataloader and parallelize
 plan).
 

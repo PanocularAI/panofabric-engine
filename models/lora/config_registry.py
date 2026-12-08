@@ -1,6 +1,6 @@
 # Config-as-code presets for LoRA fine-tuning, mirroring the
-# panoengine.train.* FT glue. Selected by torchtitan's ConfigManager:
-# --module models.lora --config <fn> (models.lora shims this package).
+# panoengine.train.* FT glue. Selected by the engine's loader:
+# --module models.lora --config <fn>.
 #
 # What makes these FINE-TUNING presets rather than pretraining:
 #   * checkpointer.initial_load_in_hf=True loads the repo's pretrained
@@ -8,34 +8,32 @@
 #     True for that load path to run at all). The launcher gives each run its
 #     own checkpoint folder so a finished run's checkpoint never shadows the
 #     next run's pretrained-weight load (see spec/launch.py).
-#   * LoRAFTConfig.build() applies torchtitan's LoRATransform AFTER tyro CLI
-#     overrides land, making lora_rank/lora_alpha/lora_target_modules runtime
-#     knobs — converters are otherwise baked in at preset-construction time,
-#     unreachable from argv.
-#   * Embedding configs are frozen too: the converter only freezes Linears,
-#     and with weight tying (qwen3) the embedding IS the output head, so a
-#     trainable embedding would silently unfreeze the head.
+#   * LoRAFTConfig.build() applies torchtitan's LoRATransform AFTER the
+#     command-line flags land, making lora_rank/lora_alpha/lora_target_modules
+#     runtime knobs — a transform is otherwise baked in at preset-construction
+#     time, unreachable from argv.
+#   * The transform freezes every non-target config, embeddings included.
 #
-# The HF checkpoint has no lora_a/lora_b keys, and none are needed: the
-# state-dict adapter skips unmapped keys and the model load is strict=False,
-# so adapters keep their init (lora_b == 0 => the first forward is exactly
-# the pretrained model).
+# The HF checkpoint has no lora_a/lora_b keys, and none are needed: the HF
+# load covers only the weights the state-dict adapter maps, so adapters keep
+# their init (lora_b == 0 => the first forward is exactly the pretrained model).
 
 from dataclasses import dataclass
 
 from torchtitan.components.data import ConcatThenSplitPackingConfig, GrainDataLoader
+from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.components.loss import CrossEntropyLoss
-from torchtitan.components.optimizer import LRSchedulersContainer
+from torchtitan.components.optim import LRSchedulersContainer, Optim
 from torchtitan.config import TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.config.transform import LinearLoRAHandler, LoRATransform
-from torchtitan.distributed.activation_checkpoint import SelectiveAC
+from torchtitan.config.transform import LoRATransform
+from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.experiments.torchft.checkpoint import TorchFTCheckpointManager
-from torchtitan.hf_datasets.text_datasets import DATASETS
+from torchtitan.models.base.module import Module
 from torchtitan.models.common.config_utils import decoder_vocab_size
+from torchtitan.models.common.linear import Linear
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.observability.profiler import Profiler
-from torchtitan.protocols.module import Module
 
 from panoengine.train.config import EngineTrainer
 from panoengine.train.strategies import adamw, semi_sync
@@ -61,17 +59,12 @@ def apply_lora(config: "LoRAFTConfig") -> None:
             "lora_target_modules must name at least one Linear config "
             f"(comma-separated), e.g. {DEFAULT_TARGET_MODULES!r}"
         )
-    # No freeze_* arguments: the converter now freezes by CONSTRUCTION, rewriting
-    # every non-target module config into a frozen subclass, so only adapter
-    # parameters ever train. The old freeze_embeddings/freeze_norms flags are gone
-    # (passing them raises TypeError), and their removal is a strengthening rather
-    # than a loss — the tied-weights hazard they guarded, where a trainable
-    # embedding silently unfreezes the output head, is now impossible by default.
-    handler = LinearLoRAHandler()
+    # The transform freezes by CONSTRUCTION: every non-target module config
+    # becomes a frozen subclass, so only adapter parameters ever train.
     present = {
         fqn.rsplit(".", 1)[-1]
         for fqn, cfg, *_ in config.model.traverse(Module.Config, recurse=True)
-        if isinstance(cfg, handler.config_type)
+        if isinstance(cfg, Linear.Config)
     }
     # Upstream only WARNS about a target that matches nothing; a fine-tune that
     # silently adapts fewer projections than it was asked to is not worth running.
@@ -84,7 +77,6 @@ def apply_lora(config: "LoRAFTConfig") -> None:
             + (f"; renamed upstream: {hints}" if hints else "")
         )
     config.model = LoRATransform(
-        handlers=(handler,),
         rank=config.lora_rank,
         alpha=config.lora_alpha,
         target_modules=targets,
@@ -102,7 +94,7 @@ class LoRAFTConfig(EngineTrainer.Config):
     lora_target_modules: str = DEFAULT_TARGET_MODULES
     """Comma-separated Linear config names (FQN last segment) to adapt; every
     other Linear is frozen. A string (not a list) so it stays settable via a
-    single --lora_target_modules=a,b,c tyro flag."""
+    single --lora_target_modules=a,b,c flag."""
 
     def build(self, **kwargs):
         apply_lora(self)
@@ -112,16 +104,16 @@ class LoRAFTConfig(EngineTrainer.Config):
         return super(LoRAFTConfig, self).build(**kwargs)
 
 
-def _qwen3_model(flavor: str, seq_len: int):
-    from models.qwen3 import model_registry
+def _qwen3_model(flavor: str, **kwargs):
+    from models.qwen3 import build_model_config
 
-    return model_registry(flavor, seq_len=seq_len)
+    return build_model_config(flavor, **kwargs)
 
 
-def _llama3_model(flavor: str, seq_len: int):
-    from models.llama3 import model_registry
+def _llama3_model(flavor: str, **kwargs):
+    from models.llama3 import build_model_config
 
-    return model_registry(flavor, seq_len=seq_len)
+    return build_model_config(flavor, **kwargs)
 
 
 def _lora_preset(
@@ -131,6 +123,7 @@ def _lora_preset(
     hf_assets_path: str,
     local_batch_size: int,
     seq_len: int,
+    parallelism: ParallelismConfig | None,
     warmup_steps: int,
     log_freq: int,
 ) -> LoRAFTConfig:
@@ -139,42 +132,30 @@ def _lora_preset(
     hf_assets_path matches the spec layer's derived assets dir
     (assets/hf/<repo with / -> -->); the launcher passes --hf_assets_path with
     the same value."""
-    model = model_fn(flavor, seq_len)
+    parallelism = parallelism or ParallelismConfig()
+    model = model_fn(flavor, seq_len=seq_len, parallelism=parallelism)
     return LoRAFTConfig(
         loss=CrossEntropyLoss.Config(global_vocab_size=decoder_vocab_size(model)),
         hf_assets_path=hf_assets_path,
         dump_folder="./outputs",
-        profiler=Profiler.Config(
-            enable_profiling=False,
-        ),
-        metrics=MetricsProcessor.Config(
-            log_freq=log_freq,
-            enable_tensorboard=False,
-            save_tb_folder="tb",
-        ),
+        profiler=Profiler.Config(),
+        metrics=MetricsProcessor.Config(log_freq=log_freq),
         model=model,
-        # LoRA fine-tunes run hotter than full fine-tuning (only the adapters
-        # move): 1e-4 vs the pretrain presets' 3e-4-per-token-budget schedules.
-        optimizer=adamw(lr=1e-4, eps=1e-8),
-        lr_scheduler=LRSchedulersContainer.Config(
-            warmup_steps=warmup_steps,
+        optim=Optim.Config(
+            # LoRA fine-tunes run hotter than full fine-tuning (only the adapters
+            # move): 1e-4 vs the pretrain presets' 3e-4-per-token-budget schedules.
+            optimizer=adamw(lr=1e-4, eps=1e-8),
+            lr_scheduler=LRSchedulersContainer.Config(warmup_steps=warmup_steps),
+            max_norm=1.0,
         ),
         training=TrainingConfig(
             num_tokens_per_microbatch_per_dp_rank=local_batch_size * seq_len,
-            max_context_length=seq_len,
-            max_norm=1.0,
             steps=1000,
         ),
         dataloader=GrainDataLoader.Config(
             dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4"]),
         ),
-        parallelism=ParallelismConfig(
-            data_parallel_replicate_degree=1,
-            data_parallel_shard_degree=-1,
-            tensor_parallel_degree=1,
-            pipeline_parallel_degree=1,
-            context_parallel_degree=1,
-        ),
+        parallelism=parallelism,
         enable_checkpoint=True,        # required: the initial HF-weight load is gated on it
         checkpointer=TorchFTCheckpointManager.Config(
             initial_load_in_hf=True,   # pretrained safetensors from hf_assets_path
@@ -184,7 +165,7 @@ def _lora_preset(
             last_save_model_only=True,
             export_dtype="float32",
         ),
-        activation_checkpoint=SelectiveAC.Config(),
+        activation_remat=DefaultActivationRematConfig(),
         fault_tolerance=semi_sync(),
     )
 
@@ -193,64 +174,86 @@ def _lora_preset(
 # 1:1 — the spec layer validates submissions against that map and fetches the
 # repo's weights into the derived assets dir before launch.
 
-def lora_qwen3_0_6b() -> LoRAFTConfig:
+
+def lora_qwen3_0_6b(
+    seq_len: int = 2048, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
     """Fine-tune Qwen/Qwen3-0.6B (ungated; small enough for a 1-GPU island)."""
     return _lora_preset(
         _qwen3_model, "0.6B",
         hf_assets_path="assets/hf/Qwen--Qwen3-0.6B",
-        local_batch_size=4, seq_len=2048, warmup_steps=10, log_freq=1,
+        local_batch_size=4, seq_len=seq_len, parallelism=parallelism,
+        warmup_steps=10, log_freq=1,
     )
 
 
-def lora_qwen3_1_7b() -> LoRAFTConfig:
+def lora_qwen3_1_7b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
     """Fine-tune Qwen/Qwen3-1.7B (ungated)."""
     return _lora_preset(
         _qwen3_model, "1.7B",
         hf_assets_path="assets/hf/Qwen--Qwen3-1.7B",
-        local_batch_size=4, seq_len=4096, warmup_steps=20, log_freq=10,
+        local_batch_size=4, seq_len=seq_len, parallelism=parallelism,
+        warmup_steps=20, log_freq=10,
     )
 
 
-def lora_qwen3_4b() -> LoRAFTConfig:
+def lora_qwen3_4b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
     """Fine-tune Qwen/Qwen3-4B (ungated)."""
     return _lora_preset(
         _qwen3_model, "4B",
         hf_assets_path="assets/hf/Qwen--Qwen3-4B",
-        local_batch_size=2, seq_len=4096, warmup_steps=20, log_freq=10,
+        local_batch_size=2, seq_len=seq_len, parallelism=parallelism,
+        warmup_steps=20, log_freq=10,
     )
 
 
-def lora_qwen3_8b() -> LoRAFTConfig:
+def lora_qwen3_8b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
     """Fine-tune Qwen/Qwen3-8B (ungated)."""
     return _lora_preset(
         _qwen3_model, "8B",
         hf_assets_path="assets/hf/Qwen--Qwen3-8B",
-        local_batch_size=1, seq_len=4096, warmup_steps=50, log_freq=10,
+        local_batch_size=1, seq_len=seq_len, parallelism=parallelism,
+        warmup_steps=50, log_freq=10,
     )
 
 
-def lora_llama3_1b() -> LoRAFTConfig:
+def lora_llama3_1b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
     """Fine-tune meta-llama/Llama-3.2-1B (gated repo: the daemon needs HF_TOKEN)."""
     return _lora_preset(
         _llama3_model, "1B",
         hf_assets_path="assets/hf/meta-llama--Llama-3.2-1B",
-        local_batch_size=4, seq_len=4096, warmup_steps=10, log_freq=10,
+        local_batch_size=4, seq_len=seq_len, parallelism=parallelism,
+        warmup_steps=10, log_freq=10,
     )
 
 
-def lora_llama3_3b() -> LoRAFTConfig:
+def lora_llama3_3b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
     """Fine-tune meta-llama/Llama-3.2-3B (gated repo: the daemon needs HF_TOKEN)."""
     return _lora_preset(
         _llama3_model, "3B",
         hf_assets_path="assets/hf/meta-llama--Llama-3.2-3B",
-        local_batch_size=2, seq_len=4096, warmup_steps=20, log_freq=10,
+        local_batch_size=2, seq_len=seq_len, parallelism=parallelism,
+        warmup_steps=20, log_freq=10,
     )
 
 
-def lora_llama3_8b() -> LoRAFTConfig:
+def lora_llama3_8b(
+    seq_len: int = 8192, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
     """Fine-tune meta-llama/Llama-3.1-8B (gated repo: the daemon needs HF_TOKEN)."""
     return _lora_preset(
         _llama3_model, "8B",
         hf_assets_path="assets/hf/meta-llama--Llama-3.1-8B",
-        local_batch_size=1, seq_len=8192, warmup_steps=50, log_freq=10,
+        local_batch_size=1, seq_len=seq_len, parallelism=parallelism,
+        warmup_steps=50, log_freq=10,
     )

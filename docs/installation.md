@@ -51,7 +51,7 @@ Make sure that you pull all submodules using `--recursive` flag.
 3. Installing PyTorch:
 You need to install the correct version of PyTorch nightly according to your hardware. On Nvidia GPUs the engine requires the **CUDA 13** wheels:
 ```bash
-    uv pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cu130 --force-reinstall
+    uv pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cu132 --force-reinstall
 ```
 
 The older `cu128`/`cu129` indexes will NOT work: torchtitan calls

@@ -64,7 +64,7 @@ panoengine/            the machinery the recipes compose
 └── serve/            the spliced-pipeline inference plane
 models/               the training recipes, one package per model — llama3, qwen3,
                       gpt_oss, hf_transformers, lora, resnet. The path a run spec
-                      names and ConfigManager resolves for --module
+                      names and the engine's loader resolves for --module
 examples/
 └── decentralized/    runnable drivers for async DiLoCo and HeLoCo
 ```
@@ -75,8 +75,12 @@ a dependency cycle.
 
 Each recipe's `config_registry.py` assembles a whole training stack — trainer, optimizer,
 loss, LR schedule, dataloader, activation-checkpoint policy, fault-tolerance manager and
-checkpoint manager. torchtitan's `ConfigManager` selects one by module and function name,
-which *is* the plugin system: any installed module exposing a `config_registry` works.
+checkpoint manager. The engine's loader (`python -m panoengine.train.cli`, torchtitan's
+trainer behind a flag parser) selects one by module and function name, which *is* the
+plugin system: any installed module exposing a `config_registry` works. Flags such as
+`--training.steps=100` set fields on the config the preset returns, and `--seq_len` /
+`--parallelism.*` reach the preset's own parameters, because the model is derived from
+them while the preset builds.
 
 ## 🧪 Tested platforms
 
@@ -175,7 +179,7 @@ uv run ./run_train.sh ... --fault_tolerance.semi_sync_method=heloco
 | ResNet / CIFAR-10 | `models.resnet` |
 
 `models.<pkg>` is the canonical path: it is what the control plane stores in a run
-spec and what torchtitan's ConfigManager resolves for `--module`.
+spec and what the engine's loader resolves for `--module`.
 
 Before training, download the tokenizer:
 

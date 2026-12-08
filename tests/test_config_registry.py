@@ -6,12 +6,12 @@
 # original `experiments.ft.*` / `build_loss_fn=` drift.
 #
 # Recipes live in `models.<name>` — the path the control plane stores and
-# torchtitan's ConfigManager resolves. (They used to live in `panoengine.train.*`
+# the engine's loader (panoengine.train.cli) resolves. (They used to live in `panoengine.train.*`
 # with `models/` re-exporting them; that indirection is gone.)
 #
 # For every config factory in every supported model it asserts:
 #   1. the canonical `config_registry` module imports            (catches dead imports)
-#   2. every zero-arg config factory constructs without raising  (catches API drift)
+#   2. every config factory constructs with its defaults        (catches API drift)
 #   3. the result is a buildable `*.Config`                      (right return type)
 #   4. it carries the fields the drift used to drop (`loss`, `model`)
 #   5. the FT topology invariants from the roadmap (§1.1 / §4.0) hold:
@@ -43,10 +43,26 @@ def _config_module_name(model: str) -> str:
     return f"models.{model}.config_registry"
 
 
+#: Presets whose model is read from an HF repo's config.json need a repo.
+HF_DONOR = "Qwen/Qwen3-0.6B"
+
+
+def make(fn):
+    """Call a preset as a bare launch would, giving an HF-backend preset a repo.
+    Skips when that repo's config.json is neither cached nor downloadable."""
+    if "hf_model" not in inspect.signature(fn).parameters:
+        return fn()
+    try:
+        return fn(hf_model=HF_DONOR)
+    except OSError as error:
+        pytest.skip(f"needs the HF Hub: {error}")
+
+
 def discover_config_factories(model: str):
-    """Yield (fn_name, fn) for every zero-arg config factory defined in a model's
-    config_registry. Imported helpers (e.g. `model_registry`, whose __module__ is
-    the package, not the config_registry module) are skipped."""
+    """Yield (fn_name, fn) for every config factory defined in a model's
+    config_registry: every public function whose parameters all have defaults.
+    Imported helpers (e.g. `model_registry`, whose __module__ is the package, not
+    the config_registry module) are skipped."""
     mod_name = _config_module_name(model)
     mod = importlib.import_module(mod_name)
     for name, fn in inspect.getmembers(mod, inspect.isfunction):
@@ -96,36 +112,31 @@ def test_every_model_has_a_config(model: str) -> None:
 
 
 @pytest.mark.parametrize("model", SUPPORTED_MODELS)
-def test_config_manager_resolves_the_stored_module_path(model: str) -> None:
-    """`--module models.<pkg>` resolves every preset through torchtitan's own
-    ConfigManager.
+def test_loader_resolves_the_stored_module_path(model: str) -> None:
+    """`--module models.<pkg>` resolves every preset through the engine's loader.
 
     This is the contract that matters: `models.<pkg>` is the `RunSpec.model.module`
     default and the value baked into every run spec already in the control plane's
-    database, and ConfigManager reaches a preset with getattr(module, config_name).
-    A recipe that moved without this path following it strands every stored spec.
+    database. A recipe that moved without this path following it strands every
+    stored spec.
     """
-    from torchtitan.config.manager import _import_registry
+    from panoengine.train.cli import _config_fn, _registry
 
-    registry = _import_registry(f"models.{model}.config_registry")
-    assert registry is not None, (
-        f"models.{model}.config_registry does not import — every stored run spec "
-        f"naming it breaks"
-    )
+    registry = _registry(f"models.{model}")
+    assert registry == f"models.{model}.config_registry"
 
     factories = dict(discover_config_factories(model))
     assert factories, f"{model}: no config factories to resolve"
     for fn_name, fn in factories.items():
-        assert getattr(registry, fn_name, None) is fn, (
-            f"models.{model}.{fn_name} is not reachable via getattr on the module "
-            f"ConfigManager imports"
+        assert _config_fn(registry, fn_name) is fn, (
+            f"models.{model}.{fn_name} is not what the loader resolves"
         )
 
 
 @pytest.mark.parametrize("model,fn_name,fn", CASES)
 def test_config_constructs(model: str, fn_name: str, fn) -> None:
     """Every config factory constructs a well-formed, buildable Config."""
-    cfg = fn()
+    cfg = make(fn)
     where = f"{model}.{fn_name}"
 
     assert cfg is not None, f"{where}: returned None"
@@ -140,21 +151,16 @@ def test_config_constructs(model: str, fn_name: str, fn) -> None:
 
 @pytest.mark.parametrize("model,fn_name,fn", CASES)
 def test_model_builds_on_meta(model: str, fn_name: str, fn) -> None:
-    """The model config survives what the trainer does to it first --
-    ``update_from_config`` then ``build`` -- on the meta device (allocates nothing).
-    Catches a config tree an upstream refactor left unbuildable, which
-    construction alone does not. The HF backend is skipped: its update reads the
-    repo's config.json from the Hub."""
-    if model == "hf_transformers":
-        pytest.skip("needs the HF Hub")
+    """The model config builds on the meta device (allocates nothing). Catches a
+    config tree an upstream refactor left unbuildable, which construction alone
+    does not."""
     import torch
 
-    cfg = fn()
+    cfg = make(fn)
     if model == "lora":  # LoRA rewrites the model in build(); do the same here
         from models.lora.config_registry import apply_lora
 
         apply_lora(cfg)
-    cfg.model.update_from_config(config=cfg)
     with torch.device("meta"):
         built = cfg.model.build()
     assert sum(p.numel() for p in built.parameters()) > 0, f"{model}.{fn_name}: no parameters"
@@ -163,7 +169,7 @@ def test_model_builds_on_meta(model: str, fn_name: str, fn) -> None:
 @pytest.mark.parametrize("model,fn_name,fn", CASES)
 def test_ft_topology_invariants(model: str, fn_name: str, fn) -> None:
     """FT topology invariants (roadmap §1.1 / §4.0) hold for every config with FT enabled."""
-    cfg = fn()
+    cfg = make(fn)
     where = f"{model}.{fn_name}"
 
     ft = getattr(cfg, "fault_tolerance", None)

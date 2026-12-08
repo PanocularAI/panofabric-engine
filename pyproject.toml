@@ -40,11 +40,14 @@ dependencies = []
 # this extra pulls no torchtitan, there is no dependency cycle. Do not add torchtitan here.
 decentralized = [
   "torchft @ git+https://github.com/PanocularAI/torchft.git@716bff9584a9e0613dd07f1837a63a9f2e3583b4",
+  # torchft.otel imports a name opentelemetry-sdk 1.46 removed, and torchft declares
+  # only >=1.39 (the Makefile's install-torchtt-ft caps it the same way).
+  "opentelemetry-sdk<1.46",
 ]
 
 train = [
   "panofabric-engine[decentralized]",
-  "torchtitan @ git+https://github.com/PanocularAI/torchtitan.git@0483d9ff3a939a206c6e66c79e0ceae56efadfa7",
+  "torchtitan @ git+https://github.com/PanocularAI/torchtitan.git@68cceba4a6d2d2707fef2a3440213bcb2ec70a0a",
   # models.hf_transformers needs it, and torchtitan's
   # transformers_modeling_backend imports it without declaring it in either its
   # pyproject or requirements.txt — so without this line that recipe fails to
@@ -67,8 +70,10 @@ serve = [
 ]
 
 # Standalone/dev installs where a STABLE torch is acceptable: pulls vllm (which
-# pins its matched torch). Never select this on nightly-matched nodes.
-serve-vllm = ["vllm"]
+# pins its matched torch). Never select this on nightly-matched nodes. The floor is the
+# RL runtime's vLLM (the Makefile's RL_VLLM_VERSION): unbounded, the lock resolved it
+# alongside torchtitan's requirements to the ancient vllm 0.1.2.
+serve-vllm = ["vllm>=0.34"]
 
 [project.urls]
 Homepage = "https://github.com/PanocularAI/panofabric-engine"
@@ -76,7 +81,7 @@ Homepage = "https://github.com/PanocularAI/panofabric-engine"
 # No [project.scripts] yet. `panofabric` is taken by the private control-plane
 # CLI, and the repo-root launch.py this would have wrapped was an unfinished stub
 # (its num_nodes/rank/master_addr were literal `...`), so there is nothing to
-# wrap. `run_train.sh` and `python -m torchtitan.train` are the entry points
+# wrap. `run_train.sh` and `python -m panoengine.train.cli` are the entry points
 # until a real one is written. See the plan's Q2.
 
 [tool.setuptools.packages.find]

@@ -58,7 +58,7 @@ Local smoke test on one GPU with a 2-layer stand-in — proves the data pipeline
 and the packed-sequence mask, not the model:
 
 ```bash
-torchrun --nproc_per_node=1 -m torchtitan.train \
+torchrun --nproc_per_node=1 -m panoengine.train.cli \
   --module models.sft_tool_qwen --config sft_tool_qwen_debug \
   --hf_model Qwen/Qwen3-4B --hf_assets_path <dir with Qwen3 tokenizer> \
   --training.steps=3 --fault_tolerance.no_enable
@@ -85,7 +85,7 @@ stored archive.
 
 The launcher then fetches `Qwen/Qwen3-4B` (tokenizer **and** safetensors) into
 `assets/hf/Qwen--Qwen3-4B` on each island, installs this overlay, and runs
-`torchtitan.train --module models.sft_tool_qwen --config sft_tool_qwen`.
+`panoengine.train.cli --module models.sft_tool_qwen --config sft_tool_qwen`.
 
 ## Bringing your own data
 

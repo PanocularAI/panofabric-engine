@@ -2,11 +2,12 @@
 #
 # Tests for the shared RL coordination infrastructure: config_registry.py (model/
 # flavor/task/GPU-count resolution and Config validation), controller.py
-# (the window runner and the template train() loop), train.py
-# (PerHostProvisioner), and the package's CPU-light import guarantee.
+# (the window runner, the template train() loop, the trainer-actor seam), and
+# the package's CPU-light import guarantee.
 # Per-strategy tests live next to their package (heloco/test_heloco.py etc).
 
 import asyncio
+import dataclasses
 import inspect
 import json
 import logging
@@ -18,6 +19,18 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.rl.actors.monarch import system as _monarch_system
+from torchtitan.rl.actors.monarch.system import MonarchActorSystem
+from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
+
+from panoengine.train.rl.actors import (
+    FINAL_UPLOAD_WAIT_S,
+    DiLoCoManagerTrainer,
+    HeLoCoPolicyTrainer,
+    ServingExportTrainer,
+    SnapshotPolicyTrainer,
+)
 
 # Straight from the canonical module, not through the top-level
 # `torchtitan.experiments.decentralized_rl.config_registry` shim of old: it was an
@@ -26,7 +39,7 @@ import pytest
 # file asserts on.
 from panoengine.train.rl.config_registry import (
     _DEFAULT_HF_ASSETS_PATH,
-    _MODEL_REGISTRY_BY_MODEL,
+    _MODEL_BUILDERS,
     _RENDERER_BY_MODEL,
     _alphabet_sort_rollouter,
     base_rl_config,
@@ -35,21 +48,11 @@ from panoengine.train.rl.config_registry import (
     rl_heloco_qwen3_1_7b,
     wrap_replica,
 )
-from panoengine.train.rl.actors import (
-    FINAL_UPLOAD_WAIT_S,
-    DiLoCoManagerTrainer,
-    HeLoCoPolicyTrainer,
-    ServingExportTrainer,
-    SnapshotPolicyTrainer,
-)
-from panoengine.train.rl.controller import RLControllerMixin, RLTrainer
+from panoengine.train.rl.controller import EngineActorSystem, RLControllerMixin
 from panoengine.train.rl.replicas import (
     DiLoCoRLReplica,
     HeLoCoRLReplica,
-    SoloRLReplica,
 )
-from torchtitan.rl import controller as _rl_controller_mod
-from panoengine.train.rl.train import _host_gpu_index, PerHostProvisioner
 
 #: The CPU-light guard runs a child interpreter. It used to rely on cwd=<torchtitan
 #: repo root> to make the packages importable; from here that path no longer exists,
@@ -68,8 +71,8 @@ def test_model_and_flavor_resolution():
     cfg_default = base_rl_config()
     cfg_large = base_rl_config(flavor="1.7B")
     # A model config carries no flavor name; its width identifies it.
-    assert cfg_default.model.dim == 1024  # Qwen3-0.6B
-    assert cfg_large.model.dim == 2048  # Qwen3-1.7B
+    assert cfg_default.trainer.model.dim == 1024  # Qwen3-0.6B
+    assert cfg_large.trainer.model.dim == 2048  # Qwen3-1.7B
     assert cfg_large.hf_assets_path == _DEFAULT_HF_ASSETS_PATH[("qwen3", "1.7B")]
     assert cfg_large.hf_assets_path != cfg_default.hf_assets_path
     cfg_override = base_rl_config(hf_assets_path="/tmp/custom", flavor="1.7B")
@@ -84,7 +87,7 @@ def test_model_and_flavor_resolution():
     ):
         cfg = fn()
         assert isinstance(cfg, cls.Config)
-        assert cfg.model.dim == 4096 and len(cfg.model.layers) == 32  # Llama-3 8B
+        assert cfg.trainer.model.dim == 4096 and len(cfg.trainer.model.layers) == 32
         # llama3 keeps the generic "default" chat template.
         assert type(cfg.renderer.renderers_config).__name__ == "DefaultRendererConfig"
         assert cfg.hf_assets_path.endswith("Llama-3.1-8B")
@@ -99,14 +102,11 @@ def test_new_model_needs_only_registry_dict_entries():
     level dicts, and confirm base_rl_config resolves it with no other
     RL coordination code touched. Without the hf_assets_path entry, resolution
     fails with a clear error rather than a silent bogus default."""
-    from torchtitan.models.qwen3 import model_registry as qwen3_model_registry
-
     from renderers import AutoRendererConfig
+    from torchtitan.models.qwen3 import build_model_config
 
-    _MODEL_REGISTRY_BY_MODEL[
-        "_fake_for_test"
-    ] = lambda flavor, *, seq_len, attn_backend: qwen3_model_registry(
-        "0.6B", seq_len=seq_len, attn_backend=attn_backend
+    _MODEL_BUILDERS["_fake_for_test"] = lambda flavor, **kwargs: build_model_config(
+        "0.6B", **kwargs
     )
     _RENDERER_BY_MODEL["_fake_for_test"] = AutoRendererConfig
     try:
@@ -121,7 +121,7 @@ def test_new_model_needs_only_registry_dict_entries():
         finally:
             del _DEFAULT_HF_ASSETS_PATH[("_fake_for_test", "tiny")]
     finally:
-        del _MODEL_REGISTRY_BY_MODEL["_fake_for_test"]
+        del _MODEL_BUILDERS["_fake_for_test"]
         del _RENDERER_BY_MODEL["_fake_for_test"]
 
 
@@ -129,21 +129,25 @@ def test_tensor_parallel_degree_is_a_real_gpu_count_knob():
     """trainer/generator tensor_parallel_degree must not be hardcoded -- the
     number of GPUs a role needs is a function of these, so a model too big
     for one GPU per role must be expressible without editing the RL package: as a
-    Python kwarg AND as a CLI overlay on a named --config preset (the real
-    ConfigManager path)."""
-    from torchtitan.config import ConfigManager
+    Python argument AND as a flag on a named --config preset (the loader the
+    node runs). The model configs are built for the degrees, so both must
+    reach the preset, not just a field afterwards."""
+    from panoengine.train.cli import EngineConfigLoader
 
     default_cfg = base_rl_config()
     assert default_cfg.trainer.parallelism.tensor_parallel_degree == 1
     assert default_cfg.generator.parallelism.tensor_parallel_degree == 1
 
     scaled_cfg = base_rl_config(
-        trainer_tensor_parallel_degree=4, generator_tensor_parallel_degree=2
+        trainer_parallelism=ParallelismConfig(
+            data_parallel_shard_degree=1, tensor_parallel_degree=4
+        ),
+        generator_parallelism=InferenceParallelismConfig(tensor_parallel_degree=2),
     )
     assert scaled_cfg.trainer.parallelism.tensor_parallel_degree == 4
     assert scaled_cfg.generator.parallelism.tensor_parallel_degree == 2
 
-    cfg = ConfigManager().parse_args(
+    cfg = EngineConfigLoader().load(
         [
             "--module",
             # the canonical path. `decentralized_rl` is a control-plane spec
@@ -180,7 +184,7 @@ def test_rollouter_is_a_swappable_task():
     injectable without touching any coordinator code: a different
     Rollouter.Config passed to base_rl_config flows through wrap_replica into
     every strategy's Config unchanged."""
-    custom = _alphabet_sort_rollouter()  # stands in for any other task's Config
+    custom = _alphabet_sort_rollouter(1024)  # stands in for any other task's Config
     base = base_rl_config(rollouter=custom)
     assert base.rollouter is custom
     cfg = wrap_replica(HeLoCoRLReplica, base, train_seconds=60.0)
@@ -199,12 +203,13 @@ def test_dapo_math_preset():
 
     pytest.importorskip("math_verify")
     from torchtitan.components.loss import ChunkedLossWrapper
+    from torchtitan.rl.examples.dapo_math.env import DapoMathEnv
+    from torchtitan.rl.trainer.losses import DAPOLoss
+
     from panoengine.train.rl.config_registry import (
         rl_heloco_dapo_math_qwen3_0_6b,
         rl_heloco_dapo_math_qwen3_4b,
     )
-    from torchtitan.rl.examples.dapo_math.env import DapoMathEnv
-    from torchtitan.rl.losses import DAPOLoss
 
     cfg = rl_heloco_dapo_math_qwen3_0_6b()
     assert isinstance(cfg, HeLoCoRLReplica.Config)
@@ -216,10 +221,10 @@ def test_dapo_math_preset():
     assert cfg.renderer.renderers_config.enable_thinking is True
     assert cfg.generator.sampling.temperature == 1.0
     assert cfg.generator.sampling.max_tokens == 8192
-    assert cfg.trainer.training.max_context_length == 10240
+    assert cfg.trainer.model.max_context_length == 10240
     # One packed sequence per rank: 2 OOMs a 140 GiB H200 at this length.
     assert cfg.trainer.training.num_tokens_per_microbatch_per_dp_rank == 10240
-    assert cfg.async_loop.validation.num_samples == 30
+    assert cfg.async_loop.validation.steps == 30
 
     # The reference LOOP, not just the reference task: without these the
     # preset ran alphabet-sort's 5x8 step at lr 2e-6 with warmup+decay, and
@@ -231,12 +236,12 @@ def test_dapo_math_preset():
     # (greedy consumption) -- not the derived value.
     assert cfg.async_loop.target_offpolicy_steps == 4
     assert cfg.async_loop.windowed_fifo_batches is None
-    assert cfg.trainer.optimizer.optimizers[0].lr == 1e-6
-    assert cfg.trainer.lr_scheduler.warmup_steps == 0
-    assert cfg.trainer.lr_scheduler.min_lr_factor == 1.0  # constant LR
+    assert cfg.trainer.optim.optimizer.optimizers[0].lr == 1e-6
+    assert cfg.trainer.optim.lr_scheduler.warmup_steps == 0
+    assert cfg.trainer.optim.lr_scheduler.min_lr_factor == 1.0  # constant LR
 
     large = rl_heloco_dapo_math_qwen3_4b()
-    assert large.model.dim == 2560  # Qwen3-4B
+    assert large.trainer.model.dim == 2560  # Qwen3-4B
     assert large.hf_assets_path.endswith("Qwen3-4B-Base")
     # Default preserved when not passed.
     from torchtitan.rl.examples.alphabet_sort.env import AlphabetSortEnv
@@ -250,6 +255,8 @@ def test_dapo_math_decoupled_presets():
     _worker_ segment, so both names must exist -- and the worker's group_size
     must match the trainer's num_samples_per_prompt or its groups are unusable."""
     pytest.importorskip("math_verify")
+    from torchtitan.rl.examples.dapo_math.env import DapoMathEnv
+
     from panoengine.train.rl.config_registry import (
         rl_heloco_async_inference_dapo_math_qwen3_0_6b,
         rl_heloco_async_inference_worker_dapo_math_qwen3_0_6b,
@@ -257,40 +264,42 @@ def test_dapo_math_decoupled_presets():
     from panoengine.train.rl.replicas import (
         HeLoCoAsyncInferenceReplica,
     )
-    from torchtitan.rl.examples.dapo_math.env import DapoMathEnv
 
     trainer = rl_heloco_async_inference_dapo_math_qwen3_0_6b(num_outer_steps=2)
     assert isinstance(trainer, HeLoCoAsyncInferenceReplica.Config)
     assert trainer.num_generators == 0        # pure learner, still
     assert isinstance(trainer.rollouter.worker.message_env, DapoMathEnv.Config)
     assert trainer.async_loop.num_samples_per_prompt == 16
-    assert trainer.trainer.optimizer.optimizers[0].lr == 1e-6
+    assert trainer.trainer.optim.optimizer.optimizers[0].lr == 1e-6
 
     worker = rl_heloco_async_inference_worker_dapo_math_qwen3_0_6b()
     assert isinstance(worker.rollouter.worker.message_env, DapoMathEnv.Config)
     assert worker.group_size == trainer.async_loop.num_samples_per_prompt
     assert worker.renderer.renderers_config.enable_thinking is True
-    # the worker's model must be sized for the recipe's context, like the trainer's
-    assert worker.model.dim == trainer.model.dim
+    # the worker's model must be the trainer's model
+    assert worker.generator.model.dim == trainer.trainer.model.dim
+    assert worker.generator.model.max_context_length == 10240
     assert worker.generator.sampling.max_tokens == 8192
 
 
 def test_qwen3_5_presets():
-    """Qwen3.5 rides every strategy with upstream's recipe for it (eager, chunked
+    """Qwen3.5 rides every strategy with upstream's recipe for it (chunked
     loss, fp32 lm_head), through the engine's text-only model with the verifying
     adapter, and with ITS renderer: the qwen3 one reads Qwen3.5's XML tool calls
     as invalid JSON."""
     from renderers import Qwen35RendererConfig
     from torchtitan.components.loss import ChunkedLossWrapper
+
     from models.qwen3_5 import FaultTolerantQwen35Model
     from panoengine.train.rl import config_registry as reg
 
     small = reg.rl_heloco_qwen3_5_0_8b()
-    assert isinstance(small.model, FaultTolerantQwen35Model.Config)
-    assert small.model.vision_encoder is None
-    assert type(small.model.lm_head).__qualname__ == "CastLinear.Config"
+    for model in (small.trainer.model, small.generator.model):
+        assert isinstance(model, FaultTolerantQwen35Model.Config)
+        assert not hasattr(model, "vision_encoder")
+    # upstream's RL transform: the lm_head computes its logits in fp32
+    assert type(small.trainer.model.lm_head).__qualname__ == "HiMidLoLinear.Config"
     assert isinstance(small.renderer.renderers_config, Qwen35RendererConfig)
-    assert small.compile is None
     assert isinstance(small.trainer.loss, ChunkedLossWrapper.Config)
     assert small.hf_assets_path == _DEFAULT_HF_ASSETS_PATH[("qwen3_5", "0.8B")]
     # ~108 GB per full checkpoint at 9B: keep two, not torchtitan's ten.
@@ -299,7 +308,7 @@ def test_qwen3_5_presets():
     # 9B colocated = one H100:8 island: trainer TP=4 (4 KV heads cap it) + 4 engines.
     nine = reg.rl_heloco_qwen3_5_9b()
     assert nine.trainer.parallelism.tensor_parallel_degree == 4
-    assert nine.model.first_attention.n_kv_heads % 4 == 0
+    assert nine.trainer.model.first_full_attention.n_kv_heads % 4 == 0
     assert nine.num_generators == 4
     assert reg.rl_diloco_qwen3_5_9b().num_generators == 4
     assert reg.rl_heloco_async_inference_qwen3_5_9b().num_generators == 0
@@ -426,13 +435,7 @@ class _LoopHost(RLControllerMixin):
         self._sync_fails = set(sync_fails)
         self.sync_attempts = 0
         self.windows_run = 0
-        self.trainer = _ExportingTrainer(self.calls)
-
-    def _build_sync_pipeline(self):
-        # Provided by RLTrainer on real hosts; the loop tests fake the window
-        # runner entirely, so the pipeline is never used. Not recorded in
-        # self.calls to keep the asserted hook sequences focused on the loop.
-        pass
+        self.trainer = SimpleNamespace(all_ranks=_ExportingTrainer(self.calls))
 
     async def _run_window(self, sync_every, start_step):
         self.calls.append(("window", sync_every, start_step))
@@ -500,7 +503,8 @@ def test_train_step_bound_hook_order():
 
 
 class _ExportingTrainer:
-    """The trainer actor mesh's export endpoints, as train() calls them."""
+    """The trainer actor mesh's export endpoints, as train() calls them
+    (through the TrainerHandle's all_ranks)."""
 
     def __init__(self, calls):
         self._calls = calls
@@ -587,17 +591,35 @@ def test_trainer_actor_that_exports_nothing_has_no_exporter():
     asyncio.run(_endpoint(ServingExportTrainer, "finish_export")(actor))  # no-op
 
 
-def test_solo_replica_spawns_the_exporting_trainer(monkeypatch):
+def test_the_actor_system_spawns_the_strategy_s_trainer(monkeypatch):
+    """Upstream spawns its module-global TrainerActor; EngineActorSystem swaps
+    in the strategy's class for exactly that call."""
+    upstream = _monarch_system.TrainerActor
     spawned = []
 
-    async def base_setup(self, *, trainer_mesh, generator_meshes):
-        spawned.append(_rl_controller_mod.TrainerActor)
+    async def base_spawn(self, config, *, dp_degree, **kwargs):
+        spawned.append(_monarch_system.TrainerActor)
 
-    monkeypatch.setattr(RLTrainer, "setup_async", base_setup)
-    replica = object.__new__(SoloRLReplica)
-    asyncio.run(replica.setup_async(trainer_mesh=None, generator_meshes=[]))
-    assert spawned == [ServingExportTrainer]
-    assert _rl_controller_mod.TrainerActor is not ServingExportTrainer  # scoped swap
+    monkeypatch.setattr(MonarchActorSystem, "spawn_trainer", base_spawn)
+    system = object.__new__(EngineActorSystem)
+    system._trainer_actor = HeLoCoPolicyTrainer
+    asyncio.run(system.spawn_trainer(None, dp_degree=1))
+    assert spawned == [HeLoCoPolicyTrainer]
+    assert _monarch_system.TrainerActor is upstream  # scoped swap
+
+
+def test_every_strategy_names_its_trainer_actor():
+    from panoengine.train.rl import replicas
+
+    expected = {
+        "SoloRLReplica": ServingExportTrainer,
+        "DiLoCoRLReplica": DiLoCoManagerTrainer,
+        "HeLoCoRLReplica": HeLoCoPolicyTrainer,
+        "AsyncInferenceReplica": SnapshotPolicyTrainer,
+        "HeLoCoAsyncInferenceReplica": HeLoCoPolicyTrainer,
+    }
+    for name, actor in expected.items():
+        assert getattr(replicas, name).trainer_actor is actor, name
 
 
 @pytest.mark.parametrize("cls", [SnapshotPolicyTrainer, HeLoCoPolicyTrainer, DiLoCoManagerTrainer])
@@ -611,8 +633,8 @@ _MONARCH_VERBS = frozenset(
 
 
 def test_router_calls_name_public_endpoints_and_use_a_monarch_verb():
-    """InterGeneratorRouter is upstream's, and it is a monarch Actor: every call
-    must name an @endpoint and go through a monarch verb.
+    """The generator router is upstream's monarch actor: every call must name
+    an @endpoint and go through a monarch verb.
 
     Upstream actorized the router and privatized the implementations
     (fanout -> _fanout, pull_model_state_dict -> _pull_model_state_dict behind
@@ -624,14 +646,14 @@ def test_router_calls_name_public_endpoints_and_use_a_monarch_verb():
     import re
     import types
 
-    from torchtitan.rl.distributed.routing.inter_generator import (
-        InterGeneratorRouter,
+    from torchtitan.rl.actors.monarch.router import (
+        InterGeneratorRouterActor as InterGeneratorRouter,
     )
 
     here = os.path.dirname(os.path.dirname(__file__))  # the package, not tests/
     pattern = re.compile(r"generator_router\.(\w+)(?:\.(\w+))?\s*\(")
     checked = 0
-    for fname in ("controller.py", "replicas.py"):
+    for fname in ("controller.py", "replicas.py", "worker.py"):
         src = open(os.path.join(here, fname)).read()
         for name, verb in pattern.findall(src):
             checked += 1
@@ -731,66 +753,6 @@ def test_train_time_bound_and_sync_retarget():
     assert windows == [("window", 2, 0), ("window", 5, 2)]
 
 
-# === train.py (PerHostProvisioner) =========================================
-
-
-def _bootstrap_devices(env, monkeypatch):
-    """The CUDA_VISIBLE_DEVICES a spawned role would be launched with (the
-    provisioner returns the launch env; Monarch applies it at spawn)."""
-    return env["CUDA_VISIBLE_DEVICES"]
-
-
-def test_provisioner_slices_pool_and_rejects_over_allocation(monkeypatch):
-    # Whitespace-tolerant parse, then multi- and single-GPU slices carved out
-    # of the pool in order.
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", " 1 , 4 ,6,7")
-    prov = PerHostProvisioner(total_gpus=4)
-    assert _bootstrap_devices(prov.allocate(2), monkeypatch) == "1,4"
-    assert _bootstrap_devices(prov.allocate(1), monkeypatch) == "6"
-    assert _bootstrap_devices(prov.allocate(1), monkeypatch) == "7"
-    # The pool is exhausted.
-    with pytest.raises(RuntimeError, match="only 0 available"):
-        prov.allocate(1)
-
-    # A replica asked to spawn more meshes than its CUDA_VISIBLE_DEVICES slice
-    # can hold (e.g. 1 trainer + 2 engines on a 2-GPU slice).
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
-    prov = PerHostProvisioner(total_gpus=3)
-    prov.allocate(1)
-    with pytest.raises(RuntimeError, match="CUDA_VISIBLE_DEVICES exposes"):
-        prov.allocate(2)
-
-
-@pytest.mark.parametrize("visible, slurm_gpus, expected", [
-    ("0", None, 0),            # off Slurm: CUDA_VISIBLE_DEVICES as is
-    ("2,3", None, 2),          # off Slurm, a launcher's slice
-    ("0", "5", 5),             # a 1-GPU job on a shared node, renumbered from 0
-    ("0", "0", 0),             # ...the job that holds physical GPU 0
-    ("0,1", "4,5", 4),         # a 2-GPU job, renumbered
-    ("2,3", "4,5,6,7", 6),     # replicas slicing one job: slice 2 is physical 6
-    ("1", "1,2", 2),           # ...with slice numbers overlapping the physical ones
-    ("5", "5", 5),             # no device cgroups: already physical
-    ("1,2", "1,2", 1),         # ...the whole job, physical
-    ("0", "0-3", 0),           # an unexpected format: keep the visible number
-])
-def test_host_gpu_index_is_unique_across_slurm_jobs(monkeypatch, visible,
-                                                    slurm_gpus, expected):
-    # Four L40S:1 generator jobs packed onto one node all read
-    # CUDA_VISIBLE_DEVICES=0 and collided on one elastic port (EADDRINUSE).
-    monkeypatch.delenv("SLURM_STEP_GPUS", raising=False)
-    if slurm_gpus is None:
-        monkeypatch.delenv("SLURM_JOB_GPUS", raising=False)
-    else:
-        monkeypatch.setenv("SLURM_JOB_GPUS", slurm_gpus)
-    assert _host_gpu_index(visible) == expected
-
-
-def test_host_gpu_index_prefers_the_step_gpus(monkeypatch):
-    monkeypatch.setenv("SLURM_JOB_GPUS", "4,5,6,7")
-    monkeypatch.setenv("SLURM_STEP_GPUS", "6")
-    assert _host_gpu_index("0") == 6
-
-
 # === __init__.py ============================================================
 
 
@@ -809,7 +771,7 @@ def test_package_import_stays_cpu_light():
         "panoengine.decentralized.relay, "
         "panoengine.decentralized.rollout_queue; "
         "heavy = [m for m in sys.modules if m == 'vllm' or m == 'monarch' "
-        "or m.startswith('torchtitan.rl.distributed.actors')]; "
+        "or m.startswith('torchtitan.rl.actors')]; "
         "assert not heavy, heavy; print('light')"
     )
     out = subprocess.run(
@@ -831,13 +793,15 @@ def test_gpu_memory_limit_is_not_pinned_by_the_presets():
     provisioned island that just threw the card away (measured on a decoupled
     H100 generator: 9.4 GiB used of 79, vLLM capped at ~3.2 concurrent
     full-length requests, ~68 GiB idle) -- and because it was a preset KWARG,
-    ConfigManager could not reach it from argv, so no spec could raise it.
+    the command line could not reach it, so no spec could raise it.
 
     The removed pin was also `base_rl_config`'s FIRST POSITIONAL parameter and
     four presets forwarded it positionally, so dropping it in one place only
     would have silently bound the next argument to `hf_assets_path`. Both
     halves are asserted here.
     """
+    from torchtitan.rl.generator.generator import Generator as VLLMGenerator
+
     from panoengine.train.rl.config_registry import (
         rl_heloco_async_inference_dapo_math_qwen3_0_6b,
         rl_heloco_async_inference_qwen3_0_6b,
@@ -845,9 +809,12 @@ def test_gpu_memory_limit_is_not_pinned_by_the_presets():
         rl_heloco_dapo_math_qwen3_0_6b,
         rl_heloco_qwen3_0_6b,
     )
-    from torchtitan.rl.generator import VLLMGenerator
 
-    engine_default = VLLMGenerator.Config().gpu_memory_limit
+    (engine_default,) = (
+        f.default
+        for f in dataclasses.fields(VLLMGenerator.Config)
+        if f.name == "gpu_memory_limit"
+    )
     for fn in (
         base_rl_config,
         rl_heloco_qwen3_0_6b,

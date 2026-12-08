@@ -155,3 +155,18 @@ def test_build_server_selects_outer_method(monkeypatch):
 
     with pytest.raises(ValueError, match="unknown outer_method"):
         build_server(nn.Linear(2, 2), outer_method="bogus")
+
+
+def test_the_global_model_keeps_its_complex_rope_cache(monkeypatch):
+    """torchtitan refuses to recast a buffer, so the server casts parameters only."""
+    from torchtitan.config.parallelism import ParallelismConfig
+    from torchtitan.models.llama3 import build_model_config
+
+    monkeypatch.setattr(server_mod, "HeLoCoServer", lambda model, outer, **kw: model)
+    config = build_model_config("debugmodel", parallelism=ParallelismConfig())
+    model = server_mod.build_global_model(config, "")
+    for p in model.parameters():
+        p.data = p.data.bfloat16()
+    model = build_server(model, outer_method="heloco")
+    assert {p.dtype for p in model.parameters()} == {torch.float32}
+    assert torch.complex64 in {b.dtype for b in model.buffers()}

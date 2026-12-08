@@ -109,7 +109,11 @@ def build_server(
         (``nesterov_period`` controls how often the momentum correction applies;
         set >= number of workers).
     """
-    model = model.to(device="cpu", dtype=torch.float32)
+    model = model.to(device="cpu")
+    # fp32 parameters only: torchtitan Modules refuse to recast a buffer (the
+    # complex RoPE cache keeps complex64).
+    for p in model.parameters():
+        p.data = p.data.float()
     extra_kwargs = {}
     # Concurrency cap = MEMORY cap. Each in-flight push materializes
     # whole-model-sized buffers on this CPU process (2.2 GiB per copy at 0.6B,
@@ -174,6 +178,12 @@ def _has_weights(assets_path: str | None) -> bool:
     if not d.is_dir():
         return False
     return any(next(d.glob(g), None) is not None for g in _WEIGHT_GLOBS)
+
+
+def global_model_config(replica_config):
+    """The model config of the replicas a parameter server serves: an RL
+    replica's is its trainer's, a pretrain one's is top-level."""
+    return getattr(replica_config, "trainer", replica_config).model
 
 
 def build_global_model(model_config, hf_assets_path: str) -> nn.Module:
@@ -246,7 +256,7 @@ def build_global_model(model_config, hf_assets_path: str) -> nn.Module:
                 hf_assets_path,
             )
 
-    return model.to(dtype=torch.float32)
+    return model  # build_server casts the parameters to fp32
 
 
 async def _consistent_snapshot(
@@ -703,13 +713,15 @@ def main() -> None:
     parser.add_argument("--hf_assets_path", type=str, default=None)
     args = parser.parse_args()
 
-    from torchtitan.config.manager import ConfigManager
+    from panoengine.train.cli import EngineConfigLoader
 
     cfg_args = ["--module", args.module, "--config", args.config]
     if args.hf_assets_path:
         cfg_args.append(f"--hf_assets_path={args.hf_assets_path}")
-    replica_cfg = ConfigManager().parse_args(cfg_args)
-    model = build_global_model(replica_cfg.model, replica_cfg.hf_assets_path)
+    replica_cfg = EngineConfigLoader().load(cfg_args)
+    model = build_global_model(
+        global_model_config(replica_cfg), replica_cfg.hf_assets_path
+    )
     param_names, _, _ = param_metadata(model)
 
     server = build_server(

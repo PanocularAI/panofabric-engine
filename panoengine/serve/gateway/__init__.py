@@ -11,7 +11,6 @@
 #   latency.py        how long each replica takes to answer, streamed and whole apart
 #   prefix.py         prefix routing's key: the head of a prompt, digested
 #   sessions.py       which requests are one session: X-Session-ID, coding agents' headers
-#   admission.py      KV-pressure admission: new sessions wait while every cache is full
 #   cost.py           per-token prices, and the cost each answer reports
 #   rewrite.py        a request's priority by its key's tier, and the adapter it is
 #                     metered under

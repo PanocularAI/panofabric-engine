@@ -42,7 +42,6 @@ _MODE_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING"
 _CHARS_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS"
 _AGENTS_ENV = "PANOFABRIC_GATEWAY_AGENT_SESSIONS"
 _LOAD_ENV = "PANOFABRIC_GATEWAY_LOAD_BY"
-_KV_ENV = "PANOFABRIC_GATEWAY_KV_ADMISSION"
 
 
 def _setting(env: Mapping[str, str], name: str, flag_value: str, flag: str) -> tuple[str, str]:
@@ -70,22 +69,6 @@ def _load_by(p: argparse.ArgumentParser, args: argparse.Namespace,
     if mode == "size":
         return "size"
     p.error(f"{where} must be requests or size, not {mode!r}")
-
-
-def _kv_admission(p: argparse.ArgumentParser, args: argparse.Namespace,
-                  env: Mapping[str, str]) -> tuple[float, float] | None:
-    """KV-pressure admission's (high, low) marks (admission.py), None when off."""
-    raw, where = _setting(env, _KV_ENV, args.kv_admission, "--kv-admission")
-    if raw == "off":
-        return None
-    try:
-        high, low = (float(x) for x in raw.split(","))
-    except ValueError:
-        high = low = 0.0
-    if not 0 < low < high:
-        p.error(f"{where} must be off or HIGH,LOW with 0 < LOW < HIGH "
-                f"(shares of a replica's KV cache), not {raw!r}")
-    return high, low
 
 
 def _prefix_chars(p: argparse.ArgumentParser, args: argparse.Namespace,
@@ -196,11 +179,6 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--load-by", default="requests",
                    help="what a replica's load counts when routing: requests in flight, "
                         "or their size (body bytes) (env PANOFABRIC_GATEWAY_LOAD_BY)")
-    p.add_argument("--kv-admission", default="off",
-                   help="HIGH,LOW (e.g. 0.95,0.8): a new session waits while every "
-                        "replica's live sessions fill more than HIGH of its KV cache, "
-                        "until one falls to LOW, then gets 429; off: never (env "
-                        "PANOFABRIC_GATEWAY_KV_ADMISSION)")
     return p
 
 
@@ -242,7 +220,6 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         upstream_tls=upstream_from(env),
         agent_headers=_agent_headers(p, args, env),
         load_by=_load_by(p, args, env),
-        kv_admission=_kv_admission(p, args, env),
     )
     return Launch(args.host, args.port, gw, backend)
 

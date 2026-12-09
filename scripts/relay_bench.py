@@ -12,6 +12,8 @@
             back to the backend (one TCP connection carries every client).
 - outbound: the relay again, with the backend and agent in a container that publishes
             no port: everything reaches it through connections it dialed out.
+            --rtt-ms delays what the container sends (netem), so the edge-agent leg
+            has that round trip, as over a WAN.
 
 Every request is a new TCP + TLS connection (the client's TLS ends at the backend on
 every path) and streams --tokens events, --token-delay apart (0: a burst, to find the
@@ -337,10 +339,14 @@ def _bench_outbound(d, backend, args) -> list[dict]:
                 f"export {k}='{v}'\n" for k, v in env.items()))
             _run("docker", "rm", "-f", OUTBOUND)
             try:
+                netem = (f"apk add --no-cache iproute2-tc >/dev/null && "
+                         f"tc qdisc add dev eth0 root netem delay {args.rtt_ms}ms && "
+                         if args.rtt_ms else "")
                 _run("docker", "run", "-d", "--name", OUTBOUND, "-v", f"{REPO}:/src:ro",
-                     "-v", f"{d}:/bench:ro", "-e", "PYTHONPATH=/src", IMAGE, "sh", "-c",
+                     "-v", f"{d}:/bench:ro", "-e", "PYTHONPATH=/src",
+                     *(["--cap-add", "NET_ADMIN"] if args.rtt_ms else []), IMAGE, "sh", "-c",
                      f"apk add --no-cache python3{' py3-uvloop' * UVLOOP} >/dev/null && "
-                     ". /bench/relay.env && "
+                     f"{netem}. /bench/relay.env && "
                      f"(python3 /src/scripts/relay_bench.py --role backend --port 8443 "
                      f"--tokens {args.tokens} --token-bytes {args.token_bytes} "
                      f"--token-delay {args.token_delay} "
@@ -385,6 +391,9 @@ def main() -> None:
                    help="seconds between events (0: as fast as possible)")
     p.add_argument("--workers", type=int, default=4, help="client processes")
     p.add_argument("--paths", default="direct,relay,ssh,outbound")
+    p.add_argument("--rtt-ms", type=float, default=0,
+                   help="outbound: delay the container's packets, so the edge-agent leg "
+                        "has this round trip")
     args = p.parse_args()
     if args.role == "backend":
         asyncio.run(_backend(args.port, args.cert, args.key, args.tokens, args.token_bytes,

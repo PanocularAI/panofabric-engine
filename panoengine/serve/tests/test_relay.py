@@ -46,7 +46,9 @@ from panoengine.serve.relay.agent import (
 )
 from panoengine.serve.relay.edge import Edge, _Buckets, peek_name
 from panoengine.serve.relay.protocol import (
+    _CHUNK,
     MAX_HELLO,
+    WRITE_HIGH,
     Incomplete,
     client_hello,
     pipe,
@@ -663,20 +665,25 @@ def test_a_route_without_connections_is_forgotten(monkeypatch):
     asyncio.run(main())
 
 
-def test_the_edge_command_drains_on_sigterm(tmp_path):
+def _edge_command(tmp_path: Path, listen: str = "127.0.0.1:0"
+                  ) -> tuple[subprocess.Popen, int]:
+    """`python -m panoengine.serve.relay.edge`, listening: (the process, its port)."""
     (tmp_path / "chain.pem").write_text(RELAY_CHAIN)
     (tmp_path / "key.pem").write_text(RELAY_KEY)
     proc = subprocess.Popen(
-        [sys.executable, "-m", "panoengine.serve.relay.edge", "--listen", "127.0.0.1:0",
+        [sys.executable, "-m", "panoengine.serve.relay.edge", "--listen", listen,
          "--name", RELAY_NAME, "--cert", str(tmp_path / "chain.pem"),
          "--key", str(tmp_path / "key.pem"), "--route-suffix", SUFFIX],
         env={**os.environ, "PYTHONPATH": str(REPO), relay_edge.SECRETS_ENV: SECRET},
         stdout=subprocess.PIPE, text=True)
-    try:
-        line = proc.stdout.readline()
-        assert line.startswith("RELAY_EDGE_ADDR=127.0.0.1:")
-        port = int(line.strip().rpartition(":")[2])
+    line = proc.stdout.readline()
+    assert line.startswith("RELAY_EDGE_ADDR=127.0.0.1:"), line
+    return proc, int(line.strip().rpartition(":")[2])
 
+
+def test_the_edge_command_drains_on_sigterm(tmp_path):
+    proc, port = _edge_command(tmp_path)
+    try:
         async def main():
             r, w = await _registered(port)
             proc.send_signal(signal.SIGTERM)
@@ -1061,6 +1068,149 @@ def test_a_drained_edge_is_dialed_again_only_after_the_next_resolve(capfd, monke
     asyncio.run(main())
     err = capfd.readouterr().err
     assert "cannot reach" not in err
+
+
+# --------------------------------------------------------------- chaos -- #
+
+async def _idle_at(port: int) -> int:
+    """The idle connections an edge (in another process) holds for NAME; 0 when it is
+    not reachable."""
+    try:
+        _, _, answer = await _control(port, {"op": "status", "v": 1,
+                                             "token": status_token(SECRET)})
+    except OSError:
+        return 0
+    return sum(r["idle"] for r in answer["routes"] if r["name"] == NAME)
+
+
+def test_an_edge_killed_mid_stream_ends_its_clients_and_its_agents_come_back(tmp_path):
+    """SIGKILL, not a drain: the client sees its stream end at once, never a hang, and
+    the agent registers with the edge restarted on the same port within its backoff
+    (1 s, 2 s, 4 s... with jitter, so seconds, never the 60 s maximum): its
+    connections all fail together, and must not count as one failure each."""
+    async def main():
+        async with _backend() as backend:
+            proc, port = await asyncio.to_thread(_edge_command, tmp_path)
+            try:
+                async with _running(Agent(config_from(_env(port)),
+                                          ("127.0.0.1", backend)).run()):
+                    while await _idle_at(port) < relay_agent.K_MIN:
+                        await asyncio.sleep(0.05)
+                    r, w = await _tls_client(port)
+                    w.write(os.urandom(4 << 20))  # echoed back as it goes
+                    await r.readexactly(1 << 16)  # mid-stream
+                    proc.kill()
+                    await asyncio.to_thread(proc.wait)
+                    killed = time.monotonic()
+                    with contextlib.suppress(OSError):  # a reset, or an end of stream
+                        async with asyncio.timeout(5):
+                            while await r.read(1 << 16):
+                                pass
+                    ended = time.monotonic() - killed
+                    w.close()
+                    proc, _ = await asyncio.to_thread(_edge_command, tmp_path,
+                                                      f"127.0.0.1:{port}")
+                    while await _idle_at(port) < relay_agent.K_MIN:
+                        assert time.monotonic() - killed < 15, "not back"
+                        await asyncio.sleep(0.05)
+                    r, w = await _tls_client(port)
+                    w.write(b"again")
+                    assert await r.readexactly(5) == b"again"
+                    w.close()
+            finally:
+                proc.kill()
+                proc.wait()
+            return ended
+
+    assert asyncio.run(main()) < 2
+
+
+def test_an_agent_killed_while_idle_leaves_the_edge_at_once():
+    """Its process killed: the edge drops its idle connections as their ends arrive,
+    and the next client goes to the other agent of the route and generation, though
+    the killed one's connections were the newest."""
+    async def main():
+        async with _edge() as (edge, port), _backend() as backend:
+            async with _running(Agent(config_from(_env(port)), ("127.0.0.1", backend)).run()):
+                await _until(lambda: NAME in edge.routes
+                             and len(edge.routes[NAME].idle) == relay_agent.K_MIN)
+                staying = list(edge.routes[NAME].idle)
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "panoengine.serve.relay.agent",
+                    "--target", f"127.0.0.1:{backend}",
+                    env={**os.environ, "PYTHONPATH": str(REPO), **_env(port)},
+                    stderr=subprocess.DEVNULL)
+                try:
+                    await _until(lambda: len(edge.routes[NAME].idle) == 2 * relay_agent.K_MIN,
+                                 20)
+                    proc.kill()
+                    await proc.wait()
+                    await _until(lambda: list(edge.routes[NAME].idle) == staying, 1)
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                r, w = await _tls_client(port)
+                w.write(b"served")
+                assert await r.readexactly(6) == b"served"
+                w.close()
+
+    asyncio.run(main())
+
+
+def test_a_slow_reader_of_a_large_answer_keeps_the_edges_buffers_bounded(monkeypatch):
+    """The backend sends 8 MiB at once to a client that reads slowly through a small
+    receive buffer: the edge holds at most its high-water mark and a chunk per write
+    buffer (it stops reading the agent meanwhile), and every byte arrives."""
+    data = os.urandom(8 << 20)
+    writers = []
+    pipe_ = relay_edge.pipe
+
+    async def watched(a_reader, a_writer, b_reader, b_writer):
+        writers.extend((a_writer, b_writer))
+        await pipe_(a_reader, a_writer, b_reader, b_writer)
+
+    monkeypatch.setattr(relay_edge, "pipe", watched)
+
+    async def main():
+        async def send_all(r, w):
+            w.write(data)
+            await w.drain()
+            w.close()
+
+        backend = await asyncio.start_server(send_all, "127.0.0.1", 0,
+                                             ssl=server_context(KEY, CHAIN))
+        target = ("127.0.0.1", backend.sockets[0].getsockname()[1])
+        peak = 0
+
+        async def watch():
+            nonlocal peak
+            while True:
+                peak = max(peak, *(w.transport.get_write_buffer_size() for w in writers))
+                await asyncio.sleep(0.001)
+
+        async with _edge() as (edge, port):
+            async with _running(Agent(config_from(_env(port)), target).run()):
+                await _until(lambda: NAME in edge.routes and edge.routes[NAME].idle)
+                sock = socket.socket()
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 << 10)
+                sock.setblocking(False)
+                await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", port))
+                r, w = await asyncio.open_connection(
+                    sock=sock, ssl=ssl.create_default_context(cadata=CA),
+                    server_hostname=NAME)
+                got = bytearray()
+                async with _running(watch()):
+                    while chunk := await asyncio.wait_for(r.read(16 << 10), 10):
+                        got += chunk
+                        await asyncio.sleep(0.001)
+                w.close()
+        backend.close()
+        return bytes(got), peak
+
+    got, peak = asyncio.run(main())
+    assert got == data
+    assert 0 < peak <= WRITE_HIGH + _CHUNK, peak
 
 
 # ----------------------------------------------------------- settings -- #

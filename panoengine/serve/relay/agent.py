@@ -244,12 +244,16 @@ class Agent:
             _say(line)
 
     def _down(self, pool: _Pool, line: str, wait: float | None = None) -> None:
-        if pool.draining:  # a dial its edge's drain refused: no news
-            return
+        """`pool` failed: back off one step (or `wait`) and say why. The dials a pool that
+        was up had under way fail together when its edge goes (all of its K): only the
+        first counts, or the backoff would reach its maximum at once."""
+        now = asyncio.get_running_loop().time()
+        if pool.draining or (wait is None and not pool.up and now < pool.retry_at):
+            return  # a dial the drain refused, or one more of a failing burst: no news
         pool.up = False
         if wait is None:
             wait, pool.delay = pool.delay, min(2 * pool.delay, BACKOFF_MAX_S)
-        pool.retry_at = asyncio.get_running_loop().time() + wait * random.uniform(0.8, 1.2)
+        pool.retry_at = now + wait * random.uniform(0.8, 1.2)
         self._log(pool, line)
 
     def _drain(self, pool: _Pool) -> None:

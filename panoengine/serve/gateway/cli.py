@@ -12,6 +12,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import resource
 import ssl
@@ -24,6 +25,7 @@ from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
 from panoengine.serve.gateway.colocated import serve_with_backend, split_backend_argv
 from panoengine.serve.gateway.cost import PRICES_ENV, Prices, parse_prices
 from panoengine.serve.gateway.fleet import LoadBy
+from panoengine.serve.gateway.latency import Slo
 from panoengine.serve.gateway.prefix import PREFIX_CHARS
 from panoengine.serve.gateway.rewrite import Rewrites, rewrites_from
 from panoengine.serve.gateway.sessions import AGENT_HEADERS
@@ -42,6 +44,8 @@ _MODE_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING"
 _CHARS_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS"
 _AGENTS_ENV = "PANOFABRIC_GATEWAY_AGENT_SESSIONS"
 _LOAD_ENV = "PANOFABRIC_GATEWAY_LOAD_BY"
+_FIRST_TOKEN_ENV = "PANOFABRIC_GATEWAY_GOODPUT_FIRST_TOKEN_MS"
+_TOKEN_ENV = "PANOFABRIC_GATEWAY_GOODPUT_TOKEN_MS"
 
 
 def _setting(env: Mapping[str, str], name: str, flag_value: str, flag: str) -> tuple[str, str]:
@@ -69,6 +73,24 @@ def _load_by(p: argparse.ArgumentParser, args: argparse.Namespace,
     if mode == "size":
         return "size"
     p.error(f"{where} must be requests or size, not {mode!r}")
+
+
+def _slo(p: argparse.ArgumentParser, args: argparse.Namespace,
+         env: Mapping[str, str]) -> Slo:
+    """The goodput targets (latency.py): positive milliseconds, the environment's
+    over the flags'."""
+    ms = []
+    for name, value, flag in ((_FIRST_TOKEN_ENV, args.goodput_first_token_ms,
+                               "--goodput-first-token-ms"),
+                              (_TOKEN_ENV, args.goodput_token_ms, "--goodput-token-ms")):
+        text, where = _setting(env, name, str(value), flag)
+        try:
+            ms.append(float(text))
+        except ValueError:
+            ms.append(math.nan)
+        if not ms[-1] > 0 or math.isinf(ms[-1]):
+            p.error(f"{where} must be a positive number of milliseconds, not {text!r}")
+    return Slo(first_token_s=ms[0] / 1000.0, token_s=ms[1] / 1000.0)
 
 
 def _prefix_chars(p: argparse.ArgumentParser, args: argparse.Namespace,
@@ -179,6 +201,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--load-by", default="requests",
                    help="what a replica's load counts when routing: requests in flight, "
                         "or their size (body bytes) (env PANOFABRIC_GATEWAY_LOAD_BY)")
+    p.add_argument("--goodput-first-token-ms", type=float, default=Slo().first_token_s * 1000,
+                   help="goodput: an answer's first token within this many ms (env "
+                        f"{_FIRST_TOKEN_ENV})")
+    p.add_argument("--goodput-token-ms", type=float, default=Slo().token_s * 1000,
+                   help="goodput: each later token within this many ms on average (env "
+                        f"{_TOKEN_ENV})")
     return p
 
 
@@ -220,6 +248,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         upstream_tls=upstream_from(env),
         agent_headers=_agent_headers(p, args, env),
         load_by=_load_by(p, args, env),
+        slo=_slo(p, args, env),
     )
     return Launch(args.host, args.port, gw, backend)
 

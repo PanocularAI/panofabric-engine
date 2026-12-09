@@ -48,7 +48,7 @@ from typing import Literal
 
 import aiohttp
 
-from panoengine.serve.gateway.latency import Kind, Latency
+from panoengine.serve.gateway.latency import Goodput, Kind, Latency, Slo
 
 logger = logging.getLogger(__name__)
 
@@ -77,14 +77,16 @@ def _rendezvous(session: str, target: str) -> bytes:
 @dataclass(eq=False)
 class InFlight:
     """One request in flight to a target: the deadline that ends it early (see
-    Fleet._end_requests), when it was sent, when its backend last sent it a byte, and
-    its size (its body's bytes: see the module comment)."""
+    Fleet._end_requests), when it was sent, when its backend last sent it a byte (and
+    its first body byte: None before one), and its size (its body's bytes: see the
+    module comment)."""
 
     target: str
     deadline: asyncio.Timeout
     started: float
     last_byte: float
     size: int = 0
+    first_byte: float | None = None
 
 
 class Fleet:
@@ -94,7 +96,7 @@ class Fleet:
     def __init__(self, targets: list[str], *, drain_s: float, health_interval_s: float,
                  clock: Callable[[], float],
                  probe_http: Callable[[], aiohttp.ClientSession],
-                 load_by: LoadBy = "requests") -> None:
+                 load_by: LoadBy = "requests", slo: Slo = Slo()) -> None:
         self.drain_s = drain_s
         self.load_by = load_by
         self.health_interval_s = health_interval_s
@@ -116,6 +118,7 @@ class Fleet:
         self._requests: dict[str, set[InFlight]] = {}
         self._misses: dict[str, int] = {}
         self.latency = Latency(clock)   # per target, kept while it is known
+        self.goodput = Goodput(clock, slo)   # likewise
         self.retarget(targets)
 
     def retarget(self, targets: list[str],
@@ -169,6 +172,7 @@ class Fleet:
         """What is left of a dropped target: its requests can only hang now."""
         self._misses.pop(target, None)
         self.latency.forget(target)
+        self.goodput.forget(target)
         self._end_requests(target, silent_s=0.0)
 
     # ---------------------------- routing ---------------------------- #
@@ -259,6 +263,13 @@ class Fleet:
         for when that target is added again."""
         if flight.target in self.inflight:
             self.latency.record(flight.target, kind, flight.last_byte - flight.started)
+
+    def judge(self, flight: InFlight, kind: Kind, tokens: int) -> None:
+        """`flight`'s answer, timed as `kind`, is done and generated `tokens`: judged
+        for goodput (latency.py), with observe's guard against a dropped target."""
+        if flight.target in self.inflight and flight.first_byte is not None:
+            self.goodput.record(flight.target, kind, flight.first_byte - flight.started,
+                                flight.last_byte - flight.started, tokens)
 
     def track(self, target: str, flight: InFlight) -> None:
         """List `flight` so _end_requests can end it: only once its deadline is

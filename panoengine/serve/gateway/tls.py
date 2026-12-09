@@ -13,20 +13,36 @@ Launched with a CA certificate (PANOFABRIC_GATEWAY_UPSTREAM_CA), a fleet's gatew
 reaches its replicas over HTTPS and accepts a replica only by a certificate that CA
 signed. It dials replicas by address, so it checks the CA, not a name: the CA belongs
 to this one fleet and certifies only keys its own machines hold.
+
+A replica on a machine that takes no inbound connections is reached through the relay
+(panoengine/serve/relay) at its route, a name. Launched with a route suffix and the
+relay's addresses (PANOFABRIC_GATEWAY_RELAY_SUFFIX, e.g. `.example.com`, and
+PANOFABRIC_GATEWAY_RELAY_DIAL, `host:port` or `ip:port,ip:port`), the gateway dials a
+target under the suffix at those addresses (`RelayResolver`). The target's own name goes
+out as SNI, which the relay routes by, and the certificate check stays the CA's alone.
 """
 
 from __future__ import annotations
 
 import os
+import socket
 import ssl
 import tempfile
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+
+from aiohttp.abc import ResolveResult
+from aiohttp.resolver import DefaultResolver
+
+from panoengine.serve.relay.protocol import hostport
 
 # The variables the control plane seals the gateway's TLS into (env-only, never argv).
 TLS_KEY_ENV = "PANOFABRIC_GATEWAY_TLS_KEY"
 TLS_CHAIN_ENV = "PANOFABRIC_GATEWAY_TLS_CHAIN"
 UPSTREAM_CA_ENV = "PANOFABRIC_GATEWAY_UPSTREAM_CA"
+RELAY_SUFFIX_ENV = "PANOFABRIC_GATEWAY_RELAY_SUFFIX"
+RELAY_DIAL_ENV = "PANOFABRIC_GATEWAY_RELAY_DIAL"
 # A pushed chain bigger than this is refused (a real one is a few KiB).
 MAX_CHAIN_BYTES = 64 * 1024
 
@@ -92,3 +108,52 @@ def upstream_from(env: Mapping[str, str]) -> ssl.SSLContext | None:
     """The replicas' CA context, or None: they serve plain HTTP."""
     ca = env.get(UPSTREAM_CA_ENV)
     return upstream_context(ca) if ca else None
+
+
+@dataclass(frozen=True)
+class RelayTargets:
+    """Where relayed replicas are dialed: a target whose host is under `suffix` (its
+    relay route) at the `dial` addresses, the relay's."""
+
+    suffix: str   # with its leading dot, in lower case
+    dial: tuple[tuple[str, int], ...]
+
+    def relayed(self, host: str) -> bool:
+        host = host.rstrip(".").lower()
+        return host.endswith(self.suffix) and len(host) > len(self.suffix)
+
+
+class RelayResolver(DefaultResolver):
+    """aiohttp's resolver, but a relayed target's host resolves to the relay's addresses
+    and ports, in `dial`'s order (a name among them looked up as usual). The connector
+    still sends the target's host as SNI, and tries the next address when one fails."""
+
+    def __init__(self, relay: RelayTargets) -> None:
+        super().__init__()
+        self.relay = relay
+
+    async def resolve(self, host: str, port: int = 0,
+                      family: socket.AddressFamily = socket.AF_INET) -> list[ResolveResult]:
+        if not self.relay.relayed(host):
+            return await super().resolve(host, port, family)
+        found = []
+        for dial_host, dial_port in self.relay.dial:
+            found += await super().resolve(dial_host, dial_port, family)
+        return found
+
+
+def relay_targets_from(env: Mapping[str, str]) -> RelayTargets | None:
+    """Where relayed replicas are dialed, or None (neither variable set). Raises
+    ValueError for only one of the two, or a dial list that does not read."""
+    suffix = env.get(RELAY_SUFFIX_ENV, "").strip().strip(".").lower()
+    try:
+        dial = tuple(hostport(a.strip()) for a in env.get(RELAY_DIAL_ENV, "").split(",")
+                     if a.strip())
+    except ValueError as err:
+        raise ValueError(f"{RELAY_DIAL_ENV}: {err}") from None
+    if not suffix and not dial:
+        return None
+    if not suffix or not dial:
+        raise ValueError(f"{RELAY_SUFFIX_ENV} and {RELAY_DIAL_ENV} go together: "
+                         "set both or neither")
+    return RelayTargets(f".{suffix}", dial)

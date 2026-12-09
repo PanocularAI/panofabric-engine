@@ -23,13 +23,24 @@ import sys
 import time
 from pathlib import Path
 
+import aiohttp
 import pytest
+from aiohttp import web
 
 from panoengine.serve import replica_tls
 from panoengine.serve.gateway import Gateway
+from panoengine.serve.gateway.app import bind
 from panoengine.serve.gateway.cli import _serve, launch_from
 from panoengine.serve.gateway.colocated import serve_with_backend
-from panoengine.serve.gateway.tls import ServedCert, server_context, upstream_context
+from panoengine.serve.gateway.tls import (
+    RELAY_DIAL_ENV,
+    RELAY_SUFFIX_ENV,
+    UPSTREAM_CA_ENV,
+    RelayTargets,
+    ServedCert,
+    server_context,
+    upstream_context,
+)
 from panoengine.serve.relay import agent as relay_agent
 from panoengine.serve.relay import edge as relay_edge
 from panoengine.serve.relay.agent import (
@@ -113,8 +124,8 @@ async def _running(coro):
 
 
 @contextlib.asynccontextmanager
-async def _edge(secrets_=(SECRET,), host="127.0.0.1", port=0, **kw):
-    edge = Edge(RELAY_NAME, server_context(RELAY_KEY, RELAY_CHAIN), [SUFFIX],
+async def _edge(secrets_=(SECRET,), host="127.0.0.1", port=0, suffixes=(SUFFIX,), **kw):
+    edge = Edge(RELAY_NAME, server_context(RELAY_KEY, RELAY_CHAIN), list(suffixes),
                 list(secrets_), **kw)
     _, port = await edge.start(host, port)
     try:
@@ -1449,3 +1460,148 @@ def test_a_replica_with_unusable_relay_settings_starts_nothing(argv, env, says, 
     with pytest.raises(SystemExit, match=re.escape(says)):
         replica_tls.main(argv, popen=started.append)
     assert not started and list(tmp_path.iterdir()) == []  # no TLS files written
+
+
+# ------------------------------------------------- gateway relay targets -- #
+
+FLEET_SUFFIX = ".example.com"  # the routes of a fleet's replicas
+
+
+@pytest.mark.parametrize("env, says", [
+    ({RELAY_SUFFIX_ENV: FLEET_SUFFIX}, "go together"),
+    ({RELAY_DIAL_ENV: "192.0.2.1:443"}, "go together"),
+    ({RELAY_SUFFIX_ENV: FLEET_SUFFIX, RELAY_DIAL_ENV: "192.0.2.1"}, RELAY_DIAL_ENV),
+    ({RELAY_SUFFIX_ENV: FLEET_SUFFIX, RELAY_DIAL_ENV: "192.0.2.1:443"},
+     f"needs {UPSTREAM_CA_ENV}"),
+])
+def test_relay_targets_need_a_suffix_a_dial_list_and_the_replica_ca(env, says, capsys):
+    with pytest.raises(SystemExit) as stop:
+        launch_from(_ARGV, env)
+    assert stop.value.code == 2 and says in capsys.readouterr().err
+
+
+def test_relay_targets_are_a_capability_and_go_with_relay_mode():
+    env = {UPSTREAM_CA_ENV: CA, RELAY_SUFFIX_ENV: "Example.com",
+           RELAY_DIAL_ENV: "192.0.2.1:443, 198.51.100.1:8443"}
+    gw = launch_from(_ARGV, env).gateway
+    assert gw._relay_targets == RelayTargets(
+        FLEET_SUFFIX, (("192.0.2.1", 443), ("198.51.100.1", 8443)))
+    assert "relay-targets" in gw.capabilities and "relay" not in gw.capabilities
+    named = launch_from(_ARGV, {**env, RELAY_DIAL_ENV: "relay.example.com:443"}).gateway
+    assert named._relay_targets.dial == (("relay.example.com", 443),)
+    both = launch_from(_ARGV, {**env, **_TLS_ENV, **_env(443)})
+    assert {"relay", "relay-targets"} <= set(both.gateway.capabilities)
+    assert both.relay is not None
+    assert "relay-targets" not in launch_from(_ARGV, {}).gateway.capabilities
+
+
+@contextlib.asynccontextmanager
+async def _replica(name: str):
+    """A fleet replica as vLLM serves it: HTTPS with the run's certificate for its
+    internal name. Its /v1/models answers `name`. Yields its port."""
+    async def health(_request):
+        return web.Response()
+
+    async def models(_request):
+        return web.json_response({"replica": name})
+
+    app = web.Application()
+    app.add_routes([web.get("/health", health), web.get("/v1/models", models)])
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0,
+                      ssl_context=server_context(REPLICA_KEY, REPLICA_CHAIN)).start()
+    try:
+        yield runner.addresses[0][1]
+    finally:
+        await runner.cleanup()
+
+
+@contextlib.asynccontextmanager
+async def _agents(eport: int, routes: dict[str, int]):
+    """A relay agent per route, serving its port; yields once each has registered."""
+    async with contextlib.AsyncExitStack() as stack:
+        for route, port in routes.items():
+            agent = Agent(config_from(_env(eport, name=route)), ("127.0.0.1", port))
+            await stack.enter_async_context(_running(agent.run()))
+        yield
+
+
+@contextlib.asynccontextmanager
+async def _fleet_gateway(targets: list[str], dial, *, probing: bool = True):
+    """A fleet's gateway that reaches its targets under FLEET_SUFFIX at `dial`, checking
+    them by the run's CA only. Yields (it, its base URL)."""
+    gw = Gateway(targets, upstream_tls=upstream_context(CA),
+                 relay_targets=RelayTargets(FLEET_SUFFIX, tuple(dial)))
+    if not probing:  # the test sets each target's health itself
+        gw.fleet.health_loop = asyncio.Event().wait
+    runner = await bind("127.0.0.1", 0, gw)
+    try:
+        yield gw, f"http://127.0.0.1:{runner.addresses[0][1]}"
+    finally:
+        await runner.cleanup()
+
+
+async def _models(base: str) -> tuple[int, dict]:
+    async with aiohttp.ClientSession() as http, http.get(f"{base}/v1/models") as resp:
+        return resp.status, await resp.json()
+
+
+def test_a_fleet_gateway_reaches_a_relayed_replica_through_the_edge():
+    route = "rr-x.example.com"
+    target = f"https://{route}:443"  # the relay's port is DIAL's, not the URL's
+
+    async def main():
+        async with _edge(suffixes=[FLEET_SUFFIX]) as (edge, eport), _replica("x") as port, \
+                _agents(eport, {route: port}):
+            await _until(lambda: route in edge.routes and edge.routes[route].idle)
+            async with _fleet_gateway([target], [("127.0.0.1", eport)]) as (gw, base):
+                await _until(lambda: gw.healthy[target])  # probed through the relay too
+                assert await _models(base) == (200, {"replica": "x"})
+                assert "relay-targets" in gw.capabilities
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("failing", ["fail", "empty pool"])
+def test_a_relayed_replica_that_cannot_take_the_request_is_retried_on_another(
+        failing, monkeypatch):
+    """Its agent answers `fail` (its vLLM is not up), or its route has no idle
+    connection: either way the edge closes the gateway's connection before the TLS
+    handshake, a connect error, which the gateway retries on another replica."""
+    monkeypatch.setattr(relay_edge, "IDLE_WAIT_S", 0.3)
+    good, bad = "rr-good.example.com", "rr-bad.example.com"
+
+    async def main():
+        async with _edge(suffixes=[FLEET_SUFFIX]) as (edge, eport), _replica("good") as port:
+            routes = {good: port, **({bad: _free_port()} if failing == "fail" else {})}
+            async with _agents(eport, routes):
+                if failing == "empty pool":
+                    _, w = await _registered(eport, name=bad)
+                    w.close()
+                await _until(lambda: edge.routes.get(good) and bad in edge.routes
+                             and bool(edge.routes[bad].idle) == (failing == "fail"))
+                targets = [f"https://{good}:443", f"https://{bad}:443"]
+                async with _fleet_gateway(targets, [("127.0.0.1", eport)],
+                                          probing=False) as (gw, base):
+                    gw.healthy.update({targets[0]: False, targets[1]: True})  # bad first
+                    assert await _models(base) == (200, {"replica": "good"})
+                    assert gw.num_retries == 1 and not gw.healthy[targets[1]]
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("dead_first", [True, False])
+def test_a_dead_relay_address_falls_through_to_the_next(dead_first):
+    route = "rr-x.example.com"
+
+    async def main():
+        async with _edge(suffixes=[FLEET_SUFFIX]) as (edge, eport), _replica("x") as port, \
+                _agents(eport, {route: port}):
+            await _until(lambda: route in edge.routes and edge.routes[route].idle)
+            dial = [("127.0.0.1", _free_port()), ("127.0.0.1", eport)]
+            async with _fleet_gateway([f"https://{route}:443"],
+                                      dial if dead_first else dial[::-1]) as (_, base):
+                assert await _models(base) == (200, {"replica": "x"})
+
+    asyncio.run(main())

@@ -7,7 +7,9 @@
 # With a backend command after `--` it runs co-located (see colocated.py).
 # With PANOFABRIC_RELAY_HOST, _NAME and _TOKEN set it runs in relay mode: it binds
 # 127.0.0.1 only and a relay agent (panoengine/serve/relay) holds connections out to the
-# relay edge, which hands it the endpoint's clients (see launch_from).
+# relay edge, which hands it the endpoint's clients (see launch_from). With
+# PANOFABRIC_GATEWAY_RELAY_SUFFIX and _DIAL set it reaches the replicas under that suffix
+# through the relay (tls.py); both modes may be on at once.
 
 from __future__ import annotations
 
@@ -35,9 +37,13 @@ from panoengine.serve.gateway.prefix import PREFIX_CHARS
 from panoengine.serve.gateway.rewrite import Rewrites, rewrites_from
 from panoengine.serve.gateway.sessions import AGENT_HEADERS
 from panoengine.serve.gateway.tls import (
+    RELAY_SUFFIX_ENV,
     TLS_CHAIN_ENV,
     TLS_KEY_ENV,
+    UPSTREAM_CA_ENV,
+    RelayTargets,
     ServedCert,
+    relay_targets_from,
     served_from,
     upstream_from,
 )
@@ -239,6 +245,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         upstream_tls=upstream_from(env),
         agent_headers=_agent_headers(p, args, env),
         load_by=_load_by(p, args, env),
+        relay_targets=_relay_targets(p, env),
     )
     relay = _relay(p, env, gw)
     return Launch("127.0.0.1" if relay else args.host, args.port, gw, backend, relay)
@@ -258,6 +265,21 @@ def _relay(p: argparse.ArgumentParser, env: Mapping[str, str],
     if gw.tls is None:
         p.error(f"relay mode needs the gateway's TLS ({TLS_KEY_ENV} and {TLS_CHAIN_ENV})")
     gw.capabilities = (*gw.capabilities, "relay")
+    return relay
+
+
+def _relay_targets(p: argparse.ArgumentParser, env: Mapping[str, str]) -> RelayTargets | None:
+    """Where replicas reached through the relay are dialed (tls.py), None when not set.
+    Exits naming what is wrong: only one of the two variables set, a dial list that does
+    not read, or no replica CA (the relay routes by the name in a TLS handshake, so a
+    relayed replica is reached over TLS, and checked by that CA)."""
+    try:
+        relay = relay_targets_from(env)
+    except ValueError as err:
+        p.error(str(err))
+    if relay and not env.get(UPSTREAM_CA_ENV):
+        p.error(f"{RELAY_SUFFIX_ENV} needs {UPSTREAM_CA_ENV}: relayed replicas are "
+                "reached over TLS")
     return relay
 
 

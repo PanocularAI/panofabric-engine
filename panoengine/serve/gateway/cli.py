@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import resource
+import shlex
 import ssl
 import sys
 import time
@@ -42,6 +43,10 @@ _MODE_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING"
 _CHARS_ENV = "PANOFABRIC_GATEWAY_PREFIX_ROUTING_CHARS"
 _AGENTS_ENV = "PANOFABRIC_GATEWAY_AGENT_SESSIONS"
 _LOAD_ENV = "PANOFABRIC_GATEWAY_LOAD_BY"
+# Model routing (model_routing.py): the largest chat completion body, in bytes, the
+# small model takes.
+_SMALL_BYTES_ENV = "PANOFABRIC_GATEWAY_SMALL_MAX_BYTES"
+_SMALL_BYTES = 16384
 
 
 def _setting(env: Mapping[str, str], name: str, flag_value: str, flag: str) -> tuple[str, str]:
@@ -130,6 +135,7 @@ class Launch:
     port: int
     gateway: Gateway
     backend: list[str] | None
+    small_backend: list[str] | None = None   # the small model's, co-located
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -176,6 +182,16 @@ def _parser() -> argparse.ArgumentParser:
                    help="on: a coding agent's session headers (Claude Code, Codex, "
                         "OpenCode) keep its requests on one replica, as X-Session-ID "
                         "does (env PANOFABRIC_GATEWAY_AGENT_SESSIONS)")
+    p.add_argument("--small-targets", default="",
+                   help="comma-separated base URLs of a small model's servers: chat "
+                        "completions of at most PANOFABRIC_GATEWAY_SMALL_MAX_BYTES "
+                        "(default 16384) go there, escalated to --targets when a "
+                        "request offering tools gets no tool call (model routing)")
+    p.add_argument("--small-backend", default="",
+                   help="co-located: the arguments of the small model's server to "
+                        "this gateway's own Python (`-m vllm.entrypoints.openai."
+                        "api_server --model ...`), one shell-quoted string, run as a "
+                        "second child for the first --small-targets")
     p.add_argument("--load-by", default="requests",
                    help="what a replica's load counts when routing: requests in flight, "
                         "or their size (body bytes) (env PANOFABRIC_GATEWAY_LOAD_BY)")
@@ -190,6 +206,16 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
     args = p.parse_args(gateway_argv)
     if backend == []:
         p.error("nothing after `--`: give the backend command to run")
+    small_targets = [t for t in args.small_targets.split(",") if t.strip()]
+    # The gateway's own interpreter: a launcher rewrites the path of the backend's
+    # command for the node, never one inside a flag's value.
+    small_backend = ([sys.executable, *shlex.split(args.small_backend)]
+                     if args.small_backend else None)
+    if small_backend and (not small_targets or backend is None):
+        p.error("--small-backend needs --small-targets and a backend after `--`")
+    raw = env.get(_SMALL_BYTES_ENV) or str(_SMALL_BYTES)
+    if not raw.isdigit() or int(raw) < 1:
+        p.error(f"{_SMALL_BYTES_ENV} must be a number of bytes, 1 or more, not {raw!r}")
     prefix_chars = _prefix_chars(p, args, env)
     prices = _prices(p, env)
     rewrites = _rewrites(p, env)
@@ -220,8 +246,10 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         upstream_tls=upstream_from(env),
         agent_headers=_agent_headers(p, args, env),
         load_by=_load_by(p, args, env),
+        small_targets=small_targets,
+        small_max_bytes=int(raw),
     )
-    return Launch(args.host, args.port, gw, backend)
+    return Launch(args.host, args.port, gw, backend, small_backend)
 
 
 def _served(p: argparse.ArgumentParser, env: Mapping[str, str]) -> ServedCert | None:
@@ -260,7 +288,8 @@ def main() -> None:
     launch = launch_from(sys.argv[1:], os.environ)
     if launch.backend:
         sys.exit(asyncio.run(serve_with_backend(launch.host, launch.port, launch.gateway,
-                                                launch.backend)))
+                                                launch.backend,
+                                                small_backend=launch.small_backend)))
     started = time.monotonic()
     try:
         asyncio.run(_serve(launch.host, launch.port, launch.gateway))

@@ -11,7 +11,9 @@
 # lives exactly as long as the backend: it exits with the child's code (1 when
 # the child exited 0), and on SIGTERM/SIGINT stops the child and exits 128+signal
 # (never 0: a serving process never finishes on its own). The child gets the
-# gateway's environment minus the gateway's own secrets.
+# gateway's environment minus the gateway's own secrets. With model routing
+# (model_routing.py) `--small-backend` names a second child, the small model's
+# server: the gateway binds once both are healthy and goes when either exits.
 
 from __future__ import annotations
 
@@ -64,8 +66,12 @@ async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
 
 
 async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[str],
-                              *, poll_s: float = _BACKEND_POLL_S) -> int:
-    """Co-located mode (see the module comment). Returns the exit code."""
+                              *, small_backend: list[str] | None = None,
+                              poll_s: float = _BACKEND_POLL_S) -> int:
+    """Co-located mode (see the module comment). With model routing, `small_backend`
+    is the small model's command, for the small fleet's first target: it starts first,
+    and the model's own once it is healthy (two vLLM servers sharing a GPU size their
+    caches from what is free when they start, so one at a time). Returns the exit code."""
     loop = asyncio.get_running_loop()
     stopped: asyncio.Future[int] = loop.create_future()  # -> the signal number
 
@@ -73,42 +79,55 @@ async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[st
         if not stopped.done():
             stopped.set_result(sig)
 
-    # Before the child exists, so a teardown during the model download can't
-    # kill the gateway and orphan the backend.
+    # Before the children exist, so a teardown during the model download can't
+    # kill the gateway and orphan a backend.
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, on_signal, sig)
     env = {k: v for k, v in os.environ.items() if k not in _GATEWAY_SECRETS}
-    child = await asyncio.create_subprocess_exec(*backend, env=env)
-    exited = asyncio.ensure_future(child.wait())
-    ready = asyncio.ensure_future(_until_healthy(gw, gw.targets[0], poll_s))
+    starts = [(backend, gw.targets[0])]
+    if small_backend is not None and gw.small is not None:
+        starts.insert(0, (small_backend, gw.small.targets[0]))
+    children: list[asyncio.subprocess.Process] = []
+    exits: list[asyncio.Future[int]] = []
     runner: web.AppRunner | None = None
+    ready: asyncio.Future[None] | None = None
     try:
-        await asyncio.wait({exited, stopped, ready},
-                           return_when=asyncio.FIRST_COMPLETED)
-        if not (exited.done() or stopped.done()):
+        for command, target in starts:
+            children.append(await asyncio.create_subprocess_exec(*command, env=env))
+            exits.append(asyncio.ensure_future(children[-1].wait()))
+            ready = asyncio.ensure_future(_until_healthy(gw, target, poll_s))
+            await asyncio.wait({*exits, stopped, ready},
+                               return_when=asyncio.FIRST_COMPLETED)
+            if any(e.done() for e in exits) or stopped.done():
+                break
             ready.result()  # re-raise if the poll itself broke: never bind blind
             # proven healthy just now: don't make the first requests wait for
             # the health loop to find that out again
-            gw.healthy[gw.targets[0]] = True
+            for fleet in (gw.fleet, gw.small):
+                if fleet is not None and target in fleet.healthy:
+                    fleet.healthy[target] = True
+        else:
             runner = await bind(host, port, gw)
-            await asyncio.wait({exited, stopped},
-                               return_when=asyncio.FIRST_COMPLETED)
-        if not exited.done():
+            await asyncio.wait({*exits, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        ended = [c for c in children if c.returncode is not None]
+        if not ended:
             logger.info("signalled: stopping the backend")
             return 128 + stopped.result()
-        code = child.returncode
+        code = ended[0].returncode
         logger.error("backend exited with %s; the gateway goes with it", code)
         # a serving backend never finishes on its own, so exit 0 is a failure
         # too; a signal death (negative code) exits as a shell would report it
         return (128 - code) if code < 0 else (code or 1)
     finally:
-        ready.cancel()
+        if ready is not None:
+            ready.cancel()
         stopped.cancel()
-        if child.returncode is None:
-            child.terminate()
-            if not (await asyncio.wait({exited}, timeout=_BACKEND_STOP_S))[0]:
-                child.kill()
-                await exited
+        for child, exited in zip(children, exits, strict=True):
+            if child.returncode is None:
+                child.terminate()
+                if not (await asyncio.wait({exited}, timeout=_BACKEND_STOP_S))[0]:
+                    child.kill()
+                    await exited
         if runner is not None:
             await runner.cleanup()
         await gw.close()

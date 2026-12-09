@@ -111,10 +111,10 @@ async def _running(coro):
 
 
 @contextlib.asynccontextmanager
-async def _edge(secrets_=(SECRET,), **kw):
+async def _edge(secrets_=(SECRET,), host="127.0.0.1", port=0, **kw):
     edge = Edge(RELAY_NAME, server_context(RELAY_KEY, RELAY_CHAIN), [SUFFIX],
                 list(secrets_), **kw)
-    _, port = await edge.start("127.0.0.1", 0)
+    _, port = await edge.start(host, port)
     try:
         yield edge, port
     finally:
@@ -903,8 +903,9 @@ def test_the_agent_grows_its_pool_with_demand():
 
 @contextlib.asynccontextmanager
 async def _proxy(answer: bytes = b""):
-    """An HTTP CONNECT proxy that sends every CONNECT to 127.0.0.1 (the test has no DNS
-    for the relay name), or answers `answer` instead. Yields (its port, request heads)."""
+    """An HTTP CONNECT proxy that sends a CONNECT to the address it names, a name to
+    127.0.0.1 (the test has no DNS for the relay name), or answers `answer` instead.
+    Yields (its port, request heads)."""
     heads = []
 
     async def handle(r, w):
@@ -914,8 +915,9 @@ async def _proxy(answer: bytes = b""):
             w.write(answer)
             w.close()
             return
-        port = int(head.split()[1].rpartition(b":")[2])
-        up_r, up_w = await asyncio.open_connection("127.0.0.1", port)
+        host, _, port = head.split()[1].decode().rpartition(":")
+        up_r, up_w = await asyncio.open_connection(
+            "127.0.0.1" if host == RELAY_NAME else host, int(port))
         w.write(b"HTTP/1.1 200 Connection established\r\nVia: test\r\n\r\n")
         await pipe(r, w, up_r, up_w)
 
@@ -926,7 +928,24 @@ async def _proxy(answer: bytes = b""):
         srv.close()
 
 
-def test_the_agent_registers_through_an_http_connect_proxy():
+def _resolving(monkeypatch, *addresses: str) -> None:
+    """The relay name resolves to `addresses` (none: the lookup fails); other names as
+    they do."""
+    real = socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kw):
+        if host != RELAY_NAME:
+            return real(host, port, *args, **kw)
+        if not addresses:
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, port)) for a in addresses]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+
+def test_the_agent_registers_through_an_http_connect_proxy(monkeypatch):
+    _resolving(monkeypatch)  # no DNS here: the proxy resolves the name
+
     async def main():
         async with _edge() as (edge, port), _backend() as backend, _proxy() as (pport, heads):
             env = {**_env(port), ADDRS_ENV: "",
@@ -945,7 +964,24 @@ def test_the_agent_registers_through_an_http_connect_proxy():
     asyncio.run(main())
 
 
-def test_a_proxy_that_refuses_is_the_reason(capfd):
+def test_behind_a_proxy_the_agent_keeps_a_pool_per_address_it_resolves(monkeypatch):
+    async def main():
+        async with _edge() as (one, port), _edge(host="127.0.0.2", port=port) as (two, _), \
+                _proxy() as (pport, heads):
+            _resolving(monkeypatch, "127.0.0.1", "127.0.0.2")
+            env = {**_env(port), ADDRS_ENV: "", "HTTPS_PROXY": f"http://127.0.0.1:{pport}"}
+            async with _running(Agent(config_from(env), ("127.0.0.1", 1)).run()):
+                await _until(lambda: all(NAME in e.routes and e.routes[NAME].idle
+                                         for e in (one, two)))
+            assert {h.split("\r\n")[0] for h in heads} == {
+                f"CONNECT 127.0.0.1:{port} HTTP/1.1", f"CONNECT 127.0.0.2:{port} HTTP/1.1"}
+
+    asyncio.run(main())
+
+
+def test_a_proxy_that_refuses_is_the_reason(capfd, monkeypatch):
+    _resolving(monkeypatch)
+
     async def main():
         async with _proxy(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n") as (pport, _):
             env = {**_env(1), ADDRS_ENV: "", "https_proxy": f"http://127.0.0.1:{pport}"}
@@ -955,6 +991,76 @@ def test_a_proxy_that_refuses_is_the_reason(capfd):
                                    "'HTTP/1.1 407 Proxy Authentication Required'")
 
     asyncio.run(main())
+
+
+def test_an_edge_that_answers_draining_is_left_alone(capfd, monkeypatch):
+    monkeypatch.setattr(relay_agent, "BACKOFF_MIN_S", 0.01)
+
+    async def main():
+        async with _edge() as (edge, port):
+            edge.draining = True  # still listening: a registration gets `bye draining`
+            calls = _counting(edge)
+            async with _running(Agent(config_from(_env(port)), ("127.0.0.1", 1)).run()):
+                await _said(capfd, f"relay: 127.0.0.1:{port} is draining\n")
+                await asyncio.sleep(0.3)
+            return len(calls)
+
+    assert asyncio.run(main()) == 1  # not dialed again before the next re-resolve
+
+
+def test_a_pool_the_proxy_resolves_dials_on_when_its_edge_drains(capfd, monkeypatch):
+    """Dialed by name, the next connection may reach another edge behind it."""
+    _resolving(monkeypatch)
+    monkeypatch.setattr(relay_agent, "K_MIN", 2)
+
+    async def main():
+        async with _edge() as (edge, port), _proxy() as (pport, _):
+            env = {**_env(port), ADDRS_ENV: "", "HTTPS_PROXY": f"http://127.0.0.1:{pport}"}
+            async with _running(Agent(config_from(env), ("127.0.0.1", 1)).run()):
+                await _until(lambda: NAME in edge.routes and len(edge.routes[NAME].idle) == 2)
+                calls, route = _counting(edge), edge.routes[NAME]
+                for conn in list(route.idle):  # this edge drains, still listening
+                    edge._evict(route, conn, "draining")
+                await _said(capfd, f"relay: {RELAY_NAME}:{port} is draining\n")
+                await _until(lambda: len(calls) == 2 and len(route.idle) == 2)
+
+    asyncio.run(main())
+
+
+def test_a_drained_edge_is_dialed_again_only_after_the_next_resolve(capfd, monkeypatch):
+    monkeypatch.setattr(relay_agent, "K_MIN", 2)
+    monkeypatch.setattr(relay_agent, "RESOLVE_S", 1.5)
+
+    async def main():
+        async with _edge() as (a, aport), _edge() as (b, bport):
+            env = {**_env(aport), ADDRS_ENV: f"127.0.0.1:{aport},127.0.0.1:{bport}"}
+            agent, resolved = Agent(config_from(env), ("127.0.0.1", 1)), []
+            addresses = agent._addresses
+
+            async def counted():
+                resolved.append(time.monotonic())
+                return await addresses()
+
+            agent._addresses = counted
+            async with _running(agent.run()):
+                await _until(lambda: all(NAME in e.routes and len(e.routes[NAME].idle) == 2
+                                         for e in (a, b)))
+                await _until(lambda: len(resolved) == 2)  # just resolved: 1.5 s to the next
+                b_calls = _counting(b)
+                await a.drain(0)
+                async with _edge(port=aport) as (again, _):  # back at once, same address
+                    calls = _counting(again)
+                    await _said(capfd, f"relay: 127.0.0.1:{aport} is draining\n")
+                    await asyncio.sleep(0.3)
+                    assert not calls  # left alone until the next resolve
+                    await _until(lambda: NAME in again.routes
+                                 and len(again.routes[NAME].idle) == 2)
+                    assert len(resolved) >= 3
+                assert not b_calls and len(b.routes[NAME].idle) == 2  # the other pool stays
+
+    asyncio.run(main())
+    err = capfd.readouterr().err
+    assert "cannot reach" not in err
 
 
 # ----------------------------------------------------------- settings -- #

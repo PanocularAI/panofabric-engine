@@ -15,13 +15,17 @@ or PANOFABRIC_RELAY_ADDRS) it keeps K = clamp(2 x connections taken in the last 
 one connection first and, once that is accepted, the rest at once. An idle connection
 answers the edge's pings, is dropped after 60 s without one, and is recycled after
 about 10 minutes. A failing address is retried one connection at a time, backing off
-1 s -> 60 s (300 s after `bad-token`/`bad-name`). `superseded` ends the agent's work: a
+1 s -> 60 s (300 s after `bad-token`/`bad-name`). An address whose edge says it is
+draining is left alone until the next re-resolve (a name the proxy resolves is dialed
+on: its next connection may reach another edge). `superseded` ends the agent's work: a
 newer generation of the route registered, so it stops dialing (a gateway it runs in
 keeps serving its own port).
 
 It honors HTTPS_PROXY/https_proxy and NO_PROXY with HTTP CONNECT, and verifies the edge
-against the relay CA only, with SNI = the relay host. Its log lines go to stderr and
-start with `relay: `; they never carry the token.
+against the relay CA only, with SNI = the relay host. Behind a proxy it still looks the
+relay host up itself and CONNECTs to each address; when the lookup fails (a proxied
+machine may have no outside DNS), the proxy resolves the name, and one pool dials it.
+Its log lines go to stderr and start with `relay: `; they never carry the token.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import ipaddress
 import os
 import random
 import signal
@@ -54,6 +59,7 @@ TOKEN_ENV = "PANOFABRIC_RELAY_TOKEN"
 ADDRS_ENV = "PANOFABRIC_RELAY_ADDRS"
 
 DIAL_TIMEOUT_S = 10.0      # to the edge: TCP (and proxy), TLS, its answer
+LOOKUP_TIMEOUT_S = 5.0     # a proxied machine's own lookup of the relay host
 TARGET_TIMEOUT_S = 5.0     # to the local target on `go`
 PING_TIMEOUT_S = 60.0
 RECYCLE_S = 600.0
@@ -147,6 +153,7 @@ class _Pool:
     dialing: int = 0
     taken: deque[float] = field(default_factory=deque)
     up: bool = False           # the last registration was accepted
+    draining: bool = False     # its edge said so: no dials until the next re-resolve
     delay: float = BACKOFF_MIN_S
     retry_at: float = 0.0
     said: str = ""             # the last line logged for it
@@ -192,6 +199,10 @@ class Agent:
                     pool.task = self._spawn(self._supervise(pool))
                 for addr in self._pools.keys() - addrs:  # its connections live out their time
                     self._pools.pop(addr).task.cancel()
+                for pool in self._pools.values():  # a drained edge may be back
+                    if pool.draining:
+                        pool.draining = False
+                        pool.wake.set()
                 await self._unless_superseded(RESOLVE_S)
         finally:
             tasks = list(self._tasks)
@@ -214,10 +225,14 @@ class Agent:
         cfg = self.cfg
         if cfg.addrs:
             return set(cfg.addrs)
-        if cfg.proxy:  # the proxy resolves: a proxied machine may have no outside DNS
-            return {(cfg.host, cfg.port)}
-        infos = await asyncio.get_running_loop().getaddrinfo(
-            cfg.host, cfg.port, type=socket.SOCK_STREAM)
+        try:
+            async with asyncio.timeout(LOOKUP_TIMEOUT_S if cfg.proxy else None):
+                infos = await asyncio.get_running_loop().getaddrinfo(
+                    cfg.host, cfg.port, type=socket.SOCK_STREAM)
+        except (OSError, TimeoutError):
+            if cfg.proxy is None:
+                raise
+            return {(cfg.host, cfg.port)}  # no outside DNS, say: the proxy resolves
         return {(info[4][0], info[4][1]) for info in infos}
 
     # --------------------------------------------------------- pools -- #
@@ -229,11 +244,23 @@ class Agent:
             _say(line)
 
     def _down(self, pool: _Pool, line: str, wait: float | None = None) -> None:
+        if pool.draining:  # a dial its edge's drain refused: no news
+            return
         pool.up = False
         if wait is None:
             wait, pool.delay = pool.delay, min(2 * pool.delay, BACKOFF_MAX_S)
         pool.retry_at = asyncio.get_running_loop().time() + wait * random.uniform(0.8, 1.2)
         self._log(pool, line)
+
+    def _drain(self, pool: _Pool) -> None:
+        """`pool`'s edge is draining: leave its address until the next re-resolve. A
+        name (the proxy resolves it) is not left: its next dial may reach another edge."""
+        self._log(pool, f"{show(*pool.addr)} is draining")
+        try:
+            ipaddress.ip_address(pool.addr[0])
+        except ValueError:
+            return
+        pool.up, pool.draining = False, True
 
     async def _supervise(self, pool: _Pool) -> None:
         """Keep `pool` at K idle connections; one dial at a time while it fails."""
@@ -242,7 +269,7 @@ class Agent:
             now = loop.time()
             while pool.taken and pool.taken[0] < now - TAKEN_WINDOW_S:
                 pool.taken.popleft()
-            if now >= pool.retry_at:
+            if now >= pool.retry_at and not pool.draining:
                 lacking = (min(max(K_PER_TAKE * len(pool.taken), K_MIN), K_MAX) - pool.idle
                            if pool.up else 1)
                 for _ in range(lacking - pool.dialing):
@@ -328,6 +355,9 @@ class Agent:
         writer.close()
         if msg is None:
             self._down(pool, f"cannot reach {where}{via}: closed before answering")
+        elif msg["op"] == "bye" and msg.get("reason") == "draining":
+            self._drain(pool)
+            self._down(pool, f"refused by {where}: draining")  # by name: back off, dial on
         elif msg.get("reason") == "superseded":
             self._supersede(where)
         else:
@@ -356,8 +386,11 @@ class Agent:
                     pool.taken.append(loop.time())
                     return True
                 else:
-                    if msg["op"] == "bye" and msg.get("reason") == "superseded":
+                    bye = msg.get("reason") if msg["op"] == "bye" else None
+                    if bye == "superseded":
                         self._supersede(show(*pool.addr))
+                    elif bye == "draining":
+                        self._drain(pool)
                     return False
         except (OSError, ValueError):
             pass

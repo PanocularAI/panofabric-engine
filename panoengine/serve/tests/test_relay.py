@@ -2,8 +2,8 @@
 #
 # The relay (panoengine/serve/relay): the protocol's tokens and SNI parsing, the edge's
 # routing, generations, dispatch, keepalive, limits, pruning and drain, the agent's pools,
-# proxy and refusals, and the gateway's relay mode, all on loopback. The edge and agent need only
-# the standard library; the gateway tests need aiohttp.
+# proxy and refusals, the gateway's relay mode, and the relayed replica wrapper, all on
+# loopback. The edge and agent need only the standard library; the gateway tests need aiohttp.
 
 from __future__ import annotations
 
@@ -25,10 +25,11 @@ from pathlib import Path
 
 import pytest
 
+from panoengine.serve import replica_tls
 from panoengine.serve.gateway import Gateway
 from panoengine.serve.gateway.cli import _serve, launch_from
 from panoengine.serve.gateway.colocated import serve_with_backend
-from panoengine.serve.gateway.tls import ServedCert, server_context
+from panoengine.serve.gateway.tls import ServedCert, server_context, upstream_context
 from panoengine.serve.relay import agent as relay_agent
 from panoengine.serve.relay import edge as relay_edge
 from panoengine.serve.relay.agent import (
@@ -66,6 +67,8 @@ from panoengine.serve.tests.tls_fixtures import (
     RELAY_CHAIN,
     RELAY_KEY,
     RELAY_NAME,
+    REPLICA_CHAIN,
+    REPLICA_KEY,
 )
 
 SECRET = secrets.token_hex(32)
@@ -1091,3 +1094,102 @@ def test_a_relayed_colocated_gateway_registers_before_its_backend_is_healthy(tmp
                 assert status == 200
 
     asyncio.run(main())
+
+
+# ------------------------------------------------------ replica wrapper -- #
+
+ROUTE = "rr-0123456789abcdef.example.test"  # a fleet replica's route
+
+# vLLM, as far as the wrapper can tell: serves HTTPS on --port with the files it is
+# handed, and answers GET with its own environment.
+_REPLICA_STUB = """
+import json, os, ssl, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+args = sys.argv[1:]
+flag = lambda name: args[args.index(name) + 1]
+
+
+class Environment(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps(dict(os.environ)).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+server = HTTPServer(("127.0.0.1", int(flag("--port"))), Environment)
+ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+ctx.load_cert_chain(flag("--ssl-certfile"), flag("--ssl-keyfile"))
+server.socket = ctx.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+"""
+
+
+def test_a_relayed_replica_serves_through_the_edge_and_its_command_never_sees_the_token(
+        tmp_path):
+    (tmp_path / "vllm.py").write_text(_REPLICA_STUB)
+
+    async def main():
+        async with _edge() as (edge, eport):
+            port, settings = _free_port(), _env(eport, name=ROUTE)
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "panoengine.serve.replica_tls", "--",
+                sys.executable, str(tmp_path / "vllm.py"), "--port", str(port),
+                env={**os.environ, "PYTHONPATH": str(REPO), **settings,
+                     replica_tls.REPLICA_KEY_ENV: REPLICA_KEY,
+                     replica_tls.REPLICA_CERT_ENV: REPLICA_CHAIN},
+                stderr=subprocess.PIPE)
+            try:
+                await _until(lambda: ROUTE in edge.routes and edge.routes[ROUTE].idle
+                             and _listening(port), 30)
+                # as the fleet's gateway dials it: SNI = the route, the run's CA only
+                r, w = await asyncio.open_connection("127.0.0.1", eport,
+                                                     ssl=upstream_context(CA),
+                                                     server_hostname=ROUTE)
+                w.write(b"GET / HTTP/1.1\r\nHost: replica\r\n\r\n")
+                head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 10)
+                size = int(re.search(rb"Content-Length: (\d+)", head)[1])
+                seen = json.loads(await r.readexactly(size))
+                w.close()
+                proc.send_signal(signal.SIGTERM)  # forwarded to the command, as without the relay
+                code = await asyncio.wait_for(proc.wait(), 10)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            return head, seen, code, (await proc.stderr.read()).decode(), settings, eport
+
+    head, seen, code, err, settings, eport = asyncio.run(main())
+    assert head.startswith(b"HTTP/1.0 200")
+    assert not [k for k in seen if k.startswith("PANOFABRIC_RELAY_")]
+    assert not [k for k, v in seen.items() if settings[TOKEN_ENV] in v]
+    assert code == 128 + signal.SIGTERM
+    assert f"relay: registered with 127.0.0.1:{eport} as {ROUTE} (generation 1)" in err
+    assert settings[TOKEN_ENV] not in err
+
+
+@pytest.mark.parametrize("port", [["--port", "8001"], ["--port=9", "--port=8001"]])
+def test_the_replica_agent_serves_the_commands_port_and_takes_every_relay_setting(port):
+    env = {**_env(443, name=ROUTE), "OTHER": "1"}
+    agent = replica_tls.relay_agent(["--", "vllm", "serve", *port], env)
+    assert agent.target == ("127.0.0.1", 8001) and agent.cfg.name == ROUTE
+    assert env == {"OTHER": "1"}
+    assert replica_tls.relay_agent(["--", "vllm", "--port", "8001"], env) is None
+
+
+@pytest.mark.parametrize("argv, env, says", [
+    (["--", "vllm", "--port", "8001"], {HOST_ENV: RELAY_NAME}, "relay mode needs"),
+    (["--", "vllm"], _env(443), "relay mode needs the command's --port"),
+])
+def test_a_replica_with_unusable_relay_settings_starts_nothing(argv, env, says, monkeypatch,
+                                                               tmp_path):
+    for name, value in {**env, replica_tls.REPLICA_KEY_ENV: "KEY",
+                        replica_tls.REPLICA_CERT_ENV: "CERT"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    started = []
+    with pytest.raises(SystemExit, match=re.escape(says)):
+        replica_tls.main(argv, popen=started.append)
+    assert not started and list(tmp_path.iterdir()) == []  # no TLS files written

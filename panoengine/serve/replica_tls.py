@@ -10,22 +10,35 @@ files 0600), takes them out of the environment so neither vLLM nor model code in
 them, and runs the command after `--` with --ssl-keyfile and --ssl-certfile added, as
 its child: it forwards SIGTERM, SIGINT and SIGHUP to it, exits with its code, and
 removes the directory once it has exited (best effort: not after a SIGKILL).
+
+A replica on a machine that takes no inbound connections is reached through the relay
+(panoengine/serve/relay): with the agent's PANOFABRIC_RELAY_* settings in its
+environment, this also runs a relay agent in a thread, serving 127.0.0.1:<the command's
+--port> to the relay's clients. The command never inherits those settings (the token
+among them); vLLM keeps the address it binds.
 """
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable, MutableMapping
+from contextlib import suppress
 from pathlib import Path
+
+from panoengine.serve.relay import agent as relay
+from panoengine.serve.relay.protocol import run
 
 REPLICA_KEY_ENV = "PANOFABRIC_REPLICA_TLS_KEY"
 REPLICA_CERT_ENV = "PANOFABRIC_REPLICA_TLS_CERT"
 _FORWARDED = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+_RELAY_PREFIX = "PANOFABRIC_RELAY_"
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -51,13 +64,72 @@ def tls_command(argv: list[str], env: MutableMapping[str, str]) -> list[str]:
             "--ssl-certfile", str(where / "cert.pem")]
 
 
+def _port(command: list[str]) -> int | None:
+    """The command's `--port N` or `--port=N` (the last one, as argparse reads it)."""
+    port = None
+    for i, arg in enumerate(command):
+        if arg == "--port" and i + 1 < len(command):
+            port = command[i + 1]
+        elif arg.startswith("--port="):
+            port = arg.removeprefix("--port=")
+    return int(port) if port and port.isdigit() else None
+
+
+def relay_agent(argv: list[str], env: MutableMapping[str, str]) -> relay.Agent | None:
+    """The relay agent `env`'s PANOFABRIC_RELAY_* settings ask for, serving the
+    command's --port on 127.0.0.1 (None: not relayed). Every PANOFABRIC_RELAY_* is
+    taken out of `env` either way. Raises SystemExit with a message when the settings
+    do not read or the command has no --port."""
+    try:
+        cfg = relay.config_from(env)
+    except ValueError as err:
+        raise SystemExit(str(err)) from None
+    for name in [n for n in env if n.startswith(_RELAY_PREFIX)]:
+        del env[name]
+    if cfg is None:
+        return None
+    port = _port(argv[argv.index("--") + 1:] if "--" in argv else [])
+    if port is None:
+        raise SystemExit("relay mode needs the command's --port: the relay agent serves it")
+    return relay.Agent(cfg, ("127.0.0.1", port))
+
+
+def _start(agent: relay.Agent) -> Callable[[], None]:
+    """Run `agent` in a daemon thread (on uvloop when installed); returns what stops it.
+    It is stopped before this process exits: a daemon thread caught writing to stderr
+    at interpreter shutdown can abort the process, and its exit code with it."""
+    held: list = []
+    ready = threading.Event()
+
+    async def body() -> None:
+        task = asyncio.create_task(agent.run())
+        held.append((asyncio.get_running_loop(), task))
+        ready.set()
+        with suppress(asyncio.CancelledError):
+            await task
+
+    thread = threading.Thread(target=run, args=(body(),), name="relay-agent", daemon=True)
+    thread.start()
+
+    def stop() -> None:
+        if ready.wait(5):
+            loop, task = held[0]
+            with suppress(RuntimeError):  # its loop has closed: the agent ended already
+                loop.call_soon_threadsafe(task.cancel)
+        thread.join(5)
+
+    return stop
+
+
 def main(argv: list[str] | None = None, *,
          popen: Callable[[list[str]], subprocess.Popen] = subprocess.Popen) -> int:
     """Run the replica (see the module docstring); its exit code, as a shell reports a
     signal death (128 + the signal). The signals are caught before the child starts:
     one that arrives meanwhile is passed on as soon as it exists, never lost with the
     child left running."""
-    command = tls_command(sys.argv[1:] if argv is None else argv, os.environ)
+    argv = sys.argv[1:] if argv is None else argv
+    agent = relay_agent(argv, os.environ)  # before any file is written
+    command = tls_command(argv, os.environ)
     files = Path(command[command.index("--ssl-keyfile") + 1]).parent
     child: subprocess.Popen | None = None
     early: list[int] = []
@@ -70,12 +142,15 @@ def main(argv: list[str] | None = None, *,
 
     for sig in _FORWARDED:
         signal.signal(sig, forward)
+    stop = _start(agent) if agent else None  # registers while the model loads
     try:
-        child = popen(command)  # os.environ, without the two secrets
+        child = popen(command)  # os.environ, without the secrets
         for signum in early:
             child.send_signal(signum)
         code = child.wait()
     finally:
+        if stop:
+            stop()
         shutil.rmtree(files, ignore_errors=True)
     return 128 - code if code < 0 else code
 

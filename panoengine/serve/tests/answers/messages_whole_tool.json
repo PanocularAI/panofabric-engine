@@ -1,0 +1,1 @@
+{"id":"chatcmpl-accf56b8636df99e","type":"message","role":"assistant","content":[{"type":"tool_use","id":"chatcmpl-tool-b0c8d6475ca0f711","name":"get_weather","input":{"city":"Paris"}}],"model":"Qwen/Qwen3-0.6B","stop_reason":"tool_use","usage":{"input_tokens":33,"output_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":128}}

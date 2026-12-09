@@ -5,17 +5,25 @@
         --listen 0.0.0.0:443 --name relay.example.com --cert edge.pem --key edge.key \\
         --route-suffix .example.com
 
-Every connection's ClientHello is peeked, never consumed:
-- SNI == --name: an agent (or the status reader). The edge terminates this TLS with
-  --cert/--key and reads control lines (protocol.py).
-- SNI under a --route-suffix: a client, passed through to an idle agent connection of
-  that route without ever being decrypted. The client's TLS ends at the agent's target.
+Every connection's ClientHello is peeked first, and routes it:
+- SNI == --name: an agent (or the status reader). The hello stays in the socket for the
+  edge's own TLS (--cert/--key), and control lines follow (protocol.py).
+- SNI of a registered route under a --route-suffix: a client. The edge takes the hello
+  off the socket, sends it to an idle agent connection of that route behind `go`, and
+  then passes bytes through without ever decrypting them: the client's TLS ends at the
+  agent's target.
 - anything else, no SNI, a hello over 16 KiB or slower than 5 s: closed.
 
 Registrations are checked against the secrets in PANOFABRIC_RELAY_SECRETS (current
 first, then older ones during a rotation), so the edge never calls anyone. Per route the
-highest generation wins. On SIGTERM the edge drains: it stops listening, tells idle
-agents `bye draining`, lets active clients finish up to --drain-timeout, and exits 0.
+highest generation wins; a route with no connection for 10 minutes is forgotten.
+
+Per source address, failures (a bad, slow or unknown hello, a failed agent handshake, a
+registration or status read refused for its version, name or token) draw on a token
+bucket (--rate-per-ip, --burst-per-ip); while it is empty that address's connections
+are closed at once. At most --max-pending connections may still owe their hello or
+first control line. On SIGTERM the edge drains: it stops listening, tells idle agents
+`bye draining`, lets active clients finish up to --drain-timeout, and exits 0.
 """
 
 from __future__ import annotations
@@ -36,13 +44,16 @@ from panoengine.serve.relay.protocol import (
     MAX_HELLO,
     VERSION,
     Incomplete,
+    client_hello,
     hostport,
+    line,
     pipe,
     recv,
+    run,
     send,
-    server_name,
     status_token,
     token,
+    tune,
 )
 
 SECRETS_ENV = "PANOFABRIC_RELAY_SECRETS"
@@ -54,6 +65,10 @@ PONG_TIMEOUT_S = 45.0
 IDLE_WAIT_S = 3.0         # a client waits this long for an idle connection, per try
 READY_TIMEOUT_S = 6.0     # the agent dials its target within 5 s
 TRIES = 3                 # connections tried per client
+ROUTE_TTL_S = 600.0       # a route with no connection this long is forgotten
+PRUNE_EVERY_S = 60.0
+# Refusals a peer without the relay secret can cause: these are charged to its address.
+_CHARGED = {"version", "bad-name", "bad-token", "unknown"}
 
 
 @dataclass(eq=False)
@@ -68,8 +83,9 @@ class _Conn:
 
 @dataclass(eq=False)
 class _Route:
-    """One name's agent connections. Kept when it has none, so a generation is never
-    forgotten while the edge runs."""
+    """One name's agent connections. Kept for ROUTE_TTL_S after its last one ends: its
+    generation is remembered that long, so a superseded agent still retrying can take
+    the name back only after the newer one has been gone for that long."""
 
     gen: int
     registered_at: float
@@ -77,6 +93,29 @@ class _Route:
     idle: deque[_Conn] = field(default_factory=deque)
     active: int = 0
     waiters: deque[asyncio.Future] = field(default_factory=deque)
+    empty_since: float | None = None
+
+
+class _Buckets:
+    """A token bucket per source address: `rate` tokens a second, at most `burst`. The
+    table keeps the `size` addresses charged most recently."""
+
+    # ponytail: one bucket per address, so an IPv6 client rotating through its /64 gets
+    # many; key IPv6 by prefix if that matters. --max-pending bounds a wide flood.
+    def __init__(self, rate: float, burst: float, size: int = 65536) -> None:
+        self.rate, self.burst, self.size = rate, burst, size
+        self._table: dict[str, tuple[float, float]] = {}  # address: (tokens, when)
+
+    def ok(self, addr: str) -> bool:
+        tokens, at = self._table.get(addr, (self.burst, 0.0))
+        return tokens + (time.monotonic() - at) * self.rate >= 1
+
+    def take(self, addr: str) -> None:
+        now = time.monotonic()
+        tokens, at = self._table.pop(addr, (self.burst, now))
+        self._table[addr] = (min(self.burst, tokens + (now - at) * self.rate) - 1, now)
+        if len(self._table) > self.size:
+            del self._table[next(iter(self._table))]  # the least recently charged
 
 
 async def _accepted(sock: socket.socket, ctx: ssl.SSLContext | None = None
@@ -91,11 +130,11 @@ async def _accepted(sock: socket.socket, ctx: ssl.SSLContext | None = None
     return reader, asyncio.StreamWriter(transport, protocol, reader, loop)
 
 
-async def peek_name(sock: socket.socket) -> str | None:
-    """The server name in the ClientHello waiting on `sock`, peeked: every byte stays in
-    the socket for whoever reads it next. Between peeks SO_RCVLOWAT holds back the
-    wake-up until the bytes the hello still needs are in, so a hello in pieces costs one
-    wake-up per piece, never a spin. Raises ConnectionError when the peer closes first,
+async def peek_name(sock: socket.socket) -> tuple[str | None, int]:
+    """The server name in the ClientHello waiting on `sock` and the hello's size, peeked:
+    every byte stays in the socket for whoever reads it next. Between peeks SO_RCVLOWAT
+    holds back the wake-up until the bytes the hello still needs are in, so a hello in
+    pieces costs one wake-up per piece, never a spin. Raises ConnectionError when the peer closes first,
     ValueError for something that is not a ClientHello."""
     loop = asyncio.get_running_loop()
     fd, need, seen = sock.fileno(), 5, 0
@@ -113,7 +152,7 @@ async def peek_name(sock: socket.socket) -> str | None:
                 raise ConnectionError("closed before its ClientHello")
             seen = len(data)
             try:
-                return server_name(data)
+                return client_hello(data)
             except Incomplete as more:
                 need = more.need
     finally:
@@ -124,13 +163,18 @@ class Edge:
     """The edge's routes and connections. `start` listens, `drain` ends."""
 
     def __init__(self, name: str, ctx: ssl.SSLContext, suffixes: list[str],
-                 secrets: list[str], *, max_active: int = 4096, max_idle: int = 512) -> None:
+                 secrets: list[str], *, max_active: int = 4096, max_idle: int = 512,
+                 max_pending: int = 1024, rate_per_ip: float = 20.0,
+                 burst_per_ip: float = 100.0) -> None:
         self.name = name.rstrip(".").lower()
         self.ctx = ctx
         self.suffixes = tuple("." + s.strip(".").lower() for s in suffixes)
         self.secrets = secrets
         self.max_active = max_active
         self.max_idle = max_idle
+        self.max_pending = max_pending
+        self.pending = 0
+        self.failures = _Buckets(rate_per_ip, burst_per_ip)
         self.routes: dict[str, _Route] = {}
         self.draining = False
         self._tasks: set[asyncio.Task] = set()
@@ -143,6 +187,7 @@ class Edge:
             backlog=4096)
         self._lsock.setblocking(False)
         self._accepting = self._spawn(self._accept())
+        self._spawn(self._prune())
         return self._lsock.getsockname()[:2]
 
     async def drain(self, timeout: float) -> None:
@@ -172,49 +217,81 @@ class Edge:
         loop = asyncio.get_running_loop()
         while True:
             try:
-                sock, _ = await loop.sock_accept(self._lsock)
+                sock, addr = await loop.sock_accept(self._lsock)
             except OSError:  # out of file descriptors, say: don't spin
                 await asyncio.sleep(0.1)
                 continue
-            self._spawn(self._handle(sock))
+            if self.pending >= self.max_pending or not self.failures.ok(addr[0]):
+                sock.close()
+                continue
+            self.pending += 1  # counted here: a burst is accepted before any task runs
+            self._spawn(self._handle(sock, addr[0]))
+
+    async def _prune(self) -> None:
+        while True:
+            await asyncio.sleep(PRUNE_EVERY_S)
+            now = time.monotonic()
+            for name, route in list(self.routes.items()):
+                if route.idle or route.active:
+                    route.empty_since = None
+                elif route.empty_since is None:
+                    route.empty_since = now
+                elif now - route.empty_since >= ROUTE_TTL_S:
+                    del self.routes[name]
 
     def _routable(self, name: str) -> bool:
         return name != self.name and any(
             name.endswith(s) and len(name) > len(s) for s in self.suffixes)
 
-    async def _handle(self, sock: socket.socket) -> None:
+    async def _handle(self, sock: socket.socket, addr: str) -> None:
+        """Route an accepted connection, pending (see _accept) until its hello is in."""
         try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            tune(sock)
             async with asyncio.timeout(HELLO_TIMEOUT_S):
-                name = await peek_name(sock)
+                name, size = await peek_name(sock)
         except (OSError, ValueError, TimeoutError):
+            name = size = None
+        finally:
+            self.pending -= 1
+        if name == self.name:
+            await self._control(sock, addr)
+            return
+        route = self.routes.get(name)
+        if route is None or self.draining:
+            self.failures.take(addr)
             sock.close()
             return
-        if name == self.name:
-            await self._control(sock)
-        elif name and not self.draining and self._routable(name):
-            await self._client(sock, name)
-        else:
-            sock.close()
+        await self._client(sock, route, size)
 
     # ------------------------------------------------------ agents -- #
 
-    async def _control(self, sock: socket.socket) -> None:
+    async def _control(self, sock: socket.socket, addr: str) -> None:
+        self.pending += 1  # until its first line is in
         try:
-            reader, writer = await _accepted(sock, self.ctx)
-        except OSError:
-            sock.close()
-            return
-        try:
-            async with asyncio.timeout(CONTROL_TIMEOUT_S):
-                msg = await recv(reader)
-        except (OSError, ValueError, TimeoutError):
-            msg = None
+            try:
+                reader, writer = await _accepted(sock, self.ctx)
+            except OSError:  # the handshake failed
+                sock.close()
+                self.failures.take(addr)
+                return
+            try:
+                async with asyncio.timeout(CONTROL_TIMEOUT_S):
+                    msg = await recv(reader)
+            except (OSError, ValueError, TimeoutError):
+                msg = None
+        finally:
+            self.pending -= 1
         op = msg["op"] if msg else None
-        if op == "register" and self._register(msg, reader, writer):
-            return  # stays open, idle
-        if op == "status":
-            self._status(msg, writer)
+        if op == "register":
+            refusal = self._register(msg, reader, writer)
+            if refusal is None:
+                return  # stays open, idle
+        elif op == "status":
+            refusal = self._status(msg, writer)
+        else:
+            refusal = "unknown"
+        if refusal in _CHARGED:
+            self.failures.take(addr)
         writer.close()
 
     def _valid(self, given: object, expected) -> bool:
@@ -222,13 +299,14 @@ class Edge:
             hmac.compare_digest(expected(s).encode(), given.encode()) for s in self.secrets)
 
     def _register(self, msg: dict, reader: asyncio.StreamReader,
-                  writer: asyncio.StreamWriter) -> bool:
-        """Answer a registration; True when it was accepted (the connection is idle)."""
+                  writer: asyncio.StreamWriter) -> str | None:
+        """Answer a registration: None when it was accepted (the connection is idle),
+        else why not."""
         name, run, gen = msg.get("name"), msg.get("run"), msg.get("gen")
         route = self.routes.get(name.lower()) if isinstance(name, str) else None
         if self.draining:
             send(writer, {"op": "bye", "reason": "draining"})
-            return False
+            return "draining"
         if msg.get("v") != VERSION:
             refusal = "version"
         elif not isinstance(name, str) or not self._routable(name.lower()):
@@ -248,7 +326,7 @@ class Edge:
             refusal = "limit" if len(route.idle) >= self.max_idle else None
         if refusal:
             send(writer, {"op": "refused", "reason": refusal})
-            return False
+            return refusal
         route.agent = str(msg.get("agent", ""))[:200]
         conn = _Conn(reader, writer, gen)
         route.idle.append(conn)
@@ -259,7 +337,7 @@ class Edge:
             if not waiter.done():
                 waiter.set_result(None)
                 break
-        return True
+        return None
 
     def _evict(self, route: _Route, conn: _Conn, reason: str) -> None:
         route.idle.remove(conn)
@@ -294,22 +372,26 @@ class Edge:
         route.idle.remove(conn)
         conn.writer.close()
 
-    def _status(self, msg: dict, writer: asyncio.StreamWriter) -> None:
+    def _status(self, msg: dict, writer: asyncio.StreamWriter) -> str | None:
+        """Answer a status read: None when it was answered, else why not. The answer is
+        one line of any length (MAX_LINE does not apply), ended by the close."""
         if msg.get("v") != VERSION:
-            send(writer, {"op": "refused", "reason": "version"})
+            refusal = "version"
         elif not self._valid(msg.get("token"), status_token):
-            send(writer, {"op": "refused", "reason": "bad-token"})
+            refusal = "bad-token"
         else:
             send(writer, {"routes": [
                 {"name": name, "gen": r.gen, "idle": len(r.idle), "active": r.active,
                  "registered_at": r.registered_at, "agent": r.agent}
                 for name, r in sorted(self.routes.items())], "draining": self.draining})
+            return None
+        send(writer, {"op": "refused", "reason": refusal})
+        return refusal
 
     # ----------------------------------------------------- clients -- #
 
-    async def _client(self, sock: socket.socket, name: str) -> None:
-        route = self.routes.get(name)
-        if route is None or route.active >= self.max_active:
+    async def _client(self, sock: socket.socket, route: _Route, size: int) -> None:
+        if route.active >= self.max_active:
             sock.close()
             return
         route.active += 1
@@ -317,12 +399,13 @@ class Edge:
         self._clients.add(task)
         handed = False  # the socket belongs to a transport from then on
         try:
+            hello = sock.recv(size)  # peeked whole: all there. Kept for a retry
             for _ in range(TRIES):
                 conn = await self._take(route)
                 if conn is None:
                     return
                 try:
-                    if await self._go(conn):
+                    if await self._go(conn, hello):
                         handed = True
                         reader, writer = await _accepted(sock)
                         await pipe(reader, writer, conn.reader, conn.writer)
@@ -355,12 +438,13 @@ class Edge:
                     route.waiters.remove(waiter)
         return route.idle.pop()
 
-    async def _go(self, conn: _Conn) -> bool:
-        """Ask the agent to dial its target; True once it is `ready`."""
+    async def _go(self, conn: _Conn, hello: bytes) -> bool:
+        """Hand the client's hello to the agent; True once it is `ready` (it dialed its
+        target and passed the hello on)."""
         conn.keepalive.cancel()
         await asyncio.wait({conn.keepalive})  # it reads no more lines
         try:
-            send(conn.writer, {"op": "go"})
+            conn.writer.write(line({"op": "go"}) + hello)
             async with asyncio.timeout(READY_TIMEOUT_S):
                 while (msg := await recv(conn.reader)) is not None:
                     if msg["op"] != "pong":  # one may be under way
@@ -403,6 +487,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--drain-timeout", type=float, default=120.0)
     p.add_argument("--max-active-per-route", type=int, default=4096)
     p.add_argument("--max-idle-per-route", type=int, default=512)
+    p.add_argument("--max-pending", type=int, default=1024,
+                   help="connections that may still owe their hello or first control line")
+    p.add_argument("--rate-per-ip", type=float, default=20.0,
+                   help="failures (bad or unknown hellos, refused registrations) a second "
+                        "per source address, over --burst-per-ip, before its connections "
+                        "are closed at once")
+    p.add_argument("--burst-per-ip", type=float, default=100.0)
     args = p.parse_args(argv)
     secrets = [s.strip() for s in os.environ.get(SECRETS_ENV, "").split(",") if s.strip()]
     if not secrets:
@@ -420,8 +511,10 @@ def main(argv: list[str] | None = None) -> None:
     ctx.load_cert_chain(args.cert, args.key)
     _raise_open_files_limit()
     edge = Edge(args.name, ctx, args.route_suffix, secrets,
-                max_active=args.max_active_per_route, max_idle=args.max_idle_per_route)
-    asyncio.run(_serve(edge, host, port, args.drain_timeout))
+                max_active=args.max_active_per_route, max_idle=args.max_idle_per_route,
+                max_pending=args.max_pending, rate_per_ip=args.rate_per_ip,
+                burst_per_ip=args.burst_per_ip)
+    run(_serve(edge, host, port, args.drain_timeout))
 
 
 if __name__ == "__main__":

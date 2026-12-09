@@ -1,11 +1,19 @@
 # Copyright (c) Panocular AI.
 """The relay's wire protocol, v1: what the edge and the agent share.
 
-Control lines are UTF-8 JSON objects ending in a newline, at most MAX_LINE bytes. A
-registration authenticates with an HMAC of the route, run and generation (`token`); the
-edge's status read with an HMAC of a fixed string (`status_token`). The edge routes a
-raw client connection by the server name in its TLS ClientHello (`server_name`), read
-without consuming it, and once an agent is `ready` both copy bytes (`pipe`).
+Control lines are UTF-8 JSON objects ending in a newline, at most MAX_LINE bytes. The
+one exception is the edge's answer to `status`: a single JSON line of any length, ended
+by the edge closing the connection. A registration authenticates with an HMAC of the
+route, run and generation (`token`); a status read with an HMAC of a fixed string
+(`status_token`).
+
+The edge routes a raw client connection by the server name in its TLS ClientHello
+(`client_hello`). It takes the hello off the client's socket and sends it to an idle agent
+connection right behind `go`, in the same write. The agent dials its target, answers
+`ready` and passes the hello on, or answers `fail` and closes; on `fail`, or an end
+before `ready`, the edge sends its copy to the next connection. A ClientHello alone
+delivers no request, and a client sends nothing more until a ServerHello answers it, so
+a retry never repeats one. After `ready`, both copy bytes (`pipe`).
 """
 
 from __future__ import annotations
@@ -14,6 +22,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import socket
 import urllib.parse
 
 VERSION = 1
@@ -39,8 +48,12 @@ def status_token(secret_hex: str) -> str:
     return _mac(secret_hex, f"relay/v{VERSION}|status")
 
 
+def line(msg: dict) -> bytes:
+    return json.dumps(msg, separators=(",", ":")).encode() + b"\n"
+
+
 def send(writer: asyncio.StreamWriter, msg: dict) -> None:
-    writer.write(json.dumps(msg, separators=(",", ":")).encode() + b"\n")
+    writer.write(line(msg))
 
 
 async def recv(reader: asyncio.StreamReader) -> dict | None:
@@ -69,6 +82,25 @@ def hostport(text: str, default_port: int | None = None) -> tuple[str, int]:
 
 def show(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def tune(sock) -> None:
+    """No Nagle delay, and TCP keepalive so a dead peer of a quiet connection is found
+    in about a minute (where the platform has the knobs)."""
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for opt, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+        if hasattr(socket, opt):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), value)
+
+
+def run(main):
+    """asyncio.run, on uvloop when it is installed: optional, and not a dependency."""
+    try:
+        from uvloop import run as runner
+    except ImportError:
+        runner = asyncio.run
+    return runner(main)
 
 
 # ------------------------------------------------------------- SNI -- #
@@ -101,11 +133,11 @@ class _Cursor:
         return self.at < len(self.data)
 
 
-def server_name(data: bytes) -> str | None:
-    """The server name (SNI) the TLS ClientHello at the start of `data` asks for, in
-    lower case, None when it names none. The hello may span several TLS records.
-    Raises Incomplete when `data` holds only part of it, ValueError when it is not a
-    ClientHello or would take more than MAX_HELLO bytes."""
+def client_hello(data: bytes) -> tuple[str | None, int]:
+    """The TLS ClientHello at the start of `data`: the server name (SNI) it asks for, in
+    lower case (None when it names none), and the bytes its records take. The hello may
+    span several TLS records. Raises Incomplete when `data` holds only part of it,
+    ValueError when it is not a ClientHello or would take more than MAX_HELLO bytes."""
     hello, at = b"", 0
     while True:
         if at + 5 > MAX_HELLO:
@@ -128,7 +160,7 @@ def server_name(data: bytes) -> str | None:
             if whole > MAX_HELLO:
                 raise ValueError("ClientHello over the size limit")
             if len(hello) >= whole:
-                return _sni(_Cursor(hello[4:whole]))
+                return _sni(_Cursor(hello[4:whole])), at
 
 
 def _sni(body: _Cursor) -> str | None:

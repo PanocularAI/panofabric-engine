@@ -1,6 +1,8 @@
 # Copyright (c) Panocular AI.
 """The relay agent: keeps idle connections registered at every relay edge, and on `go`
 dials its local target and copies bytes, so a machine that only dials out can serve.
+The client's ClientHello arrives right behind `go`; it waits in the connection's buffer
+while the target is dialed and goes to the target first after `ready`.
 
     python -m panoengine.serve.relay.agent --target 127.0.0.1:8800
 
@@ -8,8 +10,9 @@ It runs as a task inside the gateway too (`Agent(...).run()`). Settings come fro
 environment only (see `config_from`), never argv.
 
 Per relay address (each address the relay host resolves to, re-resolved every 5 minutes,
-or PANOFABRIC_RELAY_ADDRS) it keeps K = clamp(2 x connections taken in the last 10 s,
-4, 256) connections idle and replaces each as soon as it is taken. An idle connection
+or PANOFABRIC_RELAY_ADDRS) it keeps K = clamp(4 x connections taken in the last 10 s,
+16, 256) connections idle and replaces each as soon as it is taken. A new address gets
+one connection first and, once that is accepted, the rest at once. An idle connection
 answers the edge's pings, is dropped after 60 s without one, and is recycled after
 about 10 minutes. A failing address is retried one connection at a time, backing off
 1 s -> 60 s (60 s after `superseded`, 300 s after `bad-token`/`bad-name`).
@@ -37,7 +40,7 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 
-from panoengine.serve.relay.protocol import VERSION, hostport, pipe, recv, send, show
+from panoengine.serve.relay.protocol import VERSION, hostport, pipe, recv, run, send, show, tune
 
 HOST_ENV = "PANOFABRIC_RELAY_HOST"
 PORT_ENV = "PANOFABRIC_RELAY_PORT"
@@ -54,7 +57,7 @@ PING_TIMEOUT_S = 60.0
 RECYCLE_S = 600.0
 RESOLVE_S = 300.0
 TAKEN_WINDOW_S = 10.0
-K_MIN, K_MAX = 4, 256
+K_PER_TAKE, K_MIN, K_MAX = 4, 16, 256  # K = clamp(K_PER_TAKE x taken, K_MIN, K_MAX)
 BACKOFF_MIN_S, BACKOFF_MAX_S = 1.0, 60.0
 SUPERSEDED_S = 60.0
 REFUSED_S = 300.0          # bad-token, bad-name: only a new launch fixes these
@@ -227,7 +230,7 @@ class Agent:
             while pool.taken and pool.taken[0] < now - TAKEN_WINDOW_S:
                 pool.taken.popleft()
             if now >= pool.retry_at:
-                lacking = (min(max(2 * len(pool.taken), K_MIN), K_MAX) - pool.idle
+                lacking = (min(max(K_PER_TAKE * len(pool.taken), K_MIN), K_MAX) - pool.idle
                            if pool.up else 1)
                 for _ in range(lacking - pool.dialing):
                     pool.dialing += 1
@@ -266,10 +269,13 @@ class Agent:
                     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         cfg, proxy = self.cfg, self.cfg.proxy
         if proxy is None:
-            return await asyncio.open_connection(*addr, ssl=self._ctx,
-                                                 server_hostname=cfg.host)
+            reader, writer = await asyncio.open_connection(*addr, ssl=self._ctx,
+                                                           server_hostname=cfg.host)
+            tune(writer.get_extra_info("socket"))
+            return reader, writer
         reader, writer = await asyncio.open_connection(proxy.host, proxy.port)
         try:
+            tune(writer.get_extra_info("socket"))
             where = show(*addr)
             writer.write(f"CONNECT {where} HTTP/1.1\r\nHost: {where}\r\n"
                          f"{proxy.auth}\r\n".encode())
@@ -344,10 +350,12 @@ class Agent:
         return False
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """A client is waiting: dial the target, say `ready` (or `fail`), copy bytes."""
+        """A client is waiting, its hello in `reader`'s buffer: dial the target, say
+        `ready` and copy bytes (the hello first), or say `fail` and drop the hello."""
         try:
             async with asyncio.timeout(TARGET_TIMEOUT_S):
                 target = await asyncio.open_connection(*self.target)
+            tune(target[1].get_extra_info("socket"))
         except (OSError, TimeoutError) as err:
             send(writer, {"op": "fail", "reason": _reason(err)[:200]})
             writer.close()
@@ -379,7 +387,7 @@ def main(argv: list[str] | None = None) -> None:
         p.error(str(err))
     if cfg is None:
         p.error(f"set {HOST_ENV}, {NAME_ENV} and {TOKEN_ENV}")
-    asyncio.run(_until_signalled(Agent(cfg, target)))
+    run(_until_signalled(Agent(cfg, target)))
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 # Copyright (c) Panocular AI.
 #
 # The relay (panoengine/serve/relay): the protocol's tokens and SNI parsing, the edge's
-# routing, generations, dispatch, keepalive and drain, the agent's pools, proxy and
-# refusals, and the gateway's relay mode, all on loopback. The edge and agent need only
+# routing, generations, dispatch, keepalive, limits, pruning and drain, the agent's pools,
+# proxy and refusals, and the gateway's relay mode, all on loopback. The edge and agent need only
 # the standard library; the gateway tests need aiohttp.
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import importlib.util
 import json
 import os
 import re
@@ -42,16 +43,18 @@ from panoengine.serve.relay.agent import (
     Agent,
     config_from,
 )
-from panoengine.serve.relay.edge import Edge, peek_name
+from panoengine.serve.relay.edge import Edge, _Buckets, peek_name
 from panoengine.serve.relay.protocol import (
     MAX_HELLO,
     Incomplete,
+    client_hello,
     pipe,
     recv,
+    run,
     send,
-    server_name,
     status_token,
     token,
+    tune,
 )
 from panoengine.serve.tests.test_gateway_colocated import _free_port, _listening, _stub
 from panoengine.serve.tests.tls_fixtures import (
@@ -160,24 +163,37 @@ async def _registered(port: int, **reg):
     return r, w
 
 
-async def _act(r, w, answer: str) -> str | None:
-    """Be an agent connection for one `go`: answer `ready` (then echo), `fail`, or
-    `close`. Returns "go" once one came, None if the connection ended first."""
+async def _hello_behind_go(r) -> bytes:
+    """The ClientHello the edge sends right behind `go`, read to its last byte only."""
+    data = b""
+    while True:
+        try:
+            return data[:client_hello(data)[1]]
+        except Incomplete as more:
+            data += await r.readexactly(more.need - len(data))
+
+
+async def _act(r, w, answer: str) -> bytes | None:
+    """Be an agent connection for one `go`: answer `ready` (then echo everything, the
+    hello first), `fail`, or `close`. Returns the ClientHello that came behind `go`,
+    None if the connection ended first."""
     with contextlib.suppress(OSError):
         while (msg := await recv(r)) is not None:
             if msg["op"] == "ping":
                 send(w, {"op": "pong"})
                 continue
             assert msg["op"] == "go"
+            hello = await _hello_behind_go(r)
             if answer == "ready":
                 send(w, {"op": "ready"})
+                w.write(hello)
                 while data := await r.read(65536):
                     w.write(data)
                     await w.drain()
             elif answer == "fail":
                 send(w, {"op": "fail", "reason": "nothing there"})
             w.close()
-            return "go"
+            return hello
     return None
 
 
@@ -226,19 +242,20 @@ def test_tokens_match_known_vectors():
 
 @pytest.mark.parametrize("name, read", [(NAME, NAME), ("EP-X.Example.Test", "ep-x.example.test")])
 def test_the_server_name_of_a_real_client_hello(name, read):
-    assert server_name(_hello(name)) == read
+    assert client_hello(_hello(name))[0] == read
 
 
 @pytest.mark.parametrize("name", [None, "127.0.0.1"])  # an address is never sent as SNI
 def test_a_client_hello_without_a_server_name(name):
-    assert server_name(_hello(name)) is None
+    hello = _hello(name)
+    assert client_hello(hello) == (None, len(hello))
 
 
 def test_a_cut_short_client_hello_asks_for_the_bytes_it_needs():
     hello = _hello(NAME)
     for cut in range(len(hello)):
         with pytest.raises(Incomplete) as more:
-            server_name(hello[:cut])
+            client_hello(hello[:cut])
         assert cut < more.value.need <= len(hello)
 
 
@@ -247,9 +264,9 @@ def test_a_client_hello_over_two_records():
     body = hello[5:]
     split = b"".join(hello[:3] + len(part).to_bytes(2) + part
                      for part in (body[:30], body[30:]))
-    assert server_name(split) == NAME
+    assert client_hello(split + b"more") == (NAME, len(split))
     with pytest.raises(Incomplete):
-        server_name(split[:40])
+        client_hello(split[:40])
 
 
 def _bad_hellos() -> dict[str, bytes]:
@@ -268,7 +285,26 @@ def _bad_hellos() -> dict[str, bytes]:
 @pytest.mark.parametrize("case", sorted(_bad_hellos()))
 def test_what_is_not_a_client_hello_is_refused(case):
     with pytest.raises(ValueError):
-        server_name(_bad_hellos()[case])
+        client_hello(_bad_hellos()[case])
+
+
+def test_tune_turns_on_tcp_keepalive():
+    with socket.socket() as sock:
+        tune(sock)
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 30
+
+
+def test_the_commands_run_on_uvloop_only_when_it_is_installed(monkeypatch):
+    async def loop_module() -> str:
+        return type(asyncio.get_running_loop()).__module__
+
+    installed = importlib.util.find_spec("uvloop") is not None
+    assert run(loop_module()).startswith("uvloop" if installed else "asyncio")
+    monkeypatch.setitem(sys.modules, "uvloop", None)  # not installed
+    assert run(loop_module()).startswith("asyncio")
 
 
 def test_the_edge_peeks_a_hello_sent_in_pieces_without_consuming_or_spinning():
@@ -288,7 +324,7 @@ def test_the_edge_peeks_a_hello_sent_in_pieces_without_consuming_or_spinning():
                 await asyncio.sleep(0.05)
                 assert not peek.done()
                 client.sendall(hello[100:])
-                assert await asyncio.wait_for(peek, 5) == NAME
+                assert await asyncio.wait_for(peek, 5) == (NAME, len(hello))
                 assert time.process_time() - cpu < 0.2  # waited, did not spin
                 sock.setblocking(True)
                 sock.settimeout(5)
@@ -408,16 +444,17 @@ def test_a_higher_generation_supersedes_a_lower_one():
 
 
 @pytest.mark.parametrize("first", ["fail", "close"])
-def test_a_client_is_handed_to_the_next_connection(first):
+def test_a_client_is_handed_to_the_next_connection_with_the_same_hello(first):
     async def main():
         async with _edge() as (_, port):
             good = asyncio.create_task(_act(*await _registered(port), "ready"))
             bad = asyncio.create_task(_act(*await _registered(port), first))  # newest: tried first
             r, w, sent = await _raw_client(port)
-            assert await r.readexactly(len(sent)) == sent
-            assert await bad == "go"
+            assert await r.readexactly(len(sent)) == sent  # what the client sent, exactly
+            hello = sent[:client_hello(sent)[1]]
+            assert await bad == hello
             w.close()
-            assert await good == "go"
+            assert await good == hello
 
     asyncio.run(main())
 
@@ -430,7 +467,8 @@ def test_a_client_is_closed_after_three_connections_fail():
                        for _ in range(3)]
             r, w, _ = await _raw_client(port)
             assert await _closed(r)
-            assert await asyncio.gather(*failing) == ["go"] * 3
+            hellos = await asyncio.gather(*failing)
+            assert hellos[0] and hellos == [hellos[0]] * 3
             assert len(edge.routes[NAME].idle) == 1
             untried.cancel()
 
@@ -464,7 +502,7 @@ def test_a_waiting_client_gets_a_connection_that_registers_meanwhile():
             agent = asyncio.create_task(_act(*await _registered(port), "ready"))
             assert await r.readexactly(len(sent)) == sent
             w.close()
-            assert await agent == "go"
+            assert await agent
 
     asyncio.run(main())
 
@@ -503,7 +541,7 @@ def test_drain_says_bye_to_idle_agents_and_lets_active_clients_finish():
             assert not drain.done()
             w.close()
             await asyncio.wait_for(drain, 5)
-            assert await busy == "go"
+            assert await busy
 
     asyncio.run(main())
 
@@ -519,6 +557,75 @@ def test_drain_ends_active_clients_after_its_timeout():
             assert 0.3 <= time.monotonic() - started < 3
             assert await _closed(r)
             await busy
+
+    asyncio.run(main())
+
+
+def test_a_bucket_per_address_refills_and_its_table_is_bounded():
+    buckets = _Buckets(rate=10.0, burst=2, size=2)
+    buckets.take("a")
+    assert buckets.ok("a")
+    buckets.take("a")
+    assert not buckets.ok("a") and buckets.ok("b")
+    time.sleep(0.15)
+    assert buckets.ok("a")
+    buckets.take("b")
+    buckets.take("c")
+    assert sorted(buckets._table) == ["b", "c"]  # the least recently charged went
+
+
+def test_an_address_that_keeps_failing_is_closed_at_once():
+    async def main():
+        async with _edge(rate_per_ip=0.01, burst_per_ip=2) as (_, port):
+            held = [await _registered(port) for _ in range(5)]  # accepted: free
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(_hello("ep-none.example.test"))  # no such route
+            assert await _closed(r)
+            _, _, answer = await _control(port, _register_msg(secret=secrets.token_hex(32)))
+            assert answer == {"op": "refused", "reason": "bad-token"}
+            with pytest.raises(OSError):  # closed before its handshake
+                await _control(port, _register_msg())
+            assert len(held) == 5
+
+    asyncio.run(main())
+
+
+def test_connections_that_owe_their_hello_are_capped():
+    async def main():
+        async with _edge(max_pending=1) as (edge, port):
+            _, gone = await _registered(port)
+            gone.close()
+            await _until(lambda: not edge.routes[NAME].idle)
+            waiting = await _raw_client(port)  # its hello is in: it waits for a connection
+            await _until(lambda: edge.routes[NAME].active == 1)
+            assert edge.pending == 0
+            silent = await asyncio.open_connection("127.0.0.1", port)
+            await _until(lambda: edge.pending == 1)
+            started = time.monotonic()
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            assert await _closed(r) and time.monotonic() - started < 1
+            silent[1].close()
+            await _until(lambda: edge.pending == 0)
+            await _control(port, {"op": "status", "v": 1, "token": status_token(SECRET)})
+            waiting[1].close()
+
+    asyncio.run(main())
+
+
+def test_a_route_without_connections_is_forgotten(monkeypatch):
+    monkeypatch.setattr(relay_edge, "PRUNE_EVERY_S", 0.05)
+    monkeypatch.setattr(relay_edge, "ROUTE_TTL_S", 0.3)
+    busy, gone = "ep-a.example.test", "ep-b.example.test"
+
+    async def main():
+        async with _edge() as (edge, port):
+            held = [await _registered(port, name=busy)]
+            _, w = await _registered(port, name=gone, gen=5)
+            w.close()
+            await _until(lambda: gone not in edge.routes)
+            await asyncio.sleep(0.4)
+            assert busy in edge.routes
+            held.append(await _registered(port, name=gone, gen=1))  # its generation went too
 
     asyncio.run(main())
 
@@ -563,7 +670,8 @@ def test_a_client_reaches_the_backend_through_the_relay_with_tls_end_to_end(capf
         async with _edge() as (edge, port), _backend() as backend:
             cfg = config_from(_env(port))
             async with _running(Agent(cfg, ("127.0.0.1", backend)).run()):
-                await _until(lambda: NAME in edge.routes and len(edge.routes[NAME].idle) == 4)
+                await _until(lambda: NAME in edge.routes
+                             and len(edge.routes[NAME].idle) == relay_agent.K_MIN)
                 r, w = await _tls_client(port)
                 seen = w.get_extra_info("ssl_object").getpeercert(binary_form=True)
                 assert seen == _leaf_der(CHAIN) != _leaf_der(RELAY_CHAIN)
@@ -571,7 +679,7 @@ def test_a_client_reaches_the_backend_through_the_relay_with_tls_end_to_end(capf
                 w.write(data)
                 assert await r.readexactly(len(data)) == data
                 assert edge.routes[NAME].active == 1
-                await _until(lambda: len(edge.routes[NAME].idle) == 4)  # replaced
+                await _until(lambda: len(edge.routes[NAME].idle) == relay_agent.K_MIN)  # replaced
                 w.close()
                 await _until(lambda: edge.routes[NAME].active == 0)
         return cfg.token
@@ -605,6 +713,26 @@ def test_every_byte_arrives_when_the_backend_closes_first():
                 assert await asyncio.wait_for(r.read(), 10) == data
                 w.close()
         backend.close()
+
+    asyncio.run(main())
+
+
+def test_the_target_gets_the_hello_then_the_rest_unchanged():
+    async def main():
+        async def echo(r, w):
+            while data := await r.read(65536):
+                w.write(data)
+            w.close()
+
+        target = await asyncio.start_server(echo, "127.0.0.1", 0)
+        async with _edge() as (edge, port):
+            addr = ("127.0.0.1", target.sockets[0].getsockname()[1])
+            async with _running(Agent(config_from(_env(port)), addr).run()):
+                await _until(lambda: NAME in edge.routes and edge.routes[NAME].idle)
+                r, w, sent = await _raw_client(port, os.urandom(1 << 16))
+                assert await r.readexactly(len(sent)) == sent
+                w.close()
+        target.close()
 
     asyncio.run(main())
 
@@ -712,9 +840,10 @@ def test_the_agent_grows_its_pool_with_demand():
     async def main():
         async with _edge() as (edge, port), _backend() as backend:
             async with _running(Agent(config_from(_env(port)), ("127.0.0.1", backend)).run()):
-                await _until(lambda: NAME in edge.routes and len(edge.routes[NAME].idle) == 4)
+                await _until(lambda: NAME in edge.routes
+                             and len(edge.routes[NAME].idle) == relay_agent.K_MIN)
                 clients = [await _tls_client(port) for _ in range(8)]
-                await _until(lambda: len(edge.routes[NAME].idle) >= 16)  # 2 x 8 taken
+                await _until(lambda: len(edge.routes[NAME].idle) >= relay_agent.K_PER_TAKE * 8)
                 for _, w in clients:
                     w.close()
 

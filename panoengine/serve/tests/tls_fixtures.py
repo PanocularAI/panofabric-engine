@@ -1,12 +1,14 @@
 # Copyright (c) Panocular AI.
 #
-# TEST-ONLY TLS material for test_gateway_tls.py (made once with `cryptography`, valid
-# from 2000 to 9999 so it never expires): a CA, a gateway key with two chains the CA
-# signed for it and one for another key, a replica key with a chain from the CA and one
-# from an unrelated CA. Never used outside tests.
+# TEST-ONLY TLS material for test_gateway_tls.py and test_relay.py (made once with
+# `cryptography`, valid from 2000 to 9999 so it never expires): a CA, a gateway key with
+# two chains the CA signed for it and one for another key, a replica key with a chain
+# from the CA and one from an unrelated CA, and a relay edge's key with a chain from its
+# own relay CA. Never used outside tests.
 
 NAME = "ep-0123456789abcdef.example.test"
 REPLICA_NAME = "replicas.r1.internal"
+RELAY_NAME = "relay.example.test"
 
 CA = """\
 -----BEGIN CERTIFICATE-----
@@ -155,5 +157,50 @@ EwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBSkPr8mrDEA
 yOT4wzoc6L3HDMU1UDAKBggqhkjOPQQDAgNIADBFAiEAwkzzNV3OCNqe+gG7gxVC
 y2PXeilvV4JiSFxqsZQOULcCIEd9qmLFvIo70F1uRDG1jH8K4+bGhGk0AuX7Cx9Z
 LK7M
+-----END CERTIFICATE-----
+"""
+
+RELAY_CA = """\
+-----BEGIN CERTIFICATE-----
+MIIBejCCAR+gAwIBAgIUUEbQFDqI67qq2s9J7IVGIJbbzl4wCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNdGVzdCByZWxheSBDQTAgFw0wMDAxMDEwMDAwMDBaGA85OTk5
+MTIzMTAwMDAwMFowGDEWMBQGA1UEAwwNdGVzdCByZWxheSBDQTBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABE/vRvwlrC8idyO0X+wywYBg2OEpLsSWHb50UZ2tyJ2b
+jucjU8PnDYwFgHSo3TLKRds3h6j/tcwLMIrO2LBXjfOjRTBDMBIGA1UdEwEB/wQI
+MAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBQDcRY2lM1EhF+/kVmg
+AUKqVoZqPDAKBggqhkjOPQQDAgNJADBGAiEAjjlD/xRcpMiR///78bOcBO+Hr/Za
+47OocXvjq3E00bwCIQC4QWxx+NHjZ03bhB2PkV275qvr9Z1KtOsAsK2tB8abig==
+-----END CERTIFICATE-----
+"""
+
+RELAY_KEY = """\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9OYOATPgKOo4nUkp
+ZHYNt2DP/ai9hrejcrMf70UR8jChRANCAASDNhpYTcFaBnkLb+tnxy9MC3C+8bGI
+86Hm/bynQcl6TH5wQeh9HbUpeIG0CZ6zpkPFd9HRQuIZ4LH2g4YiyI/0
+-----END PRIVATE KEY-----
+"""
+
+RELAY_CHAIN = """\
+-----BEGIN CERTIFICATE-----
+MIIBlDCCATqgAwIBAgIUPt9dgew2zA3/EDC5NxochNdNo9swCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNdGVzdCByZWxheSBDQTAgFw0wMDAxMDEwMDAwMDBaGA85OTk5
+MTIzMTAwMDAwMFowADBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABIM2GlhNwVoG
+eQtv62fHL0wLcL7xsYjzoeb9vKdByXpMfnBB6H0dtSl4gbQJnrOmQ8V30dFC4hng
+sfaDhiLIj/SjeDB2MAwGA1UdEwEB/wQCMAAwIAYDVR0RAQH/BBYwFIIScmVsYXku
+ZXhhbXBsZS50ZXN0MA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcD
+ATAfBgNVHSMEGDAWgBQDcRY2lM1EhF+/kVmgAUKqVoZqPDAKBggqhkjOPQQDAgNI
+ADBFAiBgGXTCRNz1m3abO7kgctRq4/F0KAZR5x82LBhNRnveZAIhAJSptuGc1sn/
+NWr6rIdSPGlN2DHktBdQkBuL9aX3HY6L
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIBejCCAR+gAwIBAgIUUEbQFDqI67qq2s9J7IVGIJbbzl4wCgYIKoZIzj0EAwIw
+GDEWMBQGA1UEAwwNdGVzdCByZWxheSBDQTAgFw0wMDAxMDEwMDAwMDBaGA85OTk5
+MTIzMTAwMDAwMFowGDEWMBQGA1UEAwwNdGVzdCByZWxheSBDQTBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABE/vRvwlrC8idyO0X+wywYBg2OEpLsSWHb50UZ2tyJ2b
+jucjU8PnDYwFgHSo3TLKRds3h6j/tcwLMIrO2LBXjfOjRTBDMBIGA1UdEwEB/wQI
+MAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBQDcRY2lM1EhF+/kVmg
+AUKqVoZqPDAKBggqhkjOPQQDAgNJADBGAiEAjjlD/xRcpMiR///78bOcBO+Hr/Za
+47OocXvjq3E00bwCIQC4QWxx+NHjZ03bhB2PkV275qvr9Z1KtOsAsK2tB8abig==
 -----END CERTIFICATE-----
 """

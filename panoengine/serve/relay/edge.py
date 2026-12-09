@@ -18,12 +18,16 @@ Registrations are checked against the secrets in PANOFABRIC_RELAY_SECRETS (curre
 first, then older ones during a rotation), so the edge never calls anyone. Per route the
 highest generation wins; a route with no connection for 10 minutes is forgotten.
 
-Per source address, failures (a bad, slow or unknown hello, a failed agent handshake, a
-registration or status read refused for its version, name or token) draw on a token
-bucket (--rate-per-ip, --burst-per-ip); while it is empty that address's connections
-are closed at once. At most --max-pending connections may still owe their hello or
-first control line. On SIGTERM the edge drains: it stops listening, tells idle agents
-`bye draining`, lets active clients finish up to --drain-timeout, and exits 0.
+Per source address, failures at the edge's own name (a failed TLS handshake, a missing
+or bad first line, a registration or status read refused for its version, name or
+token) and hellos slower than 5 s draw on a token bucket (--rate-per-ip,
+--burst-per-ip). While it is empty, that address's new connections to the edge's own
+name are closed. Its open connections, and its clients of live routes (capped by
+--max-active-per-route), are left alone. Unknown names, and anything that is not a
+ClientHello, are closed with no charge. Connections that still owe their hello or first
+control line are capped in all (--max-pending) and per address (--max-pending-per-ip).
+On SIGTERM the edge drains: it stops listening, tells idle agents `bye draining`, lets
+active clients finish up to --drain-timeout, and exits 0.
 """
 
 from __future__ import annotations
@@ -67,7 +71,7 @@ READY_TIMEOUT_S = 6.0     # the agent dials its target within 5 s
 TRIES = 3                 # connections tried per client
 ROUTE_TTL_S = 600.0       # a route with no connection this long is forgotten
 PRUNE_EVERY_S = 60.0
-# Refusals a peer without the relay secret can cause: these are charged to its address.
+# Control refusals a peer without the relay secret can cause, charged to its address.
 _CHARGED = {"version", "bad-name", "bad-token", "unknown"}
 
 
@@ -83,9 +87,9 @@ class _Conn:
 
 @dataclass(eq=False)
 class _Route:
-    """One name's agent connections. Kept for ROUTE_TTL_S after its last one ends: its
-    generation is remembered that long, so a superseded agent still retrying can take
-    the name back only after the newer one has been gone for that long."""
+    """One name's agent connections. Kept for ROUTE_TTL_S after its last one ends, and
+    its generation with it. An agent told `superseded` stops for good, so after that
+    only an older one that never heard of the newer generation could take the name."""
 
     gen: int
     registered_at: float
@@ -164,8 +168,8 @@ class Edge:
 
     def __init__(self, name: str, ctx: ssl.SSLContext, suffixes: list[str],
                  secrets: list[str], *, max_active: int = 4096, max_idle: int = 512,
-                 max_pending: int = 1024, rate_per_ip: float = 20.0,
-                 burst_per_ip: float = 100.0) -> None:
+                 max_pending: int = 1024, max_pending_per_ip: int = 64,
+                 rate_per_ip: float = 20.0, burst_per_ip: float = 100.0) -> None:
         self.name = name.rstrip(".").lower()
         self.ctx = ctx
         self.suffixes = tuple("." + s.strip(".").lower() for s in suffixes)
@@ -173,7 +177,9 @@ class Edge:
         self.max_active = max_active
         self.max_idle = max_idle
         self.max_pending = max_pending
+        self.max_pending_per_ip = max_pending_per_ip
         self.pending = 0
+        self._owing: dict[str, int] = {}  # address: its pending connections
         self.failures = _Buckets(rate_per_ip, burst_per_ip)
         self.routes: dict[str, _Route] = {}
         self.draining = False
@@ -221,11 +227,22 @@ class Edge:
             except OSError:  # out of file descriptors, say: don't spin
                 await asyncio.sleep(0.1)
                 continue
-            if self.pending >= self.max_pending or not self.failures.ok(addr[0]):
+            if (self.pending >= self.max_pending
+                    or self._owing.get(addr[0], 0) >= self.max_pending_per_ip):
                 sock.close()
                 continue
-            self.pending += 1  # counted here: a burst is accepted before any task runs
+            self._owe(addr[0])  # counted here: a burst is accepted before any task runs
             self._spawn(self._handle(sock, addr[0]))
+
+    def _owe(self, addr: str) -> None:
+        """One more connection from `addr` owes its hello or first control line."""
+        self.pending += 1
+        self._owing[addr] = self._owing.get(addr, 0) + 1
+
+    def _paid(self, addr: str) -> None:
+        self.pending -= 1
+        if left := self._owing.pop(addr) - 1:
+            self._owing[addr] = left
 
     async def _prune(self) -> None:
         while True:
@@ -249,26 +266,28 @@ class Edge:
             tune(sock)
             async with asyncio.timeout(HELLO_TIMEOUT_S):
                 name, size = await peek_name(sock)
-        except (OSError, ValueError, TimeoutError):
+        except TimeoutError:  # it held a pending slot all along
+            self.failures.take(addr)
+            name = size = None
+        except (OSError, ValueError):
             name = size = None
         finally:
-            self.pending -= 1
-        if name == self.name:
-            await self._control(sock, addr)
-            return
+            self._paid(addr)
         route = self.routes.get(name)
-        if route is None or self.draining:
-            self.failures.take(addr)
+        if name == self.name and self.failures.ok(addr):
+            await self._control(sock, addr)
+        elif route is not None and not self.draining:
+            await self._client(sock, route, size)
+        else:  # no route, no hello, or an address that keeps failing at the edge's name
             sock.close()
-            return
-        await self._client(sock, route, size)
 
     # ------------------------------------------------------ agents -- #
 
     async def _control(self, sock: socket.socket, addr: str) -> None:
-        self.pending += 1  # until its first line is in
+        self._owe(addr)  # until its first line is in
         try:
             try:
+                tune(sock, agent_leg=True)
                 reader, writer = await _accepted(sock, self.ctx)
             except OSError:  # the handshake failed
                 sock.close()
@@ -280,7 +299,7 @@ class Edge:
             except (OSError, ValueError, TimeoutError):
                 msg = None
         finally:
-            self.pending -= 1
+            self._paid(addr)
         op = msg["op"] if msg else None
         if op == "register":
             refusal = self._register(msg, reader, writer)
@@ -489,10 +508,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--max-idle-per-route", type=int, default=512)
     p.add_argument("--max-pending", type=int, default=1024,
                    help="connections that may still owe their hello or first control line")
+    p.add_argument("--max-pending-per-ip", type=int, default=64,
+                   help="the same, per source address")
     p.add_argument("--rate-per-ip", type=float, default=20.0,
-                   help="failures (bad or unknown hellos, refused registrations) a second "
-                        "per source address, over --burst-per-ip, before its connections "
-                        "are closed at once")
+                   help="failures at the edge's own name, and hello timeouts, a second per "
+                        "source address, over --burst-per-ip, before its new connections "
+                        "to the edge's own name are closed")
     p.add_argument("--burst-per-ip", type=float, default=100.0)
     args = p.parse_args(argv)
     secrets = [s.strip() for s in os.environ.get(SECRETS_ENV, "").split(",") if s.strip()]
@@ -512,8 +533,8 @@ def main(argv: list[str] | None = None) -> None:
     _raise_open_files_limit()
     edge = Edge(args.name, ctx, args.route_suffix, secrets,
                 max_active=args.max_active_per_route, max_idle=args.max_idle_per_route,
-                max_pending=args.max_pending, rate_per_ip=args.rate_per_ip,
-                burst_per_ip=args.burst_per_ip)
+                max_pending=args.max_pending, max_pending_per_ip=args.max_pending_per_ip,
+                rate_per_ip=args.rate_per_ip, burst_per_ip=args.burst_per_ip)
     run(_serve(edge, host, port, args.drain_timeout))
 
 

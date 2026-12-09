@@ -288,13 +288,17 @@ def test_what_is_not_a_client_hello_is_refused(case):
         client_hello(_bad_hellos()[case])
 
 
-def test_tune_turns_on_tcp_keepalive():
-    with socket.socket() as sock:
+def test_tune_turns_on_keepalive_and_a_user_timeout_on_the_agent_leg():
+    with socket.socket() as sock, socket.socket() as leg:
         tune(sock)
+        tune(leg, agent_leg=True)
         assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
         assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
         if hasattr(socket, "TCP_KEEPIDLE"):
             assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 30
+        if hasattr(socket, "TCP_USER_TIMEOUT"):
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 0
+            assert leg.getsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT) == 60_000
 
 
 def test_the_commands_run_on_uvloop_only_when_it_is_installed(monkeypatch):
@@ -554,7 +558,7 @@ def test_drain_ends_active_clients_after_its_timeout():
             await r.readexactly(len(sent))
             started = time.monotonic()
             await edge.drain(0.3)
-            assert 0.3 <= time.monotonic() - started < 3
+            assert 0.29 <= time.monotonic() - started < 3  # uvloop timers: whole ms
             assert await _closed(r)
             await busy
 
@@ -574,37 +578,63 @@ def test_a_bucket_per_address_refills_and_its_table_is_bounded():
     assert sorted(buckets._table) == ["b", "c"]  # the least recently charged went
 
 
-def test_an_address_that_keeps_failing_is_closed_at_once():
+def test_an_address_that_keeps_failing_loses_only_the_edges_own_name():
     async def main():
         async with _edge(rate_per_ip=0.01, burst_per_ip=2) as (_, port):
-            held = [await _registered(port) for _ in range(5)]  # accepted: free
-            r, w = await asyncio.open_connection("127.0.0.1", port)
-            w.write(_hello("ep-none.example.test"))  # no such route
-            assert await _closed(r)
-            _, _, answer = await _control(port, _register_msg(secret=secrets.token_hex(32)))
-            assert answer == {"op": "refused", "reason": "bad-token"}
-            with pytest.raises(OSError):  # closed before its handshake
+            for _ in range(5):  # an unknown name costs a peek and a close, no charge
+                r, w = await asyncio.open_connection("127.0.0.1", port)
+                w.write(_hello("ep-none.example.test"))
+                assert await _closed(r)
+            agent = asyncio.create_task(_act(*await _registered(port), "ready"))  # free
+            for _ in range(2):
+                _, _, answer = await _control(port, _register_msg(secret=secrets.token_hex(32)))
+                assert answer == {"op": "refused", "reason": "bad-token"}
+            with pytest.raises(OSError):  # the edge's own name: closed before its handshake
                 await _control(port, _register_msg())
-            assert len(held) == 5
+            r, w, sent = await _raw_client(port)  # a live route, an open connection: untouched
+            assert await r.readexactly(len(sent)) == sent
+            w.close()
+            assert await agent
 
     asyncio.run(main())
 
 
-def test_connections_that_owe_their_hello_are_capped():
+def test_a_hello_that_never_comes_is_charged(monkeypatch):
+    monkeypatch.setattr(relay_edge, "HELLO_TIMEOUT_S", 0.1)
+
     async def main():
-        async with _edge(max_pending=1) as (edge, port):
+        async with _edge(rate_per_ip=0.01, burst_per_ip=1) as (_, port):
+            r, w = await asyncio.open_connection("127.0.0.1", port)  # says nothing
+            assert await _closed(r)
+            with pytest.raises(OSError):
+                await _control(port, _register_msg())
+
+    asyncio.run(main())
+
+
+def test_connections_that_owe_their_hello_are_capped_in_all_and_per_address():
+    async def connect(port: int, source: str):
+        return await asyncio.open_connection("127.0.0.1", port, local_addr=(source, 0))
+
+    async def main():
+        async with _edge(max_pending=2, max_pending_per_ip=1) as (edge, port):
             _, gone = await _registered(port)
             gone.close()
             await _until(lambda: not edge.routes[NAME].idle)
             waiting = await _raw_client(port)  # its hello is in: it waits for a connection
             await _until(lambda: edge.routes[NAME].active == 1)
             assert edge.pending == 0
-            silent = await asyncio.open_connection("127.0.0.1", port)
+            silent = [await connect(port, "127.0.0.1")]
             await _until(lambda: edge.pending == 1)
             started = time.monotonic()
-            r, w = await asyncio.open_connection("127.0.0.1", port)
+            r, _ = refused = await connect(port, "127.0.0.1")  # over its address's cap
+            assert await _closed(r)
+            silent.append(await connect(port, "127.0.0.2"))
+            await _until(lambda: edge.pending == 2)
+            r, _ = refused = await connect(port, "127.0.0.3")  # over the cap in all
             assert await _closed(r) and time.monotonic() - started < 1
-            silent[1].close()
+            for _, w in [*silent, refused]:
+                w.close()
             await _until(lambda: edge.pending == 0)
             await _control(port, {"op": "status", "v": 1, "token": status_token(SECRET)})
             waiting[1].close()
@@ -737,17 +767,21 @@ def test_the_target_gets_the_hello_then_the_rest_unchanged():
     asyncio.run(main())
 
 
-@pytest.mark.parametrize("reason", ["bad-token", "bad-name", "superseded"])
+def _counting(edge: Edge) -> list[dict]:
+    """The registrations `edge` gets from now on."""
+    calls = []
+    register = edge._register
+    edge._register = lambda msg, r, w: calls.append(msg) or register(msg, r, w)
+    return calls
+
+
+@pytest.mark.parametrize("reason", ["bad-token", "bad-name"])
 def test_the_agent_backs_off_after_a_refusal(reason, capfd):
     async def main():
         async with _edge() as (edge, port):
-            calls = []
-            register = edge._register
-            edge._register = lambda msg, r, w: calls.append(msg) or register(msg, r, w)
-            held = await _registered(port, gen=2) if reason == "superseded" else None
+            calls = _counting(edge)
             env = {"bad-token": _env(port, secret=secrets.token_hex(32)),
-                   "bad-name": _env(port, name="ep-x.example.org"),
-                   "superseded": _env(port, gen=1)}[reason]
+                   "bad-name": _env(port, name="ep-x.example.org")}[reason]
             ours = lambda: [c for c in calls if c["agent"] != "test"]  # noqa: E731
             async with _running(Agent(config_from(env), ("127.0.0.1", 1)).run()):
                 await _until(ours)
@@ -758,6 +792,23 @@ def test_the_agent_backs_off_after_a_refusal(reason, capfd):
     assert attempts == 1
     err = capfd.readouterr().err
     assert err.count(f"relay: refused by 127.0.0.1:{port}: {reason}\n") == 1
+
+
+def test_a_superseded_agent_stops_after_one_attempt(capfd):
+    async def main():
+        async with _edge() as (edge, port):
+            calls = _counting(edge)
+            held = await _registered(port, gen=2)
+            await asyncio.wait_for(Agent(config_from(_env(port)), ("127.0.0.1", 1)).run(), 5)
+            await asyncio.sleep(0.2)
+            assert held
+            return len([c for c in calls if c["agent"] != "test"]), port
+
+    attempts, port = asyncio.run(main())
+    assert attempts == 1
+    assert capfd.readouterr().err == (
+        f"relay: superseded at 127.0.0.1:{port}: a newer generation of {NAME} registered; "
+        "relaying stops\n")
 
 
 def test_the_agent_trusts_only_the_relay_ca(capfd):
@@ -807,9 +858,7 @@ def test_the_agent_drops_connections_that_see_no_ping_and_keeps_pinged_ones(monk
     async def registrations(ping_s: float) -> int:
         monkeypatch.setattr(relay_edge, "PING_S", ping_s)
         async with _edge() as (edge, port):
-            calls = []
-            register = edge._register
-            edge._register = lambda msg, r, w: calls.append(msg) or register(msg, r, w)
+            calls = _counting(edge)
             async with _running(Agent(config_from(_env(port)), ("127.0.0.1", 1)).run()):
                 if ping_s > 1:
                     await _until(lambda: len(calls) >= 3)  # each dropped after 0.2 s, replaced
@@ -827,9 +876,7 @@ def test_the_agent_recycles_idle_connections(monkeypatch):
 
     async def main():
         async with _edge() as (edge, port):
-            calls = []
-            register = edge._register
-            edge._register = lambda msg, r, w: calls.append(msg) or register(msg, r, w)
+            calls = _counting(edge)
             async with _running(Agent(config_from(_env(port)), ("127.0.0.1", 1)).run()):
                 await _until(lambda: len(calls) >= 3)
 
@@ -842,8 +889,9 @@ def test_the_agent_grows_its_pool_with_demand():
             async with _running(Agent(config_from(_env(port)), ("127.0.0.1", backend)).run()):
                 await _until(lambda: NAME in edge.routes
                              and len(edge.routes[NAME].idle) == relay_agent.K_MIN)
-                clients = [await _tls_client(port) for _ in range(8)]
-                await _until(lambda: len(edge.routes[NAME].idle) >= relay_agent.K_PER_TAKE * 8)
+                n = relay_agent.K_MIN  # enough taken to lift K over its minimum
+                clients = [await _tls_client(port) for _ in range(n)]
+                await _until(lambda: len(edge.routes[NAME].idle) >= relay_agent.K_PER_TAKE * n)
                 for _, w in clients:
                     w.close()
 
@@ -999,6 +1047,27 @@ def test_a_relayed_gateway_is_reached_only_through_the_edge():
                 assert status == 200 and "relay" in health["capabilities"]
                 with pytest.raises(ConnectionRefusedError):  # bound to 127.0.0.1 alone
                     socket.create_connection(("127.0.0.2", port), timeout=2).close()
+
+    asyncio.run(main())
+
+
+def test_a_superseded_gateway_stops_relaying_and_keeps_serving(capfd):
+    async def main():
+        async with _edge() as (edge, eport):
+            calls = _counting(edge)
+            port = _free_port()
+            launch = launch_from(["--port", str(port), "--targets", "http://127.0.0.1:1"],
+                                 {**_TLS_ENV, **_env(eport)})
+            async with _running(_serve(launch.host, port, launch.gateway, launch.relay)):
+                await _until(lambda: _listening(port) and NAME in edge.routes
+                             and len(edge.routes[NAME].idle) == relay_agent.K_MIN)
+                held = await _registered(eport, gen=2)  # a newer replica
+                await _said(capfd, "relaying stops")
+                tried = len(calls)
+                await asyncio.sleep(0.5)
+                assert len(calls) == tried  # no more dials
+                assert [c.gen for c in edge.routes[NAME].idle] == [2] and held
+                assert _listening(port)  # the gateway still serves
 
     asyncio.run(main())
 

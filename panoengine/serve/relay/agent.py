@@ -10,12 +10,14 @@ It runs as a task inside the gateway too (`Agent(...).run()`). Settings come fro
 environment only (see `config_from`), never argv.
 
 Per relay address (each address the relay host resolves to, re-resolved every 5 minutes,
-or PANOFABRIC_RELAY_ADDRS) it keeps K = clamp(4 x connections taken in the last 10 s,
+or PANOFABRIC_RELAY_ADDRS) it keeps K = clamp(2 x connections taken in the last 10 s,
 16, 256) connections idle and replaces each as soon as it is taken. A new address gets
 one connection first and, once that is accepted, the rest at once. An idle connection
 answers the edge's pings, is dropped after 60 s without one, and is recycled after
 about 10 minutes. A failing address is retried one connection at a time, backing off
-1 s -> 60 s (60 s after `superseded`, 300 s after `bad-token`/`bad-name`).
+1 s -> 60 s (300 s after `bad-token`/`bad-name`). `superseded` ends the agent's work: a
+newer generation of the route registered, so it stops dialing (a gateway it runs in
+keeps serving its own port).
 
 It honors HTTPS_PROXY/https_proxy and NO_PROXY with HTTP CONNECT, and verifies the edge
 against the relay CA only, with SNI = the relay host. Its log lines go to stderr and
@@ -57,11 +59,10 @@ PING_TIMEOUT_S = 60.0
 RECYCLE_S = 600.0
 RESOLVE_S = 300.0
 TAKEN_WINDOW_S = 10.0
-K_PER_TAKE, K_MIN, K_MAX = 4, 16, 256  # K = clamp(K_PER_TAKE x taken, K_MIN, K_MAX)
+K_PER_TAKE, K_MIN, K_MAX = 2, 16, 256  # K = clamp(K_PER_TAKE x taken, K_MIN, K_MAX)
 BACKOFF_MIN_S, BACKOFF_MAX_S = 1.0, 60.0
-SUPERSEDED_S = 60.0
 REFUSED_S = 300.0          # bad-token, bad-name: only a new launch fixes these
-_WAIT_AFTER = {"superseded": SUPERSEDED_S, "bad-token": REFUSED_S, "bad-name": REFUSED_S}
+_WAIT_AFTER = {"bad-token": REFUSED_S, "bad-name": REFUSED_S}
 
 
 def _say(line: str) -> None:
@@ -160,6 +161,7 @@ class Agent:
         self._id = f"{socket.gethostname()}/{os.getpid()}"
         self._pools: dict[tuple[str, int], _Pool] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._superseded = asyncio.Event()
 
     def _spawn(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
@@ -173,15 +175,15 @@ class Agent:
             _say(f"internal error: {_reason(task.exception())}")
 
     async def run(self) -> None:
-        """Keep a pool per relay address until cancelled."""
+        """Keep a pool per relay address until cancelled or superseded."""
         cfg, delay = self.cfg, BACKOFF_MIN_S
         try:
-            while True:
+            while not self._superseded.is_set():
                 try:
                     addrs = await self._addresses()
                 except Exception as err:  # never die silently: say why, retry
                     _say(f"cannot reach {show(cfg.host, cfg.port)}: {_reason(err)}")
-                    await asyncio.sleep(delay * random.uniform(0.8, 1.2))
+                    await self._unless_superseded(delay * random.uniform(0.8, 1.2))
                     delay = min(2 * delay, BACKOFF_MAX_S)
                     continue
                 delay = BACKOFF_MIN_S
@@ -190,12 +192,23 @@ class Agent:
                     pool.task = self._spawn(self._supervise(pool))
                 for addr in self._pools.keys() - addrs:  # its connections live out their time
                     self._pools.pop(addr).task.cancel()
-                await asyncio.sleep(RESOLVE_S)
+                await self._unless_superseded(RESOLVE_S)
         finally:
             tasks = list(self._tasks)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _unless_superseded(self, seconds: float) -> None:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(seconds):
+                await self._superseded.wait()
+
+    def _supersede(self, where: str) -> None:
+        if not self._superseded.is_set():
+            self._superseded.set()
+            _say(f"superseded at {where}: a newer generation of {self.cfg.name} "
+                 "registered; relaying stops")
 
     async def _addresses(self) -> set[tuple[str, int]]:
         cfg = self.cfg
@@ -225,7 +238,7 @@ class Agent:
     async def _supervise(self, pool: _Pool) -> None:
         """Keep `pool` at K idle connections; one dial at a time while it fails."""
         loop = asyncio.get_running_loop()
-        while True:
+        while not self._superseded.is_set():
             now = loop.time()
             while pool.taken and pool.taken[0] < now - TAKEN_WINDOW_S:
                 pool.taken.popleft()
@@ -271,11 +284,11 @@ class Agent:
         if proxy is None:
             reader, writer = await asyncio.open_connection(*addr, ssl=self._ctx,
                                                            server_hostname=cfg.host)
-            tune(writer.get_extra_info("socket"))
+            tune(writer.get_extra_info("socket"), agent_leg=True)
             return reader, writer
         reader, writer = await asyncio.open_connection(proxy.host, proxy.port)
         try:
-            tune(writer.get_extra_info("socket"))
+            tune(writer.get_extra_info("socket"), agent_leg=True)
             where = show(*addr)
             writer.write(f"CONNECT {where} HTTP/1.1\r\nHost: {where}\r\n"
                          f"{proxy.auth}\r\n".encode())
@@ -315,6 +328,8 @@ class Agent:
         writer.close()
         if msg is None:
             self._down(pool, f"cannot reach {where}{via}: closed before answering")
+        elif msg.get("reason") == "superseded":
+            self._supersede(where)
         else:
             reason = str(msg.get("reason", msg["op"]))[:100]
             self._down(pool, f"refused by {where}: {reason}", _WAIT_AFTER.get(reason))
@@ -342,8 +357,7 @@ class Agent:
                     return True
                 else:
                     if msg["op"] == "bye" and msg.get("reason") == "superseded":
-                        self._down(pool, f"refused by {show(*pool.addr)}: superseded",
-                                   SUPERSEDED_S)
+                        self._supersede(show(*pool.addr))
                     return False
         except (OSError, ValueError):
             pass

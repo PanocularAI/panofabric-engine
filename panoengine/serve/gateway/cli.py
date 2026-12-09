@@ -126,13 +126,15 @@ def _rewrites(p: argparse.ArgumentParser, env: Mapping[str, str]) -> Rewrites:
 
 
 async def _serve(host: str, port: int, gw: Gateway, relay: RelayConfig | None = None) -> None:
-    agent = start_relay(relay, port)
+    agent, runner = start_relay(relay, port), None
     try:
-        await bind(host, port, gw)
+        runner = await bind(host, port, gw)
         await asyncio.Event().wait()
     finally:
         if agent is not None:
             agent.cancel()
+        if runner is not None:  # stops the prober and closes the gateway's sessions
+            await runner.cleanup()
 
 
 @dataclass(frozen=True)

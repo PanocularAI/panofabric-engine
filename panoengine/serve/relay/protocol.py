@@ -84,12 +84,20 @@ def show(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
-def tune(sock) -> None:
+KEEPIDLE_S, KEEPINTVL_S, KEEPCNT = 30, 10, 3
+
+
+def tune(sock, *, agent_leg: bool = False) -> None:
     """No Nagle delay, and TCP keepalive so a dead peer of a quiet connection is found
-    in about a minute (where the platform has the knobs)."""
+    in about a minute (where the platform has the knobs). On the edge-agent leg also
+    TCP_USER_TIMEOUT (Linux), so a peer that dies while data is unacknowledged, which
+    keepalive does not probe, is dropped in the same time."""
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    for opt, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+    opts = [("TCP_KEEPIDLE", KEEPIDLE_S), ("TCP_KEEPINTVL", KEEPINTVL_S), ("TCP_KEEPCNT", KEEPCNT)]
+    if agent_leg:
+        opts.append(("TCP_USER_TIMEOUT", (KEEPIDLE_S + KEEPINTVL_S * KEEPCNT) * 1000))
+    for opt, value in opts:
         if hasattr(socket, opt):
             sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), value)
 

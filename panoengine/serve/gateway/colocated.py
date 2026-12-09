@@ -11,7 +11,8 @@
 # lives exactly as long as the backend: it exits with the child's code (1 when
 # the child exited 0), and on SIGTERM/SIGINT stops the child and exits 128+signal
 # (never 0: a serving process never finishes on its own). The child gets the
-# gateway's environment minus the gateway's own secrets.
+# gateway's environment minus the gateway's own secrets. In relay mode the relay agent
+# starts first, so the route registers while the model loads (see start_relay).
 
 from __future__ import annotations
 
@@ -26,6 +27,9 @@ from aiohttp import web
 from panoengine.serve.gateway.app import Gateway, bind
 from panoengine.serve.gateway.fleet import PROBE_TIMEOUT_S
 from panoengine.serve.gateway.tls import TLS_KEY_ENV
+from panoengine.serve.relay.agent import TOKEN_ENV as RELAY_TOKEN_ENV
+from panoengine.serve.relay.agent import Agent
+from panoengine.serve.relay.agent import Config as RelayConfig
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +37,7 @@ logger = logging.getLogger(__name__)
 # polled before the gateway binds, and how long it gets between SIGTERM and SIGKILL.
 _GATEWAY_SECRETS = (
     "PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET", TLS_KEY_ENV,
+    RELAY_TOKEN_ENV,
 )
 _BACKEND_POLL_S = 0.5
 _BACKEND_STOP_S = 10.0
@@ -46,6 +51,13 @@ def split_backend_argv(argv: list[str]) -> tuple[list[str], list[str] | None]:
         return argv, None
     i = argv.index("--")
     return argv[:i], argv[i + 1 :]
+
+
+def start_relay(relay: RelayConfig | None, port: int) -> asyncio.Task | None:
+    """In relay mode, the relay agent serving the gateway's own port, as a task. It
+    starts with the process, before the gateway binds: a client the relay hands it
+    before then is refused (`fail`), and reaches nothing."""
+    return asyncio.create_task(Agent(relay, ("127.0.0.1", port)).run()) if relay else None
 
 
 async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
@@ -64,9 +76,11 @@ async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
 
 
 async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[str],
-                              *, poll_s: float = _BACKEND_POLL_S) -> int:
+                              *, poll_s: float = _BACKEND_POLL_S,
+                              relay: RelayConfig | None = None) -> int:
     """Co-located mode (see the module comment). Returns the exit code."""
     loop = asyncio.get_running_loop()
+    agent = start_relay(relay, port)
     stopped: asyncio.Future[int] = loop.create_future()  # -> the signal number
 
     def on_signal(sig: int) -> None:
@@ -104,6 +118,8 @@ async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[st
     finally:
         ready.cancel()
         stopped.cancel()
+        if agent is not None:
+            agent.cancel()
         if child.returncode is None:
             child.terminate()
             if not (await asyncio.wait({exited}, timeout=_BACKEND_STOP_S))[0]:

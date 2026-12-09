@@ -2,7 +2,8 @@
 #
 # The relay (panoengine/serve/relay): the protocol's tokens and SNI parsing, the edge's
 # routing, generations, dispatch, keepalive and drain, the agent's pools, proxy and
-# refusals, all on loopback. The edge and agent need only the standard library.
+# refusals, and the gateway's relay mode, all on loopback. The edge and agent need only
+# the standard library; the gateway tests need aiohttp.
 
 from __future__ import annotations
 
@@ -23,7 +24,10 @@ from pathlib import Path
 
 import pytest
 
-from panoengine.serve.gateway.tls import server_context
+from panoengine.serve.gateway import Gateway
+from panoengine.serve.gateway.cli import _serve, launch_from
+from panoengine.serve.gateway.colocated import serve_with_backend
+from panoengine.serve.gateway.tls import ServedCert, server_context
 from panoengine.serve.relay import agent as relay_agent
 from panoengine.serve.relay import edge as relay_edge
 from panoengine.serve.relay.agent import (
@@ -49,7 +53,7 @@ from panoengine.serve.relay.protocol import (
     status_token,
     token,
 )
-from panoengine.serve.tests.test_gateway_colocated import _free_port
+from panoengine.serve.tests.test_gateway_colocated import _free_port, _listening, _stub
 from panoengine.serve.tests.tls_fixtures import (
     CA,
     CHAIN,
@@ -808,3 +812,84 @@ def test_the_agent_command_needs_its_settings():
              TOKEN_ENV: "secret-value"}, capture_output=True, text=True)
     assert out.returncode == 2
     assert NAME_ENV in out.stderr and "secret-value" not in out.stderr
+
+
+# ------------------------------------------------------- gateway mode -- #
+
+_TLS_ENV = {"PANOFABRIC_GATEWAY_TLS_KEY": KEY, "PANOFABRIC_GATEWAY_TLS_CHAIN": CHAIN}
+_ARGV = ["--host", "0.0.0.0", "--port", "8800", "--targets", "http://127.0.0.1:8801"]
+
+
+@pytest.mark.parametrize("only", [(HOST_ENV,), (NAME_ENV, TOKEN_ENV), (HOST_ENV, TOKEN_ENV)])
+def test_relay_mode_needs_host_name_and_token_together(only, capsys):
+    env = {**_TLS_ENV, **{k: v for k, v in _env(443).items() if k in only}}
+    with pytest.raises(SystemExit) as stop:
+        launch_from(_ARGV, env)
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert "relay mode needs" in err
+    assert TOKEN_ENV not in env or env[TOKEN_ENV] not in err
+
+
+def test_relay_mode_binds_loopback_and_reports_relay():
+    launch = launch_from(_ARGV, {**_TLS_ENV, **_env(443)})
+    assert launch.host == "127.0.0.1" and launch.relay.name == NAME
+    assert "relay" in launch.gateway.capabilities
+    plain = launch_from(_ARGV, _TLS_ENV)
+    assert plain.host == "0.0.0.0" and plain.relay is None
+    assert "relay" not in plain.gateway.capabilities
+
+
+def test_relay_mode_needs_the_gateways_tls(capsys):
+    with pytest.raises(SystemExit):
+        launch_from(_ARGV, _env(443))
+    assert "relay mode needs the gateway's TLS" in capsys.readouterr().err
+
+
+async def _https_get(port: int, path: str) -> tuple[int, dict]:
+    """GET `path` from the endpoint through the edge, with the gateway's admin token."""
+    r, w = await _tls_client(port)
+    w.write(f"GET {path} HTTP/1.1\r\nHost: {NAME}\r\nAuthorization: Bearer adm\r\n"
+            "Connection: close\r\n\r\n".encode())
+    raw = await asyncio.wait_for(r.read(), 10)
+    w.close()
+    head, _, body = raw.partition(b"\r\n\r\n")
+    return int(head.split()[1]), json.loads(body)
+
+
+def test_a_relayed_gateway_is_reached_only_through_the_edge():
+    async def main():
+        async with _edge() as (edge, eport):
+            port = _free_port()
+            launch = launch_from(["--port", str(port), "--targets", "http://127.0.0.1:1",
+                                  "--admin-token", "adm"], {**_TLS_ENV, **_env(eport)})
+            async with _running(_serve(launch.host, port, launch.gateway, launch.relay)):
+                await _until(lambda: _listening(port) and NAME in edge.routes
+                             and edge.routes[NAME].idle)
+                status, health = await _https_get(eport, "/gateway/health")
+                assert status == 200 and "relay" in health["capabilities"]
+                with pytest.raises(ConnectionRefusedError):  # bound to 127.0.0.1 alone
+                    socket.create_connection(("127.0.0.2", port), timeout=2).close()
+
+    asyncio.run(main())
+
+
+def test_a_relayed_colocated_gateway_registers_before_its_backend_is_healthy(tmp_path):
+    async def main():
+        async with _edge() as (edge, eport):
+            port, backend_port = _free_port(), _free_port()
+            gw = Gateway([f"http://127.0.0.1:{backend_port}"], admin_token="adm",
+                         tls=ServedCert(KEY, CHAIN))
+            async with _running(serve_with_backend(
+                    "127.0.0.1", port, gw, _stub(tmp_path, backend_port), poll_s=0.05,
+                    relay=config_from(_env(eport)))):
+                await _until(lambda: NAME in edge.routes and edge.routes[NAME].idle)
+                assert not _listening(port)
+                with pytest.raises(OSError):  # handed to the agent, `fail`, closed
+                    await _tls_client(eport)
+                (tmp_path / "healthy").touch()
+                await _until(lambda: _listening(port))
+                status, _ = await _https_get(eport, "/gateway/health")
+                assert status == 200
+
+    asyncio.run(main())

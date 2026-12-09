@@ -495,6 +495,31 @@ def test_a_client_is_closed_after_three_connections_fail():
     asyncio.run(main())
 
 
+def test_a_silent_agent_costs_a_client_one_try_not_three(monkeypatch):
+    """An agent's host is gone without closing anything: its connections take bytes and
+    never answer. The first `go` to one times out, the edge drops that agent's other
+    idle connections with it, and the client goes to another agent next."""
+    monkeypatch.setattr(relay_edge, "READY_TIMEOUT_S", 0.3)
+
+    async def main():
+        async with _edge() as (edge, port):
+            spare = await _registered(port)  # the live agent, "test"
+            live = asyncio.create_task(_act(*await _registered(port), "ready"))
+            dead = [await _registered(port, agent="gone/1") for _ in range(3)]  # newest
+            started = time.monotonic()
+            r, w, sent = await _raw_client(port)
+            assert await r.readexactly(len(sent)) == sent
+            assert time.monotonic() - started < 2 * 0.3  # one timeout
+            assert [c.agent for c in edge.routes[NAME].idle] == ["test"] and spare
+            for dead_r, _ in dead:  # dropped: each ends (the first holds its `go`)
+                with contextlib.suppress(ConnectionResetError):
+                    await asyncio.wait_for(dead_r.read(), 5)
+            w.close()
+            assert await live
+
+    asyncio.run(main())
+
+
 def test_a_client_waits_for_an_idle_connection_then_is_closed(monkeypatch):
     monkeypatch.setattr(relay_edge, "IDLE_WAIT_S", 0.3)
 

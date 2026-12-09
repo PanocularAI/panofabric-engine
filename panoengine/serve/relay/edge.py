@@ -11,7 +11,8 @@ Every connection's ClientHello is peeked first, and routes it:
 - SNI of a registered route under a --route-suffix: a client. The edge takes the hello
   off the socket, sends it to an idle agent connection of that route behind `go`, and
   then passes bytes through without ever decrypting them: the client's TLS ends at the
-  agent's target.
+  agent's target. A connection that never answers its `go` takes every idle
+  connection of the same agent with it: that agent's host is gone.
 - anything else, no SNI, a hello over 16 KiB or slower than 5 s: closed.
 
 Registrations are checked against the secrets in PANOFABRIC_RELAY_SECRETS (current
@@ -82,6 +83,7 @@ class _Conn:
     reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
     gen: int
+    agent: str = ""  # the agent's id (hostname/pid): its connections share its fate
     keepalive: asyncio.Task | None = None
 
 
@@ -347,7 +349,7 @@ class Edge:
             send(writer, {"op": "refused", "reason": refusal})
             return refusal
         route.agent = str(msg.get("agent", ""))[:200]
-        conn = _Conn(reader, writer, gen)
+        conn = _Conn(reader, writer, gen, route.agent)
         route.idle.append(conn)
         conn.keepalive = self._spawn(self._keepalive(route, conn))
         send(writer, {"op": "registered"})
@@ -424,11 +426,14 @@ class Edge:
                 if conn is None:
                     return
                 try:
-                    if await self._go(conn, hello):
+                    answer = await self._go(conn, hello)
+                    if answer:
                         handed = True
                         reader, writer = await _accepted(sock)
                         await pipe(reader, writer, conn.reader, conn.writer)
                         return
+                    if answer is None:
+                        self._gone(route, conn)
                 finally:
                     conn.writer.close()
         except OSError:
@@ -457,9 +462,10 @@ class Edge:
                     route.waiters.remove(waiter)
         return route.idle.pop()
 
-    async def _go(self, conn: _Conn, hello: bytes) -> bool:
-        """Hand the client's hello to the agent; True once it is `ready` (it dialed its
-        target and passed the hello on)."""
+    async def _go(self, conn: _Conn, hello: bytes) -> bool | None:
+        """Hand the client's hello to the agent: True once it is `ready` (it dialed its
+        target and passed the hello on), None when it says nothing in READY_TIMEOUT_S
+        (or its connection times out), False when it fails or ends."""
         conn.keepalive.cancel()
         await asyncio.wait({conn.keepalive})  # it reads no more lines
         try:
@@ -468,9 +474,21 @@ class Edge:
                 while (msg := await recv(conn.reader)) is not None:
                     if msg["op"] != "pong":  # one may be under way
                         return msg["op"] == "ready"
-        except (OSError, ValueError, TimeoutError):
+        except TimeoutError:  # before OSError: it is one
+            return None
+        except (OSError, ValueError):
             pass
         return False
+
+    def _gone(self, route: _Route, silent: _Conn) -> None:
+        """`silent` never answered its `go`: its agent's host is gone without closing
+        anything, and each of that agent's idle connections would cost the next clients
+        READY_TIMEOUT_S too. Drop them all at once, without a word."""
+        silent.writer.transport.abort()
+        for conn in [c for c in route.idle if silent.agent and c.agent == silent.agent]:
+            route.idle.remove(conn)
+            conn.keepalive.cancel()
+            conn.writer.transport.abort()
 
 
 def _raise_open_files_limit() -> None:

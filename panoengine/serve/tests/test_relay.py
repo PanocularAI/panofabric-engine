@@ -1070,35 +1070,27 @@ def test_a_pool_the_proxy_resolves_dials_on_when_its_edge_drains(capfd, monkeypa
     asyncio.run(main())
 
 
-def test_a_drained_edge_is_dialed_again_only_after_the_next_resolve(capfd, monkeypatch):
+def test_a_drained_edge_is_dialed_again_only_after_its_hold(capfd, monkeypatch):
     monkeypatch.setattr(relay_agent, "K_MIN", 2)
-    monkeypatch.setattr(relay_agent, "RESOLVE_S", 1.5)
+    monkeypatch.setattr(relay_agent, "DRAIN_HOLD_S", 1.0)  # 0.8 to 1.2 s with jitter
 
     async def main():
         async with _edge() as (a, aport), _edge() as (b, bport):
             env = {**_env(aport), ADDRS_ENV: f"127.0.0.1:{aport},127.0.0.1:{bport}"}
-            agent, resolved = Agent(config_from(env), ("127.0.0.1", 1)), []
-            addresses = agent._addresses
-
-            async def counted():
-                resolved.append(time.monotonic())
-                return await addresses()
-
-            agent._addresses = counted
-            async with _running(agent.run()):
+            async with _running(Agent(config_from(env), ("127.0.0.1", 1)).run()):
                 await _until(lambda: all(NAME in e.routes and len(e.routes[NAME].idle) == 2
                                          for e in (a, b)))
-                await _until(lambda: len(resolved) == 2)  # just resolved: 1.5 s to the next
                 b_calls = _counting(b)
                 await a.drain(0)
+                drained = time.monotonic()
                 async with _edge(port=aport) as (again, _):  # back at once, same address
                     calls = _counting(again)
                     await _said(capfd, f"relay: 127.0.0.1:{aport} is draining\n")
                     await asyncio.sleep(0.3)
-                    assert not calls  # left alone until the next resolve
+                    assert not calls  # left alone while it holds
                     await _until(lambda: NAME in again.routes
                                  and len(again.routes[NAME].idle) == 2)
-                    assert len(resolved) >= 3
+                    assert time.monotonic() - drained >= 0.8
                 assert not b_calls and len(b.routes[NAME].idle) == 2  # the other pool stays
 
     asyncio.run(main())

@@ -21,14 +21,17 @@ relay, a fresh edge and agent start each level with the agent's minimum pool), `
 p95` the rest.
 Throughput is streamed bytes over the level's wall time. CPU is in cores (CPU seconds
 over wall time): the edge's and the agent's, or the sshd container's and the ssh
-client's. Needs openssl, ssh, ssh-keygen and docker (for ssh and outbound); containers
-are removed by name.
+client's. The edge and agent run on uvloop when the Python running the bench has it
+(the outbound container then installs it too), else on asyncio; the backend and the
+clients always run on asyncio. Needs openssl, ssh, ssh-keygen and docker (for ssh and
+outbound); containers are removed by name.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib.util
 import json
 import os
 import re
@@ -46,6 +49,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
+from panoengine.serve.relay.agent import K_MIN  # noqa: E402
 from panoengine.serve.relay.protocol import status_token, token  # noqa: E402
 
 NAME = "ep-bench.example.test"
@@ -54,6 +58,7 @@ SSHD = "relay-bench-sshd"
 OUTBOUND = "relay-bench-outbound"
 IMAGE = "alpine:latest"
 REQUEST_TIMEOUT_S = 60.0
+UVLOOP = importlib.util.find_spec("uvloop") is not None
 
 
 # ------------------------------------------------------------- backend -- #
@@ -278,7 +283,8 @@ def _bench_relay(d, backend, args) -> list[dict]:
             agent = _python("-m", "panoengine.serve.relay.agent", "--target",
                             f"127.0.0.1:{backend[1]}", env=_agent_env(d, host, port, secret))
             try:
-                _until(lambda: _idle(host, port, str(d / "ca.pem"), secret) >= 4, what="agent")
+                _until(lambda: _idle(host, port, str(d / "ca.pem"), secret) >= K_MIN,
+                       what="agent")
                 rows.append(_level(host, port, str(d / "ca.pem"), n, args.requests,
                                    args.workers,
                                    lambda: (_proc_cpu(edge.pid), _proc_cpu(agent.pid))))
@@ -333,14 +339,15 @@ def _bench_outbound(d, backend, args) -> list[dict]:
             try:
                 _run("docker", "run", "-d", "--name", OUTBOUND, "-v", f"{REPO}:/src:ro",
                      "-v", f"{d}:/bench:ro", "-e", "PYTHONPATH=/src", IMAGE, "sh", "-c",
-                     "apk add --no-cache python3 >/dev/null && . /bench/relay.env && "
+                     f"apk add --no-cache python3{' py3-uvloop' * UVLOOP} >/dev/null && "
+                     ". /bench/relay.env && "
                      f"(python3 /src/scripts/relay_bench.py --role backend --port 8443 "
                      f"--tokens {args.tokens} --token-bytes {args.token_bytes} "
                      f"--token-delay {args.token_delay} "
                      f"--cert /bench/{NAME}.pem --key /bench/{NAME}.key &) && "
                      "exec python3 -m panoengine.serve.relay.agent --target 127.0.0.1:8443")
                 assert not _run("docker", "port", OUTBOUND).strip(), "a port is published"
-                _until(lambda: _idle(host, port, str(d / "ca.pem"), secret) >= 4,
+                _until(lambda: _idle(host, port, str(d / "ca.pem"), secret) >= K_MIN,
                        what="containerized agent")
                 rows.append(_level(host, port, str(d / "ca.pem"), n, args.requests,
                                    args.workers, lambda: (_proc_cpu(edge.pid), None)))
@@ -383,6 +390,7 @@ def main() -> None:
         asyncio.run(_backend(args.port, args.cert, args.key, args.tokens, args.token_bytes,
                              args.token_delay))
         return
+    print(f"edge and agent event loop: {'uvloop' if UVLOOP else 'asyncio'}", flush=True)
     with tempfile.TemporaryDirectory(prefix="relay-bench-") as tmp:
         d = Path(tmp)
         _certs(d)

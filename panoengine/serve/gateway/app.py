@@ -21,7 +21,8 @@
 #
 # TLS (tls.py): launched with a key and a chain, the gateway serves HTTPS from its first
 # bind and takes a newer chain for the same key on PUT /gateway/tls/chain (admin token);
-# launched with a CA, it reaches https:// backends only if that CA signed them.
+# launched with a CA, it reaches https:// backends only if that CA signed them. Launched
+# with tether targets, it reaches the replicas under their suffix through the tether.
 #
 # Usage: every forwarded request is metered per (key, served model) — see
 # metering.py, and answers.py for what each finished answer looked like — and the
@@ -114,7 +115,12 @@ from panoengine.serve.gateway.routes import (
     scheduled,
 )
 from panoengine.serve.gateway.sessions import session_of
-from panoengine.serve.gateway.tls import MAX_CHAIN_BYTES, ServedCert
+from panoengine.serve.gateway.tls import (
+    MAX_CHAIN_BYTES,
+    TetherResolver,
+    TetherTargets,
+    ServedCert,
+)
 from panoengine.serve.metering import (
     Counts,
     SseUsageFilter,
@@ -219,10 +225,12 @@ def request_ids(request: web.Request) -> tuple[str, str]:
     return fresh, fresh
 
 
-def _uncapped_session(upstream_tls: ssl.SSLContext | None) -> aiohttp.ClientSession:
-    """A session to the backends; https:// ones are checked with `upstream_tls` (tls.py)."""
-    return aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(limit=0, ssl=upstream_tls or True))
+def _uncapped_session(upstream_tls: ssl.SSLContext | None,
+                      tether: TetherTargets | None = None) -> aiohttp.ClientSession:
+    """A session to the backends; https:// ones are checked with `upstream_tls`, and
+    tethered ones dialed through the tether (tls.py)."""
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(
+        limit=0, ssl=upstream_tls or True, resolver=TetherResolver(tether) if tether else None))
 
 
 async def _read_up_to(content: aiohttp.StreamReader, limit: int,
@@ -374,7 +382,7 @@ class Gateway:
                  prices: Prices | None = None, rewrites: Rewrites = Rewrites(),
                  tls: ServedCert | None = None, upstream_tls: ssl.SSLContext | None = None,
                  agent_headers: tuple[tuple[str, str | None], ...] = (),
-                 load_by: LoadBy = "requests",
+                 load_by: LoadBy = "requests", tether_targets: TetherTargets | None = None,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -403,6 +411,8 @@ class Gateway:
         self.prefix_chars = max(0, prefix_chars)
         self.capabilities = ((*CAPABILITIES, "prefix-routing") if self.prefix_chars
                              else CAPABILITIES)
+        if tether_targets:  # replicas reached through the tether (tls.py)
+            self.capabilities = (*self.capabilities, "tether-targets")
         self.prices = prices   # None: answers carry no cost
         self.rewrites = rewrites
         # The coding agents' session headers read (sessions.py; empty: X-Session-ID only).
@@ -414,6 +424,7 @@ class Gateway:
         # The TLS it serves (None: plain HTTP) and checks its backends with (tls.py).
         self.tls = tls
         self._upstream_tls = upstream_tls
+        self._tether_targets = tether_targets
         # Proxying, and probes + scrapes: separate pools (see _http).
         self._session: aiohttp.ClientSession | None = None
         self._probe_session: aiohttp.ClientSession | None = None
@@ -464,14 +475,14 @@ class Gateway:
         connections: admission (max_inflight) is the cap, and a pool limit would
         queue requests behind each other, and anything sharing it behind them."""
         if self._session is None or self._session.closed:
-            self._session = _uncapped_session(self._upstream_tls)
+            self._session = _uncapped_session(self._upstream_tls, self._tether_targets)
         return self._session
 
     def probe_http(self) -> aiohttp.ClientSession:
         """Health probes' and metrics scrapes' own session, so a busy fleet's
         requests never hold them up."""
         if self._probe_session is None or self._probe_session.closed:
-            self._probe_session = _uncapped_session(self._upstream_tls)
+            self._probe_session = _uncapped_session(self._upstream_tls, self._tether_targets)
         return self._probe_session
 
     async def close(self) -> None:

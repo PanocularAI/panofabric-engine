@@ -1,16 +1,16 @@
 # Copyright (c) Panocular AI.
-"""The relay agent: keeps idle connections registered at every relay edge, and on `go`
+"""The tether agent: keeps idle connections registered at every tether edge, and on `go`
 dials its local target and copies bytes, so a machine that only dials out can serve.
 The client's ClientHello arrives right behind `go`; it waits in the connection's buffer
 while the target is dialed and goes to the target first after `ready`.
 
-    python -m panoengine.serve.relay.agent --target 127.0.0.1:8800
+    python -m panoengine.serve.tether.agent --target 127.0.0.1:8800
 
 It runs as a task inside the gateway too (`Agent(...).run()`). Settings come from the
 environment only (see `config_from`), never argv.
 
-Per relay address (each address the relay host resolves to, re-resolved every 5 minutes,
-or PANOFABRIC_RELAY_ADDRS) it keeps K = clamp(2 x connections taken in the last 10 s,
+Per tether address (each address the tether host resolves to, re-resolved every 5 minutes,
+or PANOFABRIC_TETHER_ADDRS) it keeps K = clamp(2 x connections taken in the last 10 s,
 16, 256) connections idle and replaces each as soon as it is taken. A new address gets
 one connection first and, once that is accepted, the rest at once. An idle connection
 answers the edge's pings, is dropped after 60 s without one, and is recycled after
@@ -22,10 +22,10 @@ proxy resolves is dialed on: its next connection may reach another edge).
 stops dialing (a gateway it runs in keeps serving its own port).
 
 It honors HTTPS_PROXY/https_proxy and NO_PROXY with HTTP CONNECT, and verifies the edge
-against the relay CA only, with SNI = the relay host. Behind a proxy it still looks the
-relay host up itself and CONNECTs to each address; when the lookup fails (a proxied
+against the tether CA only, with SNI = the tether host. Behind a proxy it still looks the
+tether host up itself and CONNECTs to each address; when the lookup fails (a proxied
 machine may have no outside DNS), the proxy resolves the name, and one pool dials it.
-Its log lines go to stderr and start with `relay: `; they never carry the token.
+Its log lines go to stderr and start with `tether: `; they never carry the token.
 """
 
 from __future__ import annotations
@@ -47,19 +47,19 @@ from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 
-from panoengine.serve.relay.protocol import VERSION, hostport, pipe, recv, run, send, show, tune
+from panoengine.serve.tether.protocol import VERSION, hostport, pipe, recv, run, send, show, tune
 
-HOST_ENV = "PANOFABRIC_RELAY_HOST"
-PORT_ENV = "PANOFABRIC_RELAY_PORT"
-CA_ENV = "PANOFABRIC_RELAY_CA"
-NAME_ENV = "PANOFABRIC_RELAY_NAME"
-RUN_ENV = "PANOFABRIC_RELAY_RUN"
-GEN_ENV = "PANOFABRIC_RELAY_GEN"
-TOKEN_ENV = "PANOFABRIC_RELAY_TOKEN"
-ADDRS_ENV = "PANOFABRIC_RELAY_ADDRS"
+HOST_ENV = "PANOFABRIC_TETHER_HOST"
+PORT_ENV = "PANOFABRIC_TETHER_PORT"
+CA_ENV = "PANOFABRIC_TETHER_CA"
+NAME_ENV = "PANOFABRIC_TETHER_NAME"
+RUN_ENV = "PANOFABRIC_TETHER_RUN"
+GEN_ENV = "PANOFABRIC_TETHER_GEN"
+TOKEN_ENV = "PANOFABRIC_TETHER_TOKEN"
+ADDRS_ENV = "PANOFABRIC_TETHER_ADDRS"
 
 DIAL_TIMEOUT_S = 10.0      # to the edge: TCP (and proxy), TLS, its answer
-LOOKUP_TIMEOUT_S = 5.0     # a proxied machine's own lookup of the relay host
+LOOKUP_TIMEOUT_S = 5.0     # a proxied machine's own lookup of the tether host
 TARGET_TIMEOUT_S = 5.0     # to the local target on `go`
 PING_TIMEOUT_S = 60.0
 RECYCLE_S = 600.0
@@ -73,7 +73,7 @@ _WAIT_AFTER = {"bad-token": REFUSED_S, "bad-name": REFUSED_S}
 
 
 def _say(line: str) -> None:
-    print(f"relay: {line}", file=sys.stderr, flush=True)
+    print(f"tether: {line}", file=sys.stderr, flush=True)
 
 
 def _reason(err: BaseException) -> str:
@@ -116,16 +116,16 @@ def _proxy(env: Mapping[str, str], host: str) -> Proxy | None:
 
 
 def config_from(env: Mapping[str, str]) -> Config | None:
-    """The agent's settings, None when relay mode is off (none of HOST, NAME, TOKEN set).
+    """The agent's settings, None when tether mode is off (none of HOST, NAME, TOKEN set).
     Raises ValueError naming what is missing or unreadable, never a value."""
     switches = (HOST_ENV, NAME_ENV, TOKEN_ENV)
     if not any(env.get(n) for n in switches):
         return None
     if missing := [n for n in switches if not env.get(n)]:
-        raise ValueError(f"relay mode needs {', '.join(switches)} all set; "
+        raise ValueError(f"tether mode needs {', '.join(switches)} all set; "
                          f"missing {', '.join(missing)}")
     if missing := [n for n in (RUN_ENV, GEN_ENV, CA_ENV) if not env.get(n)]:
-        raise ValueError(f"relay mode needs {', '.join(missing)} too")
+        raise ValueError(f"tether mode needs {', '.join(missing)} too")
     if not env[GEN_ENV].isdigit():
         raise ValueError(f"{GEN_ENV} must be a whole number")
     port = env.get(PORT_ENV) or "443"
@@ -147,7 +147,7 @@ def config_from(env: Mapping[str, str]) -> Config | None:
 
 @dataclass(eq=False)
 class _Pool:
-    """The connections to one relay address."""
+    """The connections to one tether address."""
 
     addr: tuple[str, int]
     idle: int = 0
@@ -164,7 +164,7 @@ class _Pool:
 class Agent:
     def __init__(self, cfg: Config, target: tuple[str, int]) -> None:
         self.cfg, self.target = cfg, target
-        self._ctx = ssl.create_default_context(cadata=cfg.ca)  # the relay CA only
+        self._ctx = ssl.create_default_context(cadata=cfg.ca)  # the tether CA only
         self._id = f"{socket.gethostname()}/{os.getpid()}"
         self._pools: dict[tuple[str, int], _Pool] = {}
         self._tasks: set[asyncio.Task] = set()
@@ -182,7 +182,7 @@ class Agent:
             _say(f"internal error: {_reason(task.exception())}")
 
     async def run(self) -> None:
-        """Keep a pool per relay address until cancelled or superseded."""
+        """Keep a pool per tether address until cancelled or superseded."""
         cfg, delay = self.cfg, BACKOFF_MIN_S
         try:
             while not self._superseded.is_set():
@@ -215,7 +215,7 @@ class Agent:
         if not self._superseded.is_set():
             self._superseded.set()
             _say(f"superseded at {where}: a newer generation of {self.cfg.name} "
-                 "registered; relaying stops")
+                 "registered; tethering stops")
 
     async def _addresses(self) -> set[tuple[str, int]]:
         cfg = self.cfg
@@ -425,11 +425,11 @@ async def _until_signalled(agent: Agent) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(
-        prog="python -m panoengine.serve.relay.agent",
-        description="relay agent: serves --target to clients of a relay edge "
+        prog="python -m panoengine.serve.tether.agent",
+        description="tether agent: serves --target to clients of a tether edge "
                     f"(settings from {HOST_ENV}, {NAME_ENV}, {TOKEN_ENV}, {RUN_ENV}, "
                     f"{GEN_ENV}, {CA_ENV}, optional {PORT_ENV} and {ADDRS_ENV})")
-    p.add_argument("--target", required=True, help="HOST:PORT relayed clients reach")
+    p.add_argument("--target", required=True, help="HOST:PORT tethered clients reach")
     args = p.parse_args(argv)
     try:
         cfg, target = config_from(os.environ), hostport(args.target)

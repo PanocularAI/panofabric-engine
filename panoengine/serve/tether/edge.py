@@ -1,8 +1,8 @@
 # Copyright (c) Panocular AI.
-"""The relay edge: one public port that hands clients to agents, routed by TLS SNI.
+"""The tether edge: one public port that hands clients to agents, routed by TLS SNI.
 
-    PANOFABRIC_RELAY_SECRETS=<hex>[,<hex>...] python -m panoengine.serve.relay.edge \\
-        --listen 0.0.0.0:443 --name relay.example.com --cert edge.pem --key edge.key \\
+    PANOFABRIC_TETHER_SECRETS=<hex>[,<hex>...] python -m panoengine.serve.tether.edge \\
+        --listen 0.0.0.0:443 --name tether.example.com --cert edge.pem --key edge.key \\
         --route-suffix .example.com
 
 Every connection's ClientHello is peeked first, and routes it:
@@ -15,7 +15,7 @@ Every connection's ClientHello is peeked first, and routes it:
   connection of the same agent with it: that agent's host is gone.
 - anything else, no SNI, a hello over 16 KiB or slower than 5 s: closed.
 
-Registrations are checked against the secrets in PANOFABRIC_RELAY_SECRETS (current
+Registrations are checked against the secrets in PANOFABRIC_TETHER_SECRETS (current
 first, then older ones during a rotation), so the edge never calls anyone. Per route the
 highest generation wins; a route with no connection for 10 minutes is forgotten.
 
@@ -45,7 +45,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
-from panoengine.serve.relay.protocol import (
+from panoengine.serve.tether.protocol import (
     MAX_HELLO,
     VERSION,
     Incomplete,
@@ -61,7 +61,7 @@ from panoengine.serve.relay.protocol import (
     tune,
 )
 
-SECRETS_ENV = "PANOFABRIC_RELAY_SECRETS"
+SECRETS_ENV = "PANOFABRIC_TETHER_SECRETS"
 
 HELLO_TIMEOUT_S = 5.0
 CONTROL_TIMEOUT_S = 10.0  # an agent's TLS handshake, then its first line
@@ -72,7 +72,7 @@ READY_TIMEOUT_S = 6.0     # the agent dials its target within 5 s
 TRIES = 3                 # connections tried per client
 ROUTE_TTL_S = 600.0       # a route with no connection this long is forgotten
 PRUNE_EVERY_S = 60.0
-# Control refusals a peer without the relay secret can cause, charged to its address.
+# Control refusals a peer without the tether secret can cause, charged to its address.
 _CHARGED = {"version", "bad-name", "bad-token", "unknown"}
 
 
@@ -492,7 +492,7 @@ class Edge:
 
 
 def _raise_open_files_limit() -> None:
-    """Two descriptors per relayed client: take the hard limit when allowed."""
+    """Two descriptors per tethered client: take the hard limit when allowed."""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
@@ -502,7 +502,7 @@ def _raise_open_files_limit() -> None:
 
 async def _serve(edge: Edge, host: str, port: int, drain_timeout: float) -> None:
     host, port = await edge.start(host, port)
-    print(f"RELAY_EDGE_ADDR={host}:{port}", flush=True)
+    print(f"TETHER_EDGE_ADDR={host}:{port}", flush=True)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -512,8 +512,8 @@ async def _serve(edge: Edge, host: str, port: int, drain_timeout: float) -> None
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(prog="python -m panoengine.serve.relay.edge",
-                                description="relay edge: routes TLS clients to agents by SNI")
+    p = argparse.ArgumentParser(prog="python -m panoengine.serve.tether.edge",
+                                description="tether edge: routes TLS clients to agents by SNI")
     p.add_argument("--listen", required=True, help="HOST:PORT")
     p.add_argument("--name", required=True,
                    help="the edge's own name: agents connect with it as SNI")

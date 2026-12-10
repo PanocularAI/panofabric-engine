@@ -11,10 +11,10 @@ them, and runs the command after `--` with --ssl-keyfile and --ssl-certfile adde
 its child: it forwards SIGTERM, SIGINT and SIGHUP to it, exits with its code, and
 removes the directory once it has exited (best effort: not after a SIGKILL).
 
-A replica on a machine that takes no inbound connections is reached through the relay
-(panoengine/serve/relay): with the agent's PANOFABRIC_RELAY_* settings in its
-environment, this also runs a relay agent in a thread, serving 127.0.0.1:<the command's
---port> to the relay's clients. The command never inherits those settings (the token
+A replica on a machine that takes no inbound connections is reached through the tether
+(panoengine/serve/tether): with the agent's PANOFABRIC_TETHER_* settings in its
+environment, this also runs a tether agent in a thread, serving 127.0.0.1:<the command's
+--port> to the tether's clients. The command never inherits those settings (the token
 among them); vLLM keeps the address it binds.
 """
 
@@ -32,13 +32,13 @@ from collections.abc import Callable, MutableMapping
 from contextlib import suppress
 from pathlib import Path
 
-from panoengine.serve.relay import agent as relay
-from panoengine.serve.relay.protocol import run
+from panoengine.serve.tether import agent as tether
+from panoengine.serve.tether.protocol import run
 
 REPLICA_KEY_ENV = "PANOFABRIC_REPLICA_TLS_KEY"
 REPLICA_CERT_ENV = "PANOFABRIC_REPLICA_TLS_CERT"
 _FORWARDED = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-_RELAY_PREFIX = "PANOFABRIC_RELAY_"
+_TETHER_PREFIX = "PANOFABRIC_TETHER_"
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -75,26 +75,26 @@ def _port(command: list[str]) -> int | None:
     return int(port) if port and port.isdigit() else None
 
 
-def relay_agent(argv: list[str], env: MutableMapping[str, str]) -> relay.Agent | None:
-    """The relay agent `env`'s PANOFABRIC_RELAY_* settings ask for, serving the
-    command's --port on 127.0.0.1 (None: not relayed). Every PANOFABRIC_RELAY_* is
+def tether_agent(argv: list[str], env: MutableMapping[str, str]) -> tether.Agent | None:
+    """The tether agent `env`'s PANOFABRIC_TETHER_* settings ask for, serving the
+    command's --port on 127.0.0.1 (None: not tethered). Every PANOFABRIC_TETHER_* is
     taken out of `env` either way. Raises SystemExit with a message when the settings
     do not read or the command has no --port."""
     try:
-        cfg = relay.config_from(env)
+        cfg = tether.config_from(env)
     except ValueError as err:
         raise SystemExit(str(err)) from None
-    for name in [n for n in env if n.startswith(_RELAY_PREFIX)]:
+    for name in [n for n in env if n.startswith(_TETHER_PREFIX)]:
         del env[name]
     if cfg is None:
         return None
     port = _port(argv[argv.index("--") + 1:] if "--" in argv else [])
     if port is None:
-        raise SystemExit("relay mode needs the command's --port: the relay agent serves it")
-    return relay.Agent(cfg, ("127.0.0.1", port))
+        raise SystemExit("tether mode needs the command's --port: the tether agent serves it")
+    return tether.Agent(cfg, ("127.0.0.1", port))
 
 
-def _start(agent: relay.Agent) -> Callable[[], None]:
+def _start(agent: tether.Agent) -> Callable[[], None]:
     """Run `agent` in a daemon thread (on uvloop when installed); returns what stops it.
     It is stopped before this process exits: a daemon thread caught writing to stderr
     at interpreter shutdown can abort the process, and its exit code with it."""
@@ -108,7 +108,7 @@ def _start(agent: relay.Agent) -> Callable[[], None]:
         with suppress(asyncio.CancelledError):
             await task
 
-    thread = threading.Thread(target=run, args=(body(),), name="relay-agent", daemon=True)
+    thread = threading.Thread(target=run, args=(body(),), name="tether-agent", daemon=True)
     thread.start()
 
     def stop() -> None:
@@ -128,7 +128,7 @@ def main(argv: list[str] | None = None, *,
     one that arrives meanwhile is passed on as soon as it exists, never lost with the
     child left running."""
     argv = sys.argv[1:] if argv is None else argv
-    agent = relay_agent(argv, os.environ)  # before any file is written
+    agent = tether_agent(argv, os.environ)  # before any file is written
     command = tls_command(argv, os.environ)
     files = Path(command[command.index("--ssl-keyfile") + 1]).parent
     child: subprocess.Popen | None = None

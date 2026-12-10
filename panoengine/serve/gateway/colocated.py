@@ -11,8 +11,8 @@
 # lives exactly as long as the backend: it exits with the child's code (1 when
 # the child exited 0), and on SIGTERM/SIGINT stops the child and exits 128+signal
 # (never 0: a serving process never finishes on its own). The child gets the
-# gateway's environment minus the gateway's own secrets. In relay mode the relay agent
-# starts first, so the route registers while the model loads (see start_relay).
+# gateway's environment minus the gateway's own secrets. In tether mode the tether agent
+# starts first, so the route registers while the model loads (see start_tether).
 
 from __future__ import annotations
 
@@ -27,9 +27,9 @@ from aiohttp import web
 from panoengine.serve.gateway.app import Gateway, bind
 from panoengine.serve.gateway.fleet import PROBE_TIMEOUT_S
 from panoengine.serve.gateway.tls import TLS_KEY_ENV
-from panoengine.serve.relay.agent import TOKEN_ENV as RELAY_TOKEN_ENV
-from panoengine.serve.relay.agent import Agent
-from panoengine.serve.relay.agent import Config as RelayConfig
+from panoengine.serve.tether.agent import TOKEN_ENV as TETHER_TOKEN_ENV
+from panoengine.serve.tether.agent import Agent
+from panoengine.serve.tether.agent import Config as TetherConfig
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 # polled before the gateway binds, and how long it gets between SIGTERM and SIGKILL.
 _GATEWAY_SECRETS = (
     "PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET", TLS_KEY_ENV,
-    RELAY_TOKEN_ENV,
+    TETHER_TOKEN_ENV,
 )
 _BACKEND_POLL_S = 0.5
 _BACKEND_STOP_S = 10.0
@@ -53,11 +53,11 @@ def split_backend_argv(argv: list[str]) -> tuple[list[str], list[str] | None]:
     return argv[:i], argv[i + 1 :]
 
 
-def start_relay(relay: RelayConfig | None, port: int) -> asyncio.Task | None:
-    """In relay mode, the relay agent serving the gateway's own port, as a task. It
-    starts with the process, before the gateway binds: a client the relay hands it
+def start_tether(tether: TetherConfig | None, port: int) -> asyncio.Task | None:
+    """In tether mode, the tether agent serving the gateway's own port, as a task. It
+    starts with the process, before the gateway binds: a client the tether hands it
     before then is refused (`fail`), and reaches nothing."""
-    return asyncio.create_task(Agent(relay, ("127.0.0.1", port)).run()) if relay else None
+    return asyncio.create_task(Agent(tether, ("127.0.0.1", port)).run()) if tether else None
 
 
 async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
@@ -77,10 +77,10 @@ async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
 
 async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[str],
                               *, poll_s: float = _BACKEND_POLL_S,
-                              relay: RelayConfig | None = None) -> int:
+                              tether: TetherConfig | None = None) -> int:
     """Co-located mode (see the module comment). Returns the exit code."""
     loop = asyncio.get_running_loop()
-    agent = start_relay(relay, port)
+    agent = start_tether(tether, port)
     stopped: asyncio.Future[int] = loop.create_future()  # -> the signal number
 
     def on_signal(sig: int) -> None:

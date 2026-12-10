@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # Copyright (c) Panocular AI.
-"""Relay bench, no GPU: a stub OpenAI-like streaming backend (TLS) reached four ways.
+"""Tether bench, no GPU: a stub OpenAI-like streaming backend (TLS) reached four ways.
 
-    python scripts/relay_bench.py [--clients 16,64,256] [--requests 8] \\
-        [--paths direct,relay,ssh,outbound]
+    python scripts/tether_bench.py [--clients 16,64,256] [--requests 8] \\
+        [--paths direct,tether,ssh,outbound]
 
 - direct:   the client dials the backend.
-- relay:    the client dials a relay edge on this machine; a relay agent next to the
-            backend holds connections out to it (panoengine/serve/relay).
+- tether:    the client dials a tether edge on this machine; a tether agent next to the
+            backend holds connections out to it (panoengine/serve/tether).
 - ssh:      the client dials a port `ssh -R` forwards from a throwaway sshd container
             back to the backend (one TCP connection carries every client).
-- outbound: the relay again, with the backend and agent in a container that publishes
+- outbound: the tether again, with the backend and agent in a container that publishes
             no port: everything reaches it through connections it dialed out.
             --rtt-ms delays what the container sends (netem), so the edge-agent leg
             has that round trip, as over a WAN.
@@ -19,7 +19,7 @@ Every request is a new TCP + TLS connection (the client's TLS ends at the backen
 every path) and streams --tokens events, --token-delay apart (0: a burst, to find the
 ceiling). TTFB runs from the connect to the first byte of the first event, so it
 includes connection setup; `cold p95` covers only each client's first request (for the
-relay, a fresh edge and agent start each level with the agent's minimum pool), `warm
+tether, a fresh edge and agent start each level with the agent's minimum pool), `warm
 p95` the rest.
 Throughput is streamed bytes over the level's wall time. CPU is in cores (CPU seconds
 over wall time): the edge's and the agent's, or the sshd container's and the ssh
@@ -51,13 +51,13 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from panoengine.serve.relay.agent import K_MIN  # noqa: E402
-from panoengine.serve.relay.protocol import status_token, token  # noqa: E402
+from panoengine.serve.tether.agent import K_MIN  # noqa: E402
+from panoengine.serve.tether.protocol import status_token, token  # noqa: E402
 
 NAME = "ep-bench.example.test"
-RELAY = "relay.example.test"
-SSHD = "relay-bench-sshd"
-OUTBOUND = "relay-bench-outbound"
+TETHER = "tether.example.test"
+SSHD = "tether-bench-sshd"
+OUTBOUND = "tether-bench-outbound"
 IMAGE = "alpine:latest"
 REQUEST_TIMEOUT_S = 60.0
 UVLOOP = importlib.util.find_spec("uvloop") is not None
@@ -169,11 +169,11 @@ def _run(*cmd: str, **kw) -> str:
 
 
 def _certs(d: Path) -> None:
-    """A throwaway CA, and certificates it signed for NAME and RELAY."""
+    """A throwaway CA, and certificates it signed for NAME and TETHER."""
     ec = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes")
     _run("openssl", "req", "-x509", *ec, "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
          "-subj", "/CN=bench CA", "-addext", "keyUsage=critical,keyCertSign,cRLSign", cwd=d)
-    for name in (NAME, RELAY):
+    for name in (NAME, TETHER):
         (d / f"{name}.ext").write_text(
             f"subjectAltName=DNS:{name}\nauthorityKeyIdentifier=keyid\n"
             "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
@@ -235,7 +235,7 @@ def _stop(*procs: subprocess.Popen) -> None:
 def _status(host: str, port: int, ca: str, secret: str) -> dict:
     async def read() -> dict:
         r, w = await asyncio.open_connection(host, port, ssl=ssl.create_default_context(
-            cafile=ca), server_hostname=RELAY)
+            cafile=ca), server_hostname=TETHER)
         w.write(json.dumps({"op": "status", "v": 1, "token": status_token(secret)}).encode()
                 + b"\n")
         answer = json.loads(await r.readline())
@@ -251,10 +251,10 @@ def _idle(host: str, port: int, ca: str, secret: str) -> int:
 
 @contextmanager
 def _edge(d: Path, listen: str, secret: str):
-    edge = _python("-m", "panoengine.serve.relay.edge", "--listen", listen, "--name", RELAY,
-                   "--cert", str(d / f"{RELAY}.pem"), "--key", str(d / f"{RELAY}.key"),
+    edge = _python("-m", "panoengine.serve.tether.edge", "--listen", listen, "--name", TETHER,
+                   "--cert", str(d / f"{TETHER}.pem"), "--key", str(d / f"{TETHER}.key"),
                    "--route-suffix", ".example.test",
-                   env={"PANOFABRIC_RELAY_SECRETS": secret}, stdout=subprocess.PIPE, text=True)
+                   env={"PANOFABRIC_TETHER_SECRETS": secret}, stdout=subprocess.PIPE, text=True)
     try:
         host, _, port = edge.stdout.readline().strip().partition("=")[2].rpartition(":")
         yield edge, host, int(port)
@@ -263,11 +263,11 @@ def _edge(d: Path, listen: str, secret: str):
 
 
 def _agent_env(d: Path, host: str, port: int, secret: str) -> dict:
-    return {"PANOFABRIC_RELAY_HOST": RELAY, "PANOFABRIC_RELAY_PORT": str(port),
-            "PANOFABRIC_RELAY_CA": (d / "ca.pem").read_text(), "PANOFABRIC_RELAY_NAME": NAME,
-            "PANOFABRIC_RELAY_RUN": "bench", "PANOFABRIC_RELAY_GEN": "1",
-            "PANOFABRIC_RELAY_TOKEN": token(secret, NAME, "bench", 1),
-            "PANOFABRIC_RELAY_ADDRS": f"{host}:{port}"}
+    return {"PANOFABRIC_TETHER_HOST": TETHER, "PANOFABRIC_TETHER_PORT": str(port),
+            "PANOFABRIC_TETHER_CA": (d / "ca.pem").read_text(), "PANOFABRIC_TETHER_NAME": NAME,
+            "PANOFABRIC_TETHER_RUN": "bench", "PANOFABRIC_TETHER_GEN": "1",
+            "PANOFABRIC_TETHER_TOKEN": token(secret, NAME, "bench", 1),
+            "PANOFABRIC_TETHER_ADDRS": f"{host}:{port}"}
 
 
 # --------------------------------------------------------------- paths -- #
@@ -277,12 +277,12 @@ def _bench_direct(d, backend, args) -> list[dict]:
                    lambda: None) for n in args.clients]
 
 
-def _bench_relay(d, backend, args) -> list[dict]:
+def _bench_tether(d, backend, args) -> list[dict]:
     rows = []
     for n in args.clients:  # a fresh edge and agent per level: its pool starts cold
         secret = secrets.token_hex(32)
         with _edge(d, "127.0.0.1:0", secret) as (edge, host, port):
-            agent = _python("-m", "panoengine.serve.relay.agent", "--target",
+            agent = _python("-m", "panoengine.serve.tether.agent", "--target",
                             f"127.0.0.1:{backend[1]}", env=_agent_env(d, host, port, secret))
             try:
                 _until(lambda: _idle(host, port, str(d / "ca.pem"), secret) >= K_MIN,
@@ -335,7 +335,7 @@ def _bench_outbound(d, backend, args) -> list[dict]:
         secret = secrets.token_hex(32)
         with _edge(d, f"{bridge}:0", secret) as (edge, host, port):
             env = _agent_env(d, host, port, secret)
-            (d / "relay.env").write_text("".join(  # the token and CA stay off argv
+            (d / "tether.env").write_text("".join(  # the token and CA stay off argv
                 f"export {k}='{v}'\n" for k, v in env.items()))
             _run("docker", "rm", "-f", OUTBOUND)
             try:
@@ -346,12 +346,12 @@ def _bench_outbound(d, backend, args) -> list[dict]:
                      "-v", f"{d}:/bench:ro", "-e", "PYTHONPATH=/src",
                      *(["--cap-add", "NET_ADMIN"] if args.rtt_ms else []), IMAGE, "sh", "-c",
                      f"apk add --no-cache python3{' py3-uvloop' * UVLOOP} >/dev/null && "
-                     f"{netem}. /bench/relay.env && "
-                     f"(python3 /src/scripts/relay_bench.py --role backend --port 8443 "
+                     f"{netem}. /bench/tether.env && "
+                     f"(python3 /src/scripts/tether_bench.py --role backend --port 8443 "
                      f"--tokens {args.tokens} --token-bytes {args.token_bytes} "
                      f"--token-delay {args.token_delay} "
                      f"--cert /bench/{NAME}.pem --key /bench/{NAME}.key &) && "
-                     "exec python3 -m panoengine.serve.relay.agent --target 127.0.0.1:8443")
+                     "exec python3 -m panoengine.serve.tether.agent --target 127.0.0.1:8443")
                 assert not _run("docker", "port", OUTBOUND).strip(), "a port is published"
                 _until(lambda: _idle(host, port, str(d / "ca.pem"), secret) >= K_MIN,
                        what="containerized agent")
@@ -390,7 +390,7 @@ def main() -> None:
     p.add_argument("--token-delay", type=float, default=0.02,
                    help="seconds between events (0: as fast as possible)")
     p.add_argument("--workers", type=int, default=4, help="client processes")
-    p.add_argument("--paths", default="direct,relay,ssh,outbound")
+    p.add_argument("--paths", default="direct,tether,ssh,outbound")
     p.add_argument("--rtt-ms", type=float, default=0,
                    help="outbound: delay the container's packets, so the edge-agent leg "
                         "has this round trip")
@@ -400,7 +400,7 @@ def main() -> None:
                              args.token_delay))
         return
     print(f"edge and agent event loop: {'uvloop' if UVLOOP else 'asyncio'}", flush=True)
-    with tempfile.TemporaryDirectory(prefix="relay-bench-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tether-bench-") as tmp:
         d = Path(tmp)
         _certs(d)
         port = _free_port()
@@ -411,7 +411,7 @@ def main() -> None:
                        stdout=subprocess.PIPE, text=True)
         try:
             assert proc.stdout.readline().strip() == "READY"
-            benches = {"direct": _bench_direct, "relay": _bench_relay, "ssh": _bench_ssh,
+            benches = {"direct": _bench_direct, "tether": _bench_tether, "ssh": _bench_ssh,
                        "outbound": _bench_outbound}
             results = {}
             for path in args.paths.split(","):

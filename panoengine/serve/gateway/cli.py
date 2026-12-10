@@ -5,11 +5,11 @@
 #   python -m panoengine.serve.gateway --port 8800 \
 #       --targets http://127.0.0.1:8801,http://127.0.0.1:8802
 # With a backend command after `--` it runs co-located (see colocated.py).
-# With PANOFABRIC_RELAY_HOST, _NAME and _TOKEN set it runs in relay mode: it binds
-# 127.0.0.1 only and a relay agent (panoengine/serve/relay) holds connections out to the
-# relay edge, which hands it the endpoint's clients (see launch_from). With
-# PANOFABRIC_GATEWAY_RELAY_SUFFIX and _DIAL set it reaches the replicas under that suffix
-# through the relay (tls.py); both modes may be on at once.
+# With PANOFABRIC_TETHER_HOST, _NAME and _TOKEN set it runs in tether mode: it binds
+# 127.0.0.1 only and a tether agent (panoengine/serve/tether) holds connections out to the
+# tether edge, which hands it the endpoint's clients (see launch_from). With
+# PANOFABRIC_GATEWAY_TETHER_SUFFIX and _DIAL set it reaches the replicas under that suffix
+# through the tether (tls.py); both modes may be on at once.
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
 from panoengine.serve.gateway.colocated import (
     serve_with_backend,
     split_backend_argv,
-    start_relay,
+    start_tether,
 )
 from panoengine.serve.gateway.cost import PRICES_ENV, Prices, parse_prices
 from panoengine.serve.gateway.fleet import LoadBy
@@ -37,18 +37,18 @@ from panoengine.serve.gateway.prefix import PREFIX_CHARS
 from panoengine.serve.gateway.rewrite import Rewrites, rewrites_from
 from panoengine.serve.gateway.sessions import AGENT_HEADERS
 from panoengine.serve.gateway.tls import (
-    RELAY_SUFFIX_ENV,
+    TETHER_SUFFIX_ENV,
     TLS_CHAIN_ENV,
     TLS_KEY_ENV,
     UPSTREAM_CA_ENV,
-    RelayTargets,
+    TetherTargets,
     ServedCert,
-    relay_targets_from,
+    tether_targets_from,
     served_from,
     upstream_from,
 )
-from panoengine.serve.relay.agent import Config as RelayConfig
-from panoengine.serve.relay.agent import config_from as relay_config_from
+from panoengine.serve.tether.agent import Config as TetherConfig
+from panoengine.serve.tether.agent import config_from as tether_config_from
 
 logger = logging.getLogger(__name__)
 
@@ -131,8 +131,8 @@ def _rewrites(p: argparse.ArgumentParser, env: Mapping[str, str]) -> Rewrites:
         p.error(str(err))
 
 
-async def _serve(host: str, port: int, gw: Gateway, relay: RelayConfig | None = None) -> None:
-    agent, runner = start_relay(relay, port), None
+async def _serve(host: str, port: int, gw: Gateway, tether: TetherConfig | None = None) -> None:
+    agent, runner = start_tether(tether, port), None
     try:
         runner = await bind(host, port, gw)
         await asyncio.Event().wait()
@@ -146,21 +146,21 @@ async def _serve(host: str, port: int, gw: Gateway, relay: RelayConfig | None = 
 @dataclass(frozen=True)
 class Launch:
     """What a command line asks for: where to listen, the gateway, the backend
-    command to run co-located (None when there is none), and the relay agent's settings
-    (None: not relayed)."""
+    command to run co-located (None when there is none), and the tether agent's settings
+    (None: not tethered)."""
 
     host: str
     port: int
     gateway: Gateway
     backend: list[str] | None
-    relay: RelayConfig | None = None
+    tether: TetherConfig | None = None
 
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m panoengine.serve.gateway",
                                 description="distributed-inference gateway")
     p.add_argument("--host", default="0.0.0.0",
-                   help="where to listen; 127.0.0.1 whatever is given in relay mode")
+                   help="where to listen; 127.0.0.1 whatever is given in tether mode")
     p.add_argument("--port", type=int, default=8800)
     p.add_argument("--targets", required=True,
                    help="comma-separated backend base URLs")
@@ -245,42 +245,42 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         upstream_tls=upstream_from(env),
         agent_headers=_agent_headers(p, args, env),
         load_by=_load_by(p, args, env),
-        relay_targets=_relay_targets(p, env),
+        tether_targets=_tether_targets(p, env),
     )
-    relay = _relay(p, env, gw)
-    return Launch("127.0.0.1" if relay else args.host, args.port, gw, backend, relay)
+    tether = _tether(p, env, gw)
+    return Launch("127.0.0.1" if tether else args.host, args.port, gw, backend, tether)
 
 
-def _relay(p: argparse.ArgumentParser, env: Mapping[str, str],
-           gw: Gateway) -> RelayConfig | None:
-    """Relay mode's settings (None: off), and the `relay` capability when on. Exits
+def _tether(p: argparse.ArgumentParser, env: Mapping[str, str],
+           gw: Gateway) -> TetherConfig | None:
+    """Tether mode's settings (None: off), and the `tether` capability when on. Exits
     naming what is missing when only some are set, and when the gateway serves no TLS:
-    the relay routes clients by the server name in their TLS handshake."""
+    the tether routes clients by the server name in their TLS handshake."""
     try:
-        relay = relay_config_from(env)
+        tether = tether_config_from(env)
     except ValueError as err:
         p.error(str(err))
-    if relay is None:
+    if tether is None:
         return None
     if gw.tls is None:
-        p.error(f"relay mode needs the gateway's TLS ({TLS_KEY_ENV} and {TLS_CHAIN_ENV})")
-    gw.capabilities = (*gw.capabilities, "relay")
-    return relay
+        p.error(f"tether mode needs the gateway's TLS ({TLS_KEY_ENV} and {TLS_CHAIN_ENV})")
+    gw.capabilities = (*gw.capabilities, "tether")
+    return tether
 
 
-def _relay_targets(p: argparse.ArgumentParser, env: Mapping[str, str]) -> RelayTargets | None:
-    """Where replicas reached through the relay are dialed (tls.py), None when not set.
+def _tether_targets(p: argparse.ArgumentParser, env: Mapping[str, str]) -> TetherTargets | None:
+    """Where replicas reached through the tether are dialed (tls.py), None when not set.
     Exits naming what is wrong: only one of the two variables set, a dial list that does
-    not read, or no replica CA (the relay routes by the name in a TLS handshake, so a
-    relayed replica is reached over TLS, and checked by that CA)."""
+    not read, or no replica CA (the tether routes by the name in a TLS handshake, so a
+    tethered replica is reached over TLS, and checked by that CA)."""
     try:
-        relay = relay_targets_from(env)
+        tether = tether_targets_from(env)
     except ValueError as err:
         p.error(str(err))
-    if relay and not env.get(UPSTREAM_CA_ENV):
-        p.error(f"{RELAY_SUFFIX_ENV} needs {UPSTREAM_CA_ENV}: relayed replicas are "
+    if tether and not env.get(UPSTREAM_CA_ENV):
+        p.error(f"{TETHER_SUFFIX_ENV} needs {UPSTREAM_CA_ENV}: tethered replicas are "
                 "reached over TLS")
-    return relay
+    return tether
 
 
 def _served(p: argparse.ArgumentParser, env: Mapping[str, str]) -> ServedCert | None:
@@ -319,10 +319,10 @@ def main() -> None:
     launch = launch_from(sys.argv[1:], os.environ)
     if launch.backend:
         sys.exit(asyncio.run(serve_with_backend(launch.host, launch.port, launch.gateway,
-                                                launch.backend, relay=launch.relay)))
+                                                launch.backend, tether=launch.tether)))
     started = time.monotonic()
     try:
-        asyncio.run(_serve(launch.host, launch.port, launch.gateway, launch.relay))
+        asyncio.run(_serve(launch.host, launch.port, launch.gateway, launch.tether))
     except KeyboardInterrupt:
         logger.info("gateway shutting down after %.0fs",
                     time.monotonic() - started)

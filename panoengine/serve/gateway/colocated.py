@@ -12,6 +12,12 @@
 # the child exited 0), and on SIGTERM/SIGINT stops the child and exits 128+signal
 # (never 0: a serving process never finishes on its own). The child gets the
 # gateway's environment minus the gateway's own secrets.
+#
+# A prefill/decode split on one machine (disagg.py) runs two children: the decode
+# server (after `--`) and the prefill server (`--prefill-backend`), started together
+# on their own GPUs (`--gpu-split P,D`: the first P GPUs this process sees prefill,
+# the next D decode). The gateway binds once both are healthy and goes when either
+# child exits.
 
 from __future__ import annotations
 
@@ -24,6 +30,7 @@ import aiohttp
 from aiohttp import web
 
 from panoengine.serve.gateway.app import Gateway, bind
+from panoengine.serve.gateway.disagg import split_devices
 from panoengine.serve.gateway.fleet import PROBE_TIMEOUT_S
 from panoengine.serve.gateway.tls import TLS_KEY_ENV
 
@@ -64,8 +71,13 @@ async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
 
 
 async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[str],
-                              *, poll_s: float = _BACKEND_POLL_S) -> int:
-    """Co-located mode (see the module comment). Returns the exit code."""
+                              *, prefill: list[str] | None = None,
+                              gpu_split: tuple[int, int] | None = None,
+                              poll_s: float = _BACKEND_POLL_S) -> int:
+    """Co-located mode (see the module comment): `backend` serves gw's first target;
+    `prefill`, when given, its first prefill target, with `gpu_split` (prefill GPUs,
+    decode GPUs) dividing this process's GPUs between the two. Returns the exit
+    code."""
     loop = asyncio.get_running_loop()
     stopped: asyncio.Future[int] = loop.create_future()  # -> the signal number
 
@@ -73,27 +85,39 @@ async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[st
         if not stopped.done():
             stopped.set_result(sig)
 
-    # Before the child exists, so a teardown during the model download can't
-    # kill the gateway and orphan the backend.
+    # Before the children exist, so a teardown during the model download can't
+    # kill the gateway and orphan a backend.
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, on_signal, sig)
     env = {k: v for k, v in os.environ.items() if k not in _GATEWAY_SECRETS}
-    child = await asyncio.create_subprocess_exec(*backend, env=env)
-    exited = asyncio.ensure_future(child.wait())
-    ready = asyncio.ensure_future(_until_healthy(gw, gw.targets[0], poll_s))
+    # (command, its environment, the target whose /health says it is ready)
+    plan = [(backend, env, gw.targets[0])]
+    if prefill is not None:
+        if gw.prefill is None:
+            raise ValueError("a prefill backend needs prefill targets")
+        plan.append((prefill, env, gw.prefill.fleet.targets[0]))
+        if gpu_split is not None:
+            pre, dec = split_devices(os.environ.get("CUDA_VISIBLE_DEVICES"), *gpu_split)
+            plan = [(plan[0][0], {**env, "CUDA_VISIBLE_DEVICES": dec}, plan[0][2]),
+                    (plan[1][0], {**env, "CUDA_VISIBLE_DEVICES": pre}, plan[1][2])]
+    children = [await asyncio.create_subprocess_exec(*argv, env=e) for argv, e, _ in plan]
+    exits = [asyncio.ensure_future(c.wait()) for c in children]
+    ready = asyncio.ensure_future(asyncio.gather(
+        *(_until_healthy(gw, target, poll_s) for _, _, target in plan)))
     runner: web.AppRunner | None = None
     try:
-        await asyncio.wait({exited, stopped, ready},
-                           return_when=asyncio.FIRST_COMPLETED)
-        if not (exited.done() or stopped.done()):
+        await asyncio.wait({*exits, stopped, ready}, return_when=asyncio.FIRST_COMPLETED)
+        if not (any(e.done() for e in exits) or stopped.done()):
             ready.result()  # re-raise if the poll itself broke: never bind blind
             # proven healthy just now: don't make the first requests wait for
             # the health loop to find that out again
             gw.healthy[gw.targets[0]] = True
+            if gw.prefill is not None and prefill is not None:
+                gw.prefill.fleet.healthy[gw.prefill.fleet.targets[0]] = True
             runner = await bind(host, port, gw)
-            await asyncio.wait({exited, stopped},
-                               return_when=asyncio.FIRST_COMPLETED)
-        if not exited.done():
+            await asyncio.wait({*exits, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        child = next((c for c, e in zip(children, exits) if e.done()), None)
+        if child is None:
             logger.info("signalled: stopping the backend")
             return 128 + stopped.result()
         code = child.returncode
@@ -104,11 +128,12 @@ async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[st
     finally:
         ready.cancel()
         stopped.cancel()
-        if child.returncode is None:
-            child.terminate()
-            if not (await asyncio.wait({exited}, timeout=_BACKEND_STOP_S))[0]:
-                child.kill()
-                await exited
+        for child, exited in zip(children, exits):
+            if child.returncode is None:
+                child.terminate()
+                if not (await asyncio.wait({exited}, timeout=_BACKEND_STOP_S))[0]:
+                    child.kill()
+                    await exited
         if runner is not None:
             await runner.cleanup()
         await gw.close()

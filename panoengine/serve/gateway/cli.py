@@ -5,6 +5,8 @@
 #   python -m panoengine.serve.gateway --port 8800 \
 #       --targets http://127.0.0.1:8801,http://127.0.0.1:8802
 # With a backend command after `--` it runs co-located (see colocated.py).
+# A prefill/decode split (disagg.py): --prefill-targets, and co-located
+# --prefill-backend "<command>" with --gpu-split P,D.
 
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ import json
 import logging
 import os
 import resource
+import shlex
 import ssl
 import sys
 import time
@@ -130,6 +133,8 @@ class Launch:
     port: int
     gateway: Gateway
     backend: list[str] | None
+    prefill: list[str] | None = None   # the co-located prefill server (disagg.py)
+    gpu_split: tuple[int, int] | None = None   # its GPUs, then the decode server's
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -176,6 +181,17 @@ def _parser() -> argparse.ArgumentParser:
                    help="on: a coding agent's session headers (Claude Code, Codex, "
                         "OpenCode) keep its requests on one replica, as X-Session-ID "
                         "does (env PANOFABRIC_GATEWAY_AGENT_SESSIONS)")
+    p.add_argument("--prefill-targets", default="",
+                   help="comma-separated base URLs of the servers that PREFILL for a "
+                        "prefill/decode split; --targets then decode (both started "
+                        "with vLLM's NixlConnector)")
+    p.add_argument("--prefill-backend", default="",
+                   help="co-located: the prefill server's command, one shell-quoted "
+                        "string (it serves the first --prefill-targets)")
+    p.add_argument("--gpu-split", default="",
+                   help="co-located with --prefill-backend: P,D: the prefill server "
+                        "takes the first P GPUs this process sees, the decode server "
+                        "the next D")
     p.add_argument("--load-by", default="requests",
                    help="what a replica's load counts when routing: requests in flight, "
                         "or their size (body bytes) (env PANOFABRIC_GATEWAY_LOAD_BY)")
@@ -190,6 +206,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
     args = p.parse_args(gateway_argv)
     if backend == []:
         p.error("nothing after `--`: give the backend command to run")
+    prefill, gpu_split = _prefill(p, args, backend)
     prefix_chars = _prefix_chars(p, args, env)
     prices = _prices(p, env)
     rewrites = _rewrites(p, env)
@@ -220,8 +237,32 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         upstream_tls=upstream_from(env),
         agent_headers=_agent_headers(p, args, env),
         load_by=_load_by(p, args, env),
+        prefill_targets=[t for t in args.prefill_targets.split(",") if t.strip()],
     )
-    return Launch(args.host, args.port, gw, backend)
+    return Launch(args.host, args.port, gw, backend, prefill, gpu_split)
+
+
+def _prefill(p: argparse.ArgumentParser, args: argparse.Namespace,
+             backend: list[str] | None) -> tuple[list[str] | None, tuple[int, int] | None]:
+    """The co-located prefill server's command and the GPU split (disagg.py)."""
+    if args.gpu_split and not args.prefill_backend:
+        p.error("--gpu-split needs --prefill-backend")
+    if not args.prefill_backend:
+        return None, None
+    if backend is None:
+        p.error("--prefill-backend runs co-located: give the decode server after `--`")
+    if not args.prefill_targets.strip():
+        p.error("--prefill-backend needs --prefill-targets (where it listens)")
+    gpu_split = None
+    if args.gpu_split:
+        try:
+            pre, dec = (int(n) for n in args.gpu_split.split(","))
+        except ValueError:
+            p.error(f"--gpu-split must be P,D (two GPU counts), not {args.gpu_split!r}")
+        if pre < 1 or dec < 1:
+            p.error(f"--gpu-split needs at least one GPU on each side, not {args.gpu_split!r}")
+        gpu_split = (pre, dec)
+    return shlex.split(args.prefill_backend), gpu_split
 
 
 def _served(p: argparse.ArgumentParser, env: Mapping[str, str]) -> ServedCert | None:
@@ -260,7 +301,8 @@ def main() -> None:
     launch = launch_from(sys.argv[1:], os.environ)
     if launch.backend:
         sys.exit(asyncio.run(serve_with_backend(launch.host, launch.port, launch.gateway,
-                                                launch.backend)))
+                                                launch.backend, prefill=launch.prefill,
+                                                gpu_split=launch.gpu_split)))
     started = time.monotonic()
     try:
         asyncio.run(_serve(launch.host, launch.port, launch.gateway))

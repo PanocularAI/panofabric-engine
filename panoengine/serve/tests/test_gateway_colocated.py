@@ -42,7 +42,8 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 names = ("PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET",
          "PANOFABRIC_GATEWAY_TLS_KEY", "VLLM_API_KEY")
 with open(os.path.join(d, "env.tmp"), "w") as f:
-    json.dump({"pid": os.getpid(), "has": {n: n in os.environ for n in names}}, f)
+    json.dump({"pid": os.getpid(), "has": {n: n in os.environ for n in names},
+               "gpus": os.environ.get("CUDA_VISIBLE_DEVICES")}, f)
 os.rename(os.path.join(d, "env.tmp"), os.path.join(d, "env.json"))
 while not os.path.exists(os.path.join(d, "exit")):
     time.sleep(0.02)
@@ -108,6 +109,43 @@ def test_colocated_gateway_binds_only_once_the_backend_is_healthy(tmp_path):
         await _until(lambda: _listening(port))
 
     _colocated(tmp_path, scenario)
+
+
+def test_split_runs_both_servers_on_their_gpus_and_binds_once_both_are_healthy(
+        tmp_path, monkeypatch):
+    """A prefill/decode split on one machine (disagg.py)."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,7")
+    dec_dir, pre_dir = tmp_path / "d", tmp_path / "p"
+    dec_dir.mkdir()
+    pre_dir.mkdir()
+
+    async def main() -> None:
+        port, dec_port, pre_port = _free_port(), _free_port(), _free_port()
+        gw = Gateway([f"http://127.0.0.1:{dec_port}"],
+                     prefill_targets=[f"http://127.0.0.1:{pre_port}"])
+        task = asyncio.create_task(serve_with_backend(
+            "127.0.0.1", port, gw, _stub(dec_dir, dec_port), prefill=_stub(pre_dir, pre_port),
+            gpu_split=(1, 1), poll_s=0.05))
+        try:
+            await _until(lambda: (dec_dir / "env.json").exists()
+                         and (pre_dir / "env.json").exists())
+            assert json.loads((dec_dir / "env.json").read_text())["gpus"] == "7"
+            assert json.loads((pre_dir / "env.json").read_text())["gpus"] == "4"
+            (dec_dir / "healthy").touch()
+            await asyncio.sleep(0.3)
+            assert not _listening(port)   # the prefill server is not up yet
+            (pre_dir / "healthy").touch()
+            await _until(lambda: _listening(port))
+            (pre_dir / "exit").write_text("3")   # either child going takes the gateway
+            assert await asyncio.wait_for(task, 10) == 3
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            for d in (dec_dir, pre_dir):
+                if not (d / "exit").exists():
+                    (d / "exit").write_text("0")
+
+    asyncio.run(main())
 
 
 def test_colocated_backend_does_not_inherit_the_gateway_secrets(tmp_path, monkeypatch):

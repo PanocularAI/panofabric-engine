@@ -257,7 +257,8 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "request-id", "upstream-guard", "budget-block",
                                         "latency", "cost", "cached-usage", "priority-tiers",
                                         "adapter-metering", "tls", "splice-tools",
-                                        "chat-templates", "probe", "prefix-routing"]
+                                        "chat-templates", "answer-checks", "probe",
+                                        "prefix-routing"]
 
     _run(scenario)
 

@@ -21,10 +21,12 @@
 #
 # TLS (tls.py): launched with a key and a chain, the gateway serves HTTPS from its first
 # bind and takes a newer chain for the same key on PUT /gateway/tls/chain (admin token);
-# launched with a CA, it reaches https:// backends only if that CA signed them.
+# launched with a CA, it reaches https:// backends only if that CA signed them. Launched
+# with tether targets, it reaches the replicas under their suffix through the tether.
 #
 # Usage: every forwarded request is metered per (key, served model) — see
-# metering.py — and the control plane pulls the counters from GET /gateway/usage.
+# metering.py, and answers.py for what each finished answer looked like — and the
+# control plane pulls the counters from GET /gateway/usage.
 # The admin token (the control plane's own credential) may also call /v1/*: its
 # GETs (the dashboard's model/metrics panels) are not metered, and anything else
 # it sends is the dashboard / CLI playground, metered under `_playground`.
@@ -91,6 +93,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
+from panoengine.serve.gateway.answers import AnswerCheck, offered_tools, tally
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
@@ -108,11 +111,17 @@ from panoengine.serve.gateway.rewrite import Rewrites
 from panoengine.serve.gateway.routes import (
     CLIENT_HEADERS,
     FORWARDED,
+    GENERATION_ROUTES,
     forwarded,
     scheduled,
 )
 from panoengine.serve.gateway.sessions import session_of
-from panoengine.serve.gateway.tls import MAX_CHAIN_BYTES, ServedCert
+from panoengine.serve.gateway.tls import (
+    MAX_CHAIN_BYTES,
+    TetherResolver,
+    TetherTargets,
+    ServedCert,
+)
 from panoengine.serve.metering import (
     Counts,
     SseUsageFilter,
@@ -160,6 +169,8 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # the engine ships chat templates, which vLLM is served with by
                 # name (serve/vllm_server.py)
                 "chat-templates",
+                # usage counters say what finished answers looked like (answers.py)
+                "answer-checks",
                 # POST /gateway/probe: one chat request to every replica (probe.py)
                 "probe")
 
@@ -217,10 +228,12 @@ def request_ids(request: web.Request) -> tuple[str, str]:
     return fresh, fresh
 
 
-def _uncapped_session(upstream_tls: ssl.SSLContext | None) -> aiohttp.ClientSession:
-    """A session to the backends; https:// ones are checked with `upstream_tls` (tls.py)."""
-    return aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(limit=0, ssl=upstream_tls or True))
+def _uncapped_session(upstream_tls: ssl.SSLContext | None,
+                      tether: TetherTargets | None = None) -> aiohttp.ClientSession:
+    """A session to the backends; https:// ones are checked with `upstream_tls`, and
+    tethered ones dialed through the tether (tls.py)."""
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(
+        limit=0, ssl=upstream_tls or True, resolver=TetherResolver(tether) if tether else None))
 
 
 async def _read_up_to(content: aiohttp.StreamReader, limit: int,
@@ -246,6 +259,7 @@ class _Upstream:
     strip: Strip   # the stream usage asked for on the client's behalf
     path: str   # the route: whether its answer is timed (see latency.py)
     prices: Prices | None   # set when the answer reports its cost (metered only)
+    tools: frozenset[str]   # the tools the request offered (answers.py)
 
 
 @dataclass(frozen=True)
@@ -262,10 +276,12 @@ class _Failed:
 
 
 async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
-                        counts: Counts, *, strip: Strip, prices: Prices | None) -> None:
+                        counts: Counts, *, strip: Strip, prices: Prices | None,
+                        check: AnswerCheck | None) -> None:
     """An event stream to the client, its usage record picked up on the way (and
-    priced, with `prices`)."""
-    sse = SseUsageFilter(strip=strip, price=prices.cost if prices else None)
+    priced, with `prices`), and its events shown to `check`."""
+    sse = SseUsageFilter(strip=strip, price=prices.cost if prices else None,
+                         watch=check.event if check else None)
     ended = False
     try:
         async for chunk in chunks:
@@ -277,6 +293,8 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
     finally:
         if ended and sse.usage is not None:
             counts.add_usage(sse.usage)
+            if check is not None:
+                tally(counts, check, sse.usage)
         else:
             # Cut off before its final usage: the tokens its chunks' running usage
             # counted until then (none without it; a usage such as Anthropic's
@@ -287,20 +305,16 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
 
 
 async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
-                      counts: Counts, *, content_type: str, usage: dict | None) -> None:
+                      counts: Counts, *, content_type: str, usage: dict | None,
+                      check: AnswerCheck | None) -> None:
     """A whole body to the client, its usage record read from it at the end (`usage`
-    when the gateway read it already, pricing the answer)."""
+    when the gateway read it already, pricing the answer), and shown to `check`."""
     ended = False
     try:
-        if usage is not None:
-            async for chunk in chunks:
-                await resp.write(chunk)
-            counts.add_usage(usage)
-            ended = True
-            return
         # Only a JSON body can hold a usage record; a body over the limit is
         # dropped from the tee for good, never patched together from what's left.
-        kept = bytearray() if content_type == "application/json" else None
+        tee = content_type == "application/json" and (usage is None or check is not None)
+        kept = bytearray() if tee else None
         async for chunk in chunks:
             await resp.write(chunk)
             if kept is not None:
@@ -308,8 +322,13 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                     kept += chunk
                 else:
                     kept = None
-        if kept and (usage := usage_from_json(bytes(kept))):
+        if usage is None and kept:
+            usage = usage_from_json(bytes(kept))
+        if usage:
             counts.add_usage(usage)
+            if check is not None and kept:
+                check.body(bytes(kept))
+                tally(counts, check, usage)
         ended = True
     finally:
         if not ended:   # cut off: its usage record never got through
@@ -366,7 +385,7 @@ class Gateway:
                  prices: Prices | None = None, rewrites: Rewrites = Rewrites(),
                  tls: ServedCert | None = None, upstream_tls: ssl.SSLContext | None = None,
                  agent_headers: tuple[tuple[str, str | None], ...] = (),
-                 load_by: LoadBy = "requests",
+                 load_by: LoadBy = "requests", tether_targets: TetherTargets | None = None,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -395,6 +414,8 @@ class Gateway:
         self.prefix_chars = max(0, prefix_chars)
         self.capabilities = ((*CAPABILITIES, "prefix-routing") if self.prefix_chars
                              else CAPABILITIES)
+        if tether_targets:  # replicas reached through the tether (tls.py)
+            self.capabilities = (*self.capabilities, "tether-targets")
         self.prices = prices   # None: answers carry no cost
         self.rewrites = rewrites
         # The coding agents' session headers read (sessions.py; empty: X-Session-ID only).
@@ -406,6 +427,7 @@ class Gateway:
         # The TLS it serves (None: plain HTTP) and checks its backends with (tls.py).
         self.tls = tls
         self._upstream_tls = upstream_tls
+        self._tether_targets = tether_targets
         # Proxying, and probes + scrapes: separate pools (see _http).
         self._session: aiohttp.ClientSession | None = None
         self._probe_session: aiohttp.ClientSession | None = None
@@ -456,14 +478,14 @@ class Gateway:
         connections: admission (max_inflight) is the cap, and a pool limit would
         queue requests behind each other, and anything sharing it behind them."""
         if self._session is None or self._session.closed:
-            self._session = _uncapped_session(self._upstream_tls)
+            self._session = _uncapped_session(self._upstream_tls, self._tether_targets)
         return self._session
 
     def probe_http(self) -> aiohttp.ClientSession:
         """Health probes' and metrics scrapes' own session, so a busy fleet's
         requests never hold them up."""
         if self._probe_session is None or self._probe_session.closed:
-            self._probe_session = _uncapped_session(self._upstream_tls)
+            self._probe_session = _uncapped_session(self._upstream_tls, self._tether_targets)
         return self._probe_session
 
     async def close(self) -> None:
@@ -576,7 +598,8 @@ class Gateway:
         prices = (self.prices.for_tier(entry.tier)
                   if self.prices is not None and counts is not None else None)
         upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), body,
-                             counts, strip, request.path, prices)
+                             counts, strip, request.path, prices,
+                             offered_tools(request.path, req))
         with self.fleet.keyed(prefix):   # entered with no await since the pick
             return await self._with_retries(request, target, upstream, session=session,
                                             cap=cap)
@@ -777,11 +800,14 @@ class Gateway:
             async for chunk in chunks:
                 await resp.write(chunk)
             return
+        check = (AnswerCheck(up.path, up.tools)
+                 if 200 <= upstream.status < 300 and up.path in GENERATION_ROUTES else None)
         if upstream.content_type == "text/event-stream":
-            await _relay_stream(chunks, resp, counts, strip=up.strip, prices=up.prices)
+            await _relay_stream(chunks, resp, counts, strip=up.strip, prices=up.prices,
+                                check=check)
         else:
             await _relay_body(chunks, resp, counts, content_type=upstream.content_type,
-                              usage=usage)
+                              usage=usage, check=check)
 
     # ---------------------------- admin ------------------------------ #
 

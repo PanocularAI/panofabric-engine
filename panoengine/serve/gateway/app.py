@@ -158,7 +158,10 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "splice-tools",
                 # the engine ships chat templates, which vLLM is served with by
                 # name (serve/vllm_server.py)
-                "chat-templates")
+                "chat-templates",
+                # replicas that report a GPU fault are held (fleet.py), shown in
+                # /gateway/health as draining with a `drain_reason`
+                "gpu-health")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -409,7 +412,8 @@ class Gateway:
         # Each replica's last good /metrics text (see handle_metrics).
         self._last_metrics: dict[str, str] = {}
         self.fleet = Fleet(targets, drain_s=drain_s, health_interval_s=health_interval_s,
-                           clock=clock, probe_http=self.probe_http, load_by=load_by)
+                           clock=clock, probe_http=self.probe_http, load_by=load_by,
+                           probe_headers=self._upstream_auth())
 
     # The fleet's state and routing, as callers of the gateway reach them.
 
@@ -790,7 +794,8 @@ class Gateway:
 
     async def handle_health(self, request: web.Request) -> web.Response:
         """Per-target detail (backend addresses) — the control plane's view. A
-        draining target is listed until it is dropped."""
+        draining target is listed until it is dropped; one held for a GPU fault
+        shows as draining, with the fault's code as `drain_reason`."""
         if (denied := self._require_admin(request)) is not None:
             return denied
         fleet = self.fleet
@@ -802,7 +807,9 @@ class Gateway:
             "key_set_hash": self.auth.set_hash,
             "targets": {t: {"healthy": fleet.healthy[t],
                             "inflight": fleet.inflight[t],
-                            "draining": t in fleet.draining,
+                            "draining": t in fleet.draining or t in fleet.held,
+                            "drain_reason": held.fault if (held := fleet.held.get(t))
+                            else None,
                             "latency": fleet.latency.report(t)}
                         for t in [*fleet.targets, *fleet.draining]},
             "requests": self.num_requests,
@@ -816,7 +823,8 @@ class Gateway:
     async def handle_public_health(self, request: web.Request) -> web.Response:
         """Liveness for monitors and load balancers: no backend detail."""
         del request
-        up = sum(self.fleet.healthy[t] for t in self.fleet.targets)
+        up = sum(self.fleet.healthy[t] and t not in self.fleet.held
+                 for t in self.fleet.targets)
         return web.json_response({"healthy_targets": up}, status=200 if up else 503)
 
     async def handle_metrics(self, request: web.Request) -> web.Response:
@@ -848,12 +856,13 @@ class Gateway:
         return web.Response(text=merge_metrics(parts) + self._router_metrics(known),
                             content_type="text/plain")
 
+    def _upstream_auth(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.upstream_key}"} if self.upstream_key else {}
+
     async def _scrape(self, target: str) -> str | None:
-        headers = ({"Authorization": f"Bearer {self.upstream_key}"}
-                   if self.upstream_key else {})
         try:
             async with self.probe_http().get(
-                f"{target}/metrics", headers=headers,
+                f"{target}/metrics", headers=self._upstream_auth(),
                 timeout=aiohttp.ClientTimeout(total=_SCRAPE_TIMEOUT_S),
             ) as resp:
                 return await resp.text() if resp.status == 200 else None
@@ -898,7 +907,18 @@ class Gateway:
                     f"{self.num_bad_request}"),
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
-                    f"panofabric_gateway_draining {len(self.fleet.draining)}"),
+                    "panofabric_gateway_draining "
+                    f"{len(self.fleet.draining.keys() | self.fleet.held.keys())}"),
+            *per_replica("panofabric_gateway_replica_draining", "gauge",
+                         "1 while the replica takes no new requests: drained by the "
+                         "control plane, or held for a GPU fault.",
+                         lambda t: int(t in self.fleet.draining or t in self.fleet.held)),
+            *single("panofabric_gateway_replica_gpu_fault", "gauge",
+                    "1 for each replica held for the GPU fault it reported "
+                    "(see serve/gpu_health.py).",
+                    *(f'panofabric_gateway_replica_gpu_fault{{replica='
+                      f'"{self.replica_label(t)}",fault="{h.fault}"}} 1'
+                      for t, h in self.fleet.held.items() if t in targets)),
             *self.fleet.latency.exposition({t: self.replica_label(t) for t in targets}),
         ]
         if self.prefix_chars:

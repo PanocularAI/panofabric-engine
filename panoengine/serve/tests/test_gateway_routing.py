@@ -631,7 +631,7 @@ def test_an_idle_draining_target_goes_at_once():
     async def scenario(s, base, gw, fleet):
         old, new = fleet
         body = await _push(s, base, [new.url], draining=[old.url])
-        assert body == {"targets": [new.url], "draining": []}
+        assert body == {"targets": [new.url], "draining": [], "weights": {new.url: 1.0}}
         assert old.url not in gw.inflight
 
     _run(scenario, lambda: [Backend("old"), Backend("new")])

@@ -260,6 +260,7 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "chat-templates", "answer-checks", "probe",
                                         "gpu-health",
                                         "goodput",
+                                        "target-weights",
                                         "prefix-routing"]
 
     _run(scenario)

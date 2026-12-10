@@ -123,6 +123,7 @@ def test_by_size_a_home_busier_by_more_than_the_slack_in_bytes_is_passed_over():
     assert gw.fleet.pick(prefix="p", size=100) == home
     gw.fleet.inflight_bytes[home] = PREFIX_SLACK * 100 + 1
     assert gw.fleet.pick(prefix="p", size=100) != home
+    gw.fleet._moved.clear()   # that spill moved "p": this checks the slack alone
     # a longer prompt has more cache to lose: the same load is within its slack
     assert gw.fleet.pick(prefix="p", size=1000) == home
 

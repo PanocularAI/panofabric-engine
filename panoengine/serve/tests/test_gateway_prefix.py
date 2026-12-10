@@ -15,6 +15,7 @@ import aiohttp
 import pytest
 
 from panoengine.serve.gateway import Gateway
+from panoengine.serve.gateway import fleet as fleet_module
 from panoengine.serve.gateway.cli import launch_from
 from panoengine.serve.gateway.fleet import PREFIX_SLACK
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
@@ -308,7 +309,8 @@ def test_a_key_with_a_request_in_flight_is_routed_least_loaded_until_it_ends():
     assert (gw.fleet.prefix_hits, gw.fleet.prefix_misses) == (2, 1)
 
 
-def test_an_unhealthy_home_hands_its_prefix_to_the_next_replica_and_back():
+def test_an_unhealthy_home_hands_its_prefix_to_a_replica_that_keeps_it():
+    """The stand-in holds the conversation's turns since, its old home does not."""
     gw = _fleet()
     home = gw.fleet.pick(prefix="p")
     gw.healthy[home] = False
@@ -316,7 +318,60 @@ def test_an_unhealthy_home_hands_its_prefix_to_the_next_replica_and_back():
     assert stand_in != home
     assert gw.fleet.pick(prefix="p") == stand_in
     gw.healthy[home] = True
+    assert gw.fleet.pick(prefix="p") == stand_in
+
+
+def test_a_key_that_spills_stays_where_it_went():
+    gw = _fleet()
+    home = gw.fleet.pick(prefix="p")
+    gw.inflight[home] = PREFIX_SLACK + 1
+    moved = gw.fleet.pick(prefix="p")
+    assert moved != home
+    gw.inflight[home] = 0
+    assert gw.fleet.pick(prefix="p") == moved   # not back to a home that missed a turn
+    assert (gw.fleet.prefix_hits, gw.fleet.prefix_misses) == (2, 1)
+
+
+def test_a_key_that_spills_back_to_its_rendezvous_home_is_forgotten():
+    gw = _fleet(2)
+    home = gw.fleet.pick(prefix="p")
+    other = next(t for t in gw.targets if t != home)
+    gw.inflight[home] = PREFIX_SLACK + 1
+    assert gw.fleet.pick(prefix="p") == other
+    gw.inflight.update({home: 0, other: PREFIX_SLACK + 1})
     assert gw.fleet.pick(prefix="p") == home
+    assert "p" not in gw.fleet._moved
+
+
+def test_a_moved_key_whose_replica_leaves_goes_back_to_its_rendezvous_home():
+    gw = _fleet()
+    home = gw.fleet.pick(prefix="p")
+    gw.inflight[home] = PREFIX_SLACK + 1
+    moved = gw.fleet.pick(prefix="p")
+    gw.inflight[home] = 0
+    gw.fleet.retarget([t for t in gw.targets if t != moved])
+    assert gw.fleet.pick(prefix="p") == home
+
+
+def test_a_shared_prefix_routed_least_loaded_does_not_move_its_key():
+    gw = _fleet()
+    home = gw.fleet.pick(prefix="p")
+    with gw.fleet.keyed("p"):
+        gw.inflight[home] = 1
+        assert gw.fleet.pick(prefix="p") != home
+        gw.inflight[home] = 0
+    assert not gw.fleet._moved
+
+
+def test_the_fleet_remembers_a_bounded_number_of_moves(monkeypatch):
+    monkeypatch.setattr(fleet_module, "MOVED_KEYS", 2)
+    gw = _fleet(2)
+    for key in ("a", "b", "c"):
+        home = gw.fleet.pick(prefix=key)
+        gw.inflight[home] = PREFIX_SLACK + 1
+        gw.fleet.pick(prefix=key)
+        gw.inflight[home] = 0
+    assert list(gw.fleet._moved) == ["b", "c"]
 
 
 # ------------------------------------------------------------- end to end -- #

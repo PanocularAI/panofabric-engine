@@ -53,7 +53,9 @@
 # saturated fleet; playground chats are not).
 #
 # Latency: each successful answer is timed per replica, streamed and non-streamed
-# apart (latency.py), for /gateway/health and /metrics.
+# apart (latency.py), for /gateway/health and /metrics. Goodput: each timed answer
+# that reports its tokens is judged against a first-token and a per-token target
+# (`--goodput-first-token-ms`, `--goodput-token-ms`; latency.py), for the same two.
 #
 # Prefix routing (on unless `--prefix-routing off`): a request without a session
 # goes to the replica that holds its prompt prefix while that replica's load allows
@@ -104,7 +106,7 @@ from panoengine.serve.gateway.keys import (
     KeyRateLimiter,
     KeyRing,
 )
-from panoengine.serve.gateway.latency import Kind, answer_kind
+from panoengine.serve.gateway.latency import Kind, Slo, answer_kind
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
 from panoengine.serve.gateway.probe import probe_body, probe_targets
 from panoengine.serve.gateway.rewrite import Rewrites
@@ -131,6 +133,7 @@ from panoengine.serve.metering import (
     compact_json,
     parse_json,
     usage_from_json,
+    usage_tokens,
 )
 
 logger = logging.getLogger(__name__)
@@ -175,7 +178,10 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "probe",
                 # replicas that report a GPU fault are held (fleet.py), shown in
                 # /gateway/health as draining with a `drain_reason`
-                "gpu-health")
+                "gpu-health",
+                # each timed answer judged against first-token and per-token
+                # targets (latency.py)
+                "goodput")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -280,9 +286,10 @@ class _Failed:
 
 async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                         counts: Counts, *, strip: Strip, prices: Prices | None,
-                        check: AnswerCheck | None) -> None:
+                        check: AnswerCheck | None) -> dict | None:
     """An event stream to the client, its usage record picked up on the way (and
-    priced, with `prices`), and its events shown to `check`."""
+    priced, with `prices`), and its events shown to `check`: that record, once the
+    stream ended."""
     sse = SseUsageFilter(strip=strip, price=prices.cost if prices else None,
                          watch=check.event if check else None)
     ended = False
@@ -293,6 +300,7 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
         if rest := sse.flush():
             await resp.write(rest)
         ended = True
+        return sse.usage
     finally:
         if ended and sse.usage is not None:
             counts.add_usage(sse.usage)
@@ -309,9 +317,10 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
 
 async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                       counts: Counts, *, content_type: str, usage: dict | None,
-                      check: AnswerCheck | None) -> None:
+                      check: AnswerCheck | None) -> dict | None:
     """A whole body to the client, its usage record read from it at the end (`usage`
-    when the gateway read it already, pricing the answer), and shown to `check`."""
+    when the gateway read it already, pricing the answer), and shown to `check`: that
+    record, if any."""
     ended = False
     try:
         # Only a JSON body can hold a usage record; a body over the limit is
@@ -333,6 +342,7 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                 check.body(bytes(kept))
                 tally(counts, check, usage)
         ended = True
+        return usage
     finally:
         if not ended:   # cut off: its usage record never got through
             counts.incomplete += 1
@@ -388,7 +398,8 @@ class Gateway:
                  prices: Prices | None = None, rewrites: Rewrites = Rewrites(),
                  tls: ServedCert | None = None, upstream_tls: ssl.SSLContext | None = None,
                  agent_headers: tuple[tuple[str, str | None], ...] = (),
-                 load_by: LoadBy = "requests", tether_targets: TetherTargets | None = None,
+                 load_by: LoadBy = "requests", slo: Slo = Slo(),
+                 tether_targets: TetherTargets | None = None,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -438,7 +449,7 @@ class Gateway:
         self._last_metrics: dict[str, str] = {}
         self.fleet = Fleet(targets, drain_s=drain_s, health_interval_s=health_interval_s,
                            clock=clock, probe_http=self.probe_http, load_by=load_by,
-                           probe_headers=self._upstream_auth())
+                           slo=slo, probe_headers=self._upstream_auth())
 
     # The fleet's state and routing, as callers of the gateway reach them.
 
@@ -736,8 +747,10 @@ class Gateway:
                     await resp.prepare(request)
                     if counts is not None and upstream.status >= 400:
                         counts.errors += 1
-                    await self._relay(upstream, resp, up, chunks, usage)
+                    usage = await self._relay(upstream, resp, up, chunks, usage)
                     await resp.write_eof()
+                    if kind is not None and usage is not None:
+                        self.fleet.judge(flight, kind, usage_tokens(usage)[1])
                     return resp
         except asyncio.CancelledError:
             # The client hung up (see the module comment) before its answer began:
@@ -788,6 +801,8 @@ class Gateway:
         relayed (not if the relay fails first)."""
         async for chunk in upstream.content.iter_any():
             flight.last_byte = self._clock()
+            if flight.first_byte is None:
+                flight.first_byte = flight.last_byte
             if kind == "stream":
                 self.fleet.observe(flight, kind)
                 kind = None   # timed at its first byte only
@@ -796,22 +811,23 @@ class Gateway:
             self.fleet.observe(flight, kind)
 
     async def _relay(self, upstream: aiohttp.ClientResponse, resp: web.StreamResponse,
-                     up: _Upstream, chunks: AsyncIterator[bytes], usage: dict | None) -> None:
+                     up: _Upstream, chunks: AsyncIterator[bytes],
+                     usage: dict | None) -> dict | None:
         """Copy the backend's body (`chunks`) to the client, picking up its usage
-        record (`usage` when it was read already)."""
+        record (`usage` when it was read already): that record, for a metered request
+        whose answer got through whole with one."""
         counts = up.counts
         if counts is None:
             async for chunk in chunks:
                 await resp.write(chunk)
-            return
+            return None
         check = (AnswerCheck(up.path, up.tools)
                  if 200 <= upstream.status < 300 and up.path in GENERATION_ROUTES else None)
         if upstream.content_type == "text/event-stream":
-            await _relay_stream(chunks, resp, counts, strip=up.strip, prices=up.prices,
-                                check=check)
-        else:
-            await _relay_body(chunks, resp, counts, content_type=upstream.content_type,
-                              usage=usage, check=check)
+            return await _relay_stream(chunks, resp, counts, strip=up.strip,
+                                       prices=up.prices, check=check)
+        return await _relay_body(chunks, resp, counts, content_type=upstream.content_type,
+                                 usage=usage, check=check)
 
     # ---------------------------- admin ------------------------------ #
 
@@ -839,8 +855,10 @@ class Gateway:
                             "draining": t in fleet.draining or t in fleet.held,
                             "drain_reason": held.fault if (held := fleet.held.get(t))
                             else None,
-                            "latency": fleet.latency.report(t)}
+                            "latency": fleet.latency.report(t),
+                            "goodput": fleet.goodput.report(t)}
                         for t in [*fleet.targets, *fleet.draining]},
+            "goodput_targets": fleet.goodput.targets_report(),
             "requests": self.num_requests,
             "rejected": self.num_rejected,
             "retries": self.num_retries,
@@ -949,6 +967,7 @@ class Gateway:
                       f'"{self.replica_label(t)}",fault="{h.fault}"}} 1'
                       for t, h in self.fleet.held.items() if t in targets)),
             *self.fleet.latency.exposition({t: self.replica_label(t) for t in targets}),
+            *self.fleet.goodput.exposition({t: self.replica_label(t) for t in targets}),
         ]
         if self.prefix_chars:
             lines += single(

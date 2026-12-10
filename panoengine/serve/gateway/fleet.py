@@ -16,7 +16,8 @@
 # targets, so a fleet change moves only the sessions of the replica that left).
 # A request with a prompt-prefix key (prefix.py) goes to its prefix's home: the
 # key's rendezvous winner among the healthy routable targets, whatever their load,
-# so its prefix cache hits. The home takes it when
+# so its prefix cache hits, or the replica the key moved to (below). The home takes
+# it when
 #   - no other request with the same key is in flight: a conversation sends its
 #     next turn only after the last one's answer, so a key with a request in flight
 #     is a prefix several clients share (examples before the question, a shared
@@ -26,6 +27,12 @@
 #     the least-loaded target that has room (at pick time).
 # Otherwise, and for every other request, the least-loaded one takes it, taking
 # turns when equally loaded. A retry is never sent by prefix (its home just failed).
+# A key whose home was passed over with nothing of its own in flight (the home too
+# busy, full or unhealthy) moves to the replica that took it: that replica now holds
+# the conversation's latest turn, so its next turn hits there, where going back would
+# compute that turn again (and keep spilling from a home rendezvous made too busy).
+# Up to MOVED_KEYS moves are remembered, least recently used forgotten first; a key
+# whose replica left, or is unhealthy, goes back to its rendezvous home.
 # Load is requests in flight, or with load by "size" the bytes of their bodies: the
 # gateway does not tokenize, and a body's size stands in for its prompt's length (the
 # prefill it may cost, the KV cache it holds while it runs). The slack is then
@@ -34,13 +41,25 @@
 # `POST /gateway/targets` may name targets to DRAIN: they take no new requests and
 # are dropped once their in-flight count reaches 0, or after 120 s (what is still
 # in flight then is ended, as it is for a target a push leaves out).
+#
+# GPU faults: each probe also reads the target's GET /gpu/health (serve/gpu_health.py;
+# an older replica's 404 says nothing). A target that reports a fault is HELD: it takes
+# no new requests, what it has in flight finishes, and what is still there after 120 s
+# is ended. It stays in `targets` (the control plane's list is not this gateway's to
+# change) and shows as draining with the fault's code in /gateway/health, so the
+# control plane replaces it and then drains it as it drains any target. A hold is
+# one-way: it ends only when the target is dropped. A faulty replica still answers
+# better than none: the last healthy target is never held (it is, on a later probe,
+# once another healthy one is there), and should every healthy target left be held,
+# they take requests again, nothing ended at their deadline.
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -48,7 +67,7 @@ from typing import Literal
 
 import aiohttp
 
-from panoengine.serve.gateway.latency import Kind, Latency
+from panoengine.serve.gateway.latency import Goodput, Kind, Latency, Slo
 
 logger = logging.getLogger(__name__)
 
@@ -60,9 +79,16 @@ _STALLED_S = 15.0
 PROBE_TIMEOUT_S = 4.0
 
 DRAIN_S = 120.0
+# The fault codes a replica's /gpu/health may report (serve/gpu_health.py); any other
+# answer says nothing. A report bigger than this is not read.
+GPU_FAULTS = frozenset({"gpu_lost", "gpu_ecc", "gpu_row_remap", "gpu_throttle"})
+_GPU_REPORT_LIMIT = 64 * 1024
 # How many more requests than the least-loaded target a prefix's home may have in
 # flight and still take one (see the module comment).
 PREFIX_SLACK = 4
+# How many moved prefix keys a fleet remembers (see the module comment): a key's
+# digest and a target's URL, about 200 bytes each.
+MOVED_KEYS = 65_536
 # What a target's load counts (see the module comment).
 LoadBy = Literal["requests", "size"]
 
@@ -74,17 +100,44 @@ def _rendezvous(session: str, target: str) -> bytes:
     return hashlib.sha256(f"{session}\0{target}".encode()).digest()
 
 
+@dataclass(frozen=True)
+class Held:
+    """A target held for a GPU fault: its code, the replica's words, and when what
+    it still has in flight is ended."""
+
+    fault: str
+    detail: str
+    deadline: float
+
+
+def gpu_fault(body: bytes) -> tuple[str, str] | None:
+    """(fault code, detail) from a replica's /gpu/health body, or None when it
+    reports none (healthy, unknown, or a body this gateway cannot read)."""
+    try:
+        report = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(report, dict) or report.get("state") != "unhealthy":
+        return None
+    fault, detail = report.get("fault"), report.get("detail")
+    if fault not in GPU_FAULTS:
+        return None
+    return fault, (detail if isinstance(detail, str) else "")[:300]
+
+
 @dataclass(eq=False)
 class InFlight:
     """One request in flight to a target: the deadline that ends it early (see
-    Fleet._end_requests), when it was sent, when its backend last sent it a byte, and
-    its size (its body's bytes: see the module comment)."""
+    Fleet._end_requests), when it was sent, when its backend last sent it a byte (and
+    its first body byte: None before one), and its size (its body's bytes: see the
+    module comment)."""
 
     target: str
     deadline: asyncio.Timeout
     started: float
     last_byte: float
     size: int = 0
+    first_byte: float | None = None
 
 
 class Fleet:
@@ -94,8 +147,10 @@ class Fleet:
     def __init__(self, targets: list[str], *, drain_s: float, health_interval_s: float,
                  clock: Callable[[], float],
                  probe_http: Callable[[], aiohttp.ClientSession],
-                 load_by: LoadBy = "requests") -> None:
+                 probe_headers: dict[str, str] | None = None,
+                 load_by: LoadBy = "requests", slo: Slo = Slo()) -> None:
         self.drain_s = drain_s
+        self._probe_headers = probe_headers or {}   # /gpu/health sits behind the key guard
         self.load_by = load_by
         self.health_interval_s = health_interval_s
         self._clock = clock   # monotonic seconds: drain deadlines, last bytes
@@ -107,15 +162,21 @@ class Fleet:
         self.healthy: dict[str, bool] = {}
         # Draining target -> when it is dropped whatever is still in flight.
         self.draining: dict[str, float] = {}
+        # Targets held for a GPU fault (see the module comment), and those a fault
+        # could not hold because no other target could take their requests.
+        self.held: dict[str, Held] = {}
+        self._spared: set[str] = set()
         self._turn = 0   # rotates picks among equally loaded targets
         # Picks by prefix that went to the prefix's home, and those that did not.
         self.prefix_hits = 0
         self.prefix_misses = 0
         self._keyed: Counter[str] = Counter()   # requests in flight per prefix key
+        self._moved: OrderedDict[str, str] = OrderedDict()   # key -> where it moved
         # Requests in flight per target, and its failed health probes in a row.
         self._requests: dict[str, set[InFlight]] = {}
         self._misses: dict[str, int] = {}
         self.latency = Latency(clock)   # per target, kept while it is known
+        self.goodput = Goodput(clock, slo)   # likewise
         self.retarget(targets)
 
     def retarget(self, targets: list[str],
@@ -153,8 +214,14 @@ class Fleet:
         self.finish_drains()
 
     def finish_drains(self) -> None:
-        """Drop every draining target that has nothing in flight or ran out of time."""
+        """Drop every draining target that has nothing in flight or ran out of time;
+        end what a held target still has in flight past its deadline (unless it is
+        all that is left to route to)."""
         now = self._clock()
+        if self._serving_others():
+            for t, held in self.held.items():
+                if t in self.targets and now >= held.deadline:
+                    self._end_requests(t, silent_s=0.0)
         for t, deadline in list(self.draining.items()):
             if self.inflight.get(t, 0) and now < deadline:
                 continue
@@ -168,7 +235,10 @@ class Fleet:
     def _forget(self, target: str) -> None:
         """What is left of a dropped target: its requests can only hang now."""
         self._misses.pop(target, None)
+        self.held.pop(target, None)
+        self._spared.discard(target)
         self.latency.forget(target)
+        self.goodput.forget(target)
         self._end_requests(target, silent_s=0.0)
 
     # ---------------------------- routing ---------------------------- #
@@ -177,7 +247,8 @@ class Fleet:
              exclude: frozenset[str] = frozenset(), cap: int = 0,
              size: int = 0) -> str | None:
         """The target for a request: among the healthy routable targets not in
-        `exclude` (all of them if none is healthy — cold start, or every target
+        `exclude` and not held (the held ones if no other is healthy; all of them
+        if none is healthy — cold start, or every target
         flapped — so we forward and let the real error surface instead of
         synthesizing 503s), the ones under `cap` in-flight (0 = no cap); of
         those, a session's rendezvous-hash winner, else the `prefix` key's home
@@ -199,14 +270,19 @@ class Fleet:
         return self.inflight_bytes[target] if self.load_by == "size" else self.inflight[target]
 
     def _by_prefix(self, prefix: str, room: list[str], size: int) -> str:
-        """The prefix's home when its key has nothing in flight and the home is in
-        `room` within the slack of the least-loaded there; else the least-loaded
-        (see the module comment). A hit when the pick is the home."""
-        home = max(self._room(frozenset(), 0), key=lambda t: _rendezvous(prefix, t))
+        """The prefix's home (its rendezvous winner, or where it moved) when its key
+        has nothing in flight and the home is in `room` within the slack of the
+        least-loaded there; else the least-loaded, where the key then moves (see the
+        module comment). A hit when the pick is the home."""
+        routable = self._room(frozenset(), 0)
+        natural = max(self.targets, key=lambda t: _rendezvous(prefix, t))
+        home = self._moved.get(prefix, natural)
+        if home not in routable:
+            home = max(routable, key=lambda t: _rendezvous(prefix, t))
         low = min(self._load(t) for t in room)
         slack = PREFIX_SLACK * (size if self.load_by == "size" else 1)
-        if (not self._keyed[prefix] and home in room
-                and self._load(home) <= low + slack):
+        shared = bool(self._keyed[prefix])
+        if not shared and home in room and self._load(home) <= low + slack:
             pick = home
         else:
             pick = self._least_loaded(room)
@@ -214,6 +290,14 @@ class Fleet:
             self.prefix_hits += 1
         else:
             self.prefix_misses += 1
+        if not shared:   # where this conversation's latest turn is cached
+            if pick == natural:
+                self._moved.pop(prefix, None)
+            else:
+                self._moved[prefix] = pick
+                self._moved.move_to_end(prefix)
+                if len(self._moved) > MOVED_KEYS:
+                    self._moved.popitem(last=False)
         return pick
 
     @contextmanager
@@ -240,7 +324,8 @@ class Fleet:
     def _room(self, exclude: frozenset[str], cap: int) -> list[str]:
         """The targets pick() chooses from (see there); no side effects."""
         pool = [t for t in self.targets if t not in exclude]
-        pool = [t for t in pool if self.healthy[t]] or pool
+        pool = ([t for t in pool if self.healthy[t] and t not in self.held]
+                or [t for t in pool if self.healthy[t]] or pool)
         return [t for t in pool if not cap or self.inflight[t] < cap]
 
     # ------------------------ requests in flight ------------------------ #
@@ -259,6 +344,13 @@ class Fleet:
         for when that target is added again."""
         if flight.target in self.inflight:
             self.latency.record(flight.target, kind, flight.last_byte - flight.started)
+
+    def judge(self, flight: InFlight, kind: Kind, tokens: int) -> None:
+        """`flight`'s answer, timed as `kind`, is done and generated `tokens`: judged
+        for goodput (latency.py), with observe's guard against a dropped target."""
+        if flight.target in self.inflight and flight.first_byte is not None:
+            self.goodput.record(flight.target, kind, flight.first_byte - flight.started,
+                                flight.last_byte - flight.started, tokens)
 
     def track(self, target: str, flight: InFlight) -> None:
         """List `flight` so _end_requests can end it: only once its deadline is
@@ -300,6 +392,47 @@ class Fleet:
             # that stays dead must not hang either.
             if self._misses[t] >= _DEAD_AFTER_PROBES:
                 self._end_requests(t, silent_s=_STALLED_S)
+            elif up and t not in self.held and (fault := await self._gpu_fault(t)):
+                self._hold(t, *fault)
+
+    async def _gpu_fault(self, target: str) -> tuple[str, str] | None:
+        """The fault `target`'s /gpu/health reports, if any (see gpu_fault)."""
+        try:
+            async with self._probe_http().get(
+                f"{target}/gpu/health", headers=self._probe_headers,
+                timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                body = b""
+                async for chunk in resp.content.iter_chunked(8192):
+                    body += chunk
+                    if len(body) > _GPU_REPORT_LIMIT:
+                        return None
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+        return gpu_fault(body)
+
+    def _serving_others(self, but: str | None = None) -> bool:
+        """Whether a healthy target (other than `but`) is not held."""
+        return any(t != but and t not in self.held and self.healthy[t]
+                   for t in self.targets)
+
+    def _hold(self, target: str, fault: str, detail: str) -> None:
+        """Take `target` out of rotation for a GPU fault (see the module comment)."""
+        if target not in self.healthy:
+            return   # dropped by a retarget during the probe
+        if target in self.targets and not self._serving_others(target):
+            if target not in self._spared:
+                self._spared.add(target)
+                logger.warning("target %s reports a GPU fault (%s: %s), but no other "
+                               "target can take its requests: not held", target, fault,
+                               detail)
+            return
+        self._spared.discard(target)
+        self.held[target] = Held(fault, detail, self._clock() + self.drain_s)
+        logger.warning("target %s held: GPU fault %s (%s); %d request(s) in flight "
+                       "finish", target, fault, detail, self.inflight.get(target, 0))
 
     def _end_requests(self, target: str, *, silent_s: float) -> None:
         """End what is in flight to `target` and has had no byte from it for

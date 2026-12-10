@@ -16,7 +16,8 @@
 # targets, so a fleet change moves only the sessions of the replica that left).
 # A request with a prompt-prefix key (prefix.py) goes to its prefix's home: the
 # key's rendezvous winner among the healthy routable targets, whatever their load,
-# so its prefix cache hits. The home takes it when
+# so its prefix cache hits, or the replica the key moved to (below). The home takes
+# it when
 #   - no other request with the same key is in flight: a conversation sends its
 #     next turn only after the last one's answer, so a key with a request in flight
 #     is a prefix several clients share (examples before the question, a shared
@@ -26,6 +27,12 @@
 #     the least-loaded target that has room (at pick time).
 # Otherwise, and for every other request, the least-loaded one takes it, taking
 # turns when equally loaded. A retry is never sent by prefix (its home just failed).
+# A key whose home was passed over with nothing of its own in flight (the home too
+# busy, full or unhealthy) moves to the replica that took it: that replica now holds
+# the conversation's latest turn, so its next turn hits there, where going back would
+# compute that turn again (and keep spilling from a home rendezvous made too busy).
+# Up to MOVED_KEYS moves are remembered, least recently used forgotten first; a key
+# whose replica left, or is unhealthy, goes back to its rendezvous home.
 # Load is requests in flight, or with load by "size" the bytes of their bodies: the
 # gateway does not tokenize, and a body's size stands in for its prompt's length (the
 # prefill it may cost, the KV cache it holds while it runs). The slack is then
@@ -40,7 +47,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -63,6 +70,9 @@ DRAIN_S = 120.0
 # How many more requests than the least-loaded target a prefix's home may have in
 # flight and still take one (see the module comment).
 PREFIX_SLACK = 4
+# How many moved prefix keys a fleet remembers (see the module comment): a key's
+# digest and a target's URL, about 200 bytes each.
+MOVED_KEYS = 65_536
 # What a target's load counts (see the module comment).
 LoadBy = Literal["requests", "size"]
 
@@ -112,6 +122,7 @@ class Fleet:
         self.prefix_hits = 0
         self.prefix_misses = 0
         self._keyed: Counter[str] = Counter()   # requests in flight per prefix key
+        self._moved: OrderedDict[str, str] = OrderedDict()   # key -> where it moved
         # Requests in flight per target, and its failed health probes in a row.
         self._requests: dict[str, set[InFlight]] = {}
         self._misses: dict[str, int] = {}
@@ -199,14 +210,19 @@ class Fleet:
         return self.inflight_bytes[target] if self.load_by == "size" else self.inflight[target]
 
     def _by_prefix(self, prefix: str, room: list[str], size: int) -> str:
-        """The prefix's home when its key has nothing in flight and the home is in
-        `room` within the slack of the least-loaded there; else the least-loaded
-        (see the module comment). A hit when the pick is the home."""
-        home = max(self._room(frozenset(), 0), key=lambda t: _rendezvous(prefix, t))
+        """The prefix's home (its rendezvous winner, or where it moved) when its key
+        has nothing in flight and the home is in `room` within the slack of the
+        least-loaded there; else the least-loaded, where the key then moves (see the
+        module comment). A hit when the pick is the home."""
+        routable = self._room(frozenset(), 0)
+        natural = max(self.targets, key=lambda t: _rendezvous(prefix, t))
+        home = self._moved.get(prefix, natural)
+        if home not in routable:
+            home = max(routable, key=lambda t: _rendezvous(prefix, t))
         low = min(self._load(t) for t in room)
         slack = PREFIX_SLACK * (size if self.load_by == "size" else 1)
-        if (not self._keyed[prefix] and home in room
-                and self._load(home) <= low + slack):
+        shared = bool(self._keyed[prefix])
+        if not shared and home in room and self._load(home) <= low + slack:
             pick = home
         else:
             pick = self._least_loaded(room)
@@ -214,6 +230,14 @@ class Fleet:
             self.prefix_hits += 1
         else:
             self.prefix_misses += 1
+        if not shared:   # where this conversation's latest turn is cached
+            if pick == natural:
+                self._moved.pop(prefix, None)
+            else:
+                self._moved[prefix] = pick
+                self._moved.move_to_end(prefix)
+                if len(self._moved) > MOVED_KEYS:
+                    self._moved.popitem(last=False)
         return pick
 
     @contextmanager

@@ -210,10 +210,11 @@ def test_revoking_the_last_key_does_not_open_the_gateway(seeded):
     _run(scenario, key_set=_key_set(("ik_1", "k1")) if seeded else None)
 
 
-@pytest.mark.parametrize("route", ["/gateway/keys", "/gateway/usage", "/gateway/health"])
+@pytest.mark.parametrize("route", ["/gateway/keys", "/gateway/usage", "/gateway/health",
+                                   "/gateway/probe"])
 def test_admin_routes_refuse_a_client_key(route):
     async def scenario(s, base, gw, seen):
-        method = s.put if route == "/gateway/keys" else s.get
+        method = {"/gateway/keys": s.put, "/gateway/probe": s.post}.get(route, s.get)
         kwargs = {"json": _key_set()} if route == "/gateway/keys" else {}
         async with method(f"{base}{route}", headers={"Authorization": "Bearer k1"},
                           **kwargs) as r:
@@ -256,7 +257,8 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "request-id", "upstream-guard", "budget-block",
                                         "latency", "cost", "cached-usage", "priority-tiers",
                                         "adapter-metering", "tls", "splice-tools",
-                                        "chat-templates", "answer-checks", "prefix-routing"]
+                                        "chat-templates", "answer-checks", "probe",
+                                        "prefix-routing"]
 
     _run(scenario)
 

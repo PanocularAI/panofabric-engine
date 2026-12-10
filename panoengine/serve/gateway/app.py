@@ -79,6 +79,10 @@
 # with VLLM_ENABLE_RESPONSES_API_STORE=1, which the engine never sets, and then in one
 # server's memory), so a Responses request naming `previous_response_id` gets a 400
 # saying so from the gateway, not a 404 from whichever replica it reached.
+#
+# Prefill/decode split (disagg.py): with prefill targets, a generation request is
+# prefilled on one of them first and its KV cache handed to the decode target it is
+# routed to as usual; its in-flight slot there is held from the start.
 
 from __future__ import annotations
 
@@ -101,6 +105,7 @@ from yarl import URL
 
 from panoengine.serve.gateway.answers import AnswerCheck, offered_tools, tally
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
+from panoengine.serve.gateway.disagg import SPLIT_PATHS, Prefill
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
 from panoengine.serve.gateway.keys import (
@@ -285,6 +290,8 @@ class _Upstream:
     # the large model, as does a whole answer that fails `check` (see _held).
     to_small: bool = False
     check: Callable[[bytes], bool] | None = None
+    # The request as sent, when it is prefilled elsewhere first (disagg.py).
+    split: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -427,6 +434,7 @@ class Gateway:
                  load_by: LoadBy = "requests", slo: Slo = Slo(),
                  tether_targets: TetherTargets | None = None,
                  small_targets: list[str] | None = None, small_max_bytes: int = 0,
+                 prefill_targets: list[str] | None = None,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -487,6 +495,12 @@ class Gateway:
         self.routes = RouteCounts()
         if self.small is not None:
             self.capabilities = (*self.capabilities, "model-routing")
+        # The prefill servers of a prefill/decode split (disagg.py); None: no split.
+        self.prefill = (Prefill(prefill_targets, health_interval_s=health_interval_s,
+                                clock=clock, probe_http=self.probe_http)
+                        if prefill_targets else None)
+        if self.prefill is not None:
+            self.capabilities = (*self.capabilities, "pd-split")
 
     # The fleet's state and routing, as callers of the gateway reach them.
 
@@ -646,9 +660,14 @@ class Gateway:
             counts.requests += 1
         prices = (self.prices.for_tier(entry.tier)
                   if self.prices is not None and counts is not None else None)
+        split = None
+        if self.prefill is not None and request.method == "POST" \
+                and request.path in SPLIT_PATHS:
+            sent = parse_json(body)   # what goes out, rewrites and usage asked for included
+            split = sent if isinstance(sent, dict) else None
         upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), body,
                              counts, strip, request.path, prices,
-                             offered_tools(request.path, req))
+                             offered_tools(request.path, req), split=split)
         if (route := self._model_route(request, req, len(body))) is not None:
             answered = await self._on_small(request, upstream, route, req,
                                             session=session, cap=cap)
@@ -803,8 +822,15 @@ class Gateway:
             async with flight.deadline:
                 # Listed only while its deadline is live: Fleet._end_requests moves it.
                 fleet.track(target, flight)
+                body = up.body
+                # A split prefills on the large model's prefill servers: never the small's.
+                if up.split is not None and self.prefill is not None and fleet is self.fleet:
+                    params = await self.prefill.handoff(self._http(), up.path, up.headers,
+                                                        up.split, self.read_timeout_s)
+                    if params is not None:
+                        body = compact_json({**up.split, "kv_transfer_params": params})
                 async with self._http().request(
-                    request.method, url, headers=up.headers, data=up.body,
+                    request.method, url, headers=up.headers, data=body,
                     allow_redirects=False,
                     # sock_read: between two bytes, so only a backend that sends
                     # nothing at all for that long times out. connect: DNS and TCP
@@ -955,6 +981,7 @@ class Gateway:
             "rate_limited": self.num_rate_limited,
             "max_inflight_per_target": self.max_inflight,
             "model_routing": self._routing_report(),
+            **({"prefill": self.prefill.report()} if self.prefill is not None else {}),
         })
 
     def _routing_report(self) -> dict | None:
@@ -1176,11 +1203,15 @@ class Gateway:
             app_["prober"] = asyncio.create_task(self.fleet.health_loop())
             if self.small is not None:
                 app_["small_prober"] = asyncio.create_task(self.small.health_loop())
+            if self.prefill is not None:
+                app_["prefill_prober"] = asyncio.create_task(
+                    self.prefill.fleet.health_loop())
 
         async def _stop_prober(app_):
             app_["prober"].cancel()
-            if "small_prober" in app_:
-                app_["small_prober"].cancel()
+            for name in ("small_prober", "prefill_prober"):
+                if name in app_:
+                    app_[name].cancel()
             await self.close()
 
         async def _stamp_request_id(request: web.Request,

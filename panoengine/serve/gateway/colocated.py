@@ -11,11 +11,18 @@
 # lives exactly as long as the backend: it exits with the child's code (1 when
 # the child exited 0), and on SIGTERM/SIGINT stops the child and exits 128+signal
 # (never 0: a serving process never finishes on its own). The child gets the
-# gateway's environment minus the gateway's own secrets. With model routing
-# (model_routing.py) `--small-backend` names a second child, the small model's
-# server: the gateway binds once both are healthy and goes when either exits. In
-# tether mode the tether agent starts first, so the route registers while the model
-# loads (see start_tether).
+# gateway's environment minus the gateway's own secrets.
+#
+# Up to two more children, each until the gateway goes:
+# - Model routing (model_routing.py): `--small-backend` names the small model's
+#   server. It starts first and alone (two vLLM servers sharing a GPU size their
+#   caches from what is free when they start, so one at a time).
+# - A prefill/decode split on one machine (disagg.py): the decode server (after `--`)
+#   and the prefill server (`--prefill-backend`) start together on their own GPUs
+#   (`--gpu-split P,D`: the first P GPUs this process sees prefill, the next D decode).
+# The gateway binds once every child is healthy and goes when any exits. In tether
+# mode the tether agent starts first, so the route registers while the model loads
+# (see start_tether).
 
 from __future__ import annotations
 
@@ -28,6 +35,7 @@ import aiohttp
 from aiohttp import web
 
 from panoengine.serve.gateway.app import Gateway, bind
+from panoengine.serve.gateway.disagg import split_devices
 from panoengine.serve.gateway.fleet import PROBE_TIMEOUT_S
 from panoengine.serve.gateway.tls import TLS_KEY_ENV
 from panoengine.serve.tether.agent import TOKEN_ENV as TETHER_TOKEN_ENV
@@ -80,12 +88,15 @@ async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
 
 async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[str],
                               *, small_backend: list[str] | None = None,
+                              prefill: list[str] | None = None,
+                              gpu_split: tuple[int, int] | None = None,
                               poll_s: float = _BACKEND_POLL_S,
                               tether: TetherConfig | None = None) -> int:
-    """Co-located mode (see the module comment). With model routing, `small_backend`
-    is the small model's command, for the small fleet's first target: it starts first,
-    and the model's own once it is healthy (two vLLM servers sharing a GPU size their
-    caches from what is free when they start, so one at a time). Returns the exit code."""
+    """Co-located mode (see the module comment): `backend` serves gw's first target;
+    `small_backend`, when given, the small fleet's first target (model routing);
+    `prefill`, when given, the first prefill target, with `gpu_split` (prefill GPUs,
+    decode GPUs) dividing this process's GPUs between the two. Returns the exit
+    code."""
     loop = asyncio.get_running_loop()
     agent = start_tether(tether, port)
     stopped: asyncio.Future[int] = loop.create_future()  # -> the signal number
@@ -99,36 +110,55 @@ async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[st
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, on_signal, sig)
     env = {k: v for k, v in os.environ.items() if k not in _GATEWAY_SECRETS}
-    starts = [(backend, gw.targets[0])]
+    # Waves of (command, its environment, the target whose /health says it is
+    # ready): a wave's children start together, the next wave once they are healthy.
+    serving = [(backend, env, gw.targets[0])]
+    if prefill is not None:
+        if gw.prefill is None:
+            raise ValueError("a prefill backend needs prefill targets")
+        serving.append((prefill, env, gw.prefill.fleet.targets[0]))
+        if gpu_split is not None:
+            pre, dec = split_devices(os.environ.get("CUDA_VISIBLE_DEVICES"), *gpu_split)
+            serving = [(serving[0][0], {**env, "CUDA_VISIBLE_DEVICES": dec}, serving[0][2]),
+                       (serving[1][0], {**env, "CUDA_VISIBLE_DEVICES": pre}, serving[1][2])]
+    waves = [serving]
     if small_backend is not None and gw.small is not None:
-        starts.insert(0, (small_backend, gw.small.targets[0]))
+        waves.insert(0, [(small_backend, env, gw.small.targets[0])])
+    fleets = [f for f in (gw.fleet, gw.small, gw.prefill and gw.prefill.fleet) if f]
     children: list[asyncio.subprocess.Process] = []
     exits: list[asyncio.Future[int]] = []
+    ready: asyncio.Future | None = None
     runner: web.AppRunner | None = None
-    ready: asyncio.Future[None] | None = None
     try:
-        for command, target in starts:
-            children.append(await asyncio.create_subprocess_exec(*command, env=env))
-            exits.append(asyncio.ensure_future(children[-1].wait()))
-            ready = asyncio.ensure_future(_until_healthy(gw, target, poll_s))
-            await asyncio.wait({*exits, stopped, ready},
-                               return_when=asyncio.FIRST_COMPLETED)
+        for wave in waves:
+            # one at a time inside the try: a child that fails to start (its binary
+            # missing) must not leave the others running
+            for argv, e, _ in wave:
+                children.append(await asyncio.create_subprocess_exec(*argv, env=e))
+                exits.append(asyncio.ensure_future(children[-1].wait()))
+            ready = asyncio.ensure_future(asyncio.gather(
+                *(_until_healthy(gw, target, poll_s) for _, _, target in wave)))
+            # cancelled when a child exits first: retrieve its outcome, or asyncio
+            # logs "exception was never retrieved" for the gather
+            ready.add_done_callback(lambda f: f.cancelled() or f.exception())
+            await asyncio.wait({*exits, stopped, ready}, return_when=asyncio.FIRST_COMPLETED)
             if any(e.done() for e in exits) or stopped.done():
                 break
             ready.result()  # re-raise if the poll itself broke: never bind blind
             # proven healthy just now: don't make the first requests wait for
             # the health loop to find that out again
-            for fleet in (gw.fleet, gw.small):
-                if fleet is not None and target in fleet.healthy:
-                    fleet.healthy[target] = True
+            for _, _, target in wave:
+                for fleet in fleets:
+                    if target in fleet.healthy:
+                        fleet.healthy[target] = True
         else:
             runner = await bind(host, port, gw)
             await asyncio.wait({*exits, stopped}, return_when=asyncio.FIRST_COMPLETED)
-        ended = [c for c in children if c.returncode is not None]
-        if not ended:
+        child = next((c for c, e in zip(children, exits, strict=True) if e.done()), None)
+        if child is None:
             logger.info("signalled: stopping the backend")
             return 128 + stopped.result()
-        code = ended[0].returncode
+        code = child.returncode
         logger.error("backend exited with %s; the gateway goes with it", code)
         # a serving backend never finishes on its own, so exit 0 is a failure
         # too; a signal death (negative code) exits as a shell would report it

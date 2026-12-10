@@ -5,6 +5,8 @@
 #   python -m panoengine.serve.gateway --port 8800 \
 #       --targets http://127.0.0.1:8801,http://127.0.0.1:8802
 # With a backend command after `--` it runs co-located (see colocated.py).
+# A prefill/decode split (disagg.py): --prefill-targets, and co-located
+# --prefill-backend "<command>" with --gpu-split P,D.
 # With PANOFABRIC_TETHER_HOST, _NAME and _TOKEN set it runs in tether mode: it binds
 # 127.0.0.1 only and a tether agent (panoengine/serve/tether) holds connections out to the
 # tether edge, which hands it the endpoint's clients (see launch_from). With
@@ -182,6 +184,8 @@ class Launch:
     backend: list[str] | None
     small_backend: list[str] | None = None   # the small model's, co-located
     tether: TetherConfig | None = None
+    prefill: list[str] | None = None   # the co-located prefill server (disagg.py)
+    gpu_split: tuple[int, int] | None = None   # its GPUs, then the decode server's
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -239,6 +243,17 @@ def _parser() -> argparse.ArgumentParser:
                         "this gateway's own Python (`-m vllm.entrypoints.openai."
                         "api_server --model ...`), one shell-quoted string, run as a "
                         "second child for the first --small-targets")
+    p.add_argument("--prefill-targets", default="",
+                   help="comma-separated base URLs of the servers that PREFILL for a "
+                        "prefill/decode split; --targets then decode (both started "
+                        "with vLLM's NixlConnector)")
+    p.add_argument("--prefill-backend", default="",
+                   help="co-located: the prefill server's command, one shell-quoted "
+                        "string (it serves the first --prefill-targets)")
+    p.add_argument("--gpu-split", default="",
+                   help="co-located with --prefill-backend: P,D: the prefill server "
+                        "takes the first P GPUs this process sees, the decode server "
+                        "the next D")
     p.add_argument("--load-by", default="requests",
                    help="what a replica's load counts when routing: requests in flight, "
                         "or their size (body bytes) (env PANOFABRIC_GATEWAY_LOAD_BY)")
@@ -259,6 +274,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
     args = p.parse_args(gateway_argv)
     if backend == []:
         p.error("nothing after `--`: give the backend command to run")
+    prefill, gpu_split = _prefill(p, args, backend)
     small_targets = [t for t in args.small_targets.split(",") if t.strip()]
     # The gateway's own interpreter: a launcher rewrites the path of the backend's
     # command for the node, never one inside a flag's value.
@@ -303,10 +319,11 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         small_max_bytes=int(raw),
         slo=_slo(p, args, env),
         tether_targets=_tether_targets(p, env),
+        prefill_targets=[t for t in args.prefill_targets.split(",") if t.strip()],
     )
     tether = _tether(p, env, gw)
     return Launch("127.0.0.1" if tether else args.host, args.port, gw, backend,
-                  small_backend, tether)
+                  small_backend, tether, prefill=prefill, gpu_split=gpu_split)
 
 
 def _tether(p: argparse.ArgumentParser, env: Mapping[str, str],
@@ -339,6 +356,29 @@ def _tether_targets(p: argparse.ArgumentParser, env: Mapping[str, str]) -> Tethe
         p.error(f"{TETHER_SUFFIX_ENV} needs {UPSTREAM_CA_ENV}: tethered replicas are "
                 "reached over TLS")
     return tether
+
+
+def _prefill(p: argparse.ArgumentParser, args: argparse.Namespace,
+             backend: list[str] | None) -> tuple[list[str] | None, tuple[int, int] | None]:
+    """The co-located prefill server's command and the GPU split (disagg.py)."""
+    if args.gpu_split and not args.prefill_backend:
+        p.error("--gpu-split needs --prefill-backend")
+    if not args.prefill_backend:
+        return None, None
+    if backend is None:
+        p.error("--prefill-backend runs co-located: give the decode server after `--`")
+    if not args.prefill_targets.strip():
+        p.error("--prefill-backend needs --prefill-targets (where it listens)")
+    gpu_split = None
+    if args.gpu_split:
+        try:
+            pre, dec = (int(n) for n in args.gpu_split.split(","))
+        except ValueError:
+            p.error(f"--gpu-split must be P,D (two GPU counts), not {args.gpu_split!r}")
+        if pre < 1 or dec < 1:
+            p.error(f"--gpu-split needs at least one GPU on each side, not {args.gpu_split!r}")
+        gpu_split = (pre, dec)
+    return shlex.split(args.prefill_backend), gpu_split
 
 
 def _served(p: argparse.ArgumentParser, env: Mapping[str, str]) -> ServedCert | None:
@@ -379,6 +419,8 @@ def main() -> None:
         sys.exit(asyncio.run(serve_with_backend(launch.host, launch.port, launch.gateway,
                                                 launch.backend,
                                                 small_backend=launch.small_backend,
+                                                prefill=launch.prefill,
+                                                gpu_split=launch.gpu_split,
                                                 tether=launch.tether)))
     started = time.monotonic()
     try:

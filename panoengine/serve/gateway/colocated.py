@@ -112,6 +112,9 @@ async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[st
             exits.append(asyncio.ensure_future(children[-1].wait()))
         ready = asyncio.ensure_future(asyncio.gather(
             *(_until_healthy(gw, target, poll_s) for _, _, target in plan)))
+        # cancelled when a child exits first: retrieve its outcome, or asyncio logs
+        # "exception was never retrieved" for the gather
+        ready.add_done_callback(lambda f: f.cancelled() or f.exception())
         await asyncio.wait({*exits, stopped, ready}, return_when=asyncio.FIRST_COMPLETED)
         if not (any(e.done() for e in exits) or stopped.done()):
             ready.result()  # re-raise if the poll itself broke: never bind blind

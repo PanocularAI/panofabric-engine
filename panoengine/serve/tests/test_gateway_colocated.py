@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import json
 import os
 import signal
@@ -171,6 +172,20 @@ def test_a_prefill_server_that_cannot_start_takes_the_decode_server_down(tmp_pat
 
     asyncio.run(main())
     assert not running()
+
+
+def test_a_backend_dying_during_boot_logs_only_its_exit(tmp_path, caplog):
+    (tmp_path / "exit").write_text("1")   # exits at once, never healthy
+
+    async def main() -> int:
+        backend_port = _free_port()
+        gw = Gateway([f"http://127.0.0.1:{backend_port}"])
+        return await serve_with_backend("127.0.0.1", _free_port(), gw,
+                                        _stub(tmp_path, backend_port), poll_s=0.05)
+
+    assert asyncio.run(main()) == 1
+    gc.collect()   # an unretrieved future logs when it is collected
+    assert "never retrieved" not in caplog.text
 
 
 def test_colocated_backend_does_not_inherit_the_gateway_secrets(tmp_path, monkeypatch):

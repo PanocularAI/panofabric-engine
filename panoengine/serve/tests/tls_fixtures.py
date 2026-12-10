@@ -1,12 +1,14 @@
 # Copyright (c) Panocular AI.
 #
-# TEST-ONLY TLS material for test_gateway_tls.py (made once with `cryptography`, valid
-# from 2000 to 9999 so it never expires): a CA, a gateway key with two chains the CA
-# signed for it and one for another key, a replica key with a chain from the CA and one
-# from an unrelated CA. Never used outside tests.
+# TEST-ONLY TLS material for test_gateway_tls.py and test_tether.py (made once with
+# `cryptography`, valid from 2000 to 9999 so it never expires): a CA, a gateway key with
+# two chains the CA signed for it and one for another key, a replica key with a chain
+# from the CA and one from an unrelated CA, and a tether edge's key with a chain from its
+# own tether CA. Never used outside tests.
 
 NAME = "ep-0123456789abcdef.example.test"
 REPLICA_NAME = "replicas.r1.internal"
+TETHER_NAME = "tether.example.test"
 
 CA = """\
 -----BEGIN CERTIFICATE-----
@@ -155,5 +157,40 @@ EwEB/wQIMAYBAf8CAQAwDgYDVR0PAQH/BAQDAgEGMB0GA1UdDgQWBBSkPr8mrDEA
 yOT4wzoc6L3HDMU1UDAKBggqhkjOPQQDAgNIADBFAiEAwkzzNV3OCNqe+gG7gxVC
 y2PXeilvV4JiSFxqsZQOULcCIEd9qmLFvIo70F1uRDG1jH8K4+bGhGk0AuX7Cx9Z
 LK7M
+-----END CERTIFICATE-----
+"""
+
+TETHER_CA = """\
+-----BEGIN CERTIFICATE-----
+MIIBfDCCASGgAwIBAgIUfJnUM1EcXx96KDDluoFckar371owCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOdGVzdCB0ZXRoZXIgQ0EwIBcNMDAwMTAxMDAwMDAwWhgPOTk5
+OTEyMzEwMDAwMDBaMBkxFzAVBgNVBAMMDnRlc3QgdGV0aGVyIENBMFkwEwYHKoZI
+zj0CAQYIKoZIzj0DAQcDQgAEPWLG43vETWqnCU2VSDFKawAHUBGPMoGgZ01E9DBU
+lhUyg2UN0maQFkWR3IzbmjLyutx4eOxL1I9Cb1XNgQ0Hi6NFMEMwEgYDVR0TAQH/
+BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFKF6JLkFQ2Gfvlfp
+8jESgOcaVIYbMAoGCCqGSM49BAMCA0kAMEYCIQD5fNvIH2ueGTXma71jXEIFXbVG
+Et+QiWUewD10+Z4CBwIhAMBJmZhLy8h/QtiedndwNPWTXAHLHfUI9bbwrW3uqK6h
+-----END CERTIFICATE-----
+"""
+
+TETHER_KEY = """\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgsL54LSjD+gicpPbF
+L8/GBVmUUdxn/DQzeff54WrFjYOhRANCAATMSXJS6enLprkX8kCLpZUVsan/XpSP
+j1KV55yqDwSnOlCD5pXR6iNR96a4ze8QR49bguSsRJBC2bV61ol0fSth
+-----END PRIVATE KEY-----
+"""
+
+TETHER_CHAIN = """\
+-----BEGIN CERTIFICATE-----
+MIIBlzCCATygAwIBAgIUMjeiBPydTPERDUpcEUq9nh3i+LswCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOdGVzdCB0ZXRoZXIgQ0EwIBcNMDAwMTAxMDAwMDAwWhgPOTk5
+OTEyMzEwMDAwMDBaMAAwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATMSXJS6enL
+prkX8kCLpZUVsan/XpSPj1KV55yqDwSnOlCD5pXR6iNR96a4ze8QR49bguSsRJBC
+2bV61ol0fStho3kwdzAMBgNVHRMBAf8EAjAAMCEGA1UdEQEB/wQXMBWCE3RldGhl
+ci5leGFtcGxlLnRlc3QwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUF
+BwMBMB8GA1UdIwQYMBaAFKF6JLkFQ2Gfvlfp8jESgOcaVIYbMAoGCCqGSM49BAMC
+A0kAMEYCIQChTis023QmmuBA4aCCgqmlzLlgJm/NvjglS2lrRRZv1AIhAISeOK+y
+ozoGQ6+ASoy+kw6CHL+HanGD5BKuE3KZC9sX
 -----END CERTIFICATE-----
 """

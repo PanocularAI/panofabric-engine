@@ -158,7 +158,9 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "splice-tools",
                 # the engine ships chat templates, which vLLM is served with by
                 # name (serve/vllm_server.py)
-                "chat-templates")
+                "chat-templates",
+                # a targets push may weigh its targets (fleet.py)
+                "target-weights")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -803,6 +805,7 @@ class Gateway:
             "targets": {t: {"healthy": fleet.healthy[t],
                             "inflight": fleet.inflight[t],
                             "draining": t in fleet.draining,
+                            "weight": fleet.weights.get(t, 1.0),
                             "latency": fleet.latency.report(t)}
                         for t in [*fleet.targets, *fleet.draining]},
             "requests": self.num_requests,
@@ -922,13 +925,15 @@ class Gateway:
             return denied
         try:
             body = await request.json()
-            self.fleet.retarget(list(body["targets"]), list(body.get("draining") or []))
+            self.fleet.retarget(list(body["targets"]), list(body.get("draining") or []),
+                                dict(body.get("weights") or {}))
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
         logger.info("retargeted -> %s (draining: %s)", ", ".join(self.fleet.targets),
                     ", ".join(self.fleet.draining) or "none")
         return web.json_response({"targets": self.fleet.targets,
-                                  "draining": list(self.fleet.draining)})
+                                  "draining": list(self.fleet.draining),
+                                  "weights": self.fleet.weights})
 
     async def handle_keys(self, request: web.Request) -> web.Response:
         """Control-plane push of the whole key set, replacing the previous one."""

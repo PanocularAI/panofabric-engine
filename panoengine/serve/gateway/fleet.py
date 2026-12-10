@@ -34,14 +34,21 @@
 # `POST /gateway/targets` may name targets to DRAIN: they take no new requests and
 # are dropped once their in-flight count reaches 0, or after 120 s (what is still
 # in flight then is ended, as it is for a target a push leaves out).
+# The same push may give targets WEIGHTS (default 1): a replica on a bigger GPU
+# serves more. A target's share of sessions and prefix homes follows its weight
+# (weighted rendezvous: score w / -ln(u), u its hash; with equal weights the winner
+# is the one unweighted hashing picks), and load is compared per unit of weight: a
+# weight-2 target with 4 requests in flight is as loaded as a weight-1 one with 2.
+# The prefix slack stays in requests. The admission cap is per target, unweighted.
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import logging
+import math
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal
@@ -67,11 +74,15 @@ PREFIX_SLACK = 4
 LoadBy = Literal["requests", "size"]
 
 
-def _rendezvous(session: str, target: str) -> bytes:
+def _rendezvous(session: str, target: str, weight: float = 1.0) -> float:
     """A session's (or a prefix key's) score for a target (highest random weight
     hashing): the session sticks to its top-scoring target, and when targets come
-    or go only the sessions whose winner changed move."""
-    return hashlib.sha256(f"{session}\0{target}".encode()).digest()
+    or go only the sessions whose winner changed move. A target wins a share of the
+    keys proportional to its weight (w / -ln(u)); with equal weights the order is the
+    hash's own (the score rises with u)."""
+    digest = hashlib.sha256(f"{session}\0{target}".encode()).digest()
+    u = (int.from_bytes(digest[:8], "big") + 1) / (2**64 + 1)   # in (0, 1)
+    return weight / -math.log(u)
 
 
 @dataclass(eq=False)
@@ -105,6 +116,7 @@ class Fleet:
         self.inflight: dict[str, int] = {}
         self.inflight_bytes: dict[str, int] = {}   # their bodies' bytes
         self.healthy: dict[str, bool] = {}
+        self.weights: dict[str, float] = {}   # routable targets' weights (default 1)
         # Draining target -> when it is dropped whatever is still in flight.
         self.draining: dict[str, float] = {}
         self._turn = 0   # rotates picks among equally loaded targets
@@ -119,7 +131,8 @@ class Fleet:
         self.retarget(targets)
 
     def retarget(self, targets: list[str],
-                 draining: tuple[str, ...] | list[str] = ()) -> None:
+                 draining: tuple[str, ...] | list[str] = (),
+                 weights: Mapping[str, float] | None = None) -> None:
         """Atomically replace the backend set — the control plane pushes the
         REAL island addresses here once they're provisioned (plan-time
         targets are loopback placeholders on cloud launches) and re-points
@@ -131,10 +144,17 @@ class Fleet:
         gateway owns a drain from then on: a later push that leaves it out does
         not cut it short (pushes come from every fleet change, and one may land
         mid-drain), and only listing it in `targets` again brings it back. Any
-        other target left out is dropped at once."""
+        other target left out is dropped at once.
+
+        `weights` gives targets theirs (see the module comment); a target it does not
+        name, and every target of a push without it, weighs 1."""
         clean = [t.rstrip("/") for t in targets]
         if not clean:
             raise ValueError("gateway needs at least one target")
+        given = {t.rstrip("/"): float(w) for t, w in (weights or {}).items()}
+        bad = [t for t, w in given.items() if not (math.isfinite(w) and w > 0)]
+        if bad:
+            raise ValueError(f"a target weight must be a positive number: {', '.join(bad)}")
         drain = {d.rstrip("/") for d in draining} - set(clean)
         deadline = self._clock() + self.drain_s
         self.draining = {
@@ -147,6 +167,7 @@ class Fleet:
         self.inflight = {t: self.inflight.get(t, 0) for t in known}
         self.inflight_bytes = {t: self.inflight_bytes.get(t, 0) for t in known}
         self.healthy = {t: self.healthy.get(t, False) for t in known}
+        self.weights = {t: given.get(t, 1.0) for t in clean}
         self.targets = clean
         for t in gone:
             self._forget(t)
@@ -189,7 +210,7 @@ class Fleet:
         if not room:
             return None
         if session:
-            return max(room, key=lambda t: _rendezvous(session, t))
+            return max(room, key=lambda t: _rendezvous(session, t, self._weight(t)))
         if prefix:
             return self._by_prefix(prefix, room, size)
         return self._least_loaded(room)
@@ -198,15 +219,25 @@ class Fleet:
         """`target`'s load (see the module comment)."""
         return self.inflight_bytes[target] if self.load_by == "size" else self.inflight[target]
 
+    def _weight(self, target: str) -> float:
+        """`target`'s weight (1 unless a push gave it one)."""
+        return self.weights.get(target, 1.0)
+
+    def _per_weight(self, target: str) -> float:
+        """`target`'s load per unit of its weight: what least-loaded compares."""
+        return self._load(target) / self._weight(target)
+
     def _by_prefix(self, prefix: str, room: list[str], size: int) -> str:
         """The prefix's home when its key has nothing in flight and the home is in
         `room` within the slack of the least-loaded there; else the least-loaded
         (see the module comment). A hit when the pick is the home."""
-        home = max(self._room(frozenset(), 0), key=lambda t: _rendezvous(prefix, t))
-        low = min(self._load(t) for t in room)
+        home = max(self._room(frozenset(), 0),
+                   key=lambda t: _rendezvous(prefix, t, self._weight(t)))
+        low = min(self._per_weight(t) for t in room)
         slack = PREFIX_SLACK * (size if self.load_by == "size" else 1)
+        # The home's load against what it would carry at the least-loaded's level.
         if (not self._keyed[prefix] and home in room
-                and self._load(home) <= low + slack):
+                and self._load(home) <= low * self._weight(home) + slack):
             pick = home
         else:
             pick = self._least_loaded(room)
@@ -231,9 +262,10 @@ class Fleet:
                     del self._keyed[prefix]
 
     def _least_loaded(self, room: list[str]) -> str:
-        """The least-loaded target in `room`, taking turns among equally loaded ones."""
-        low = min(self._load(t) for t in room)
-        ties = [t for t in room if self._load(t) == low]
+        """The least-loaded target in `room` (per unit of weight), taking turns among
+        equally loaded ones."""
+        low = min(self._per_weight(t) for t in room)
+        ties = [t for t in room if self._per_weight(t) == low]
         self._turn += 1
         return ties[self._turn % len(ties)]
 

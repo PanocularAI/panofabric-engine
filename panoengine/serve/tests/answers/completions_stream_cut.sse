@@ -1,0 +1,8 @@
+data: {"id":"cmpl-8b29821106d0b66a","object":"text_completion","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"text":",","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-8b29821106d0b66a","object":"text_completion","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"text":" a","logprobs":null,"finish_reason":null,"stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"kv_transfer_params":null}
+
+data: {"id":"cmpl-8b29821106d0b66a","object":"text_completion","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"text":" girl","logprobs":null,"finish_reason":"length","stop_reason":null,"prompt_token_ids":null,"token_ids":null,"weight_versions":null}],"system_fingerprint":"vllm-0.34.0-61f0c977","kv_transfer_params":null}
+
+data: [DONE]
+

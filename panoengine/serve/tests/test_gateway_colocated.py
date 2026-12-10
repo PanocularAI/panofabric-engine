@@ -40,7 +40,7 @@ class H(http.server.BaseHTTPRequestHandler):
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 names = ("PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET",
-         "PANOFABRIC_GATEWAY_TLS_KEY", "VLLM_API_KEY")
+         "PANOFABRIC_GATEWAY_TLS_KEY", "PANOFABRIC_TETHER_TOKEN", "VLLM_API_KEY")
 with open(os.path.join(d, "env.tmp"), "w") as f:
     json.dump({"pid": os.getpid(), "has": {n: n in os.environ for n in names}}, f)
 os.rename(os.path.join(d, "env.tmp"), os.path.join(d, "env.json"))
@@ -113,12 +113,14 @@ def test_colocated_gateway_binds_only_once_the_backend_is_healthy(tmp_path):
 def test_colocated_backend_does_not_inherit_the_gateway_secrets(tmp_path, monkeypatch):
     for name, value in _SECRET_ENV.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setenv("PANOFABRIC_TETHER_TOKEN", "tether-token")
 
     async def scenario(port):
         has = json.loads((tmp_path / "env.json").read_text())["has"]
         assert has == {"PANOFABRIC_GATEWAY_ADMIN_TOKEN": False,
                        "PANOFABRIC_GATEWAY_KEY_SET": False,
-                       "PANOFABRIC_GATEWAY_TLS_KEY": False, "VLLM_API_KEY": True}
+                       "PANOFABRIC_GATEWAY_TLS_KEY": False,
+                       "PANOFABRIC_TETHER_TOKEN": False, "VLLM_API_KEY": True}
 
     _colocated(tmp_path, scenario)
 

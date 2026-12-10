@@ -2,8 +2,8 @@
 #
 # The tether (panoengine/serve/tether): the protocol's tokens and SNI parsing, the edge's
 # routing, generations, dispatch, keepalive, limits, pruning and drain, the agent's pools,
-# proxy and refusals, and the gateway's tether mode, all on loopback. The edge and agent need only
-# the standard library; the gateway tests need aiohttp.
+# proxy and refusals, the gateway's tether mode, and the tethered replica wrapper, all on
+# loopback. The edge and agent need only the standard library; the gateway tests need aiohttp.
 
 from __future__ import annotations
 
@@ -23,12 +23,24 @@ import sys
 import time
 from pathlib import Path
 
+import aiohttp
 import pytest
+from aiohttp import web
 
+from panoengine.serve import replica_tls
 from panoengine.serve.gateway import Gateway
+from panoengine.serve.gateway.app import bind
 from panoengine.serve.gateway.cli import _serve, launch_from
 from panoengine.serve.gateway.colocated import serve_with_backend
-from panoengine.serve.gateway.tls import ServedCert, server_context
+from panoengine.serve.gateway.tls import (
+    TETHER_DIAL_ENV,
+    TETHER_SUFFIX_ENV,
+    UPSTREAM_CA_ENV,
+    TetherTargets,
+    ServedCert,
+    server_context,
+    upstream_context,
+)
 from panoengine.serve.tether import agent as tether_agent
 from panoengine.serve.tether import edge as tether_edge
 from panoengine.serve.tether.agent import (
@@ -45,7 +57,9 @@ from panoengine.serve.tether.agent import (
 )
 from panoengine.serve.tether.edge import Edge, _Buckets, peek_name
 from panoengine.serve.tether.protocol import (
+    _CHUNK,
     MAX_HELLO,
+    WRITE_HIGH,
     Incomplete,
     client_hello,
     pipe,
@@ -66,6 +80,8 @@ from panoengine.serve.tests.tls_fixtures import (
     TETHER_CHAIN,
     TETHER_KEY,
     TETHER_NAME,
+    REPLICA_CHAIN,
+    REPLICA_KEY,
 )
 
 SECRET = secrets.token_hex(32)
@@ -108,10 +124,10 @@ async def _running(coro):
 
 
 @contextlib.asynccontextmanager
-async def _edge(secrets_=(SECRET,), **kw):
-    edge = Edge(TETHER_NAME, server_context(TETHER_KEY, TETHER_CHAIN), [SUFFIX],
+async def _edge(secrets_=(SECRET,), host="127.0.0.1", port=0, suffixes=(SUFFIX,), **kw):
+    edge = Edge(TETHER_NAME, server_context(TETHER_KEY, TETHER_CHAIN), list(suffixes),
                 list(secrets_), **kw)
-    _, port = await edge.start("127.0.0.1", 0)
+    _, port = await edge.start(host, port)
     try:
         yield edge, port
     finally:
@@ -479,6 +495,31 @@ def test_a_client_is_closed_after_three_connections_fail():
     asyncio.run(main())
 
 
+def test_a_silent_agent_costs_a_client_one_try_not_three(monkeypatch):
+    """An agent's host is gone without closing anything: its connections take bytes and
+    never answer. The first `go` to one times out, the edge drops that agent's other
+    idle connections with it, and the client goes to another agent next."""
+    monkeypatch.setattr(tether_edge, "READY_TIMEOUT_S", 0.3)
+
+    async def main():
+        async with _edge() as (edge, port):
+            spare = await _registered(port)  # the live agent, "test"
+            live = asyncio.create_task(_act(*await _registered(port), "ready"))
+            dead = [await _registered(port, agent="gone/1") for _ in range(3)]  # newest
+            started = time.monotonic()
+            r, w, sent = await _raw_client(port)
+            assert await r.readexactly(len(sent)) == sent
+            assert time.monotonic() - started < 2 * 0.3  # one timeout
+            assert [c.agent for c in edge.routes[NAME].idle] == ["test"] and spare
+            for dead_r, _ in dead:  # dropped: each ends (the first holds its `go`)
+                with contextlib.suppress(ConnectionResetError):
+                    await asyncio.wait_for(dead_r.read(), 5)
+            w.close()
+            assert await live
+
+    asyncio.run(main())
+
+
 def test_a_client_waits_for_an_idle_connection_then_is_closed(monkeypatch):
     monkeypatch.setattr(tether_edge, "IDLE_WAIT_S", 0.3)
 
@@ -660,20 +701,25 @@ def test_a_route_without_connections_is_forgotten(monkeypatch):
     asyncio.run(main())
 
 
-def test_the_edge_command_drains_on_sigterm(tmp_path):
+def _edge_command(tmp_path: Path, listen: str = "127.0.0.1:0"
+                  ) -> tuple[subprocess.Popen, int]:
+    """`python -m panoengine.serve.tether.edge`, listening: (the process, its port)."""
     (tmp_path / "chain.pem").write_text(TETHER_CHAIN)
     (tmp_path / "key.pem").write_text(TETHER_KEY)
     proc = subprocess.Popen(
-        [sys.executable, "-m", "panoengine.serve.tether.edge", "--listen", "127.0.0.1:0",
+        [sys.executable, "-m", "panoengine.serve.tether.edge", "--listen", listen,
          "--name", TETHER_NAME, "--cert", str(tmp_path / "chain.pem"),
          "--key", str(tmp_path / "key.pem"), "--route-suffix", SUFFIX],
         env={**os.environ, "PYTHONPATH": str(REPO), tether_edge.SECRETS_ENV: SECRET},
         stdout=subprocess.PIPE, text=True)
-    try:
-        line = proc.stdout.readline()
-        assert line.startswith("TETHER_EDGE_ADDR=127.0.0.1:")
-        port = int(line.strip().rpartition(":")[2])
+    line = proc.stdout.readline()
+    assert line.startswith("TETHER_EDGE_ADDR=127.0.0.1:"), line
+    return proc, int(line.strip().rpartition(":")[2])
 
+
+def test_the_edge_command_drains_on_sigterm(tmp_path):
+    proc, port = _edge_command(tmp_path)
+    try:
         async def main():
             r, w = await _registered(port)
             proc.send_signal(signal.SIGTERM)
@@ -900,8 +946,9 @@ def test_the_agent_grows_its_pool_with_demand():
 
 @contextlib.asynccontextmanager
 async def _proxy(answer: bytes = b""):
-    """An HTTP CONNECT proxy that sends every CONNECT to 127.0.0.1 (the test has no DNS
-    for the tether name), or answers `answer` instead. Yields (its port, request heads)."""
+    """An HTTP CONNECT proxy that sends a CONNECT to the address it names, a name to
+    127.0.0.1 (the test has no DNS for the tether name), or answers `answer` instead.
+    Yields (its port, request heads)."""
     heads = []
 
     async def handle(r, w):
@@ -911,8 +958,9 @@ async def _proxy(answer: bytes = b""):
             w.write(answer)
             w.close()
             return
-        port = int(head.split()[1].rpartition(b":")[2])
-        up_r, up_w = await asyncio.open_connection("127.0.0.1", port)
+        host, _, port = head.split()[1].decode().rpartition(":")
+        up_r, up_w = await asyncio.open_connection(
+            "127.0.0.1" if host == TETHER_NAME else host, int(port))
         w.write(b"HTTP/1.1 200 Connection established\r\nVia: test\r\n\r\n")
         await pipe(r, w, up_r, up_w)
 
@@ -923,7 +971,24 @@ async def _proxy(answer: bytes = b""):
         srv.close()
 
 
-def test_the_agent_registers_through_an_http_connect_proxy():
+def _resolving(monkeypatch, *addresses: str) -> None:
+    """The tether name resolves to `addresses` (none: the lookup fails); other names as
+    they do."""
+    real = socket.getaddrinfo
+
+    def getaddrinfo(host, port, *args, **kw):
+        if host != TETHER_NAME:
+            return real(host, port, *args, **kw)
+        if not addresses:
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (a, port)) for a in addresses]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
+
+def test_the_agent_registers_through_an_http_connect_proxy(monkeypatch):
+    _resolving(monkeypatch)  # no DNS here: the proxy resolves the name
+
     async def main():
         async with _edge() as (edge, port), _backend() as backend, _proxy() as (pport, heads):
             env = {**_env(port), ADDRS_ENV: "",
@@ -942,7 +1007,24 @@ def test_the_agent_registers_through_an_http_connect_proxy():
     asyncio.run(main())
 
 
-def test_a_proxy_that_refuses_is_the_reason(capfd):
+def test_behind_a_proxy_the_agent_keeps_a_pool_per_address_it_resolves(monkeypatch):
+    async def main():
+        async with _edge() as (one, port), _edge(host="127.0.0.2", port=port) as (two, _), \
+                _proxy() as (pport, heads):
+            _resolving(monkeypatch, "127.0.0.1", "127.0.0.2")
+            env = {**_env(port), ADDRS_ENV: "", "HTTPS_PROXY": f"http://127.0.0.1:{pport}"}
+            async with _running(Agent(config_from(env), ("127.0.0.1", 1)).run()):
+                await _until(lambda: all(NAME in e.routes and e.routes[NAME].idle
+                                         for e in (one, two)))
+            assert {h.split("\r\n")[0] for h in heads} == {
+                f"CONNECT 127.0.0.1:{port} HTTP/1.1", f"CONNECT 127.0.0.2:{port} HTTP/1.1"}
+
+    asyncio.run(main())
+
+
+def test_a_proxy_that_refuses_is_the_reason(capfd, monkeypatch):
+    _resolving(monkeypatch)
+
     async def main():
         async with _proxy(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n") as (pport, _):
             env = {**_env(1), ADDRS_ENV: "", "https_proxy": f"http://127.0.0.1:{pport}"}
@@ -952,6 +1034,211 @@ def test_a_proxy_that_refuses_is_the_reason(capfd):
                                    "'HTTP/1.1 407 Proxy Authentication Required'")
 
     asyncio.run(main())
+
+
+def test_an_edge_that_answers_draining_is_left_alone(capfd, monkeypatch):
+    monkeypatch.setattr(tether_agent, "BACKOFF_MIN_S", 0.01)
+
+    async def main():
+        async with _edge() as (edge, port):
+            edge.draining = True  # still listening: a registration gets `bye draining`
+            calls = _counting(edge)
+            async with _running(Agent(config_from(_env(port)), ("127.0.0.1", 1)).run()):
+                await _said(capfd, f"tether: 127.0.0.1:{port} is draining\n")
+                await asyncio.sleep(0.3)
+            return len(calls)
+
+    assert asyncio.run(main()) == 1  # not dialed again before the next re-resolve
+
+
+def test_a_pool_the_proxy_resolves_dials_on_when_its_edge_drains(capfd, monkeypatch):
+    """Dialed by name, the next connection may reach another edge behind it."""
+    _resolving(monkeypatch)
+    monkeypatch.setattr(tether_agent, "K_MIN", 2)
+
+    async def main():
+        async with _edge() as (edge, port), _proxy() as (pport, _):
+            env = {**_env(port), ADDRS_ENV: "", "HTTPS_PROXY": f"http://127.0.0.1:{pport}"}
+            async with _running(Agent(config_from(env), ("127.0.0.1", 1)).run()):
+                await _until(lambda: NAME in edge.routes and len(edge.routes[NAME].idle) == 2)
+                calls, route = _counting(edge), edge.routes[NAME]
+                for conn in list(route.idle):  # this edge drains, still listening
+                    edge._evict(route, conn, "draining")
+                await _said(capfd, f"tether: {TETHER_NAME}:{port} is draining\n")
+                await _until(lambda: len(calls) == 2 and len(route.idle) == 2)
+
+    asyncio.run(main())
+
+
+def test_a_drained_edge_is_dialed_again_only_after_its_hold(capfd, monkeypatch):
+    monkeypatch.setattr(tether_agent, "K_MIN", 2)
+    monkeypatch.setattr(tether_agent, "DRAIN_HOLD_S", 1.0)  # 0.8 to 1.2 s with jitter
+
+    async def main():
+        async with _edge() as (a, aport), _edge() as (b, bport):
+            env = {**_env(aport), ADDRS_ENV: f"127.0.0.1:{aport},127.0.0.1:{bport}"}
+            async with _running(Agent(config_from(env), ("127.0.0.1", 1)).run()):
+                await _until(lambda: all(NAME in e.routes and len(e.routes[NAME].idle) == 2
+                                         for e in (a, b)))
+                b_calls = _counting(b)
+                await a.drain(0)
+                drained = time.monotonic()
+                async with _edge(port=aport) as (again, _):  # back at once, same address
+                    calls = _counting(again)
+                    await _said(capfd, f"tether: 127.0.0.1:{aport} is draining\n")
+                    await asyncio.sleep(0.3)
+                    assert not calls  # left alone while it holds
+                    await _until(lambda: NAME in again.routes
+                                 and len(again.routes[NAME].idle) == 2)
+                    assert time.monotonic() - drained >= 0.8
+                assert not b_calls and len(b.routes[NAME].idle) == 2  # the other pool stays
+
+    asyncio.run(main())
+    err = capfd.readouterr().err
+    assert "cannot reach" not in err
+
+
+# --------------------------------------------------------------- chaos -- #
+
+async def _idle_at(port: int) -> int:
+    """The idle connections an edge (in another process) holds for NAME; 0 when it is
+    not reachable."""
+    try:
+        _, _, answer = await _control(port, {"op": "status", "v": 1,
+                                             "token": status_token(SECRET)})
+    except OSError:
+        return 0
+    return sum(r["idle"] for r in answer["routes"] if r["name"] == NAME)
+
+
+def test_an_edge_killed_mid_stream_ends_its_clients_and_its_agents_come_back(tmp_path):
+    """SIGKILL, not a drain: the client sees its stream end at once, never a hang, and
+    the agent registers with the edge restarted on the same port within its backoff
+    (1 s, 2 s, 4 s... with jitter, so seconds, never the 60 s maximum): its
+    connections all fail together, and must not count as one failure each."""
+    async def main():
+        async with _backend() as backend:
+            proc, port = await asyncio.to_thread(_edge_command, tmp_path)
+            try:
+                async with _running(Agent(config_from(_env(port)),
+                                          ("127.0.0.1", backend)).run()):
+                    while await _idle_at(port) < tether_agent.K_MIN:
+                        await asyncio.sleep(0.05)
+                    r, w = await _tls_client(port)
+                    w.write(os.urandom(4 << 20))  # echoed back as it goes
+                    await r.readexactly(1 << 16)  # mid-stream
+                    proc.kill()
+                    await asyncio.to_thread(proc.wait)
+                    killed = time.monotonic()
+                    with contextlib.suppress(OSError):  # a reset, or an end of stream
+                        async with asyncio.timeout(5):
+                            while await r.read(1 << 16):
+                                pass
+                    ended = time.monotonic() - killed
+                    w.close()
+                    proc, _ = await asyncio.to_thread(_edge_command, tmp_path,
+                                                      f"127.0.0.1:{port}")
+                    while await _idle_at(port) < tether_agent.K_MIN:
+                        assert time.monotonic() - killed < 15, "not back"
+                        await asyncio.sleep(0.05)
+                    r, w = await _tls_client(port)
+                    w.write(b"again")
+                    assert await r.readexactly(5) == b"again"
+                    w.close()
+            finally:
+                proc.kill()
+                proc.wait()
+            return ended
+
+    assert asyncio.run(main()) < 2
+
+
+def test_an_agent_killed_while_idle_leaves_the_edge_at_once():
+    """Its process killed: the edge drops its idle connections as their ends arrive,
+    and the next client goes to the other agent of the route and generation, though
+    the killed one's connections were the newest."""
+    async def main():
+        async with _edge() as (edge, port), _backend() as backend:
+            async with _running(Agent(config_from(_env(port)), ("127.0.0.1", backend)).run()):
+                await _until(lambda: NAME in edge.routes
+                             and len(edge.routes[NAME].idle) == tether_agent.K_MIN)
+                staying = list(edge.routes[NAME].idle)
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "panoengine.serve.tether.agent",
+                    "--target", f"127.0.0.1:{backend}",
+                    env={**os.environ, "PYTHONPATH": str(REPO), **_env(port)},
+                    stderr=subprocess.DEVNULL)
+                try:
+                    await _until(lambda: len(edge.routes[NAME].idle) == 2 * tether_agent.K_MIN,
+                                 20)
+                    proc.kill()
+                    await proc.wait()
+                    await _until(lambda: list(edge.routes[NAME].idle) == staying, 1)
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                r, w = await _tls_client(port)
+                w.write(b"served")
+                assert await r.readexactly(6) == b"served"
+                w.close()
+
+    asyncio.run(main())
+
+
+def test_a_slow_reader_of_a_large_answer_keeps_the_edges_buffers_bounded(monkeypatch):
+    """The backend sends 8 MiB at once to a client that reads slowly through a small
+    receive buffer: the edge holds at most its high-water mark and a chunk per write
+    buffer (it stops reading the agent meanwhile), and every byte arrives."""
+    data = os.urandom(8 << 20)
+    writers = []
+    pipe_ = tether_edge.pipe
+
+    async def watched(a_reader, a_writer, b_reader, b_writer):
+        writers.extend((a_writer, b_writer))
+        await pipe_(a_reader, a_writer, b_reader, b_writer)
+
+    monkeypatch.setattr(tether_edge, "pipe", watched)
+
+    async def main():
+        async def send_all(r, w):
+            w.write(data)
+            await w.drain()
+            w.close()
+
+        backend = await asyncio.start_server(send_all, "127.0.0.1", 0,
+                                             ssl=server_context(KEY, CHAIN))
+        target = ("127.0.0.1", backend.sockets[0].getsockname()[1])
+        peak = 0
+
+        async def watch():
+            nonlocal peak
+            while True:
+                peak = max(peak, *(w.transport.get_write_buffer_size() for w in writers))
+                await asyncio.sleep(0.001)
+
+        async with _edge() as (edge, port):
+            async with _running(Agent(config_from(_env(port)), target).run()):
+                await _until(lambda: NAME in edge.routes and edge.routes[NAME].idle)
+                sock = socket.socket()
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 << 10)
+                sock.setblocking(False)
+                await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", port))
+                r, w = await asyncio.open_connection(
+                    sock=sock, ssl=ssl.create_default_context(cadata=CA),
+                    server_hostname=NAME)
+                got = bytearray()
+                async with _running(watch()):
+                    while chunk := await asyncio.wait_for(r.read(16 << 10), 10):
+                        got += chunk
+                        await asyncio.sleep(0.001)
+                w.close()
+        backend.close()
+        return bytes(got), peak
+
+    got, peak = asyncio.run(main())
+    assert got == data
+    assert 0 < peak <= WRITE_HIGH + _CHUNK, peak
 
 
 # ----------------------------------------------------------- settings -- #
@@ -1089,5 +1376,249 @@ def test_a_tethered_colocated_gateway_registers_before_its_backend_is_healthy(tm
                 await _until(lambda: _listening(port))
                 status, _ = await _https_get(eport, "/gateway/health")
                 assert status == 200
+
+    asyncio.run(main())
+
+
+# ------------------------------------------------------ replica wrapper -- #
+
+ROUTE = "rr-0123456789abcdef.example.test"  # a fleet replica's route
+
+# vLLM, as far as the wrapper can tell: serves HTTPS on --port with the files it is
+# handed, and answers GET with its own environment.
+_REPLICA_STUB = """
+import json, os, ssl, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+args = sys.argv[1:]
+flag = lambda name: args[args.index(name) + 1]
+
+
+class Environment(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps(dict(os.environ)).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+server = HTTPServer(("127.0.0.1", int(flag("--port"))), Environment)
+ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+ctx.load_cert_chain(flag("--ssl-certfile"), flag("--ssl-keyfile"))
+server.socket = ctx.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+"""
+
+
+def test_a_tethered_replica_serves_through_the_edge_and_its_command_never_sees_the_token(
+        tmp_path):
+    (tmp_path / "vllm.py").write_text(_REPLICA_STUB)
+
+    async def main():
+        async with _edge() as (edge, eport):
+            port, settings = _free_port(), _env(eport, name=ROUTE)
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "panoengine.serve.replica_tls", "--",
+                sys.executable, str(tmp_path / "vllm.py"), "--port", str(port),
+                env={**os.environ, "PYTHONPATH": str(REPO), **settings,
+                     replica_tls.REPLICA_KEY_ENV: REPLICA_KEY,
+                     replica_tls.REPLICA_CERT_ENV: REPLICA_CHAIN},
+                stderr=subprocess.PIPE)
+            try:
+                await _until(lambda: ROUTE in edge.routes and edge.routes[ROUTE].idle
+                             and _listening(port), 30)
+                # as the fleet's gateway dials it: SNI = the route, the run's CA only
+                r, w = await asyncio.open_connection("127.0.0.1", eport,
+                                                     ssl=upstream_context(CA),
+                                                     server_hostname=ROUTE)
+                w.write(b"GET / HTTP/1.1\r\nHost: replica\r\n\r\n")
+                head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 10)
+                size = int(re.search(rb"Content-Length: (\d+)", head)[1])
+                seen = json.loads(await r.readexactly(size))
+                w.close()
+                proc.send_signal(signal.SIGTERM)  # forwarded to the command, as without the tether
+                code = await asyncio.wait_for(proc.wait(), 10)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            return head, seen, code, (await proc.stderr.read()).decode(), settings, eport
+
+    head, seen, code, err, settings, eport = asyncio.run(main())
+    assert head.startswith(b"HTTP/1.0 200")
+    assert not [k for k in seen if k.startswith("PANOFABRIC_TETHER_")]
+    assert not [k for k, v in seen.items() if settings[TOKEN_ENV] in v]
+    assert code == 128 + signal.SIGTERM
+    assert f"tether: registered with 127.0.0.1:{eport} as {ROUTE} (generation 1)" in err
+    assert settings[TOKEN_ENV] not in err
+
+
+@pytest.mark.parametrize("port", [["--port", "8001"], ["--port=9", "--port=8001"]])
+def test_the_replica_agent_serves_the_commands_port_and_takes_every_tether_setting(port):
+    env = {**_env(443, name=ROUTE), "OTHER": "1"}
+    agent = replica_tls.tether_agent(["--", "vllm", "serve", *port], env)
+    assert agent.target == ("127.0.0.1", 8001) and agent.cfg.name == ROUTE
+    assert env == {"OTHER": "1"}
+    assert replica_tls.tether_agent(["--", "vllm", "--port", "8001"], env) is None
+
+
+@pytest.mark.parametrize("argv, env, says", [
+    (["--", "vllm", "--port", "8001"], {HOST_ENV: TETHER_NAME}, "tether mode needs"),
+    (["--", "vllm"], _env(443), "tether mode needs the command's --port"),
+])
+def test_a_replica_with_unusable_tether_settings_starts_nothing(argv, env, says, monkeypatch,
+                                                               tmp_path):
+    for name, value in {**env, replica_tls.REPLICA_KEY_ENV: "KEY",
+                        replica_tls.REPLICA_CERT_ENV: "CERT"}.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    started = []
+    with pytest.raises(SystemExit, match=re.escape(says)):
+        replica_tls.main(argv, popen=started.append)
+    assert not started and list(tmp_path.iterdir()) == []  # no TLS files written
+
+
+# ------------------------------------------------- gateway tether targets -- #
+
+FLEET_SUFFIX = ".example.com"  # the routes of a fleet's replicas
+
+
+@pytest.mark.parametrize("env, says", [
+    ({TETHER_SUFFIX_ENV: FLEET_SUFFIX}, "go together"),
+    ({TETHER_DIAL_ENV: "192.0.2.1:443"}, "go together"),
+    ({TETHER_SUFFIX_ENV: FLEET_SUFFIX, TETHER_DIAL_ENV: "192.0.2.1"}, TETHER_DIAL_ENV),
+    ({TETHER_SUFFIX_ENV: FLEET_SUFFIX, TETHER_DIAL_ENV: "192.0.2.1:443"},
+     f"needs {UPSTREAM_CA_ENV}"),
+])
+def test_tether_targets_need_a_suffix_a_dial_list_and_the_replica_ca(env, says, capsys):
+    with pytest.raises(SystemExit) as stop:
+        launch_from(_ARGV, env)
+    assert stop.value.code == 2 and says in capsys.readouterr().err
+
+
+def test_tether_targets_are_a_capability_and_go_with_tether_mode():
+    env = {UPSTREAM_CA_ENV: CA, TETHER_SUFFIX_ENV: "Example.com",
+           TETHER_DIAL_ENV: "192.0.2.1:443, 198.51.100.1:8443"}
+    gw = launch_from(_ARGV, env).gateway
+    assert gw._tether_targets == TetherTargets(
+        FLEET_SUFFIX, (("192.0.2.1", 443), ("198.51.100.1", 8443)))
+    assert "tether-targets" in gw.capabilities and "tether" not in gw.capabilities
+    named = launch_from(_ARGV, {**env, TETHER_DIAL_ENV: "tether.example.com:443"}).gateway
+    assert named._tether_targets.dial == (("tether.example.com", 443),)
+    both = launch_from(_ARGV, {**env, **_TLS_ENV, **_env(443)})
+    assert {"tether", "tether-targets"} <= set(both.gateway.capabilities)
+    assert both.tether is not None
+    assert "tether-targets" not in launch_from(_ARGV, {}).gateway.capabilities
+
+
+@contextlib.asynccontextmanager
+async def _replica(name: str):
+    """A fleet replica as vLLM serves it: HTTPS with the run's certificate for its
+    internal name. Its /v1/models answers `name`. Yields its port."""
+    async def health(_request):
+        return web.Response()
+
+    async def models(_request):
+        return web.json_response({"replica": name})
+
+    app = web.Application()
+    app.add_routes([web.get("/health", health), web.get("/v1/models", models)])
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0,
+                      ssl_context=server_context(REPLICA_KEY, REPLICA_CHAIN)).start()
+    try:
+        yield runner.addresses[0][1]
+    finally:
+        await runner.cleanup()
+
+
+@contextlib.asynccontextmanager
+async def _agents(eport: int, routes: dict[str, int]):
+    """A tether agent per route, serving its port; yields once each has registered."""
+    async with contextlib.AsyncExitStack() as stack:
+        for route, port in routes.items():
+            agent = Agent(config_from(_env(eport, name=route)), ("127.0.0.1", port))
+            await stack.enter_async_context(_running(agent.run()))
+        yield
+
+
+@contextlib.asynccontextmanager
+async def _fleet_gateway(targets: list[str], dial, *, probing: bool = True):
+    """A fleet's gateway that reaches its targets under FLEET_SUFFIX at `dial`, checking
+    them by the run's CA only. Yields (it, its base URL)."""
+    gw = Gateway(targets, upstream_tls=upstream_context(CA),
+                 tether_targets=TetherTargets(FLEET_SUFFIX, tuple(dial)))
+    if not probing:  # the test sets each target's health itself
+        gw.fleet.health_loop = asyncio.Event().wait
+    runner = await bind("127.0.0.1", 0, gw)
+    try:
+        yield gw, f"http://127.0.0.1:{runner.addresses[0][1]}"
+    finally:
+        await runner.cleanup()
+
+
+async def _models(base: str) -> tuple[int, dict]:
+    async with aiohttp.ClientSession() as http, http.get(f"{base}/v1/models") as resp:
+        return resp.status, await resp.json()
+
+
+def test_a_fleet_gateway_reaches_a_tethered_replica_through_the_edge():
+    route = "rr-x.example.com"
+    target = f"https://{route}:443"  # the tether's port is DIAL's, not the URL's
+
+    async def main():
+        async with _edge(suffixes=[FLEET_SUFFIX]) as (edge, eport), _replica("x") as port, \
+                _agents(eport, {route: port}):
+            await _until(lambda: route in edge.routes and edge.routes[route].idle)
+            async with _fleet_gateway([target], [("127.0.0.1", eport)]) as (gw, base):
+                await _until(lambda: gw.healthy[target])  # probed through the tether too
+                assert await _models(base) == (200, {"replica": "x"})
+                assert "tether-targets" in gw.capabilities
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("failing", ["fail", "empty pool"])
+def test_a_tethered_replica_that_cannot_take_the_request_is_retried_on_another(
+        failing, monkeypatch):
+    """Its agent answers `fail` (its vLLM is not up), or its route has no idle
+    connection: either way the edge closes the gateway's connection before the TLS
+    handshake, a connect error, which the gateway retries on another replica."""
+    monkeypatch.setattr(tether_edge, "IDLE_WAIT_S", 0.3)
+    good, bad = "rr-good.example.com", "rr-bad.example.com"
+
+    async def main():
+        async with _edge(suffixes=[FLEET_SUFFIX]) as (edge, eport), _replica("good") as port:
+            routes = {good: port, **({bad: _free_port()} if failing == "fail" else {})}
+            async with _agents(eport, routes):
+                if failing == "empty pool":
+                    _, w = await _registered(eport, name=bad)
+                    w.close()
+                await _until(lambda: edge.routes.get(good) and bad in edge.routes
+                             and bool(edge.routes[bad].idle) == (failing == "fail"))
+                targets = [f"https://{good}:443", f"https://{bad}:443"]
+                async with _fleet_gateway(targets, [("127.0.0.1", eport)],
+                                          probing=False) as (gw, base):
+                    gw.healthy.update({targets[0]: False, targets[1]: True})  # bad first
+                    assert await _models(base) == (200, {"replica": "good"})
+                    assert gw.num_retries == 1 and not gw.healthy[targets[1]]
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("dead_first", [True, False])
+def test_a_dead_tether_address_falls_through_to_the_next(dead_first):
+    route = "rr-x.example.com"
+
+    async def main():
+        async with _edge(suffixes=[FLEET_SUFFIX]) as (edge, eport), _replica("x") as port, \
+                _agents(eport, {route: port}):
+            await _until(lambda: route in edge.routes and edge.routes[route].idle)
+            dial = [("127.0.0.1", _free_port()), ("127.0.0.1", eport)]
+            async with _fleet_gateway([f"https://{route}:443"],
+                                      dial if dead_first else dial[::-1]) as (_, base):
+                assert await _models(base) == (200, {"replica": "x"})
 
     asyncio.run(main())

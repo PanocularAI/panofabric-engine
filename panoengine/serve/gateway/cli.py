@@ -7,7 +7,9 @@
 # With a backend command after `--` it runs co-located (see colocated.py).
 # With PANOFABRIC_TETHER_HOST, _NAME and _TOKEN set it runs in tether mode: it binds
 # 127.0.0.1 only and a tether agent (panoengine/serve/tether) holds connections out to the
-# tether edge, which hands it the endpoint's clients (see launch_from).
+# tether edge, which hands it the endpoint's clients (see launch_from). With
+# PANOFABRIC_GATEWAY_TETHER_SUFFIX and _DIAL set it reaches the replicas under that suffix
+# through the tether (tls.py); both modes may be on at once.
 
 from __future__ import annotations
 
@@ -35,9 +37,13 @@ from panoengine.serve.gateway.prefix import PREFIX_CHARS
 from panoengine.serve.gateway.rewrite import Rewrites, rewrites_from
 from panoengine.serve.gateway.sessions import AGENT_HEADERS
 from panoengine.serve.gateway.tls import (
+    TETHER_SUFFIX_ENV,
     TLS_CHAIN_ENV,
     TLS_KEY_ENV,
+    UPSTREAM_CA_ENV,
+    TetherTargets,
     ServedCert,
+    tether_targets_from,
     served_from,
     upstream_from,
 )
@@ -239,6 +245,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         upstream_tls=upstream_from(env),
         agent_headers=_agent_headers(p, args, env),
         load_by=_load_by(p, args, env),
+        tether_targets=_tether_targets(p, env),
     )
     tether = _tether(p, env, gw)
     return Launch("127.0.0.1" if tether else args.host, args.port, gw, backend, tether)
@@ -258,6 +265,21 @@ def _tether(p: argparse.ArgumentParser, env: Mapping[str, str],
     if gw.tls is None:
         p.error(f"tether mode needs the gateway's TLS ({TLS_KEY_ENV} and {TLS_CHAIN_ENV})")
     gw.capabilities = (*gw.capabilities, "tether")
+    return tether
+
+
+def _tether_targets(p: argparse.ArgumentParser, env: Mapping[str, str]) -> TetherTargets | None:
+    """Where replicas reached through the tether are dialed (tls.py), None when not set.
+    Exits naming what is wrong: only one of the two variables set, a dial list that does
+    not read, or no replica CA (the tether routes by the name in a TLS handshake, so a
+    tethered replica is reached over TLS, and checked by that CA)."""
+    try:
+        tether = tether_targets_from(env)
+    except ValueError as err:
+        p.error(str(err))
+    if tether and not env.get(UPSTREAM_CA_ENV):
+        p.error(f"{TETHER_SUFFIX_ENV} needs {UPSTREAM_CA_ENV}: tethered replicas are "
+                "reached over TLS")
     return tether
 
 

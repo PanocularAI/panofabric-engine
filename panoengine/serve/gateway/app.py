@@ -103,6 +103,7 @@ from panoengine.serve.gateway.keys import (
 )
 from panoengine.serve.gateway.latency import Kind, answer_kind
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
+from panoengine.serve.gateway.probe import probe_body, probe_targets
 from panoengine.serve.gateway.rewrite import Rewrites
 from panoengine.serve.gateway.routes import (
     CLIENT_HEADERS,
@@ -158,7 +159,9 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "splice-tools",
                 # the engine ships chat templates, which vLLM is served with by
                 # name (serve/vllm_server.py)
-                "chat-templates")
+                "chat-templates",
+                # POST /gateway/probe: one chat request to every replica (probe.py)
+                "probe")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -946,6 +949,21 @@ class Gateway:
             return denied
         return web.json_response(self.meter.snapshot())
 
+    async def handle_probe(self, request: web.Request) -> web.Response:
+        """One chat request to every healthy target that is not draining, for the
+        control plane's own checks (probe.py): unmetered, outside admission."""
+        if (denied := self._require_admin(request)) is not None:
+            return denied
+        try:
+            body = await probe_body(request)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        live = [t for t in self.fleet.targets if self.fleet.healthy.get(t)]
+        headers = ({"Authorization": f"Bearer {self.upstream_key}"}
+                   if self.upstream_key else {})
+        replies = await probe_targets(self.probe_http(), live, body, headers)
+        return web.json_response({"replies": replies})
+
     async def handle_tls_chain(self, request: web.Request) -> web.Response:
         """The control plane's newer certificate chain for this gateway's key: served
         from the next handshake on (the same chain again changes nothing)."""
@@ -972,6 +990,7 @@ class Gateway:
             web.post("/gateway/targets", self.handle_retarget),
             web.put("/gateway/keys", self.handle_keys),
             web.get("/gateway/usage", self.handle_usage),
+            web.post("/gateway/probe", self.handle_probe),
             web.put("/gateway/tls/chain", self.handle_tls_chain),
             web.get("/metrics", self.handle_metrics),
             web.route("*", "/{path:.*}", self.handle),

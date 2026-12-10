@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -14,6 +15,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -146,6 +148,29 @@ def test_split_runs_both_servers_on_their_gpus_and_binds_once_both_are_healthy(
                     (d / "exit").write_text("0")
 
     asyncio.run(main())
+
+
+def test_a_prefill_server_that_cannot_start_takes_the_decode_server_down(tmp_path):
+    marker = f"decode-{uuid.uuid4().hex}"   # in the decode child's command line only
+
+    def running() -> bool:
+        for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+            with contextlib.suppress(OSError):
+                if marker.encode() in cmdline.read_bytes():
+                    return True
+        return False
+
+    async def main() -> None:
+        gw = Gateway([f"http://127.0.0.1:{_free_port()}"],
+                     prefill_targets=[f"http://127.0.0.1:{_free_port()}"])
+        with pytest.raises(FileNotFoundError):
+            await serve_with_backend(
+                "127.0.0.1", _free_port(), gw,
+                [sys.executable, "-c", "import time; time.sleep(60)", marker],
+                prefill=[str(tmp_path / "no-such-server")], poll_s=0.05)
+
+    asyncio.run(main())
+    assert not running()
 
 
 def test_colocated_backend_does_not_inherit_the_gateway_secrets(tmp_path, monkeypatch):

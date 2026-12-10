@@ -100,12 +100,18 @@ async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[st
             pre, dec = split_devices(os.environ.get("CUDA_VISIBLE_DEVICES"), *gpu_split)
             plan = [(plan[0][0], {**env, "CUDA_VISIBLE_DEVICES": dec}, plan[0][2]),
                     (plan[1][0], {**env, "CUDA_VISIBLE_DEVICES": pre}, plan[1][2])]
-    children = [await asyncio.create_subprocess_exec(*argv, env=e) for argv, e, _ in plan]
-    exits = [asyncio.ensure_future(c.wait()) for c in children]
-    ready = asyncio.ensure_future(asyncio.gather(
-        *(_until_healthy(gw, target, poll_s) for _, _, target in plan)))
+    children: list[asyncio.subprocess.Process] = []
+    exits: list[asyncio.Future[int]] = []
+    ready: asyncio.Future | None = None
     runner: web.AppRunner | None = None
     try:
+        # one at a time inside the try: a second child that fails to start (its
+        # binary missing) must not leave the first running
+        for argv, e, _ in plan:
+            children.append(await asyncio.create_subprocess_exec(*argv, env=e))
+            exits.append(asyncio.ensure_future(children[-1].wait()))
+        ready = asyncio.ensure_future(asyncio.gather(
+            *(_until_healthy(gw, target, poll_s) for _, _, target in plan)))
         await asyncio.wait({*exits, stopped, ready}, return_when=asyncio.FIRST_COMPLETED)
         if not (any(e.done() for e in exits) or stopped.done()):
             ready.result()  # re-raise if the poll itself broke: never bind blind
@@ -126,7 +132,8 @@ async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[st
         # too; a signal death (negative code) exits as a shell would report it
         return (128 - code) if code < 0 else (code or 1)
     finally:
-        ready.cancel()
+        if ready is not None:
+            ready.cancel()
         stopped.cancel()
         for child, exited in zip(children, exits):
             if child.returncode is None:

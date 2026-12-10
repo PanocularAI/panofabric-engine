@@ -186,3 +186,46 @@ def test_backend_command_keeps_its_own_double_dash():
         ["--port", "8000"],
         ["python", "-m", "panoengine.serve.weights", "--dest", "/w", "--",
          "--port", "8001"])
+
+
+# ------------------------------------------------ with a small model -- #
+
+
+def test_with_a_small_model_it_starts_first_and_both_must_be_healthy(tmp_path):
+    """Model routing: the small model's server starts first, the model's own once the
+    small one is healthy, and the gateway binds once both are; it goes when either
+    backend exits, stopping the other."""
+    small, large = tmp_path / "small", tmp_path / "large"
+    small.mkdir()
+    large.mkdir()
+
+    async def main() -> None:
+        port, small_port, large_port = _free_port(), _free_port(), _free_port()
+        gw = Gateway([f"http://127.0.0.1:{large_port}"],
+                     small_targets=[f"http://127.0.0.1:{small_port}"])
+        task = asyncio.create_task(serve_with_backend(
+            "127.0.0.1", port, gw, _stub(large, large_port),
+            small_backend=_stub(small, small_port), poll_s=0.05))
+        try:
+            await _until(lambda: (small / "env.json").exists())
+            await asyncio.sleep(0.3)
+            assert not (large / "env.json").exists()
+            (small / "healthy").touch()
+            await _until(lambda: (large / "env.json").exists())
+            await asyncio.sleep(0.3)
+            assert not _listening(port)
+            (large / "healthy").touch()
+            await _until(lambda: _listening(port))
+            large_pid = json.loads((large / "env.json").read_text())["pid"]
+            (small / "exit").write_text("3")
+            assert await asyncio.wait_for(task, 15) == 3
+            with pytest.raises(ProcessLookupError):
+                os.kill(large_pid, 0)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            for d in (small, large):
+                if not (d / "exit").exists():
+                    (d / "exit").write_text("0")
+
+    asyncio.run(main())

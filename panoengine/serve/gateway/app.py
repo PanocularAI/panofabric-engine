@@ -71,6 +71,10 @@
 # Rewrites (rewrite.py): the priority a key's tier sets, and which adapter a request is
 # metered under.
 #
+# Model routing (model_routing.py; on with small targets): one served name over a small
+# model's fleet and the large one's, with a request escalated to the large model when the
+# small one's answer offered tools and called none.
+#
 # Stored responses: the replicas keep none (vLLM stores Responses only when started
 # with VLLM_ENABLE_RESPONSES_API_STORE=1, which the engine never sets, and then in one
 # server's memory), so a Responses request naming `previous_response_id` gets a 400
@@ -89,7 +93,7 @@ import secrets
 import ssl
 import time
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import aiohttp
 from aiohttp import web
@@ -107,6 +111,14 @@ from panoengine.serve.gateway.keys import (
     KeyRing,
 )
 from panoengine.serve.gateway.latency import Kind, Slo, answer_kind
+from panoengine.serve.gateway.model_routing import (
+    CHAT,
+    ROUTE_HEADER,
+    ModelRouting,
+    Route,
+    RouteCounts,
+    calls_a_tool,
+)
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
 from panoengine.serve.gateway.probe import probe_body, probe_targets
 from panoengine.serve.gateway.rewrite import Rewrites
@@ -269,6 +281,10 @@ class _Upstream:
     path: str   # the route: whether its answer is timed (see latency.py)
     prices: Prices | None   # set when the answer reports its cost (metered only)
     tools: frozenset[str]   # the tools the request offered (answers.py)
+    # Model routing: sent to the small model, whose answer that is not a 2xx goes on to
+    # the large model, as does a whole answer that fails `check` (see _held).
+    to_small: bool = False
+    check: Callable[[bytes], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -361,6 +377,16 @@ async def _read_whole(chunks: AsyncIterator[bytes]) -> tuple[bytes, bool]:
     return b"".join(parts), True
 
 
+async def _held(upstream: aiohttp.ClientResponse, chunks: AsyncIterator[bytes],
+                check: Callable[[bytes], bool]) -> bytes | None:
+    """A JSON answer's body read whole when `check` passes it; None (the request goes
+    on to the large model) for any other answer, one past the tee's limit included."""
+    if upstream.content_type != "application/json":
+        return None
+    body, whole = await _read_whole(chunks)
+    return body if whole and check(body) else None
+
+
 async def _then(head: bytes, rest: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
     """`head`, then the rest of the body."""
     yield head
@@ -400,6 +426,7 @@ class Gateway:
                  agent_headers: tuple[tuple[str, str | None], ...] = (),
                  load_by: LoadBy = "requests", slo: Slo = Slo(),
                  tether_targets: TetherTargets | None = None,
+                 small_targets: list[str] | None = None, small_max_bytes: int = 0,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -450,6 +477,16 @@ class Gateway:
         self.fleet = Fleet(targets, drain_s=drain_s, health_interval_s=health_interval_s,
                            clock=clock, probe_http=self.probe_http, load_by=load_by,
                            slo=slo, probe_headers=self._upstream_auth())
+        # Model routing (model_routing.py): the small model's fleet, or None.
+        self.small = (Fleet(small_targets, drain_s=drain_s,
+                            health_interval_s=health_interval_s, clock=clock,
+                            probe_http=self.probe_http, load_by=load_by, slo=slo,
+                            probe_headers=self._upstream_auth())
+                      if small_targets else None)
+        self.model_routing = ModelRouting(small_max_bytes)
+        self.routes = RouteCounts()
+        if self.small is not None:
+            self.capabilities = (*self.capabilities, "model-routing")
 
     # The fleet's state and routing, as callers of the gateway reach them.
 
@@ -604,20 +641,63 @@ class Gateway:
         # The control plane's reads skip admission: the dashboard must still see
         # a saturated fleet answering. Its playground chats are real load: capped.
         cap = 0 if admin and request.method == "GET" else self.max_inflight
-        target = self.fleet.pick(session, prefix=prefix, cap=cap, size=len(body))
         self.num_requests += 1
         if counts is not None:
             counts.requests += 1
-        if target is None:
-            return self._overloaded(entry, counts)
         prices = (self.prices.for_tier(entry.tier)
                   if self.prices is not None and counts is not None else None)
         upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), body,
                              counts, strip, request.path, prices,
                              offered_tools(request.path, req))
+        if (route := self._model_route(request, req, len(body))) is not None:
+            answered = await self._on_small(request, upstream, route, req,
+                                            session=session, cap=cap)
+            if answered is not None:
+                return answered
+        target = self.fleet.pick(session, prefix=prefix, cap=cap, size=len(body))
+        if target is None:
+            return self._overloaded(entry, counts)
         with self.fleet.keyed(prefix):   # entered with no await since the pick
             return await self._with_retries(request, target, upstream, session=session,
                                             cap=cap)
+
+    def _model_route(self, request: web.Request, req: object, size: int) -> Route | None:
+        """Where model routing sends a chat completion (model_routing.py): the large
+        model while the small one has no healthy replica. None when the request is not
+        routed: no small model, or another route."""
+        small = self.small
+        if small is None or request.path != CHAT:
+            return None
+        if not any(small.healthy.get(t) for t in small.targets):
+            return "large"
+        return self.model_routing.route(request.path, req, request.headers, size)
+
+    async def _on_small(self, request: web.Request, up: _Upstream, route: Route,
+                        req: object, *, session: str | None,
+                        cap: int) -> web.StreamResponse | None:
+        """The small model's answer, or None for the large model to answer: the rule
+        or no room on the small fleet sent it there, or the small model's answer was
+        not a 2xx (a replica that failed, a prompt past its context) or (`route`
+        "checked") called no offered tool, when it is escalated. The answer says which
+        in its X-Model-Route header."""
+        small = self.small
+        target = None if small is None or route == "large" else small.pick(
+            session, cap=cap, size=len(up.body))
+        if small is None or target is None:
+            self.routes.large += 1
+            request["model_route"] = "large"
+            return None
+        request["model_route"] = "small"
+        up = replace(up, to_small=True)
+        if route == "checked" and isinstance(req, dict):
+            up = replace(up, check=lambda body: calls_a_tool(req, body))
+        answer = await self._forward(request, target, up, retries_left=1, fleet=small)
+        if isinstance(answer, _Failed):
+            self.routes.escalated += 1
+            request["model_route"] = "escalated"
+            return None
+        self.routes.small += 1
+        return answer
 
     def _prefix_key(self, path: str, req: object) -> str | None:
         """The prefix-routing key (prefix.py) of a request to `path` whose parsed body
@@ -705,21 +785,24 @@ class Gateway:
             target = nxt
 
     async def _forward(self, request: web.Request, target: str, up: _Upstream, *,
-                       retries_left: int) -> web.StreamResponse | _Failed:
-        """Send the request to one target and relay its answer. A _Failed means
-        the target failed before answering anything (a connect error, or a
-        502/503 status) with `retries_left` to try another one: it holds that
-        answer, for the client if nothing else can take the request."""
+                       retries_left: int,
+                       fleet: Fleet | None = None) -> web.StreamResponse | _Failed:
+        """Send the request to one target of `fleet` (the gateway's own by default) and
+        relay its answer. A _Failed means the target failed before answering anything
+        (a connect error, or a 502/503 status) with `retries_left` to try another one:
+        it holds that answer, for the client if nothing else can take the request. With
+        `up.check`, an answer that fails it is a _Failed too (see _held)."""
+        fleet = fleet or self.fleet
         # The (canonical) path the gateway decided on, and the query as the client sent it.
         query = request.rel_url.raw_query_string
         url = URL(f"{target}{request.path}{'?' if query else ''}{query}", encoded=True)
         counts = up.counts
-        flight = self.fleet.begin(target, len(up.body))
+        flight = fleet.begin(target, len(up.body))
         resp: web.StreamResponse | None = None
         try:
             async with flight.deadline:
                 # Listed only while its deadline is live: Fleet._end_requests moves it.
-                self.fleet.track(target, flight)
+                fleet.track(target, flight)
                 async with self._http().request(
                     request.method, url, headers=up.headers, data=up.body,
                     allow_redirects=False,
@@ -737,8 +820,14 @@ class Gateway:
                         kept = await _read_up_to(upstream.content, _FAILED_BODY_LIMIT,
                                                  _FAILED_BODY_S)
                         return _Failed(upstream.status, out_headers, kept)
+                    if up.to_small and not 200 <= upstream.status < 300:
+                        return _Failed(upstream.status, out_headers, b"")
                     kind = answer_kind(up.path, upstream.status, upstream.content_type)
-                    chunks, usage = self._chunks(upstream, flight, kind), None
+                    chunks, usage = self._chunks(upstream, flight, kind, fleet), None
+                    if up.check is not None:
+                        if (held := await _held(upstream, chunks, up.check)) is None:
+                            return _Failed(upstream.status, out_headers, b"")
+                        chunks = _then(held, chunks)
                     if (up.prices is not None and upstream.status < 400
                             and upstream.content_type == "application/json"):
                         chunks, usage = await _priced(chunks, out_headers, up.prices)
@@ -764,8 +853,8 @@ class Gateway:
                 # The CLIENT hung up mid-response (aiohttp raises a failed
                 # write to it as a ClientError too): the backend is fine.
                 return resp
-            if target in self.fleet.healthy:   # never resurrect a dropped target
-                self.fleet.healthy[target] = False   # re-probed by the health loop
+            if target in fleet.healthy:   # never resurrect a dropped target
+                fleet.healthy[target] = False   # re-probed by the health loop
             # Every timeout is a TimeoutError: which one fired decides the answer.
             ended = flight.deadline.expired()   # by Fleet._end_requests
             read_timeout = not ended and isinstance(exc, aiohttp.SocketTimeoutError)
@@ -788,13 +877,13 @@ class Gateway:
                               f"for {self.read_timeout_s:g} s"}, status=504)
             return web.json_response({"error": self._unavailable(target)}, status=502)
         finally:
-            self.fleet.end(target, flight)
+            fleet.end(target, flight)
 
     def _unavailable(self, target: str) -> str:
         return f"replica {self.replica_label(target)} unavailable"
 
     async def _chunks(self, upstream: aiohttp.ClientResponse, flight: InFlight,
-                      kind: Kind | None) -> AsyncIterator[bytes]:
+                      kind: Kind | None, fleet: Fleet) -> AsyncIterator[bytes]:
         """The backend's body as it arrives, noting when (see Fleet._end_requests),
         and the answer's time when it is timed as `kind` (see latency.py): a
         streamed one's at its first byte, a whole one's once its last byte is
@@ -804,11 +893,11 @@ class Gateway:
             if flight.first_byte is None:
                 flight.first_byte = flight.last_byte
             if kind == "stream":
-                self.fleet.observe(flight, kind)
+                fleet.observe(flight, kind)
                 kind = None   # timed at its first byte only
             yield chunk
         if kind == "whole":
-            self.fleet.observe(flight, kind)
+            fleet.observe(flight, kind)
 
     async def _relay(self, upstream: aiohttp.ClientResponse, resp: web.StreamResponse,
                      up: _Upstream, chunks: AsyncIterator[bytes],
@@ -865,7 +954,21 @@ class Gateway:
             "overloaded": self.num_overloaded,
             "rate_limited": self.num_rate_limited,
             "max_inflight_per_target": self.max_inflight,
+            "model_routing": self._routing_report(),
         })
+
+    def _routing_report(self) -> dict | None:
+        """Model routing in /gateway/health: the small model's replicas, the rule and
+        the chat completions each model answered. None when it is off."""
+        small = self.small
+        if small is None:
+            return None
+        return {"small_targets": {t: {"healthy": small.healthy[t],
+                                      "inflight": small.inflight[t]}
+                                  for t in small.targets},
+                "max_bytes": self.model_routing.max_bytes,
+                "small": self.routes.small, "large": self.routes.large,
+                "escalated": self.routes.escalated}
 
     async def handle_public_health(self, request: web.Request) -> web.Response:
         """Liveness for monitors and load balancers: no backend detail."""
@@ -969,6 +1072,14 @@ class Gateway:
             *self.fleet.latency.exposition({t: self.replica_label(t) for t in targets}),
             *self.fleet.goodput.exposition({t: self.replica_label(t) for t in targets}),
         ]
+        if self.small is not None:
+            lines += single(
+                "panofabric_gateway_model_route_total", "counter",
+                "Chat completions by the model that answered: small, large (sent there "
+                "by the routing rule), or escalated (tried on the small model, answered "
+                "by the large one).",
+                *(f'panofabric_gateway_model_route_total{{route="{r}"}} '
+                  f"{getattr(self.routes, r)}" for r in ("small", "large", "escalated")))
         if self.prefix_chars:
             lines += single(
                 "panofabric_gateway_prefix_routing_total", "counter",
@@ -1063,9 +1174,13 @@ class Gateway:
 
         async def _start_prober(app_):
             app_["prober"] = asyncio.create_task(self.fleet.health_loop())
+            if self.small is not None:
+                app_["small_prober"] = asyncio.create_task(self.small.health_loop())
 
         async def _stop_prober(app_):
             app_["prober"].cancel()
+            if "small_prober" in app_:
+                app_["small_prober"].cancel()
             await self.close()
 
         async def _stamp_request_id(request: web.Request,
@@ -1074,6 +1189,8 @@ class Gateway:
             # before its headers go out, it overrides whatever the backend sent.
             if "request_id" in request:
                 response.headers[REQUEST_ID_HEADER] = request["request_id"]
+            if "model_route" in request:   # which model answered (model_routing.py)
+                response.headers[ROUTE_HEADER] = request["model_route"]
 
         app.on_startup.append(_start_prober)
         app.on_cleanup.append(_stop_prober)

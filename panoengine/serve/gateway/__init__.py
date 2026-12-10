@@ -12,6 +12,7 @@
 #   prefix.py         prefix routing's key: the head of a prompt, digested
 #   sessions.py       which requests are one session: X-Session-ID, coding agents' headers
 #   cost.py           per-token prices, and the cost each answer reports
+#   probe.py          the control plane's own request to every replica
 #   rewrite.py        a request's priority by its key's tier, and the adapter it is
 #                     metered under
 #   colocated.py      co-located mode: the backend runs as the gateway's child

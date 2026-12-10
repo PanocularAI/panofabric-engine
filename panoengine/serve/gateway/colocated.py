@@ -13,7 +13,9 @@
 # (never 0: a serving process never finishes on its own). The child gets the
 # gateway's environment minus the gateway's own secrets. With model routing
 # (model_routing.py) `--small-backend` names a second child, the small model's
-# server: the gateway binds once both are healthy and goes when either exits.
+# server: the gateway binds once both are healthy and goes when either exits. In
+# tether mode the tether agent starts first, so the route registers while the model
+# loads (see start_tether).
 
 from __future__ import annotations
 
@@ -28,6 +30,9 @@ from aiohttp import web
 from panoengine.serve.gateway.app import Gateway, bind
 from panoengine.serve.gateway.fleet import PROBE_TIMEOUT_S
 from panoengine.serve.gateway.tls import TLS_KEY_ENV
+from panoengine.serve.tether.agent import TOKEN_ENV as TETHER_TOKEN_ENV
+from panoengine.serve.tether.agent import Agent
+from panoengine.serve.tether.agent import Config as TetherConfig
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +40,7 @@ logger = logging.getLogger(__name__)
 # polled before the gateway binds, and how long it gets between SIGTERM and SIGKILL.
 _GATEWAY_SECRETS = (
     "PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET", TLS_KEY_ENV,
+    TETHER_TOKEN_ENV,
 )
 _BACKEND_POLL_S = 0.5
 _BACKEND_STOP_S = 10.0
@@ -48,6 +54,13 @@ def split_backend_argv(argv: list[str]) -> tuple[list[str], list[str] | None]:
         return argv, None
     i = argv.index("--")
     return argv[:i], argv[i + 1 :]
+
+
+def start_tether(tether: TetherConfig | None, port: int) -> asyncio.Task | None:
+    """In tether mode, the tether agent serving the gateway's own port, as a task. It
+    starts with the process, before the gateway binds: a client the tether hands it
+    before then is refused (`fail`), and reaches nothing."""
+    return asyncio.create_task(Agent(tether, ("127.0.0.1", port)).run()) if tether else None
 
 
 async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
@@ -67,12 +80,14 @@ async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
 
 async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[str],
                               *, small_backend: list[str] | None = None,
-                              poll_s: float = _BACKEND_POLL_S) -> int:
+                              poll_s: float = _BACKEND_POLL_S,
+                              tether: TetherConfig | None = None) -> int:
     """Co-located mode (see the module comment). With model routing, `small_backend`
     is the small model's command, for the small fleet's first target: it starts first,
     and the model's own once it is healthy (two vLLM servers sharing a GPU size their
     caches from what is free when they start, so one at a time). Returns the exit code."""
     loop = asyncio.get_running_loop()
+    agent = start_tether(tether, port)
     stopped: asyncio.Future[int] = loop.create_future()  # -> the signal number
 
     def on_signal(sig: int) -> None:
@@ -122,6 +137,8 @@ async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[st
         if ready is not None:
             ready.cancel()
         stopped.cancel()
+        if agent is not None:
+            agent.cancel()
         for child, exited in zip(children, exits, strict=True):
             if child.returncode is None:
                 child.terminate()

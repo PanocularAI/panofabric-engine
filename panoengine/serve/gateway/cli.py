@@ -5,6 +5,11 @@
 #   python -m panoengine.serve.gateway --port 8800 \
 #       --targets http://127.0.0.1:8801,http://127.0.0.1:8802
 # With a backend command after `--` it runs co-located (see colocated.py).
+# With PANOFABRIC_TETHER_HOST, _NAME and _TOKEN set it runs in tether mode: it binds
+# 127.0.0.1 only and a tether agent (panoengine/serve/tether) holds connections out to the
+# tether edge, which hands it the endpoint's clients (see launch_from). With
+# PANOFABRIC_GATEWAY_TETHER_SUFFIX and _DIAL set it reaches the replicas under that suffix
+# through the tether (tls.py); both modes may be on at once.
 
 from __future__ import annotations
 
@@ -12,6 +17,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import resource
 import shlex
@@ -22,19 +28,30 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
-from panoengine.serve.gateway.colocated import serve_with_backend, split_backend_argv
+from panoengine.serve.gateway.colocated import (
+    serve_with_backend,
+    split_backend_argv,
+    start_tether,
+)
 from panoengine.serve.gateway.cost import PRICES_ENV, Prices, parse_prices
 from panoengine.serve.gateway.fleet import LoadBy
+from panoengine.serve.gateway.latency import Slo
 from panoengine.serve.gateway.prefix import PREFIX_CHARS
 from panoengine.serve.gateway.rewrite import Rewrites, rewrites_from
 from panoengine.serve.gateway.sessions import AGENT_HEADERS
 from panoengine.serve.gateway.tls import (
+    TETHER_SUFFIX_ENV,
     TLS_CHAIN_ENV,
     TLS_KEY_ENV,
+    UPSTREAM_CA_ENV,
+    TetherTargets,
     ServedCert,
+    tether_targets_from,
     served_from,
     upstream_from,
 )
+from panoengine.serve.tether.agent import Config as TetherConfig
+from panoengine.serve.tether.agent import config_from as tether_config_from
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +64,8 @@ _LOAD_ENV = "PANOFABRIC_GATEWAY_LOAD_BY"
 # small model takes.
 _SMALL_BYTES_ENV = "PANOFABRIC_GATEWAY_SMALL_MAX_BYTES"
 _SMALL_BYTES = 16384
+_FIRST_TOKEN_ENV = "PANOFABRIC_GATEWAY_GOODPUT_FIRST_TOKEN_MS"
+_TOKEN_ENV = "PANOFABRIC_GATEWAY_GOODPUT_TOKEN_MS"
 
 
 def _setting(env: Mapping[str, str], name: str, flag_value: str, flag: str) -> tuple[str, str]:
@@ -74,6 +93,24 @@ def _load_by(p: argparse.ArgumentParser, args: argparse.Namespace,
     if mode == "size":
         return "size"
     p.error(f"{where} must be requests or size, not {mode!r}")
+
+
+def _slo(p: argparse.ArgumentParser, args: argparse.Namespace,
+         env: Mapping[str, str]) -> Slo:
+    """The goodput targets (latency.py): positive milliseconds, the environment's
+    over the flags'."""
+    ms = []
+    for name, value, flag in ((_FIRST_TOKEN_ENV, args.goodput_first_token_ms,
+                               "--goodput-first-token-ms"),
+                              (_TOKEN_ENV, args.goodput_token_ms, "--goodput-token-ms")):
+        text, where = _setting(env, name, str(value), flag)
+        try:
+            ms.append(float(text))
+        except ValueError:
+            ms.append(math.nan)
+        if not ms[-1] > 0 or math.isinf(ms[-1]):
+            p.error(f"{where} must be a positive number of milliseconds, not {text!r}")
+    return Slo(first_token_s=ms[0] / 1000.0, token_s=ms[1] / 1000.0)
 
 
 def _prefix_chars(p: argparse.ArgumentParser, args: argparse.Namespace,
@@ -121,27 +158,37 @@ def _rewrites(p: argparse.ArgumentParser, env: Mapping[str, str]) -> Rewrites:
         p.error(str(err))
 
 
-async def _serve(host: str, port: int, gw: Gateway) -> None:
-    await bind(host, port, gw)
-    await asyncio.Event().wait()
+async def _serve(host: str, port: int, gw: Gateway, tether: TetherConfig | None = None) -> None:
+    agent, runner = start_tether(tether, port), None
+    try:
+        runner = await bind(host, port, gw)
+        await asyncio.Event().wait()
+    finally:
+        if agent is not None:
+            agent.cancel()
+        if runner is not None:  # stops the prober and closes the gateway's sessions
+            await runner.cleanup()
 
 
 @dataclass(frozen=True)
 class Launch:
-    """What a command line asks for: where to listen, the gateway, and the backend
-    command to run co-located (None when there is none)."""
+    """What a command line asks for: where to listen, the gateway, the backend
+    command to run co-located (None when there is none), and the tether agent's settings
+    (None: not tethered)."""
 
     host: str
     port: int
     gateway: Gateway
     backend: list[str] | None
     small_backend: list[str] | None = None   # the small model's, co-located
+    tether: TetherConfig | None = None
 
 
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m panoengine.serve.gateway",
                                 description="distributed-inference gateway")
-    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--host", default="0.0.0.0",
+                   help="where to listen; 127.0.0.1 whatever is given in tether mode")
     p.add_argument("--port", type=int, default=8800)
     p.add_argument("--targets", required=True,
                    help="comma-separated backend base URLs")
@@ -195,6 +242,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--load-by", default="requests",
                    help="what a replica's load counts when routing: requests in flight, "
                         "or their size (body bytes) (env PANOFABRIC_GATEWAY_LOAD_BY)")
+    p.add_argument("--goodput-first-token-ms", type=float, default=Slo().first_token_s * 1000,
+                   help="goodput: an answer's first token within this many ms (env "
+                        f"{_FIRST_TOKEN_ENV})")
+    p.add_argument("--goodput-token-ms", type=float, default=Slo().token_s * 1000,
+                   help="goodput: each later token within this many ms on average (env "
+                        f"{_TOKEN_ENV})")
     return p
 
 
@@ -248,8 +301,44 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         load_by=_load_by(p, args, env),
         small_targets=small_targets,
         small_max_bytes=int(raw),
+        slo=_slo(p, args, env),
+        tether_targets=_tether_targets(p, env),
     )
-    return Launch(args.host, args.port, gw, backend, small_backend)
+    tether = _tether(p, env, gw)
+    return Launch("127.0.0.1" if tether else args.host, args.port, gw, backend,
+                  small_backend, tether)
+
+
+def _tether(p: argparse.ArgumentParser, env: Mapping[str, str],
+           gw: Gateway) -> TetherConfig | None:
+    """Tether mode's settings (None: off), and the `tether` capability when on. Exits
+    naming what is missing when only some are set, and when the gateway serves no TLS:
+    the tether routes clients by the server name in their TLS handshake."""
+    try:
+        tether = tether_config_from(env)
+    except ValueError as err:
+        p.error(str(err))
+    if tether is None:
+        return None
+    if gw.tls is None:
+        p.error(f"tether mode needs the gateway's TLS ({TLS_KEY_ENV} and {TLS_CHAIN_ENV})")
+    gw.capabilities = (*gw.capabilities, "tether")
+    return tether
+
+
+def _tether_targets(p: argparse.ArgumentParser, env: Mapping[str, str]) -> TetherTargets | None:
+    """Where replicas reached through the tether are dialed (tls.py), None when not set.
+    Exits naming what is wrong: only one of the two variables set, a dial list that does
+    not read, or no replica CA (the tether routes by the name in a TLS handshake, so a
+    tethered replica is reached over TLS, and checked by that CA)."""
+    try:
+        tether = tether_targets_from(env)
+    except ValueError as err:
+        p.error(str(err))
+    if tether and not env.get(UPSTREAM_CA_ENV):
+        p.error(f"{TETHER_SUFFIX_ENV} needs {UPSTREAM_CA_ENV}: tethered replicas are "
+                "reached over TLS")
+    return tether
 
 
 def _served(p: argparse.ArgumentParser, env: Mapping[str, str]) -> ServedCert | None:
@@ -289,10 +378,11 @@ def main() -> None:
     if launch.backend:
         sys.exit(asyncio.run(serve_with_backend(launch.host, launch.port, launch.gateway,
                                                 launch.backend,
-                                                small_backend=launch.small_backend)))
+                                                small_backend=launch.small_backend,
+                                                tether=launch.tether)))
     started = time.monotonic()
     try:
-        asyncio.run(_serve(launch.host, launch.port, launch.gateway))
+        asyncio.run(_serve(launch.host, launch.port, launch.gateway, launch.tether))
     except KeyboardInterrupt:
         logger.info("gateway shutting down after %.0fs",
                     time.monotonic() - started)

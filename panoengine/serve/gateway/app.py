@@ -21,10 +21,12 @@
 #
 # TLS (tls.py): launched with a key and a chain, the gateway serves HTTPS from its first
 # bind and takes a newer chain for the same key on PUT /gateway/tls/chain (admin token);
-# launched with a CA, it reaches https:// backends only if that CA signed them.
+# launched with a CA, it reaches https:// backends only if that CA signed them. Launched
+# with tether targets, it reaches the replicas under their suffix through the tether.
 #
 # Usage: every forwarded request is metered per (key, served model) — see
-# metering.py — and the control plane pulls the counters from GET /gateway/usage.
+# metering.py, and answers.py for what each finished answer looked like — and the
+# control plane pulls the counters from GET /gateway/usage.
 # The admin token (the control plane's own credential) may also call /v1/*: its
 # GETs (the dashboard's model/metrics panels) are not metered, and anything else
 # it sends is the dashboard / CLI playground, metered under `_playground`.
@@ -51,7 +53,9 @@
 # saturated fleet; playground chats are not).
 #
 # Latency: each successful answer is timed per replica, streamed and non-streamed
-# apart (latency.py), for /gateway/health and /metrics.
+# apart (latency.py), for /gateway/health and /metrics. Goodput: each timed answer
+# that reports its tokens is judged against a first-token and a per-token target
+# (`--goodput-first-token-ms`, `--goodput-token-ms`; latency.py), for the same two.
 #
 # Prefix routing (on unless `--prefix-routing off`): a request without a session
 # goes to the replica that holds its prompt prefix while that replica's load allows
@@ -95,6 +99,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
+from panoengine.serve.gateway.answers import AnswerCheck, offered_tools, tally
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
@@ -105,7 +110,7 @@ from panoengine.serve.gateway.keys import (
     KeyRateLimiter,
     KeyRing,
 )
-from panoengine.serve.gateway.latency import Kind, answer_kind
+from panoengine.serve.gateway.latency import Kind, Slo, answer_kind
 from panoengine.serve.gateway.model_routing import (
     CHAT,
     ROUTE_HEADER,
@@ -115,15 +120,22 @@ from panoengine.serve.gateway.model_routing import (
     calls_a_tool,
 )
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
+from panoengine.serve.gateway.probe import probe_body, probe_targets
 from panoengine.serve.gateway.rewrite import Rewrites
 from panoengine.serve.gateway.routes import (
     CLIENT_HEADERS,
     FORWARDED,
+    GENERATION_ROUTES,
     forwarded,
     scheduled,
 )
 from panoengine.serve.gateway.sessions import session_of
-from panoengine.serve.gateway.tls import MAX_CHAIN_BYTES, ServedCert
+from panoengine.serve.gateway.tls import (
+    MAX_CHAIN_BYTES,
+    TetherResolver,
+    TetherTargets,
+    ServedCert,
+)
 from panoengine.serve.metering import (
     Counts,
     SseUsageFilter,
@@ -133,6 +145,7 @@ from panoengine.serve.metering import (
     compact_json,
     parse_json,
     usage_from_json,
+    usage_tokens,
 )
 
 logger = logging.getLogger(__name__)
@@ -170,7 +183,17 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "splice-tools",
                 # the engine ships chat templates, which vLLM is served with by
                 # name (serve/vllm_server.py)
-                "chat-templates")
+                "chat-templates",
+                # usage counters say what finished answers looked like (answers.py)
+                "answer-checks",
+                # POST /gateway/probe: one chat request to every replica (probe.py)
+                "probe",
+                # replicas that report a GPU fault are held (fleet.py), shown in
+                # /gateway/health as draining with a `drain_reason`
+                "gpu-health",
+                # each timed answer judged against first-token and per-token
+                # targets (latency.py)
+                "goodput")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -226,10 +249,12 @@ def request_ids(request: web.Request) -> tuple[str, str]:
     return fresh, fresh
 
 
-def _uncapped_session(upstream_tls: ssl.SSLContext | None) -> aiohttp.ClientSession:
-    """A session to the backends; https:// ones are checked with `upstream_tls` (tls.py)."""
-    return aiohttp.ClientSession(
-        connector=aiohttp.TCPConnector(limit=0, ssl=upstream_tls or True))
+def _uncapped_session(upstream_tls: ssl.SSLContext | None,
+                      tether: TetherTargets | None = None) -> aiohttp.ClientSession:
+    """A session to the backends; https:// ones are checked with `upstream_tls`, and
+    tethered ones dialed through the tether (tls.py)."""
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(
+        limit=0, ssl=upstream_tls or True, resolver=TetherResolver(tether) if tether else None))
 
 
 async def _read_up_to(content: aiohttp.StreamReader, limit: int,
@@ -255,6 +280,7 @@ class _Upstream:
     strip: Strip   # the stream usage asked for on the client's behalf
     path: str   # the route: whether its answer is timed (see latency.py)
     prices: Prices | None   # set when the answer reports its cost (metered only)
+    tools: frozenset[str]   # the tools the request offered (answers.py)
     # Model routing: sent to the small model, whose answer that is not a 2xx goes on to
     # the large model, as does a whole answer that fails `check` (see _held).
     to_small: bool = False
@@ -275,10 +301,13 @@ class _Failed:
 
 
 async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
-                        counts: Counts, *, strip: Strip, prices: Prices | None) -> None:
+                        counts: Counts, *, strip: Strip, prices: Prices | None,
+                        check: AnswerCheck | None) -> dict | None:
     """An event stream to the client, its usage record picked up on the way (and
-    priced, with `prices`)."""
-    sse = SseUsageFilter(strip=strip, price=prices.cost if prices else None)
+    priced, with `prices`), and its events shown to `check`: that record, once the
+    stream ended."""
+    sse = SseUsageFilter(strip=strip, price=prices.cost if prices else None,
+                         watch=check.event if check else None)
     ended = False
     try:
         async for chunk in chunks:
@@ -287,9 +316,12 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
         if rest := sse.flush():
             await resp.write(rest)
         ended = True
+        return sse.usage
     finally:
         if ended and sse.usage is not None:
             counts.add_usage(sse.usage)
+            if check is not None:
+                tally(counts, check, sse.usage)
         else:
             # Cut off before its final usage: the tokens its chunks' running usage
             # counted until then (none without it; a usage such as Anthropic's
@@ -300,20 +332,17 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
 
 
 async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
-                      counts: Counts, *, content_type: str, usage: dict | None) -> None:
+                      counts: Counts, *, content_type: str, usage: dict | None,
+                      check: AnswerCheck | None) -> dict | None:
     """A whole body to the client, its usage record read from it at the end (`usage`
-    when the gateway read it already, pricing the answer)."""
+    when the gateway read it already, pricing the answer), and shown to `check`: that
+    record, if any."""
     ended = False
     try:
-        if usage is not None:
-            async for chunk in chunks:
-                await resp.write(chunk)
-            counts.add_usage(usage)
-            ended = True
-            return
         # Only a JSON body can hold a usage record; a body over the limit is
         # dropped from the tee for good, never patched together from what's left.
-        kept = bytearray() if content_type == "application/json" else None
+        tee = content_type == "application/json" and (usage is None or check is not None)
+        kept = bytearray() if tee else None
         async for chunk in chunks:
             await resp.write(chunk)
             if kept is not None:
@@ -321,9 +350,15 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                     kept += chunk
                 else:
                     kept = None
-        if kept and (usage := usage_from_json(bytes(kept))):
+        if usage is None and kept:
+            usage = usage_from_json(bytes(kept))
+        if usage:
             counts.add_usage(usage)
+            if check is not None and kept:
+                check.body(bytes(kept))
+                tally(counts, check, usage)
         ended = True
+        return usage
     finally:
         if not ended:   # cut off: its usage record never got through
             counts.incomplete += 1
@@ -389,7 +424,8 @@ class Gateway:
                  prices: Prices | None = None, rewrites: Rewrites = Rewrites(),
                  tls: ServedCert | None = None, upstream_tls: ssl.SSLContext | None = None,
                  agent_headers: tuple[tuple[str, str | None], ...] = (),
-                 load_by: LoadBy = "requests",
+                 load_by: LoadBy = "requests", slo: Slo = Slo(),
+                 tether_targets: TetherTargets | None = None,
                  small_targets: list[str] | None = None, small_max_bytes: int = 0,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
@@ -419,6 +455,8 @@ class Gateway:
         self.prefix_chars = max(0, prefix_chars)
         self.capabilities = ((*CAPABILITIES, "prefix-routing") if self.prefix_chars
                              else CAPABILITIES)
+        if tether_targets:  # replicas reached through the tether (tls.py)
+            self.capabilities = (*self.capabilities, "tether-targets")
         self.prices = prices   # None: answers carry no cost
         self.rewrites = rewrites
         # The coding agents' session headers read (sessions.py; empty: X-Session-ID only).
@@ -430,17 +468,20 @@ class Gateway:
         # The TLS it serves (None: plain HTTP) and checks its backends with (tls.py).
         self.tls = tls
         self._upstream_tls = upstream_tls
+        self._tether_targets = tether_targets
         # Proxying, and probes + scrapes: separate pools (see _http).
         self._session: aiohttp.ClientSession | None = None
         self._probe_session: aiohttp.ClientSession | None = None
         # Each replica's last good /metrics text (see handle_metrics).
         self._last_metrics: dict[str, str] = {}
         self.fleet = Fleet(targets, drain_s=drain_s, health_interval_s=health_interval_s,
-                           clock=clock, probe_http=self.probe_http, load_by=load_by)
+                           clock=clock, probe_http=self.probe_http, load_by=load_by,
+                           slo=slo, probe_headers=self._upstream_auth())
         # Model routing (model_routing.py): the small model's fleet, or None.
         self.small = (Fleet(small_targets, drain_s=drain_s,
                             health_interval_s=health_interval_s, clock=clock,
-                            probe_http=self.probe_http, load_by=load_by)
+                            probe_http=self.probe_http, load_by=load_by, slo=slo,
+                            probe_headers=self._upstream_auth())
                       if small_targets else None)
         self.model_routing = ModelRouting(small_max_bytes)
         self.routes = RouteCounts()
@@ -489,14 +530,14 @@ class Gateway:
         connections: admission (max_inflight) is the cap, and a pool limit would
         queue requests behind each other, and anything sharing it behind them."""
         if self._session is None or self._session.closed:
-            self._session = _uncapped_session(self._upstream_tls)
+            self._session = _uncapped_session(self._upstream_tls, self._tether_targets)
         return self._session
 
     def probe_http(self) -> aiohttp.ClientSession:
         """Health probes' and metrics scrapes' own session, so a busy fleet's
         requests never hold them up."""
         if self._probe_session is None or self._probe_session.closed:
-            self._probe_session = _uncapped_session(self._upstream_tls)
+            self._probe_session = _uncapped_session(self._upstream_tls, self._tether_targets)
         return self._probe_session
 
     async def close(self) -> None:
@@ -606,7 +647,8 @@ class Gateway:
         prices = (self.prices.for_tier(entry.tier)
                   if self.prices is not None and counts is not None else None)
         upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), body,
-                             counts, strip, request.path, prices)
+                             counts, strip, request.path, prices,
+                             offered_tools(request.path, req))
         if (route := self._model_route(request, req, len(body))) is not None:
             answered = await self._on_small(request, upstream, route, req,
                                             session=session, cap=cap)
@@ -794,8 +836,10 @@ class Gateway:
                     await resp.prepare(request)
                     if counts is not None and upstream.status >= 400:
                         counts.errors += 1
-                    await self._relay(upstream, resp, up, chunks, usage)
+                    usage = await self._relay(upstream, resp, up, chunks, usage)
                     await resp.write_eof()
+                    if kind is not None and usage is not None:
+                        self.fleet.judge(flight, kind, usage_tokens(usage)[1])
                     return resp
         except asyncio.CancelledError:
             # The client hung up (see the module comment) before its answer began:
@@ -846,6 +890,8 @@ class Gateway:
         relayed (not if the relay fails first)."""
         async for chunk in upstream.content.iter_any():
             flight.last_byte = self._clock()
+            if flight.first_byte is None:
+                flight.first_byte = flight.last_byte
             if kind == "stream":
                 fleet.observe(flight, kind)
                 kind = None   # timed at its first byte only
@@ -854,19 +900,23 @@ class Gateway:
             fleet.observe(flight, kind)
 
     async def _relay(self, upstream: aiohttp.ClientResponse, resp: web.StreamResponse,
-                     up: _Upstream, chunks: AsyncIterator[bytes], usage: dict | None) -> None:
+                     up: _Upstream, chunks: AsyncIterator[bytes],
+                     usage: dict | None) -> dict | None:
         """Copy the backend's body (`chunks`) to the client, picking up its usage
-        record (`usage` when it was read already)."""
+        record (`usage` when it was read already): that record, for a metered request
+        whose answer got through whole with one."""
         counts = up.counts
         if counts is None:
             async for chunk in chunks:
                 await resp.write(chunk)
-            return
+            return None
+        check = (AnswerCheck(up.path, up.tools)
+                 if 200 <= upstream.status < 300 and up.path in GENERATION_ROUTES else None)
         if upstream.content_type == "text/event-stream":
-            await _relay_stream(chunks, resp, counts, strip=up.strip, prices=up.prices)
-        else:
-            await _relay_body(chunks, resp, counts, content_type=upstream.content_type,
-                              usage=usage)
+            return await _relay_stream(chunks, resp, counts, strip=up.strip,
+                                       prices=up.prices, check=check)
+        return await _relay_body(chunks, resp, counts, content_type=upstream.content_type,
+                                 usage=usage, check=check)
 
     # ---------------------------- admin ------------------------------ #
 
@@ -878,7 +928,8 @@ class Gateway:
 
     async def handle_health(self, request: web.Request) -> web.Response:
         """Per-target detail (backend addresses) — the control plane's view. A
-        draining target is listed until it is dropped."""
+        draining target is listed until it is dropped; one held for a GPU fault
+        shows as draining, with the fault's code as `drain_reason`."""
         if (denied := self._require_admin(request)) is not None:
             return denied
         fleet = self.fleet
@@ -890,9 +941,13 @@ class Gateway:
             "key_set_hash": self.auth.set_hash,
             "targets": {t: {"healthy": fleet.healthy[t],
                             "inflight": fleet.inflight[t],
-                            "draining": t in fleet.draining,
-                            "latency": fleet.latency.report(t)}
+                            "draining": t in fleet.draining or t in fleet.held,
+                            "drain_reason": held.fault if (held := fleet.held.get(t))
+                            else None,
+                            "latency": fleet.latency.report(t),
+                            "goodput": fleet.goodput.report(t)}
                         for t in [*fleet.targets, *fleet.draining]},
+            "goodput_targets": fleet.goodput.targets_report(),
             "requests": self.num_requests,
             "rejected": self.num_rejected,
             "retries": self.num_retries,
@@ -918,7 +973,8 @@ class Gateway:
     async def handle_public_health(self, request: web.Request) -> web.Response:
         """Liveness for monitors and load balancers: no backend detail."""
         del request
-        up = sum(self.fleet.healthy[t] for t in self.fleet.targets)
+        up = sum(self.fleet.healthy[t] and t not in self.fleet.held
+                 for t in self.fleet.targets)
         return web.json_response({"healthy_targets": up}, status=200 if up else 503)
 
     async def handle_metrics(self, request: web.Request) -> web.Response:
@@ -950,12 +1006,13 @@ class Gateway:
         return web.Response(text=merge_metrics(parts) + self._router_metrics(known),
                             content_type="text/plain")
 
+    def _upstream_auth(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.upstream_key}"} if self.upstream_key else {}
+
     async def _scrape(self, target: str) -> str | None:
-        headers = ({"Authorization": f"Bearer {self.upstream_key}"}
-                   if self.upstream_key else {})
         try:
             async with self.probe_http().get(
-                f"{target}/metrics", headers=headers,
+                f"{target}/metrics", headers=self._upstream_auth(),
                 timeout=aiohttp.ClientTimeout(total=_SCRAPE_TIMEOUT_S),
             ) as resp:
                 return await resp.text() if resp.status == 200 else None
@@ -1000,8 +1057,20 @@ class Gateway:
                     f"{self.num_bad_request}"),
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
-                    f"panofabric_gateway_draining {len(self.fleet.draining)}"),
+                    "panofabric_gateway_draining "
+                    f"{len(self.fleet.draining.keys() | self.fleet.held.keys())}"),
+            *per_replica("panofabric_gateway_replica_draining", "gauge",
+                         "1 while the replica takes no new requests: drained by the "
+                         "control plane, or held for a GPU fault.",
+                         lambda t: int(t in self.fleet.draining or t in self.fleet.held)),
+            *single("panofabric_gateway_replica_gpu_fault", "gauge",
+                    "1 for each replica held for the GPU fault it reported "
+                    "(see serve/gpu_health.py).",
+                    *(f'panofabric_gateway_replica_gpu_fault{{replica='
+                      f'"{self.replica_label(t)}",fault="{h.fault}"}} 1'
+                      for t, h in self.fleet.held.items() if t in targets)),
             *self.fleet.latency.exposition({t: self.replica_label(t) for t in targets}),
+            *self.fleet.goodput.exposition({t: self.replica_label(t) for t in targets}),
         ]
         if self.small is not None:
             lines += single(
@@ -1056,6 +1125,21 @@ class Gateway:
             return denied
         return web.json_response(self.meter.snapshot())
 
+    async def handle_probe(self, request: web.Request) -> web.Response:
+        """One chat request to every healthy target that is not draining, for the
+        control plane's own checks (probe.py): unmetered, outside admission."""
+        if (denied := self._require_admin(request)) is not None:
+            return denied
+        try:
+            body = await probe_body(request)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        live = [t for t in self.fleet.targets if self.fleet.healthy.get(t)]
+        headers = ({"Authorization": f"Bearer {self.upstream_key}"}
+                   if self.upstream_key else {})
+        replies = await probe_targets(self.probe_http(), live, body, headers)
+        return web.json_response({"replies": replies})
+
     async def handle_tls_chain(self, request: web.Request) -> web.Response:
         """The control plane's newer certificate chain for this gateway's key: served
         from the next handshake on (the same chain again changes nothing)."""
@@ -1082,6 +1166,7 @@ class Gateway:
             web.post("/gateway/targets", self.handle_retarget),
             web.put("/gateway/keys", self.handle_keys),
             web.get("/gateway/usage", self.handle_usage),
+            web.post("/gateway/probe", self.handle_probe),
             web.put("/gateway/tls/chain", self.handle_tls_chain),
             web.get("/metrics", self.handle_metrics),
             web.route("*", "/{path:.*}", self.handle),

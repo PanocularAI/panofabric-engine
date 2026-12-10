@@ -1,0 +1,22 @@
+data: {"id":"chatcmpl-8081d894dfcfd994","object":"chat.completion.chunk","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":{"prompt_tokens":161,"total_tokens":161,"completion_tokens":0,"prompt_tokens_details":{"cached_tokens":0,"created_cache_tokens":128,"multimodal_tokens":null},"completion_tokens_details":null},"prompt_token_ids":null,"prompt_text":null}
+
+data: {"id":"chatcmpl-8081d894dfcfd994","object":"chat.completion.chunk","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"delta":{"content":null,"tool_calls":[{"id":"chatcmpl-tool-80c2da4881174ec3","type":"function","index":0,"function":{"name":"get_weather"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":161,"total_tokens":170,"completion_tokens":9,"completion_tokens_details":null},"kv_transfer_params":null}
+
+data: {"id":"chatcmpl-8081d894dfcfd994","object":"chat.completion.chunk","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"delta":{"content":null,"tool_calls":[{"index":0,"function":{"arguments":"{\""}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":161,"total_tokens":174,"completion_tokens":13,"completion_tokens_details":null},"kv_transfer_params":null}
+
+data: {"id":"chatcmpl-8081d894dfcfd994","object":"chat.completion.chunk","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"delta":{"content":null,"tool_calls":[{"index":0,"function":{"arguments":"city"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":161,"total_tokens":175,"completion_tokens":14,"completion_tokens_details":null},"kv_transfer_params":null}
+
+data: {"id":"chatcmpl-8081d894dfcfd994","object":"chat.completion.chunk","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"delta":{"content":null,"tool_calls":[{"index":0,"function":{"arguments":"\":"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":161,"total_tokens":176,"completion_tokens":15,"completion_tokens_details":null},"kv_transfer_params":null}
+
+data: {"id":"chatcmpl-8081d894dfcfd994","object":"chat.completion.chunk","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"delta":{"content":null,"tool_calls":[{"index":0,"function":{"arguments":" \""}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":161,"total_tokens":177,"completion_tokens":16,"completion_tokens_details":null},"kv_transfer_params":null}
+
+data: {"id":"chatcmpl-8081d894dfcfd994","object":"chat.completion.chunk","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"delta":{"content":null,"tool_calls":[{"index":0,"function":{"arguments":"Paris"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":161,"total_tokens":178,"completion_tokens":17,"completion_tokens_details":null},"kv_transfer_params":null}
+
+data: {"id":"chatcmpl-8081d894dfcfd994","object":"chat.completion.chunk","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"delta":{"content":null,"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":161,"total_tokens":179,"completion_tokens":18,"completion_tokens_details":null},"kv_transfer_params":null}
+
+data: {"id":"chatcmpl-8081d894dfcfd994","object":"chat.completion.chunk","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"tool_calls","stop_reason":null,"token_ids":null,"weight_versions":null}],"usage":{"prompt_tokens":161,"total_tokens":181,"completion_tokens":20,"completion_tokens_details":null},"kv_transfer_params":null}
+
+data: {"id":"chatcmpl-8081d894dfcfd994","object":"chat.completion.chunk","created":1796836743,"model":"Qwen/Qwen3-0.6B","choices":[],"usage":{"prompt_tokens":161,"total_tokens":181,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":0,"created_cache_tokens":128}},"system_fingerprint":"vllm-0.34.0-61f0c977"}
+
+data: [DONE]
+

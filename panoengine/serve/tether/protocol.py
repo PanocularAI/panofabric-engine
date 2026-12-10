@@ -1,5 +1,5 @@
 # Copyright (c) Panocular AI.
-"""The relay's wire protocol, v1: what the edge and the agent share.
+"""The tether's wire protocol, v1: what the edge and the agent share.
 
 Control lines are UTF-8 JSON objects ending in a newline, at most MAX_LINE bytes. The
 one exception is the edge's answer to `status`: a single JSON line of any length, ended
@@ -40,12 +40,12 @@ def _mac(secret_hex: str, text: str) -> str:
 
 def token(secret_hex: str, name: str, run: str, gen: int) -> str:
     """The registration token for route `name`, run `run`, generation `gen`."""
-    return _mac(secret_hex, f"relay/v{VERSION}|{name}|{run}|{gen}")
+    return _mac(secret_hex, f"tether/v{VERSION}|{name}|{run}|{gen}")
 
 
 def status_token(secret_hex: str) -> str:
     """The token that reads an edge's status."""
-    return _mac(secret_hex, f"relay/v{VERSION}|status")
+    return _mac(secret_hex, f"tether/v{VERSION}|status")
 
 
 def line(msg: dict) -> bytes:
@@ -203,8 +203,8 @@ async def pipe(a_reader: asyncio.StreamReader, a_writer: asyncio.StreamWriter,
 
     An end of stream is passed on as a half-close when both connections can carry one
     (plain TCP). asyncio's TLS transport has no half-close, so on a pipe with a TLS
-    side (every relay pipe: the edge-agent leg) the first end of stream, or an error
-    either side, flushes what is buffered and closes both. Relayed clients speak TLS,
+    side (every tether pipe: the edge-agent leg) the first end of stream, or an error
+    either side, flushes what is buffered and closes both. Tethered clients speak TLS,
     whose own close_notify travels in-band, so none of them depends on a TCP half-close.
     """
     writers = (a_writer, b_writer)
@@ -218,7 +218,7 @@ async def pipe(a_reader: asyncio.StreamReader, a_writer: asyncio.StreamWriter,
 
     async def one_way(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         # ponytail: a Python byte-copy loop, and TLS on the edge-agent leg on top of the
-        # client's own; splice(2) and kernel TLS, or a compiled edge, if relay CPU matters.
+        # client's own; splice(2) and kernel TLS, or a compiled edge, if tether CPU matters.
         try:
             while data := await reader.read(_CHUNK):
                 writer.write(data)

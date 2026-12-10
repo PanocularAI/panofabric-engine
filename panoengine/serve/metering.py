@@ -3,7 +3,8 @@
 # Usage metering for the inference gateway.
 #
 # The gateway counts every request it forwards per (inference key, served model):
-# requests, errors, prompt / completion / cached tokens. The counters are
+# requests, errors, prompt / completion / cached tokens, and what its finished
+# answers looked like (gateway/answers.py). The counters are
 # CUMULATIVE since the gateway booted and carry a per-boot `instance` id, so the
 # control plane can pull them as often as it likes. It stores the last snapshot and
 # adds `now - last`, which makes a repeated or retried pull add zero, and a new
@@ -91,6 +92,13 @@ class Counts:
     output_tokens: int = 0
     cached_tokens: int = 0
     incomplete: int = 0
+    # answer checks (gateway/answers.py)
+    answers: int = 0
+    answer_tokens: int = 0
+    cut_off: int = 0
+    empty: int = 0
+    tool_offers: int = 0
+    tool_misses: int = 0
 
     def add_usage(self, usage: dict) -> None:
         """Add one response's usage record (see usage_tokens)."""
@@ -242,15 +250,18 @@ class SseUsageFilter:
     in that usage record: a chat/completions stream's usage-only final event, when it
     reaches the client; a Responses stream's event whose `response` has its usage
     (`response.completed`); an Anthropic stream's `message_delta`. Every other event
-    is re-emitted byte for byte."""
+    is re-emitted byte for byte. `watch`, when given, sees each event as the backend
+    sent it."""
 
     # ponytail: a stream that buffers _MAX_EVENT bytes without an event end is
     # passed through unparsed from then on and counted incomplete; token deltas
     # are tiny, so raise the cap only if a backend streams bigger events.
 
-    def __init__(self, *, strip: Strip, price: Callable[[dict], float] | None = None) -> None:
+    def __init__(self, *, strip: Strip, price: Callable[[dict], float] | None = None,
+                 watch: Callable[[bytes], None] | None = None) -> None:
         self._strip = strip
         self._price = price
+        self._watch = watch
         self._buf = b""
         self._gave_up = False
         self.usage: dict | None = None  # merged across the stream's final usage events
@@ -273,6 +284,8 @@ class SseUsageFilter:
         out: list[bytes] = []
         while (end := _event_end(self._buf)) > 0:
             event, self._buf = self._buf[:end], self._buf[end:]
+            if self._watch is not None:
+                self._watch(event)
             if (kept := self._scan(event)) is not None:
                 out.append(kept)
         if len(self._buf) > _MAX_EVENT:

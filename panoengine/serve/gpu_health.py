@@ -60,9 +60,10 @@ ROUTE = "/gpu/health"
 THROTTLE_S = 60.0
 # A reading answers every request for this long (the gateway probes every few seconds).
 CACHE_S = 5.0
-# A read that takes longer counts as unknown (it goes on in its thread; the next
-# request waits for it rather than starting another).
-READ_TIMEOUT_S = 10.0
+# A read that takes longer counts as unknown, inside the gateway's 4 s probe timeout.
+# It goes on in its thread: until it ends, every request answers unknown at once
+# rather than starting another (a hung driver costs one thread, not one per probe).
+READ_TIMEOUT_S = 3.0
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
@@ -234,12 +235,15 @@ class GpuHealth:
         now = self._clock()
         if self._cached is not None and now - self._cached[0] < CACHE_S:
             return self._cached[1]
-        if self._reading is None:   # one read at a time, however long it takes
+        fresh = self._reading is None   # one read at a time, however long it takes
+        if self._reading is None:
             self._reading = asyncio.ensure_future(asyncio.to_thread(self._reader.read))
         try:
-            gpus = await asyncio.wait_for(asyncio.shield(self._reading), READ_TIMEOUT_S)
+            gpus = await asyncio.wait_for(asyncio.shield(self._reading),
+                                          READ_TIMEOUT_S if fresh else 0)
         except asyncio.TimeoutError:
-            return _report("unknown", None, f"the GPU read took over {READ_TIMEOUT_S:.0f} s")
+            return _report("unknown", None, "the GPU read has not finished "
+                                            f"({READ_TIMEOUT_S:.0f} s and counting)")
         except HealthUnknown as e:
             report = _report("unknown", None, str(e))
         except Exception as e:   # noqa: BLE001  never a 500 for a probe; say what broke

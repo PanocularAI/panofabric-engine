@@ -169,7 +169,10 @@ def test_a_read_that_hangs_is_unknown_and_not_started_twice(monkeypatch):
 
     async def main() -> None:
         assert (await health.report())["state"] == "unknown"
+        loop = asyncio.get_running_loop()
+        began = loop.time()
         assert (await health.report())["state"] == "unknown"
+        assert loop.time() - began < 0.04   # the read still running: answered at once
         assert reader.reads == 1
         release.set()
         await asyncio.sleep(0.05)

@@ -138,7 +138,7 @@ class Fleet:
                  probe_headers: dict[str, str] | None = None,
                  load_by: LoadBy = "requests") -> None:
         self.drain_s = drain_s
-        self._probe_headers = probe_headers or {}   # /gpu/health is behind the key
+        self._probe_headers = probe_headers or {}   # /gpu/health sits behind the key guard
         self.load_by = load_by
         self.health_interval_s = health_interval_s
         self._clock = clock   # monotonic seconds: drain deadlines, last bytes

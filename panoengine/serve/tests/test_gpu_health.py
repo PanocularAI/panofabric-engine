@@ -325,3 +325,28 @@ def test_the_route_answers_200_with_the_report_and_passes_everything_else():
         sent = _call(route, method, path)
         assert sent[1]["body"] == b"vllm"
     assert called == ["/health", "/gpu/health", "/v1/models"]
+
+
+def test_behind_the_key_guard_the_route_needs_the_upstream_key(monkeypatch):
+    """Listed before the guard (`--middleware` order: the last listed is outermost),
+    the route is covered by it: a GPU report is no business of a direct caller."""
+    from panoengine.serve.upstream_guard import UpstreamKeyGuard
+
+    monkeypatch.setenv("VLLM_API_KEY", "up")
+    app = UpstreamKeyGuard(GpuHealthRoute(_app, reader=FakeReader()))
+
+    def get(auth: str | None) -> int:
+        sent: list[dict] = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        headers = [(b"authorization", auth.encode())] if auth else []
+        asyncio.run(app({"type": "http", "method": "GET", "path": "/gpu/health",
+                         "headers": headers}, receive, send))
+        return sent[0]["status"]
+
+    assert (get(None), get("Bearer up")) == (401, 200)

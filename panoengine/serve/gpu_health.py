@@ -4,8 +4,11 @@
 # replica's vLLM server:
 #
 #   python -m vllm.entrypoints.openai.api_server ... \
-#       --middleware panoengine.serve.gpu_health.GpuHealthRoute
+#       --middleware panoengine.serve.gpu_health.GpuHealthRoute \
+#       --middleware panoengine.serve.upstream_guard.UpstreamKeyGuard
 #
+# (vLLM wraps the app in each --middleware in turn, so the last one listed sees a
+# request first: listed before the key guard, the route asks for the key too.)
 # adds GET /gpu/health, which reads this process's GPUs with NVML and answers 200 with
 #   {"state": "healthy" | "unhealthy" | "unknown", "fault": <code> | null,
 #    "detail": <words> | null, "gpus": [<one reading per GPU>]}

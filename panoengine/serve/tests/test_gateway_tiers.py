@@ -248,7 +248,7 @@ def test_the_listed_client_headers_reach_the_backend_as_sent():
 
 
 @pytest.mark.parametrize(("method", "path"), [
-    ("POST", "/invocations"), ("POST", "/cohere/v2/chat"), ("POST", "/v1/embeddings"),
+    ("POST", "/invocations"), ("POST", "/cohere/v2/chat"), ("POST", "/pooling"),
     ("POST", "/inference/v1/generate"), ("POST", "/scale_elastic_ep"),
     ("POST", "/reset_prefix_cache"), ("GET", "/v1/responses/resp_1"),
     ("GET", "/v1/chat/completions"), ("PUT", "/v1/chat/completions"),

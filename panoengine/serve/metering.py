@@ -187,6 +187,34 @@ def usage_from_json(body: bytes) -> dict | None:
     return usage if isinstance(usage, dict) else None
 
 
+# How much of each end of a JSON answer too big to keep whole is kept for its usage.
+ENDS = 4096
+# A usage record: an object of numbers and nulls, and objects of those.
+_RECORD = rb'(\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})'
+# `usage` as the top-level member that ends the answer (vLLM's embeddings, score and
+# classify answers), or one that only members with string, number or literal values
+# come before (its rerank answer: id, model, usage, results).
+_ENDING_USAGE = re.compile(rb'"usage"\s*:\s*' + _RECORD + rb'\s*\}\s*\Z')
+_STRING = rb'"(?:[^"\\]|\\.)*"'
+_LEADING_USAGE = re.compile(rb'\A\s*\{\s*(?:' + _STRING + rb'\s*:\s*(?:' + _STRING
+                            + rb'|[\w.+-]+)\s*,\s*)*"usage"\s*:\s*' + _RECORD)
+
+
+def usage_from_ends(head: bytes, tail: bytes) -> dict | None:
+    """The `usage` record of a JSON answer too big to keep whole, read from its first
+    and last ENDS bytes (`head`, `tail`) when it is a top-level member there (see
+    _ENDING_USAGE): a quote inside a JSON string is escaped, so no text in the answer
+    can pass for it."""
+    found = _ENDING_USAGE.search(tail) or _LEADING_USAGE.match(head)
+    if found is None:
+        return None
+    try:
+        usage = parse_json(found[1])
+    except ValueError:
+        return None
+    return usage if isinstance(usage, dict) else None
+
+
 def _cut_running_usage(line: bytes) -> tuple[bytes, int, tuple[int, int]] | None:
     """A chunk's `data:` line with running usage, read from its bytes without parsing
     the chunk: (the line without its usage, its first choice's index, its prompt and

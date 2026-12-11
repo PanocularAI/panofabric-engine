@@ -29,6 +29,15 @@
 # backend crash) is counted as `incomplete`, with the tokens its chunks' running
 # usage counted until then (none from a backend that sends no running usage).
 #
+# Sessions: each counter row also counts the distinct sessions first seen for its key
+# and model since boot (`sessions`), a session being what gateway/sessions.py's
+# session_of reads from a request's headers: its X-Session-ID, else a coding agent's
+# session header (a Claude Code subagent apart from its parent), counted whether or not
+# agent sessions route requests. A request that names none counts none. Session ids
+# are the client's to choose, so the meter remembers only the MAX_SESSIONS (key, model,
+# session) it saw last, each as a fixed-size digest: one forgotten and seen again counts
+# again. The count only grows, as every counter here does.
+#
 # A generation request's body must be JSON the gateway can parse (parse_json): it
 # answers 400 otherwise, as no backend could do useful work with it and its usage
 # could not be asked for. Nothing here raises on what a BACKEND sends: a response
@@ -38,9 +47,11 @@
 from __future__ import annotations
 
 import enum
+import hashlib
 import json
 import re
 import secrets
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
@@ -99,6 +110,7 @@ class Counts:
     empty: int = 0
     tool_offers: int = 0
     tool_misses: int = 0
+    sessions: int = 0   # distinct sessions first seen (see the module comment)
 
     def add_usage(self, usage: dict) -> None:
         """Add one response's usage record (see usage_tokens)."""
@@ -108,15 +120,34 @@ class Counts:
         self.cached_tokens += cached
 
 
+# The (key, model, session) the meter remembers, the last seen kept: some 15 MB.
+MAX_SESSIONS = 100_000
+
+
 class UsageMeter:
     """Cumulative counters since this gateway booted (see the module comment)."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_sessions: int = MAX_SESSIONS) -> None:
         self.instance = secrets.token_hex(8)
         self._counts: dict[tuple[str, str], Counts] = {}
+        self._sessions: OrderedDict[bytes, None] = OrderedDict()   # digests, oldest first
+        self._max_sessions = max_sessions
 
     def counts(self, key_id: str, model: str) -> Counts:
         return self._counts.setdefault((key_id, model), Counts())
+
+    def saw_session(self, key_id: str, model: str, session: str) -> None:
+        """Count `session` for (key_id, model) unless it is remembered there (see the
+        module comment)."""
+        seen = hashlib.blake2b(json.dumps([key_id, model, session]).encode(),
+                               digest_size=16).digest()
+        if seen in self._sessions:
+            self._sessions.move_to_end(seen)
+            return
+        self._sessions[seen] = None
+        self.counts(key_id, model).sessions += 1
+        if len(self._sessions) > self._max_sessions:
+            self._sessions.popitem(last=False)
 
     def snapshot(self) -> dict:
         return {

@@ -26,7 +26,13 @@ from panoengine.serve.gateway import (
 )
 from panoengine.serve.gateway.app import app_runner
 from panoengine.serve.gateway.cli import raise_open_files_limit
-from panoengine.serve.metering import Counts, SseUsageFilter, Strip, ask_for_stream_usage
+from panoengine.serve.metering import (
+    Counts,
+    SseUsageFilter,
+    Strip,
+    UsageMeter,
+    ask_for_stream_usage,
+)
 
 ADMIN = {"Authorization": "Bearer adm"}
 USAGE = {"prompt_tokens": 7, "completion_tokens": 3,
@@ -262,6 +268,7 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "goodput",
                                         "target-weights",
                                         "pooling",
+                                        "session-count",
                                         "prefix-routing"]
 
     _run(scenario)
@@ -284,6 +291,43 @@ def test_non_streaming_usage_is_metered_per_key_under_the_served_name():
                 row["cached_tokens"]) == (1, 7, 3, 4)
 
     _run(scenario, auth_required=True, key_set=_key_set(("ik_1", "k1")))
+
+
+def test_usage_counts_each_keys_distinct_sessions():
+    """X-Session-ID, else a coding agent's session header, with agent sessions off;
+    a request naming none counts none."""
+    async def send(s, base, key, headers):
+        async with s.post(f"{base}/v1/chat/completions", json={"model": "served"},
+                          headers={"Authorization": f"Bearer {key}", **headers}) as r:
+            assert r.status == 200
+
+    async def scenario(s, base, gw, seen):
+        for key, headers in [
+            ("k1", {"X-Session-ID": "a"}), ("k1", {"x-session-id": "a"}),
+            ("k1", {"X-Session-ID": "b"}), ("k1", {}),
+            ("k1", {"X-Claude-Code-Session-Id": "c"}),
+            ("k1", {"X-Claude-Code-Session-Id": "c", "X-Claude-Code-Agent-Id": "sub"}),
+            ("k2", {"X-Session-ID": "a"}),
+        ]:
+            await send(s, base, key, headers)
+        rows = await _usage(s, base)
+        assert rows[("ik_1", "served")]["requests"] == 6
+        assert rows[("ik_1", "served")]["sessions"] == 4   # a, b, c and c's subagent
+        assert rows[("ik_2", "served")]["sessions"] == 1
+
+    _run(scenario, auth_required=True, key_set=_key_set(("ik_1", "k1"), ("ik_2", "k2")))
+
+
+def test_the_meter_forgets_the_least_recently_seen_session_past_its_bound():
+    meter = UsageMeter(max_sessions=2)
+    for session in ["a", "b", "a", "c"]:   # a seen again: b is the oldest
+        meter.saw_session("k", "m", session)
+    assert meter.counts("k", "m").sessions == 3
+    meter.saw_session("k", "m", "a")   # remembered
+    meter.saw_session("k", "m", "b")   # forgotten: counted again
+    assert meter.counts("k", "m").sessions == 4
+    meter.saw_session("k", "other", "b")   # another model's row
+    assert meter.counts("k", "other").sessions == 1
 
 
 def test_stream_usage_is_metered_without_the_client_seeing_the_extra_event():

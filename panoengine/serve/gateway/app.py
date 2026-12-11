@@ -135,7 +135,7 @@ from panoengine.serve.gateway.routes import (
     forwarded,
     scheduled,
 )
-from panoengine.serve.gateway.sessions import session_of
+from panoengine.serve.gateway.sessions import AGENT_HEADERS, session_of
 from panoengine.serve.gateway.tls import (
     MAX_CHAIN_BYTES,
     TetherResolver,
@@ -205,7 +205,9 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # a targets push may weigh its targets (fleet.py)
                 "target-weights",
                 # a pooling model's routes are forwarded and metered (routes.py)
-                "pooling")
+                "pooling",
+                # usage counters count each key's sessions per model (metering.py)
+                "session-count")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.
@@ -655,7 +657,8 @@ class Gateway:
             req = parse_json(body) if scheduled(request.method, request.path) else None
         except ValueError:
             return self._refused(counts_for(self.served_name), self._unreadable())
-        counts = counts_for(self.rewrites.metered_model(req, self.served_name))
+        model = self.rewrites.metered_model(req, self.served_name)
+        counts = counts_for(model)
         if request.path == "/v1/responses" and isinstance(req, dict) \
                 and req.get("previous_response_id") is not None:
             return self._refused(counts, self._keeps_no_responses())
@@ -678,6 +681,9 @@ class Gateway:
         self.num_requests += 1
         if counts is not None:
             counts.requests += 1
+            # Counted whatever routes (metering.py): all the agents' headers are read.
+            if (seen := session_of(request.headers, AGENT_HEADERS)) is not None:
+                self.meter.saw_session(meter_id, model, seen)
         prices = (self.prices.for_tier(entry.tier)
                   if self.prices is not None and counts is not None else None)
         split = None

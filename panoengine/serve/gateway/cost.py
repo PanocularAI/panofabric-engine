@@ -13,7 +13,11 @@
 # for it; a Responses stream's `response.completed`; a Messages stream's
 # `message_delta`). Without prices, answers pass through as they always did. The cost
 # is that of the tokens the gateway meters (metering.py reads them), so a sum of
-# answers' costs is the tokens counted times the prices (each key's tier's multiple).
+# answers' costs is the tokens counted times the prices (each key's tier's multiple),
+# but for a JSON answer too big to read whole before relaying it (app.py _TEE_LIMIT):
+# that one is metered, without a cost. A pooling answer (routes.POOLING_ROUTES: an
+# embedding, a rerank, a score, a classification) has no completion tokens: it costs
+# its prompt tokens.
 
 from __future__ import annotations
 

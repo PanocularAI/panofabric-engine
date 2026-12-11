@@ -131,6 +131,7 @@ from panoengine.serve.gateway.routes import (
     CLIENT_HEADERS,
     FORWARDED,
     GENERATION_ROUTES,
+    POOLING_ROUTES,
     forwarded,
     scheduled,
 )
@@ -142,6 +143,7 @@ from panoengine.serve.gateway.tls import (
     ServedCert,
 )
 from panoengine.serve.metering import (
+    ENDS,
     Counts,
     SseUsageFilter,
     Strip,
@@ -149,6 +151,7 @@ from panoengine.serve.metering import (
     ask_for_stream_usage,
     compact_json,
     parse_json,
+    usage_from_ends,
     usage_from_json,
     usage_tokens,
 )
@@ -200,7 +203,13 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # targets (latency.py)
                 "goodput",
                 # a targets push may weigh its targets (fleet.py)
-                "target-weights")
+                "target-weights",
+                # a pooling model's routes are forwarded and metered (routes.py)
+                "pooling")
+
+# The encoding_format values whose pooling answer is JSON with a usage record (see
+# routes.py); any other is refused. A tuple: a client's value may be unhashable.
+_JSON_ENCODINGS = ("float", "base64")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -219,8 +228,10 @@ REQUEST_ID_HEADER = "X-Request-Id"
 _MAX_REQUEST_ID = 128
 
 # How much of a non-streaming response is kept to read its usage record: a
-# completion's JSON is far smaller; a bigger body (a huge embeddings batch) is
-# passed through unmetered rather than held in memory.
+# completion's JSON is far smaller. A bigger body (a big embeddings batch: about 650
+# inputs at 1024 dimensions) is passed through rather than held in memory, and its
+# usage read from its two ends (metering.usage_from_ends); it carries no cost, as its
+# headers went out before its usage was seen.
 _TEE_LIMIT = 8 * 1024 * 1024
 
 
@@ -349,18 +360,22 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
     ended = False
     try:
         # Only a JSON body can hold a usage record; a body over the limit is
-        # dropped from the tee for good, never patched together from what's left.
+        # dropped from the tee for good, but for its two ends (usage_from_ends).
         tee = content_type == "application/json" and (usage is None or check is not None)
         kept = bytearray() if tee else None
+        head = tail = None
         async for chunk in chunks:
             await resp.write(chunk)
-            if kept is not None:
-                if len(kept) + len(chunk) <= _TEE_LIMIT:
-                    kept += chunk
-                else:
-                    kept = None
+            if tail is not None:
+                tail = (tail + chunk)[-ENDS:]
+            elif kept is not None:
+                kept += chunk
+                if len(kept) > _TEE_LIMIT:
+                    head, tail, kept = bytes(kept[:ENDS]), bytes(kept[-ENDS:]), None
         if usage is None and kept:
             usage = usage_from_json(bytes(kept))
+        elif usage is None and head is not None and tail is not None:
+            usage = usage_from_ends(head, tail)
         if usage:
             counts.add_usage(usage)
             if check is not None and kept:
@@ -407,8 +422,8 @@ async def _priced(chunks: AsyncIterator[bytes], headers: dict[str, str],
                   prices: Prices) -> tuple[AsyncIterator[bytes], dict | None]:
     """A JSON answer read whole, with its cost added to its usage record and to
     `headers` (the answer's, not sent yet): its body, and that usage record (None
-    without one). One past the tee's limit goes on as it came, without a cost: it is
-    metered without usage too."""
+    without one). One past the tee's limit goes on as it came, without a cost (see
+    _TEE_LIMIT)."""
     body, whole = await _read_whole(chunks)
     usage = None
     if whole:
@@ -644,6 +659,9 @@ class Gateway:
         if request.path == "/v1/responses" and isinstance(req, dict) \
                 and req.get("previous_response_id") is not None:
             return self._refused(counts, self._keeps_no_responses())
+        if request.path in POOLING_ROUTES and isinstance(req, dict) \
+                and req.get("encoding_format", "float") not in _JSON_ENCODINGS:
+            return self._refused(counts, self._unmetered_encoding())
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE
@@ -753,6 +771,16 @@ class Gateway:
             {"error": {"message": "This endpoint keeps no responses, so previous_response_id "
                                   "cannot name one: send the whole conversation in input.",
                        "type": "invalid_request_error", "param": "previous_response_id"}},
+            status=400)
+
+    def _unmetered_encoding(self) -> web.Response:
+        """The 400 for a pooling request asking for its answer as raw bytes: that answer
+        carries its usage in a header or nowhere, so it could not be metered."""
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": "This endpoint answers in JSON: encoding_format must be "
+                                  "float or base64.",
+                       "type": "invalid_request_error", "param": "encoding_format"}},
             status=400)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:

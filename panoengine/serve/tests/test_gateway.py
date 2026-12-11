@@ -261,6 +261,7 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "gpu-health",
                                         "goodput",
                                         "target-weights",
+                                        "pooling",
                                         "prefix-routing"]
 
     _run(scenario)

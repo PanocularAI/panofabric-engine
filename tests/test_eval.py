@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -289,20 +290,30 @@ def test_a_taskset_with_duplicate_keys_or_no_tasks_is_refused():
         make_plan("t", [], 1, CONFIG)
 
 
-@pytest.mark.parametrize("vf_status, wrote, complete, code", [
-    (None, False, True, 0),        # nothing left to run
-    (0, True, True, 0),
-    (1, True, False, 1),           # some tries errored: a rerun retries them
-    (None, False, False, 1),       # cannot happen today; a rerun is the safe answer
-    (130, True, False, 130),
-    (130, False, False, 130),
-    (130, True, True, 0),          # interrupted after the last try was written
-    (1, False, False, 3),          # crashed before writing anything
-    ("bad config", False, False, 3),
-    (0, False, False, 2),          # ran, matched none of the planned keys
+@pytest.mark.parametrize("vf_status, wrote, complete, progressed, code", [
+    (None, False, True, False, 0),     # nothing left to run
+    (0, True, True, True, 0),
+    (1, True, False, True, 1),         # some tries errored, others finished: rerun
+    (None, False, False, False, 1),    # cannot happen today; a rerun is the safe answer
+    (130, True, False, False, 130),
+    (130, False, False, False, 130),
+    (130, True, True, True, 0),        # interrupted after the last try was written
+    (1, False, False, False, 3),       # crashed before writing anything
+    ("bad config", False, False, False, 3),
+    (0, False, False, False, 2),       # ran, matched none of the planned keys
+    (1, True, False, False, 3),        # no progress: every task it ran failed again
+    (0, True, False, False, 3),        # e.g. every try unscored, which vf-run calls ok
 ])
-def test_exit_status(vf_status, wrote, complete, code):
-    assert core.exit_status(vf_status, wrote, complete) == code
+def test_exit_status(vf_status, wrote, complete, progressed, code):
+    assert core.exit_status(vf_status, wrote, complete, progressed) == code
+
+
+def test_error_classes_name_the_commonest_errors():
+    rows = core.merge(plan(("k0", "k1", "k2"), tries=1), [[
+        failed("k0"), failed("k1", 503), episode("k2", traces=[trace({})])]])
+    assert core.error_classes(rows) == \
+        "ProviderError (HTTP 500) x1, ProviderError (HTTP 503) x1, Unscored x1"
+    assert core.error_classes([]) == "none"
 
 
 def test_the_header():
@@ -385,6 +396,45 @@ def test_reinstalling_the_same_overlay_is_a_no_op_despite_bytecode(tmp_path):
     (models / "pkg" / "__pycache__").mkdir()      # the first start imported it
     (models / "pkg" / "__pycache__" / "__init__.cpython-312.pyc").write_bytes(b"\0")
     assert core.install_overlay(overlay, models, allow_install=True) == []   # nothing new
+
+
+def test_a_copy_that_fails_midway_is_removed(tmp_path):
+    overlay = _overlay(tmp_path / "ov", {"good/__init__.py": "", "pkg/__init__.py": "x = 1\n"})
+    (overlay / "models" / "pkg" / "data.json").symlink_to(tmp_path / "missing.json")
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / "kept").mkdir()                                       # not ours: untouched
+    with pytest.raises(OSError):
+        core.install_overlay(overlay, models, allow_install=True)
+    assert sorted(p.name for p in models.iterdir()) == ["kept"]
+
+
+@pytest.mark.parametrize("module, file, root", [
+    ("models.pkg.tasks", "models/pkg/tasks.py", "models/pkg"),
+    ("models.pkg", "models/pkg/__init__.py", "models/pkg"),
+    ("models.pkg.sub.tasks", "models/pkg/sub/tasks.py", "models/pkg"),
+    ("lib.rl.tasks", "lib/rl/tasks.py", "lib"),
+    ("toy", "toy/__init__.py", "toy"),
+    ("toy_tasks", "toy_tasks.py", "toy_tasks.py"),
+])
+def test_an_installed_tasksets_code_is_its_top_level_package(module, file, root):
+    site = Path("/site")
+    assert core.taskset_root(module, site / file) == site / root
+
+
+def test_the_installed_taskset_digest_covers_sibling_modules(tmp_path):
+    """A reward helper next to the taskset module, edited in a rebuilt image, must
+    change the digest; an installed one-package overlay digests as the overlay did."""
+    overlay = _overlay(tmp_path / "ov", {"pkg/__init__.py": "", "pkg/tasks.py": "T = 1\n",
+                                         "pkg/rewards.py": "R = 1\n"})
+    pkg = overlay / "models" / "pkg"
+    before = core.taskset_digest("models.pkg.tasks", pkg / "tasks.py")
+    assert before == core.overlay_digest(overlay)
+    (pkg / "rewards.py").write_text("R = 2\n")
+    assert core.taskset_digest("models.pkg.tasks", pkg / "tasks.py") != before
+    single = tmp_path / "toy_tasks.py"
+    single.write_text("T = 1\n")
+    assert core.taskset_digest("toy_tasks", single) == core.code_digest({"toy_tasks.py": b"T = 1\n"})
 
 
 def test_the_overlay_digest_follows_its_files_not_its_bytecode(tmp_path):

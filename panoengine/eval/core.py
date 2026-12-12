@@ -103,13 +103,35 @@ def overlay_digest(overlay: Path) -> str:
                         for rel, data in _tree(pkg).items()})
 
 
+def taskset_root(module_name: str, module_file: Path) -> Path:
+    """Where the code of an already-installed taskset lives: ``models/<pkg>/`` for
+    ``models.<pkg>.<mod>``, else the top-level package's directory, or the file itself
+    for a top-level module."""
+    parts = module_name.split(".")
+    depth = 2 if parts[0] == "models" and len(parts) > 1 else 1
+    root = module_file
+    for _ in range(len(parts) - depth + (module_file.name == "__init__.py")):
+        root = root.parent
+    return root
+
+
+def taskset_digest(module_name: str, module_file: Path) -> str:
+    """The digest of the taskset's whole package tree (see ``taskset_root``), keyed like
+    ``overlay_digest`` so an installed one-package overlay digests the same."""
+    root = taskset_root(module_name, module_file)
+    if root.is_file():
+        return code_digest({root.name: root.read_bytes()})
+    return code_digest({f"{root.name}/{rel}": data for rel, data in _tree(root).items()})
+
+
 def install_overlay(overlay: Path, models_dir: Path, allow_install: bool) -> list[Path]:
     """Copy each ``overlay/models/<pkg>/`` into ``models_dir`` (the resolved ``models``
     package). ``PYTHONPATH`` cannot do this: the engine's own ``models`` package shadows
     an overlay's. A package already there with the same files is left alone (a resume in
     the same container); one that differs is refused, never overwritten. Everything is
-    checked before anything is copied. Returns the package directories it created, for
-    the caller to remove if a later check refuses the start."""
+    checked before anything is copied, and a copy that fails midway is removed again.
+    Returns the package directories it created, for the caller to remove if a later
+    check refuses the start."""
     pkgs = _packages(overlay)
     if not allow_install and not models_dir.resolve().is_relative_to(IMAGE_VENV):
         raise Refusal(
@@ -125,10 +147,15 @@ def install_overlay(overlay: Path, models_dir: Path, allow_install: bool) -> lis
         elif _tree(dest) != _tree(pkg):
             raise Refusal(f"{dest} already exists and differs from {pkg}; not overwriting it")
     created = []
-    for pkg in fresh:
-        shutil.copytree(pkg, models_dir / pkg.name,
-                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        created.append(models_dir / pkg.name)
+    try:
+        for pkg in fresh:
+            created.append(models_dir / pkg.name)  # before copying: a failed copy is partial
+            shutil.copytree(pkg, models_dir / pkg.name,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    except BaseException:
+        for path in created:
+            shutil.rmtree(path, ignore_errors=True)
+        raise
     return created
 
 
@@ -320,20 +347,32 @@ def progress(plan: dict, rows: list[dict]) -> str:
     return f"{done}/{len(plan['tasks'])} tasks done, {errors} errors"
 
 
-def exit_status(vf_status: int | str | None, wrote_episodes: bool, complete: bool) -> int:
-    """The runner's exit status after a start; ``vf_status`` is None when no attempt ran.
+def exit_status(vf_status: int | str | None, wrote_episodes: bool, complete: bool,
+                progressed: bool) -> int:
+    """The runner's exit status after a start; ``vf_status`` is None when no attempt ran,
+    ``progressed`` whether the attempt grew the set of done tasks.
 
-    0 complete; 130 interrupted; 3 the attempt failed without writing a single episode
-    (vf-run crashed or refused its config): rerunning will not help; 2 vf-run ran but
-    matched none of the planned keys (the taskset changed); 1 some tasks still need
-    tries, which a rerun of the same command retries."""
+    0 complete; 130 interrupted; 2 vf-run ran but matched none of the planned keys (the
+    taskset changed); 3 the attempt failed without writing a single episode (vf-run
+    crashed or refused its config), or wrote episodes but finished no task (every task
+    it ran failed again: a taskset that never scores, a total outage): an automatic
+    retry would only resend the same requests, though a rerun by hand still runs them;
+    1 some tasks still need tries, which a rerun of the same command retries."""
     if complete:
         return 0
     if vf_status == 130:
         return 130
     if vf_status is not None and not wrote_episodes:
         return 2 if vf_status == 0 else 3
+    if vf_status is not None and not progressed:
+        return 3
     return 1
+
+
+def error_classes(rows: Iterable[dict], top: int = 3) -> str:
+    """The most common ``error`` values of the error rows, e.g. ``Unscored x4``."""
+    counts = Counter(r["error"] for r in rows if r["status"] == "error")
+    return ", ".join(f"{err} x{n}" for err, n in counts.most_common(top)) or "none"
 
 
 # ------------------------------------------------------------------ outputs

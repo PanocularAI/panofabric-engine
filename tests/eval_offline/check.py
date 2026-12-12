@@ -12,8 +12,10 @@ throwaway container. No GPU, no network. Exits non-zero on the first failed chec
 3. Refusals before any request (exit 2): key var name, unset key, changed config or
    --tries, a taskset with no harness or with its own Env, a differing overlay package,
    reward code changed under an existing --out, attempts without a plan.json, non-finite
-   flags, an overlay target outside the image venv; an overlay that fails to import
-   (exit 3). A refused start leaves no overlay package installed.
+   flags, an overlay target outside the image venv; exit 3 for an overlay that fails to
+   import or to copy. A refused or failed start removes the packages it installed.
+4. A taskset that never scores exits 3 (no progress), also on a rerun by hand; a
+   sibling module of an installed taskset, edited under an existing --out, is refused.
 """
 
 import json
@@ -46,6 +48,10 @@ ENV = {**os.environ, "PF_EVAL_API_KEY": KEY}
 TOY_FLAGS = ("--tries", "2", "--concurrency", "1", "--timeout-s", "4")
 
 
+def TOY_SOURCE():  # noqa: N802
+    return (HERE / "models" / "eval_toy" / "__init__.py").read_text()
+
+
 def check(cond, what):
     if not cond:
         sys.exit(f"FAIL: {what}")
@@ -74,7 +80,8 @@ class Stub:
 
 
 def runner_cmd(out, overlay, taskset, *extra):
-    return [sys.executable, "-m", "panoengine.eval", "--overlay", str(overlay),
+    return [sys.executable, "-m", "panoengine.eval",
+            *(["--overlay", str(overlay)] if overlay else []),
             "--taskset", taskset, "--base-url", BASE_URL, "--model", "served-name",
             "--out", str(out), *extra]
 
@@ -324,6 +331,49 @@ def scenario_refusals(toy_cmd):
     check(rc == 3 and "attempt failed, not retryable: NameError" in last and not stub.requests(),
           f"an overlay that fails to import exits 3, not retryable ({last[:80]!r})")
     check(not (MODELS / "eval_broken").exists(), "and its package is removed again")
+
+    dangle = WORK / "dangle" / "models" / "eval_dangle"
+    dangle.mkdir(parents=True)
+    (dangle / "__init__.py").write_text(TOY_SOURCE())
+    (dangle / "data.json").symlink_to("/nonexistent/data.json")
+    rc, _, err = run(runner_cmd(WORK / "r9", WORK / "dangle", "models.eval_dangle"))
+    check(rc == 3 and not (MODELS / "eval_dangle").exists() and not stub.requests(),
+          f"an overlay copy that fails midway exits 3 and leaves nothing installed (rc={rc})")
+    stub.stop()
+
+
+def scenario_no_progress_and_installed_code():
+    print("== no progress; an installed taskset's sibling module edited", flush=True)
+    stub = Stub("progress")
+    noreward = WORK / "noreward" / "models" / "eval_noreward"
+    noreward.mkdir(parents=True)
+    source = TOY_SOURCE()
+    unscored = source.replace("    @vf.reward(weight=1.0)\n", "")
+    check(unscored != source, "the reward decorator is removed")
+    (noreward / "__init__.py").write_text(unscored)
+    cmd = runner_cmd(WORK / "noreward", WORK / "noreward", "models.eval_noreward", "--tasks", "2")
+    rc, _, err = run(cmd)
+    last = err.strip().splitlines()[-1]
+    check(rc == 3 and "no progress: every retried task failed again (Unscored x2)" in last,
+          f"a taskset that never scores exits 3, no progress ({last[:90]!r})")
+    _, rows, _ = outputs(WORK / "noreward")
+    check([(r["status"], r["error"]) for r in rows] == [("error", "Unscored")] * 2,
+          "its tries are error rows, error 'Unscored'")
+    n = len(stub.requests())
+    rc, _, _ = run(cmd)
+    check(rc == 3 and len(stub.requests()) == n + 2, "a rerun by hand still runs them, and stops again")
+
+    sib = MODELS / "eval_sib"
+    shutil.copytree(HERE / "models" / "eval_toy", sib, ignore=shutil.ignore_patterns("__pycache__"))
+    (sib / "rewards.py").write_text("BONUS = 0.0\n")
+    cmd = runner_cmd(WORK / "sib", None, "models.eval_sib", "--tasks", "2")
+    rc, _, _ = run(cmd)
+    check(rc == 0, f"an installed taskset runs without --overlay (rc={rc})")
+    (sib / "rewards.py").write_text("BONUS = 0.5\n")                   # a rebuilt image
+    n = len(stub.requests())
+    rc, _, err = run(cmd)
+    check(rc == 2 and "taskset code changed" in err and len(stub.requests()) == n,
+          "a sibling module edited under an existing --out is refused")
     stub.stop()
 
 
@@ -331,6 +381,7 @@ def main():
     scenario_overlay_interrupt_resume()
     toy_cmd = scenario_statuses_and_redo()
     scenario_refusals(toy_cmd)
+    scenario_no_progress_and_installed_code()
     print("ALL CHECKS PASSED", flush=True)
 
 

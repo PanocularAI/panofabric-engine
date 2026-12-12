@@ -7,9 +7,11 @@ Exit status:
 - 1: some tasks still need tries (an error try is never kept): rerun the same command.
 - 2: refused, with the reason on stderr: a bad flag or key, an overlay or plan that does
   not fit, or a taskset that changed under the plan. Rerunning as is will not help.
-- 3: the attempt failed and rerunning will not help: vf-run wrote no episode and exited
-  with an error, or something raised (e.g. the overlay fails to import). One line on
-  stderr names the exception.
+- 3: the attempt failed and an automatic retry will not help: vf-run wrote no episode
+  and exited with an error, something raised before it ran (e.g. the overlay fails to
+  import), or no progress: the attempt finished no task, every task it ran failing
+  again (a taskset that never scores, a total outage). One line on stderr says which.
+  A rerun by hand still runs the remaining tasks.
 - 130: interrupted; rerun the same command to continue.
 
 Stdout carries counts only, never model text.
@@ -173,17 +175,17 @@ def _prepare(args: argparse.Namespace) -> tuple[str, dict]:
     """Install the overlay, check the taskset and build the plan: the taskset id and the
     plan. A refused start removes the overlay packages it installed."""
     created = []
-    if args.overlay is not None:
-        import models  # the engine's recipe package, where an overlay's packages go
-
-        digest = core.overlay_digest(args.overlay)
-        created = core.install_overlay(args.overlay, Path(models.__path__[0]),
-                                       args.allow_install)
-        importlib.invalidate_caches()
     try:
+        if args.overlay is not None:
+            import models  # the engine's recipe package, where an overlay's packages go
+
+            digest = core.overlay_digest(args.overlay)
+            created = core.install_overlay(args.overlay, Path(models.__path__[0]),
+                                           args.allow_install)
+            importlib.invalidate_caches()
         taskset_id, tasks, module_file = _plan_tasks(args.taskset, args.tasks)
         if args.overlay is None:
-            digest = core.code_digest({module_file.name: module_file.read_bytes()})
+            digest = core.taskset_digest(args.taskset, module_file)
         plan = core.make_plan(args.taskset, tasks, args.tries, {
             "model": args.model, "base_url": args.base_url, "max_tokens": args.max_tokens,
             "temperature": args.temperature, "timeout_s": args.timeout_s,
@@ -218,7 +220,7 @@ def run(args: argparse.Namespace) -> int:
     done = core.done_keys(core.merge(plan, prior), plan["tries"])
     pending = [key for key, _ in plan["tasks"] if key not in done]
     status: int | str | None = None
-    attempt = None
+    attempt = crash = None
     try:
         if pending:
             n = int(_attempts(out)[-1].name) + 1 if prior else 1
@@ -239,6 +241,8 @@ def run(args: argparse.Namespace) -> int:
             watcher.start()
             try:
                 status = _vf_run(config, taskset_id)
+            except Exception as e:  # noqa: BLE001 - resumable if it wrote episodes first
+                crash, status = e, 1
             finally:
                 watcher.stop.set()
                 watcher.join()
@@ -250,7 +254,8 @@ def run(args: argparse.Namespace) -> int:
             attempts.append(episodes)
             torn += t
         rows = core.merge(plan, attempts)
-        complete = len(core.done_keys(rows, plan["tries"])) == len(plan["tasks"])
+        done_now = core.done_keys(rows, plan["tries"])
+        complete = len(done_now) == len(plan["tasks"])
         core.write_atomic(out / "tries.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
         core.write_atomic(header_path, json.dumps(core.header(
             plan, verifiers_version=plan["verifiers_version"],
@@ -261,8 +266,13 @@ def run(args: argparse.Namespace) -> int:
         print(core.progress(plan, rows) + (f", {torn} torn trace line(s) skipped" if torn else ""),
               flush=True)
 
-    code = core.exit_status(status, attempt is not None and bool(_episodes(attempt)[0]),
-                            complete)
+    wrote = attempt is not None and bool(_episodes(attempt)[0])
+    if crash is not None:
+        if not wrote:
+            raise crash
+        print(f"panoengine.eval: the attempt crashed after writing episodes: "
+              f"{type(crash).__name__}"[:core.ERROR_CHARS], file=sys.stderr, flush=True)
+    code = core.exit_status(status, wrote, complete, len(done_now) > len(done))
     if code == 0:
         print(f"complete: {out / 'tries.jsonl'}", flush=True)
     elif code == 130:
@@ -272,6 +282,11 @@ def run(args: argparse.Namespace) -> int:
     elif code == 2:
         raise core.Refusal("vf-run ran none of the planned tasks: the taskset no longer "
                            "yields the planned keys")
+    elif wrote:
+        retried = set(pending)
+        ran = [r for r in rows if r["task_key"] in retried]
+        print(f"panoengine.eval: no progress: every retried task failed again "
+              f"({core.error_classes(ran)})"[:core.ERROR_CHARS], file=sys.stderr, flush=True)
     else:
         detail = (str(status).splitlines() or [""])[0]
         print(f"panoengine.eval: attempt failed, not retryable: vf-run wrote no episode "

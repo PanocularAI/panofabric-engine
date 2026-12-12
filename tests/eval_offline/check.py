@@ -15,6 +15,7 @@ throwaway container. No GPU, no network. Exits non-zero on the first failed chec
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -92,7 +93,16 @@ def first_user(messages):
     return next(m["content"] for m in messages if m["role"] == "user")
 
 
-def common_checks(out, stub, stdouts):
+# Everything the runner may print on stdout: counts and hints, never a score or reply.
+STDOUT_LINES = re.compile(
+    r"attempt \d{3}: \d+ of \d+ tasks, \d+ tries each"
+    r"|\d+/\d+ tasks done, \d+ errors(, \d+ torn trace line\(s\) skipped)?"
+    r"|interrupted: rerun the same command to continue"
+    r"|some tasks still need tries: rerun the same command to retry them"
+    r"|complete: \S+/tries\.jsonl")
+
+
+def common_checks(out, stub, stdouts, stderrs):
     plan, rows, head = outputs(out)
     planned = dict(map(tuple, plan["tasks"]))
     local_taskset_id(plan["taskset"])  # Verifiers' models resolve the harness by this alias
@@ -116,7 +126,10 @@ def common_checks(out, stub, stdouts):
     check(all(r["body"]["model"] == "served-name" for r in reqs), "the model name is sent verbatim")
     files = [p for p in out.rglob("*") if p.is_file()]
     check(not any(KEY.encode() in p.read_bytes() for p in files) and
-          not any(KEY in s for s in stdouts), "the key is in no output file and not on stdout")
+          not any(KEY in s for s in [*stdouts, *stderrs]),
+          "the key is in no output file, not on stdout and not on stderr")
+    bad = [line for s in stdouts for line in s.splitlines() if not STDOUT_LINES.fullmatch(line)]
+    check(not bad, f"stdout holds only the runner's count lines {bad[:3]}")
     shipped = (out / "tries.jsonl").read_text() + (out / "eval.json").read_text()
     check(not any(t in s for t in REPLY_TEXT for s in [*stdouts, shipped]),
           "no model text on stdout, in tries.jsonl or in eval.json")
@@ -133,7 +146,8 @@ def scenario_overlay_interrupt_resume():
     out = WORK / "parcels"
     cmd = runner_cmd(out, REPO / "examples" / "rl_tool_agent", "models.rl_tool_agent.parcels",
                      "--tasks", "6", "--tries", "2", "--concurrency", "2")
-    proc = subprocess.Popen(cmd, env=ENV, cwd=WORK, stdout=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, env=ENV, cwd=WORK, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
     traces = out / "attempts" / "001" / "traces.jsonl"
     deadline = time.time() + 300
     while not (traces.exists() and traces.read_text().count("\n") >= 1):
@@ -142,7 +156,7 @@ def scenario_overlay_interrupt_resume():
         time.sleep(0.1)
     plan_bytes = (out / "plan.json").read_bytes()
     proc.send_signal(signal.SIGINT)
-    stdout1 = proc.communicate(timeout=300)[0]
+    stdout1, stderr1 = proc.communicate(timeout=300)
     check(proc.returncode == 130, f"SIGINT exits 130 (got {proc.returncode})")
     plan, rows, head = outputs(out)
     check(head["complete"] is False and head["finished_at"] is None, "interrupted eval is incomplete")
@@ -154,7 +168,7 @@ def scenario_overlay_interrupt_resume():
     with traces.open("a") as f:  # what a SIGKILL mid-write leaves behind
         f.write('{"id": "torn-by-a-kill", "task": {"key"')
 
-    rc, stdout2, _ = run(cmd)
+    rc, stdout2, stderr2 = run(cmd)
     check(rc == 0, f"the resume completes (rc={rc})")
     check("1 torn trace line(s) skipped" in stdout2, "the resume skips and counts a torn line")
     print("     runner stdout, start then resume:\n" + "".join(
@@ -169,7 +183,7 @@ def scenario_overlay_interrupt_resume():
     resumed = [first_user(r["body"]["messages"]) for r in stub.requests()[n1:]]
     check(resumed and not any(p in done_prompts for p in resumed),
           "the resume sent no request for a task already done")
-    plan, rows, head = common_checks(out, stub, [stdout1, stdout2])
+    plan, rows, head = common_checks(out, stub, [stdout1, stdout2], [stderr1, stderr2])
     check(head["complete"] is True and head["finished_at"], "the resumed eval is complete")
     check(len(rows) == 12 and all(r["status"] == "scored" for r in rows),
           "12 rows, all scored")
@@ -186,7 +200,7 @@ def scenario_statuses_and_redo():
     stub = Stub("toy", "--slow", "8", "--flaky-failures", "3")
     out = WORK / "toy"
     cmd = runner_cmd(out, HERE, "models.eval_toy", *TOY_FLAGS)
-    rc, stdout1, _ = run(cmd)
+    rc, stdout1, stderr1 = run(cmd)
     check(rc == 1, f"a start with an errored try exits 1 (got {rc})")
     plan, rows, head = outputs(out)
     names = {ep["task"]["key"]: ep["task"]["data"]["id"] for ep in episodes(out, "001")}
@@ -203,12 +217,12 @@ def scenario_statuses_and_redo():
     check(err["error"] == "ProviderError (HTTP 500)", f"the error is class + status ({err['error']!r})")
     check(head["complete"] is False, "an eval with an errored try is incomplete")
 
-    rc, stdout2, _ = run(cmd)
+    rc, stdout2, stderr2 = run(cmd)
     check(rc == 0, f"the next start completes it (rc={rc})")
     second = episodes(out, "002")
     check({names[ep["task"]["key"]] for ep in second} == {"fault-FLAKY"} and len(second) == 2,
           "only the partly failed task ran again, whole")
-    plan, rows, head = common_checks(out, stub, [stdout1, stdout2])
+    plan, rows, head = common_checks(out, stub, [stdout1, stdout2], [stderr1, stderr2])
     flaky = [r for r in rows if names[r["task_key"]] == "fault-FLAKY"]
     check([(r["try"], r["status"]) for r in flaky] == [(0, "scored"), (1, "scored")],
           "its old rows are dropped and the new ones numbered 0, 1")

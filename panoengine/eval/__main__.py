@@ -9,6 +9,7 @@ Stdout carries counts only, never model text.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import importlib.metadata
 import itertools
@@ -100,11 +101,14 @@ def _episodes(attempt: Path) -> tuple[list[dict], int]:
 
 
 class _Progress(threading.Thread):
-    """Prints the counts whenever the running attempt's traces.jsonl changes them."""
+    """Prints the counts to ``out`` whenever the running attempt's traces.jsonl changes
+    them."""
 
-    def __init__(self, plan: dict, prior: list[list[dict]], traces: Path):
+    # ponytail: re-parses the whole running attempt every 5 s; tail the file from the
+    # last offset if evals near the tens of thousands of tries make that heavy.
+    def __init__(self, plan: dict, prior: list[list[dict]], traces: Path, out):
         super().__init__(daemon=True)
-        self.plan, self.prior, self.traces = plan, prior, traces
+        self.plan, self.prior, self.traces, self.out = plan, prior, traces, out
         self.stop = threading.Event()
 
     def run(self):
@@ -116,17 +120,19 @@ class _Progress(threading.Thread):
             except Exception:  # noqa: BLE001 - a half-written file; the final merge reports
                 continue
             if line != last:
-                print(line, flush=True)
+                print(line, file=self.out, flush=True)
                 last = line
 
 
 def _vf_run(config: Path, taskset_id: str) -> int | str:
     """``vf-run`` in this process (the taskset alias lives in this process's modules).
-    Its SystemExit is a status, not a crash: 1 means some try failed."""
+    Its SystemExit is a status, not a crash: 1 means some try failed. Its summary line
+    (a mean reward) goes to stderr: stdout carries counts only."""
     from verifiers.v1.cli.run import main
 
     try:
-        main(["@", str(config), "--env.taskset.id", taskset_id])
+        with contextlib.redirect_stdout(sys.stderr):
+            main(["@", str(config), "--env.taskset.id", taskset_id])
     except SystemExit as e:
         return 0 if e.code is None else e.code
     except KeyboardInterrupt:
@@ -184,12 +190,13 @@ def run(args: argparse.Namespace) -> int:
             ))
             print(f"attempt {attempt.name}: {len(pending)} of {len(plan['tasks'])} tasks, "
                   f"{args.tries} tries each", flush=True)
-            watcher = _Progress(plan, prior, attempt / "traces.jsonl")
+            watcher = _Progress(plan, prior, attempt / "traces.jsonl", sys.stdout)
             watcher.start()
             try:
                 status = _vf_run(config, taskset_id)
             finally:
                 watcher.stop.set()
+                watcher.join()
     finally:
         torn = 0
         attempts = []

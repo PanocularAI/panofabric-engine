@@ -9,9 +9,9 @@ Exit status:
   not fit, or a taskset that changed under the plan. Rerunning as is will not help.
 - 3: the attempt failed and an automatic retry will not help: vf-run wrote no episode
   and exited with an error, something raised before it ran (e.g. the overlay fails to
-  import), or no progress: the attempt finished no task, every task it ran failing
-  again (a taskset that never scores, a total outage). One line on stderr says which.
-  A rerun by hand still runs the remaining tasks.
+  import), or no progress: every try the attempt ran errored (a taskset that never
+  scores, a total outage). One line on stderr says which. A rerun by hand still runs
+  the remaining tasks.
 - 130: interrupted; rerun the same command to continue.
 
 Stdout carries counts only, never model text.
@@ -266,13 +266,15 @@ def run(args: argparse.Namespace) -> int:
         print(core.progress(plan, rows) + (f", {torn} torn trace line(s) skipped" if torn else ""),
               flush=True)
 
-    wrote = attempt is not None and bool(_episodes(attempt)[0])
+    ran_episodes = _episodes(attempt)[0] if attempt is not None else []
+    wrote = bool(ran_episodes)
     if crash is not None:
         if not wrote:
             raise crash
         print(f"panoengine.eval: the attempt crashed after writing episodes: "
               f"{type(crash).__name__}"[:core.ERROR_CHARS], file=sys.stderr, flush=True)
-    code = core.exit_status(status, wrote, complete, len(done_now) > len(done))
+    code = core.exit_status(status, wrote, complete,
+                            core.made_progress(done, done_now, ran_episodes))
     if code == 0:
         print(f"complete: {out / 'tries.jsonl'}", flush=True)
     elif code == 130:
@@ -285,8 +287,9 @@ def run(args: argparse.Namespace) -> int:
     elif wrote:
         retried = set(pending)
         ran = [r for r in rows if r["task_key"] in retried]
-        print(f"panoengine.eval: no progress: every retried task failed again "
-              f"({core.error_classes(ran)})"[:core.ERROR_CHARS], file=sys.stderr, flush=True)
+        print(f"panoengine.eval: no progress: every task this start ran failed on every "
+              f"try ({core.error_classes(ran)}); rerun by hand if the cause was temporary"
+              [:core.ERROR_CHARS], file=sys.stderr, flush=True)
     else:
         detail = (str(status).splitlines() or [""])[0]
         print(f"panoengine.eval: attempt failed, not retryable: vf-run wrote no episode "

@@ -149,8 +149,13 @@ def install_overlay(overlay: Path, models_dir: Path, allow_install: bool) -> lis
     created = []
     try:
         for pkg in fresh:
-            created.append(models_dir / pkg.name)  # before copying: a failed copy is partial
-            shutil.copytree(pkg, models_dir / pkg.name,
+            dest = models_dir / pkg.name
+            # Claim it atomically: mkdir fails if another runner made it meanwhile, and
+            # only what this call made is ever removed. Recorded before copying, as a
+            # failed copy is partial.
+            dest.mkdir()
+            created.append(dest)
+            shutil.copytree(pkg, dest, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     except BaseException:
         for path in created:
@@ -354,8 +359,8 @@ def exit_status(vf_status: int | str | None, wrote_episodes: bool, complete: boo
 
     0 complete; 130 interrupted; 2 vf-run ran but matched none of the planned keys (the
     taskset changed); 3 the attempt failed without writing a single episode (vf-run
-    crashed or refused its config), or wrote episodes but finished no task (every task
-    it ran failed again: a taskset that never scores, a total outage): an automatic
+    crashed or refused its config), or made no progress (``made_progress``: every try
+    it ran errored, as for a taskset that never scores or a total outage): an automatic
     retry would only resend the same requests, though a rerun by hand still runs them;
     1 some tasks still need tries, which a rerun of the same command retries."""
     if complete:
@@ -367,6 +372,12 @@ def exit_status(vf_status: int | str | None, wrote_episodes: bool, complete: boo
     if vf_status is not None and not progressed:
         return 3
     return 1
+
+
+def made_progress(done_before: set[str], done_after: set[str], attempt: list[dict]) -> bool:
+    """Whether a start finished a task, or at least recorded a try that did not error
+    (a task needing several good tries can take more than one start)."""
+    return len(done_after) > len(done_before) or any(classify(ep) != "error" for ep in attempt)
 
 
 def error_classes(rows: Iterable[dict], top: int = 3) -> str:

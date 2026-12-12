@@ -308,6 +308,15 @@ def test_exit_status(vf_status, wrote, complete, progressed, code):
     assert core.exit_status(vf_status, wrote, complete, progressed) == code
 
 
+def test_a_good_try_short_of_done_is_progress():
+    """--tries 2 with a flaky task: one start can score one of its two tries without
+    finishing it. That is progress; only a start whose every try errored is not."""
+    assert core.made_progress({"k0"}, {"k0"}, [failed("k1"), episode("k1")])
+    assert core.made_progress({"k0"}, {"k0", "k1"}, [episode("k1"), episode("k1")])
+    assert not core.made_progress({"k0"}, {"k0"}, [failed("k1"), failed("k1")])
+    assert not core.made_progress(set(), set(), [episode("k1", traces=[trace({})])])  # unscored
+
+
 def test_error_classes_name_the_commonest_errors():
     rows = core.merge(plan(("k0", "k1", "k2"), tries=1), [[
         failed("k0"), failed("k1", 503), episode("k2", traces=[trace({})])]])
@@ -396,6 +405,27 @@ def test_reinstalling_the_same_overlay_is_a_no_op_despite_bytecode(tmp_path):
     (models / "pkg" / "__pycache__").mkdir()      # the first start imported it
     (models / "pkg" / "__pycache__" / "__init__.cpython-312.pyc").write_bytes(b"\0")
     assert core.install_overlay(overlay, models, allow_install=True) == []   # nothing new
+
+
+def test_a_package_another_runner_claims_meanwhile_is_never_removed(tmp_path, monkeypatch):
+    """Between the existence check and the copy a second runner in the same container
+    may create the package: the claim fails and only this call's own copies go."""
+    overlay = _overlay(tmp_path / "ov", {"a/__init__.py": "", "pkg/__init__.py": "x = 1\n"})
+    models = tmp_path / "models"
+    models.mkdir()
+    real_mkdir = Path.mkdir
+
+    def racing_mkdir(self, *args, **kwargs):
+        if self == models / "pkg":
+            real_mkdir(self)
+            (self / "theirs.py").write_text("")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", racing_mkdir)
+    with pytest.raises(FileExistsError):
+        core.install_overlay(overlay, models, allow_install=True)
+    assert sorted(p.name for p in models.iterdir()) == ["pkg"]
+    assert [p.name for p in (models / "pkg").iterdir()] == ["theirs.py"]
 
 
 def test_a_copy_that_fails_midway_is_removed(tmp_path):

@@ -16,6 +16,7 @@ throwaway container. No GPU, no network. Exits non-zero on the first failed chec
    import or to copy. A refused or failed start removes the packages it installed.
 4. A taskset that never scores exits 3 (no progress), also on a rerun by hand; a
    sibling module of an installed taskset, edited under an existing --out, is refused.
+5. --tries 2 with a flaky task that needs three starts: 1, 1, then 0, never "no progress".
 """
 
 import json
@@ -354,7 +355,8 @@ def scenario_no_progress_and_installed_code():
     cmd = runner_cmd(WORK / "noreward", WORK / "noreward", "models.eval_noreward", "--tasks", "2")
     rc, _, err = run(cmd)
     last = err.strip().splitlines()[-1]
-    check(rc == 3 and "no progress: every retried task failed again (Unscored x2)" in last,
+    check(rc == 3 and "no progress: every task this start ran failed on every try "
+          "(Unscored x2); rerun by hand if the cause was temporary" in last,
           f"a taskset that never scores exits 3, no progress ({last[:90]!r})")
     _, rows, _ = outputs(WORK / "noreward")
     check([(r["status"], r["error"]) for r in rows] == [("error", "Unscored")] * 2,
@@ -377,11 +379,35 @@ def scenario_no_progress_and_installed_code():
     stub.stop()
 
 
+def scenario_flaky_tail():
+    print("== a flaky task needing three starts is progress, not a stop", flush=True)
+    stub = Stub("tail", "--flaky-failures", "9")    # 3 failed tries of 3 requests each
+    source = TOY_SOURCE()
+    rows_src = source[source.index("        rows = ["):source.index("        return [")]
+    two = source.replace(rows_src, '        rows = [("add-4-11", "", 4, 11), ("fault-FLAKY", "FLAKY ", 7, 8)]\n')
+    check(two != source, "the two-task taskset is built")
+    pkg = WORK / "tail" / "models" / "eval_tail"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text(two)
+    cmd = runner_cmd(WORK / "tail-out", WORK / "tail", "models.eval_tail", "--tries", "2",
+                     "--concurrency", "1")
+    codes = []
+    for _ in range(3):
+        rc, _, err = run(cmd)
+        codes.append(rc)
+        check("no progress" not in err, f"start {len(codes)} reports no 'no progress' (rc={rc})")
+    _, rows, head = outputs(WORK / "tail-out")
+    check(codes == [1, 1, 0] and head["complete"] is True,
+          f"start 2 scores one of the flaky task's two tries and exits 1; start 3 completes ({codes})")
+    stub.stop()
+
+
 def main():
     scenario_overlay_interrupt_resume()
     toy_cmd = scenario_statuses_and_redo()
     scenario_refusals(toy_cmd)
     scenario_no_progress_and_installed_code()
+    scenario_flaky_tail()
     print("ALL CHECKS PASSED", flush=True)
 
 

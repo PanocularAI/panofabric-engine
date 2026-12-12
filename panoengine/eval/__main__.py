@@ -1,8 +1,17 @@
 # Copyright (c) Panocular AI.
 """``python -m panoengine.eval``: see the package docstring (panoengine/eval/__init__.py).
 
-Exit status: 0 complete, 1 some tasks still need tries (rerun the same command),
-2 refused (nothing was sent, or the taskset changed under the plan), 130 interrupted.
+Exit status:
+
+- 0: complete.
+- 1: some tasks still need tries (an error try is never kept): rerun the same command.
+- 2: refused, with the reason on stderr: a bad flag or key, an overlay or plan that does
+  not fit, or a taskset that changed under the plan. Rerunning as is will not help.
+- 3: the attempt failed and rerunning will not help: vf-run wrote no episode and exited
+  with an error, or something raised (e.g. the overlay fails to import). One line on
+  stderr names the exception.
+- 130: interrupted; rerun the same command to continue.
+
 Stdout carries counts only, never model text.
 """
 
@@ -14,7 +23,9 @@ import importlib
 import importlib.metadata
 import itertools
 import json
+import math
 import os
+import shutil
 import signal
 import sys
 import threading
@@ -24,10 +35,15 @@ from pathlib import Path
 from panoengine.eval import core
 
 
-def _positive(kind):
+def _number(kind, *, positive=False):
     def parse(text):
-        value = kind(text)
-        if value <= 0:
+        try:
+            value = kind(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+        if not math.isfinite(value):
+            raise argparse.ArgumentTypeError(f"must be finite, got {text}")
+        if positive and value <= 0:
             raise argparse.ArgumentTypeError(f"must be > 0, got {text}")
         return value
     return parse
@@ -51,15 +67,17 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--api-key-env", default="PF_EVAL_API_KEY",
                    help="env var holding the endpoint key; its name must contain API_KEY "
                    "(default: %(default)s)")
-    p.add_argument("--tasks", type=_positive(int), help="the first N tasks (default: all)")
-    p.add_argument("--tries", type=_positive(int), default=1, help="tries per task (default: 1)")
-    p.add_argument("--concurrency", type=_positive(int), default=8,
+    positive_int = _number(int, positive=True)
+    p.add_argument("--tasks", type=positive_int, help="the first N tasks (default: all)")
+    p.add_argument("--tries", type=positive_int, default=1, help="tries per task (default: 1)")
+    p.add_argument("--concurrency", type=positive_int, default=8,
                    help="tries in flight at once (default: 8); may change on a resume")
-    p.add_argument("--max-tokens", type=_positive(int), help="sampling max_tokens per reply")
-    p.add_argument("--temperature", type=float, help="sampling temperature")
-    p.add_argument("--timeout-s", type=_positive(float),
+    p.add_argument("--max-tokens", type=positive_int, help="sampling max_tokens per reply")
+    p.add_argument("--temperature", type=_number(float), help="sampling temperature")
+    p.add_argument("--timeout-s", type=_number(float, positive=True),
                    help="deadline per try in seconds; a try past it is status 'timeout', "
-                   "scored as Verifiers scores it (default: none)")
+                   "scored as Verifiers scores it. Also caps each upstream read "
+                   f"(default: no deadline, reads capped at {core.READ_TIMEOUT_S:.0f} s)")
     p.add_argument("--out", type=Path, default=Path("eval-out"),
                    help="output directory (default: ./eval-out)")
     p.add_argument("--allow-install", action="store_true",
@@ -71,22 +89,29 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _plan_tasks(module: str, limit: int | None) -> tuple[str, list[tuple[str, str]]]:
-    """The taskset's Verifiers id and its first ``limit`` ``(key, hash)`` pairs, built
-    the way ``vf-run`` builds it (iterating stamps each task's index)."""
+def _plan_tasks(module_name: str, limit: int | None) -> tuple[str, list[tuple[str, str]], Path]:
+    """The taskset's Verifiers id, its first ``limit`` ``(key, hash)`` pairs, built the
+    way ``vf-run`` builds it (iterating stamps each task's index), and the module's file."""
     import verifiers.v1 as vf
 
     from panoengine.train.rl.harness import local_taskset_id
 
     try:
-        taskset_id = local_taskset_id(module)
+        taskset_id = local_taskset_id(module_name)
     except (ImportError, ValueError) as e:
         raise core.Refusal(str(e)) from None
+    module = sys.modules[module_name]
+    exported = [getattr(module, name, None) for name in getattr(module, "__all__", ())]
+    if any(isinstance(o, type) and issubclass(o, vf.Env) and o is not vf.SingleAgentEnv
+           for o in exported):
+        raise core.Refusal(f"{module_name} exports its own Env; the runner runs single-agent "
+                           "tasksets only (another env's roles keep the library's defaults)")
     taskset = vf.load_taskset(vf.taskset_config_type(taskset_id)(id=taskset_id))
     if not taskset.bounded:
-        raise core.Refusal(f"{module} is an unbounded taskset; the runner selects tasks by "
-                           "key, which Verifiers refuses on one")
-    return taskset_id, [(t.key, t.hash) for t in itertools.islice(taskset, limit)]
+        raise core.Refusal(f"{module_name} is an unbounded taskset; the runner selects tasks "
+                           "by key, which Verifiers refuses on one")
+    tasks = [(t.key, t.hash) for t in itertools.islice(taskset, limit)]
+    return taskset_id, tasks, Path(module.__file__)
 
 
 def _attempts(out: Path) -> list[Path]:
@@ -97,7 +122,7 @@ def _attempts(out: Path) -> list[Path]:
 
 def _episodes(attempt: Path) -> tuple[list[dict], int]:
     traces = attempt / "traces.jsonl"
-    return core.read_episodes(traces.read_text()) if traces.exists() else ([], 0)
+    return core.read_episodes(traces.read_bytes()) if traces.exists() else ([], 0)
 
 
 class _Progress(threading.Thread):
@@ -144,26 +169,46 @@ def _vf_run(config: Path, taskset_id: str) -> int | str:
     return 0
 
 
-def run(args: argparse.Namespace) -> int:
-    core.check_base_url(args.base_url)
-    core.check_key_env(args.api_key_env, os.environ)
+def _prepare(args: argparse.Namespace) -> tuple[str, dict]:
+    """Install the overlay, check the taskset and build the plan: the taskset id and the
+    plan. A refused start removes the overlay packages it installed."""
+    created = []
     if args.overlay is not None:
         import models  # the engine's recipe package, where an overlay's packages go
 
-        core.install_overlay(args.overlay, Path(models.__path__[0]), args.allow_install)
+        digest = core.overlay_digest(args.overlay)
+        created = core.install_overlay(args.overlay, Path(models.__path__[0]),
+                                       args.allow_install)
         importlib.invalidate_caches()
-    taskset_id, tasks = _plan_tasks(args.taskset, args.tasks)
-    plan = core.make_plan(args.taskset, tasks, args.tries, {
-        "model": args.model, "base_url": args.base_url, "max_tokens": args.max_tokens,
-        "temperature": args.temperature, "timeout_s": args.timeout_s,
-    })
+    try:
+        taskset_id, tasks, module_file = _plan_tasks(args.taskset, args.tasks)
+        if args.overlay is None:
+            digest = core.code_digest({module_file.name: module_file.read_bytes()})
+        plan = core.make_plan(args.taskset, tasks, args.tries, {
+            "model": args.model, "base_url": args.base_url, "max_tokens": args.max_tokens,
+            "temperature": args.temperature, "timeout_s": args.timeout_s,
+        }, code_digest=digest, verifiers_version=importlib.metadata.version("verifiers"))
+        plan_path = args.out / "plan.json"
+        if plan_path.exists():
+            if why := core.plan_change(json.loads(plan_path.read_text()), plan):
+                raise core.Refusal(f"{why}. {args.out} holds another eval: pass a new --out")
+    except BaseException:
+        for path in created:
+            shutil.rmtree(path, ignore_errors=True)
+        raise
+    return taskset_id, plan
 
+
+def run(args: argparse.Namespace) -> int:
+    core.check_base_url(args.base_url)
+    core.check_key_env(args.api_key_env, os.environ)
     out = args.out
     plan_path, header_path = out / "plan.json", out / "eval.json"
-    if plan_path.exists():
-        if why := core.plan_change(json.loads(plan_path.read_text()), plan):
-            raise core.Refusal(f"{why}. {out} holds another eval: pass a new --out")
-    else:
+    if not plan_path.exists() and (out / "attempts").exists():
+        raise core.Refusal(f"{out}/attempts exists but {plan_path} is missing: "
+                           "pass a new --out")
+    taskset_id, plan = _prepare(args)
+    if not plan_path.exists():
         out.mkdir(parents=True, exist_ok=True)
         core.write_atomic(plan_path, json.dumps(plan, indent=1) + "\n")
     before = json.loads(header_path.read_text()) if header_path.exists() else {}
@@ -172,7 +217,7 @@ def run(args: argparse.Namespace) -> int:
     prior = [_episodes(a)[0] for a in _attempts(out)]
     done = core.done_keys(core.merge(plan, prior), plan["tries"])
     pending = [key for key, _ in plan["tasks"] if key not in done]
-    status: int | str = 0
+    status: int | str | None = None
     attempt = None
     try:
         if pending:
@@ -208,7 +253,7 @@ def run(args: argparse.Namespace) -> int:
         complete = len(core.done_keys(rows, plan["tries"])) == len(plan["tasks"])
         core.write_atomic(out / "tries.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
         core.write_atomic(header_path, json.dumps(core.header(
-            plan, verifiers_version=importlib.metadata.version("verifiers"),
+            plan, verifiers_version=plan["verifiers_version"],
             concurrency=args.concurrency, started_at=started_at,
             finished_at=(before.get("finished_at") or _now()) if complete else None,
             complete=complete,
@@ -216,19 +261,22 @@ def run(args: argparse.Namespace) -> int:
         print(core.progress(plan, rows) + (f", {torn} torn trace line(s) skipped" if torn else ""),
               flush=True)
 
-    if status == 130:
-        print("interrupted: rerun the same command to continue", flush=True)
-        return 130
-    if isinstance(status, str):  # vf-run refused its config
-        raise core.Refusal(f"vf-run: {status}")
-    if complete:
+    code = core.exit_status(status, attempt is not None and bool(_episodes(attempt)[0]),
+                            complete)
+    if code == 0:
         print(f"complete: {out / 'tries.jsonl'}", flush=True)
-        return 0
-    if attempt is not None and not _episodes(attempt)[0] and status == 0:
+    elif code == 130:
+        print("interrupted: rerun the same command to continue", flush=True)
+    elif code == 1:
+        print("some tasks still need tries: rerun the same command to retry them", flush=True)
+    elif code == 2:
         raise core.Refusal("vf-run ran none of the planned tasks: the taskset no longer "
                            "yields the planned keys")
-    print("some tasks still need tries: rerun the same command to retry them", flush=True)
-    return 1
+    else:
+        detail = (str(status).splitlines() or [""])[0]
+        print(f"panoengine.eval: attempt failed, not retryable: vf-run wrote no episode "
+              f"and exited with {detail}"[:core.ERROR_CHARS], file=sys.stderr, flush=True)
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -238,6 +286,11 @@ def main(argv: list[str] | None = None) -> int:
     except core.Refusal as e:
         print(f"panoengine.eval: {e}", file=sys.stderr, flush=True)
         return 2
+    except Exception as e:  # noqa: BLE001 - one line, then a status a retry loop can read
+        detail = (str(e).splitlines() or [""])[0]
+        print(f"panoengine.eval: attempt failed, not retryable: {type(e).__name__}: "
+              f"{detail}"[:core.ERROR_CHARS], file=sys.stderr, flush=True)
+        return 3
 
 
 if __name__ == "__main__":

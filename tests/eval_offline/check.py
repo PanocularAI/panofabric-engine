@@ -9,13 +9,17 @@ throwaway container. No GPU, no network. Exits non-zero on the first failed chec
    resume that runs exactly the missing tasks, with the planned hashes.
 2. eval_toy (this directory's overlay): every try status, a task with one errored try
    redone whole on the next start, and a rerun of a complete eval doing nothing.
-3. Refusals before any request: key var name, unset key, changed config, a taskset with
-   no harness, a differing overlay package, an overlay target outside the image venv.
+3. Refusals before any request (exit 2): key var name, unset key, changed config or
+   --tries, a taskset with no harness or with its own Env, a differing overlay package,
+   reward code changed under an existing --out, attempts without a plan.json, non-finite
+   flags, an overlay target outside the image venv; an overlay that fails to import
+   (exit 3). A refused start leaves no overlay package installed.
 """
 
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,6 +28,7 @@ import time
 from importlib.metadata import version
 from pathlib import Path
 
+import models
 import verifiers.v1 as vf
 
 from panoengine.eval import core
@@ -32,6 +37,7 @@ from panoengine.train.rl.harness import local_taskset_id
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 WORK = Path(tempfile.mkdtemp(prefix="eval-check-"))
+MODELS = Path(models.__path__[0])  # where overlays are installed
 KEY = "sk-offline-check-0000"
 PORT = 18080
 BASE_URL = f"http://127.0.0.1:{PORT}/v1"
@@ -81,7 +87,7 @@ def run(cmd, env=ENV, cwd=WORK):
 
 def episodes(out, attempt):
     path = out / "attempts" / attempt / "traces.jsonl"
-    return core.read_episodes(path.read_text())[0] if path.exists() else []
+    return core.read_episodes(path.read_bytes())[0] if path.exists() else []
 
 
 def outputs(out):
@@ -133,6 +139,9 @@ def common_checks(out, stub, stdouts, stderrs):
     shipped = (out / "tries.jsonl").read_text() + (out / "eval.json").read_text()
     check(not any(t in s for t in REPLY_TEXT for s in [*stdouts, shipped]),
           "no model text on stdout, in tries.jsonl or in eval.json")
+    check(all((out / f).stat().st_mode & 0o777 == 0o644
+              for f in ("plan.json", "tries.jsonl", "eval.json")),
+          "plan.json, tries.jsonl and eval.json are readable by everyone (mode 0644)")
     check(head["taskset_fingerprint"] == core.fingerprint(planned.values())
           and head["tasks"] == len(planned) and head["base_url"] == BASE_URL
           and head["verifiers_version"] == version("verifiers") and head["model"] == "served-name",
@@ -209,6 +218,9 @@ def scenario_statuses_and_redo():
         status.setdefault(names[r["task_key"]], []).append((r["status"], r["score"]))
     check(status["add-0-10"] == [("scored", 0.0)] * 2 and status["add-4-11"] == [("scored", 1.0)] * 2,
           "scored tries, wrong and right")
+    raw = (out / "attempts" / "001" / "traces.jsonl").read_bytes()
+    check(status["add-separators"] == [("scored", 1.0)] * 2 and "\u2028".encode() in raw,
+          "a prompt holding U+2028, U+2029 and U+0085 (raw in the traces) is read back whole")
     check(status["fault-TRUNC"] == [("truncated", 1.0)] * 2, "a length-cut reply is truncated, still scored")
     check(status["fault-SLOW"] == [("timeout", 0.0)] * 2, "a try past --timeout-s is timeout, scored 0")
     check(sorted(status["fault-FLAKY"], key=str) == [("error", None), ("scored", 1.0)],
@@ -226,7 +238,7 @@ def scenario_statuses_and_redo():
     flaky = [r for r in rows if names[r["task_key"]] == "fault-FLAKY"]
     check([(r["try"], r["status"]) for r in flaky] == [(0, "scored"), (1, "scored")],
           "its old rows are dropped and the new ones numbered 0, 1")
-    check(head["complete"] is True and len(rows) == 14, "complete, 7 tasks x 2 tries")
+    check(head["complete"] is True and len(rows) == 16, "complete, 8 tasks x 2 tries")
 
     n = len(stub.requests())
     rc, _, _ = run(cmd)
@@ -265,15 +277,53 @@ def scenario_refusals(toy_cmd):
     refused(runner_cmd(WORK / "r3", WORK / "bare", "models.eval_bare"),
             "must export its AgentHarness", what="a taskset with no harness of its own")
 
+    env_ov = WORK / "envov" / "models" / "eval_env"
+    env_ov.mkdir(parents=True)
+    (env_ov / "__init__.py").write_text(
+        (HERE / "models" / "eval_toy" / "__init__.py").read_text()
+        + "\nclass OwnEnv(vf.SingleAgentEnv):\n    pass\n\n"
+        "__all__ = ['AddTaskset', 'AddHarness', 'OwnEnv']\n")
+    refused(runner_cmd(WORK / "r6", WORK / "envov", "models.eval_env"), "exports its own Env",
+            what="a taskset that exports its own Env")
+    check(not (MODELS / "eval_env").exists(), "a refused start removes the overlay it installed")
+
     differ = WORK / "differ" / "models" / "eval_toy"
     differ.mkdir(parents=True)
-    (differ / "__init__.py").write_text((HERE / "models" / "eval_toy" / "__init__.py")
-                                        .read_text() + "\n# changed\n")
+    source = (HERE / "models" / "eval_toy" / "__init__.py").read_text()
+    edited = source.replace("return 1.0 if numbers", "return 0.5 if numbers")
+    check(edited != source, "the reward edit applies")
+    (differ / "__init__.py").write_text(edited)
     refused(runner_cmd(WORK / "r4", WORK / "differ", "models.eval_toy"), "differs",
             what="an overlay package that differs from the installed one")
+    # A new container starts without the installed package: the plan's code digest is
+    # what notices that the reward changed under an existing --out.
+    shutil.rmtree(MODELS / "eval_toy")
+    refused(runner_cmd(WORK / "toy", WORK / "differ", "models.eval_toy", *TOY_FLAGS),
+            "taskset code changed",
+            what="a resume whose reward code changed")
+    check(not (MODELS / "eval_toy").exists(), "and leaves no edited package installed")
+
+    noplan = WORK / "noplan"
+    shutil.copytree(WORK / "toy", noplan)
+    (noplan / "plan.json").unlink()
+    refused(runner_cmd(noplan, HERE, "models.eval_toy", *TOY_FLAGS), "is missing",
+            what="attempts without a plan.json")
+    for flag in (["--temperature", "nan"], ["--timeout-s", "inf"]):
+        rc, _, err = run([*toy("r7"), *flag])
+        check(rc == 2 and "must be finite" in err and not (WORK / "r7").exists()
+              and not stub.requests(), f"refuses {' '.join(flag)} before starting")
     # From the repo root, `models` resolves to the checkout, not the image venv.
     refused(runner_cmd(WORK / "r5", HERE, "models.eval_toy"), "outside the engine image's venv",
             cwd=REPO, what="installing the overlay outside the image venv")
+
+    broken = WORK / "broken" / "models" / "eval_broken"
+    broken.mkdir(parents=True)
+    (broken / "__init__.py").write_text("undefined_name_in_overlay  # fails at import\n")
+    rc, _, err = run(runner_cmd(WORK / "r8", WORK / "broken", "models.eval_broken"))
+    last = err.strip().splitlines()[-1]
+    check(rc == 3 and "attempt failed, not retryable: NameError" in last and not stub.requests(),
+          f"an overlay that fails to import exits 3, not retryable ({last[:80]!r})")
+    check(not (MODELS / "eval_broken").exists(), "and its package is removed again")
     stub.stop()
 
 

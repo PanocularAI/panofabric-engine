@@ -38,8 +38,13 @@ def failed(key="k0", status=500):
                                                  errors=[err], times=())])
 
 
-def plan(keys=("k0", "k1", "k2"), tries=2):
-    return core.make_plan("models.x.tasks", [(k, f"h-{k}") for k in keys], tries, CONFIG)
+def plan(keys=("k0", "k1", "k2"), tries=2, **kw):
+    return make_plan("models.x.tasks", [(k, f"h-{k}") for k in keys], tries, CONFIG, **kw)
+
+
+def make_plan(taskset, tasks, tries, config, code_digest="c0", verifiers_version="0.4.1"):
+    return core.make_plan(taskset, tasks, tries, config, code_digest=code_digest,
+                          verifiers_version=verifiers_version)
 
 
 CONFIG = {"model": "m", "base_url": "http://127.0.0.1:9/v1", "max_tokens": None,
@@ -48,15 +53,39 @@ CONFIG = {"model": "m", "base_url": "http://127.0.0.1:9/v1", "max_tokens": None,
 
 # ------------------------------------------------------------------ traces.jsonl
 
+def line(ep):
+    return json.dumps(ep, ensure_ascii=False).encode()   # raw UTF-8, as Verifiers writes
+
+
 def test_a_torn_last_line_is_skipped_and_counted():
-    good = json.dumps(episode())
-    assert core.read_episodes(f"{good}\n{good}\n") == ([episode(), episode()], 0)
-    assert core.read_episodes(f"{good}\n\n{good[:40]}") == ([episode()], 1)
+    good = line(episode())
+    assert core.read_episodes(good + b"\n" + good + b"\n") == ([episode(), episode()], 0)
+    assert core.read_episodes(good + b"\n\n" + good[:40]) == ([episode()], 1)
+
+
+def test_a_last_line_torn_inside_a_utf8_character_is_torn_not_a_crash():
+    ep = episode("k1")
+    ep["task"]["data"]["prompt"] = "a reply \u2014 with an em dash"
+    torn = line(ep)
+    cut = torn.index("\u2014".encode()) + 1                     # mid-character
+    assert core.read_episodes(line(episode()) + b"\n" + torn[:cut]) == ([episode()], 1)
+
+
+@pytest.mark.parametrize("ch", ["\u2028", "\u2029", "\x85"])
+def test_line_and_paragraph_separators_inside_a_line_do_not_split_it(ch):
+    """str.splitlines splits on these too; a prompt or reply holding one is copied
+    into every line of its episode."""
+    odd = episode("k1")
+    odd["task"]["data"]["prompt"] = f"line one{ch}line two"
+    data = b"\n".join([line(episode("k0")), line(odd), line(episode("k2"))]) + b"\n"
+    assert core.read_episodes(data) == ([episode("k0"), odd, episode("k2")], 0)
+    assert core.read_episodes(b"\n".join([line(episode("k0")), line(odd)])) == \
+        ([episode("k0"), odd], 0)
 
 
 def test_an_unparseable_line_before_the_last_is_an_error():
     with pytest.raises(ValueError, match="line 1"):
-        core.read_episodes(f"{{oops\n{json.dumps(episode())}\n")
+        core.read_episodes(b"{oops\n" + line(episode()) + b"\n")
 
 
 # ------------------------------------------------------------------ classification
@@ -66,7 +95,6 @@ def test_an_unparseable_line_before_the_last_is_an_error():
     (failed(), "error"),
     (episode(traces=[]), "error"),                                  # ok but nothing ran
     (episode(traces=[trace(stop="agent_timeout", is_timeout=True)]), "timeout"),
-    (episode(is_timeout=True), "timeout"),                         # the env's own deadline
     (episode(traces=[trace(finish="length")]), "truncated"),
     (episode(traces=[trace(times=((0, 1), (1, 2)))] ), "scored"),
     (episode(traces=[trace(stop="max_turns")]), "truncated"),      # a framework limit
@@ -75,6 +103,23 @@ def test_an_unparseable_line_before_the_last_is_an_error():
 ])
 def test_each_try_status(ep, status):
     assert core.classify(ep) == status
+
+
+@pytest.mark.parametrize("change", [
+    {"rewards": {}},                                               # nothing recorded
+    {"rewards": {"rubric": None}},                                 # no reward signal
+    {"dropped": "rubric: unsure"},
+    {"info": {"scoring_skipped": "my_stop"}},
+])
+def test_an_unscored_try_is_an_error_not_a_zero(change):
+    """Counted as 0.0 it would lower the mean and count as done; as an error it drops
+    out of the means and is retried on the next start."""
+    t = trace()
+    t.update(change)
+    ep = episode(traces=[t])
+    row = core.try_row(ep, 0)
+    assert (row["status"], row["score"], row["error"]) == ("error", None, "Unscored")
+    assert core.done_keys([row], 1) == set()
 
 
 def test_truncated_counts_any_call_cut_at_its_length_limit():
@@ -94,6 +139,14 @@ def test_a_row_scores_like_verifiers_trace_reward():
         "score": pytest.approx(0.125), "scores": {"a": 0.25, "b": -0.125},
         "input_tokens": 9, "output_tokens": 4, "latency_s": 3.5, "error": None,
     }
+
+
+def test_the_score_sums_per_trace_first_as_verifiers_does():
+    """(0.1 + 0.2 + 0.3 + 0.6) / 2 is 0.6000000000000001; Verifiers' per-trace sums
+    ((0.1 + 0.2) + (0.3 + 0.6)) / 2 give 0.6."""
+    ep = episode(traces=[trace({"a": (0.1, 1.0), "b": (0.2, 1.0)}),
+                         trace({"a": (0.3, 1.0), "b": (0.6, 1.0)})])
+    assert core.try_row(ep, 0)["score"] == (sum([0.1, 0.2]) + sum([0.3, 0.6])) / 2 == 0.6
 
 
 def test_a_timeout_keeps_the_score_verifiers_gave_it():
@@ -169,7 +222,8 @@ def test_each_attempt_pins_the_plan_and_drops_the_done_tasks():
     assert (cfg["num_rollouts"], cfg["max_concurrent"], cfg["model"]) == (2, 8, "Org/M:x")
     assert cfg["run"] == {"dir": "002"} and cfg["output_dir"] == "/o/attempts"
     assert cfg["client"] == {"base_url": "http://h/v1", "api_key_var": "PF_EVAL_API_KEY",
-                             "headers": {"X-PanoFabric-Capture": "off"}}
+                             "headers": {"X-PanoFabric-Capture": "off"},
+                             "timeout": {"read": core.READ_TIMEOUT_S}}
     assert cfg["env"] == {"agent": {"runtime": {"type": "subprocess"},
                                     "retries": {"max_retries": 0}},
                           "retries": {"max_retries": 0}}
@@ -183,6 +237,7 @@ def test_sampling_and_the_deadline_reach_vf_run_only_when_set():
         timeout_s=30.0))
     assert cfg["sampling"] == {"max_tokens": 64, "temperature": 0.0}
     assert cfg["env"]["agent"]["timeout"] == {"rollout": 30.0}
+    assert cfg["client"]["timeout"] == {"read": 30.0}
 
 
 # ------------------------------------------------------------------ plan + header
@@ -190,29 +245,64 @@ def test_sampling_and_the_deadline_reach_vf_run_only_when_set():
 def test_the_plan_is_fixed_and_any_change_is_refused():
     p = plan()
     assert p == {"taskset": "models.x.tasks", "tries": 2, "config": CONFIG,
-                 "tasks": [["k0", "h-k0"], ["k1", "h-k1"], ["k2", "h-k2"]]}
+                 "tasks": [["k0", "h-k0"], ["k1", "h-k1"], ["k2", "h-k2"]],
+                 "code_digest": "c0", "verifiers_version": "0.4.1"}
     assert core.plan_change(p, plan()) is None
     assert "--tries changed" in core.plan_change(p, plan(tries=3))
-    assert "taskset changed" in core.plan_change(p, plan(("k0", "k1")))
-    moved = core.make_plan("models.x.tasks", [("k0", "h-k0"), ("k1", "h-new"), ("k2", "h-k2")],
-                           2, CONFIG)
-    assert "taskset changed: 1 planned task" in core.plan_change(p, moved)
-    other = core.make_plan("models.y", [(k, h) for k, h in p["tasks"]], 2, CONFIG)
+    moved = make_plan("models.x.tasks", [("k0", "h-k0"), ("k1", "h-new"), ("k2", "h-k2")],
+                      2, CONFIG)
+    assert core.plan_change(p, moved) == (
+        "planned tasks changed (--tasks or the taskset): 1 no longer planned, "
+        "1 new or changed; 3 planned before, 3 now")
+    other = make_plan("models.y", [(k, h) for k, h in p["tasks"]], 2, CONFIG)
     assert "taskset changed" in core.plan_change(p, other)
-    hotter = core.make_plan("models.x.tasks", p["tasks"], 2, {**CONFIG, "temperature": 0.7})
+    hotter = make_plan("models.x.tasks", p["tasks"], 2, {**CONFIG, "temperature": 0.7})
     assert core.plan_change(p, hotter) == "config changed: temperature 0.0 -> 0.7"
 
 
+def test_fewer_tasks_or_another_order_is_named_as_such():
+    p = plan()
+    assert core.plan_change(p, plan(("k0", "k1"))) == (
+        "planned tasks changed (--tasks or the taskset): 1 no longer planned, "
+        "0 new or changed; 3 planned before, 2 now")
+    assert core.plan_change(p, plan(("k2", "k1", "k0"))) == \
+        "taskset changed: the planned tasks come in another order"
+
+
+def test_changed_taskset_code_or_verifiers_is_refused():
+    """task.hash covers the task data, not the reward, harness or tool code: an edited
+    reward function would otherwise mix two scorers in one eval."""
+    assert "taskset code changed" in core.plan_change(plan(), plan(code_digest="c1"))
+    assert core.plan_change(plan(), plan(verifiers_version="0.5.0")) == \
+        "Verifiers version changed: 0.4.1 -> 0.5.0"
+
+
 def test_concurrency_is_not_part_of_the_plan():
-    assert core.make_plan("t", [("k", "h")], 1, {**CONFIG, "concurrency": 2}) == \
-        core.make_plan("t", [("k", "h")], 1, {**CONFIG, "concurrency": 64})
+    assert make_plan("t", [("k", "h")], 1, {**CONFIG, "concurrency": 2}) == \
+        make_plan("t", [("k", "h")], 1, {**CONFIG, "concurrency": 64})
 
 
 def test_a_taskset_with_duplicate_keys_or_no_tasks_is_refused():
     with pytest.raises(core.Refusal, match="duplicate"):
-        core.make_plan("t", [("k", "h1"), ("k", "h2")], 1, CONFIG)
+        make_plan("t", [("k", "h1"), ("k", "h2")], 1, CONFIG)
     with pytest.raises(core.Refusal, match="no tasks"):
-        core.make_plan("t", [], 1, CONFIG)
+        make_plan("t", [], 1, CONFIG)
+
+
+@pytest.mark.parametrize("vf_status, wrote, complete, code", [
+    (None, False, True, 0),        # nothing left to run
+    (0, True, True, 0),
+    (1, True, False, 1),           # some tries errored: a rerun retries them
+    (None, False, False, 1),       # cannot happen today; a rerun is the safe answer
+    (130, True, False, 130),
+    (130, False, False, 130),
+    (130, True, True, 0),          # interrupted after the last try was written
+    (1, False, False, 3),          # crashed before writing anything
+    ("bad config", False, False, 3),
+    (0, False, False, 2),          # ran, matched none of the planned keys
+])
+def test_exit_status(vf_status, wrote, complete, code):
+    assert core.exit_status(vf_status, wrote, complete) == code
 
 
 def test_the_header():
@@ -255,8 +345,10 @@ def test_a_set_api_key_var_passes_and_is_never_echoed():
     assert "sk-secret" not in str(e.value)
 
 
-@pytest.mark.parametrize("url", ["https://u:p@host/v1", "https://u@host/v1", "ftp://h/v1", "host/v1"])
-def test_a_base_url_with_credentials_or_no_http_scheme_is_refused(url):
+@pytest.mark.parametrize("url", ["https://u:p@host/v1", "https://u@host/v1", "ftp://h/v1",
+                                 "host/v1", "https://h/v1?api-key=x", "https://h/v1#x",
+                                 "https://h/v1?"])
+def test_a_base_url_with_credentials_a_query_or_no_http_scheme_is_refused(url):
     with pytest.raises(core.Refusal):
         core.check_base_url(url)
 
@@ -280,9 +372,9 @@ def test_an_overlay_is_copied_into_the_image_venv_only(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "IMAGE_VENV", tmp_path / "venv")
     models = tmp_path / "venv" / "lib" / "models"
     models.mkdir(parents=True)
-    assert core.install_overlay(overlay, models, allow_install=False) == ["pkg"]
+    assert core.install_overlay(overlay, models, allow_install=False) == [models / "pkg"]
     assert (models / "pkg" / "sub" / "m.py").read_text() == "y = 2\n"
-    assert core.install_overlay(overlay, host, allow_install=True) == ["pkg"]
+    assert core.install_overlay(overlay, host, allow_install=True) == [host / "pkg"]
 
 
 def test_reinstalling_the_same_overlay_is_a_no_op_despite_bytecode(tmp_path):
@@ -292,7 +384,17 @@ def test_reinstalling_the_same_overlay_is_a_no_op_despite_bytecode(tmp_path):
     core.install_overlay(overlay, models, allow_install=True)
     (models / "pkg" / "__pycache__").mkdir()      # the first start imported it
     (models / "pkg" / "__pycache__" / "__init__.cpython-312.pyc").write_bytes(b"\0")
-    assert core.install_overlay(overlay, models, allow_install=True) == ["pkg"]
+    assert core.install_overlay(overlay, models, allow_install=True) == []   # nothing new
+
+
+def test_the_overlay_digest_follows_its_files_not_its_bytecode(tmp_path):
+    overlay = _overlay(tmp_path / "ov", {"pkg/__init__.py": "x = 1\n", "pkg/r.py": "R = 1\n"})
+    before = core.overlay_digest(overlay)
+    (overlay / "models" / "pkg" / "__pycache__").mkdir()
+    (overlay / "models" / "pkg" / "__pycache__" / "r.cpython-312.pyc").write_bytes(b"\0")
+    assert core.overlay_digest(overlay) == before
+    (overlay / "models" / "pkg" / "r.py").write_text("R = 2\n")    # a reward edited
+    assert core.overlay_digest(overlay) != before
 
 
 def test_a_differing_installed_package_is_refused_and_nothing_is_copied(tmp_path):
@@ -309,6 +411,15 @@ def test_an_overlay_without_a_models_package_is_refused(tmp_path):
     (tmp_path / "ov").mkdir()
     with pytest.raises(core.Refusal, match="holds no models/<pkg>/"):
         core.install_overlay(tmp_path / "ov", tmp_path, allow_install=True)
+
+
+def test_output_files_are_readable_by_everyone(tmp_path):
+    """The runner may run as root in its container; the user uploads the files."""
+    path = tmp_path / "eval.json"
+    core.write_atomic(path, "{}\n")
+    core.write_atomic(path, "{}\n")
+    assert (path.stat().st_mode & 0o777, path.read_text()) == (0o644, "{}\n")
+    assert [p.name for p in tmp_path.iterdir()] == ["eval.json"]
 
 
 def test_the_bookkeeping_imports_neither_verifiers_nor_torchtitan():

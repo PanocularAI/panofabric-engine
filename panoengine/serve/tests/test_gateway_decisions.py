@@ -202,11 +202,15 @@ def test_string_criteria_are_forwarded():
     _run(scenario, _app)
 
 
-def test_a_body_that_is_not_utf8_is_refused_unforwarded():
-    """An unpaired surrogate as a question id: vLLM would run every read and then fail
-    to write its answer, which would carry no usage."""
-    sent = b'{"model":"m","state":"x","questions":{"\\ud800":{"type":"noul"}}}'
-
+@pytest.mark.parametrize("sent", [
+    # an unpaired surrogate as a question id: vLLM would run every read, then fail to
+    # write its answer, which would carry no usage
+    b'{"model":"m","state":"x","questions":{"\\ud800":{"type":"noul"}}}',
+    # JSON sent as UTF-16 (both parsers take it): its text is up to 1.5 times longer in
+    # vLLM's UTF-8 answer
+    json.dumps(REQUEST).encode("utf-16-le"),
+], ids=["unpaired-surrogate", "utf-16"])
+def test_a_body_that_is_not_utf8_is_refused_unforwarded(sent):
     async def scenario(s, base, gw, large, other):
         async with s.post(f"{base}{PATH}", data=sent, headers=KEY) as r:
             assert r.status == 400

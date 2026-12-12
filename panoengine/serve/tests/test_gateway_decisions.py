@@ -101,7 +101,7 @@ def test_a_clients_own_priority_never_reaches_the_backend():
     ({"images": [], "audio": None, "videos": ["https://example.com/a.mp4"]}, "videos"),
 ])
 def test_a_body_naming_media_is_refused_unforwarded(media, param):
-    """vLLM fetches whatever URL a body's media name: none ever reaches it."""
+    """vLLM fetches the URLs a body's media name, so none ever reaches it."""
     async def scenario(s, base, gw, large, other):
         async with s.post(f"{base}{PATH}", json={**REQUEST, **media}, headers=KEY) as r:
             assert r.status == 400

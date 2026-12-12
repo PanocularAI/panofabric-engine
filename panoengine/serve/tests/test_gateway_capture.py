@@ -525,7 +525,7 @@ def _arguments_written(line: dict) -> list:
 def test_tool_call_arguments_are_the_object_vllm_renders():
     """vLLM parses an assistant tool call's arguments before its chat template writes
     them out again with tojson: kept as a string, '{"city":"Paris"}' would not give
-    the prompt the model saw. Not JSON or not an object: {}."""
+    the prompt the model saw. In the history, not JSON or not an object: {}."""
     given = ['{"city":"Paris"}', {"city": "Paris"}, '{"city": ', "[1]", "", None]
     req = {
         "messages": [
@@ -616,6 +616,95 @@ def test_a_messages_tool_input_is_kept_as_given_and_written_unescaped():
     record.whole(check, check.body(body), {})
     assert _arguments_written(record.line) == [zurich, zurich]
     assert "Z\u00fcrich".encode() in capture_module._encode(record.line)
+
+
+def _whole_line(route: str, answer: dict) -> dict | None:
+    """The line a whole answer makes."""
+    record = Record(
+        route, {"messages": [{"role": "user", "content": "Hi"}]}, "id", None, "m"
+    )
+    check = AnswerCheck(route, frozenset())
+    record.whole(check, check.body(json.dumps(answer).encode()), {})
+    return record.line
+
+
+def _chat_call(arguments: str) -> dict:
+    return {
+        "id": "c",
+        "type": "function",
+        "function": {"name": "f", "arguments": arguments},
+    }
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        lambda: _rebuilt(
+            CHAT,
+            [
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{"index": 0, **_chat_call('{"city": ')}]
+                            },
+                        }
+                    ]
+                },
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            ],
+        ),
+        lambda: _whole_line(
+            CHAT,
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [_chat_call("[1]")],
+                        },
+                    }
+                ]
+            },
+        ),
+        lambda: _rebuilt(
+            MESSAGES,
+            [
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": "t",
+                        "name": "f",
+                        "input": {},
+                    },
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": '{"city": '},
+                },
+                {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+            ],
+        ),
+        lambda: _whole_line(
+            MESSAGES,
+            {
+                "stop_reason": "tool_use",
+                "content": [{"type": "tool_use", "id": "t", "name": "f", "input": [1]}],
+            },
+        ),
+    ],
+    ids=["chat-stream", "chat-whole", "messages-stream", "messages-whole"],
+)
+def test_an_answer_with_a_malformed_tool_call_is_not_kept(line):
+    """The answer is a training target: a call whose arguments are not a JSON object is
+    the model's mistake, never written ({} or otherwise); it counts as failed."""
+    assert line() is None
 
 
 def test_a_stream_past_max_line_is_held_no_further_and_dropped(tmp_path, monkeypatch):

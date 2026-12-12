@@ -42,9 +42,11 @@
 # it (chat_messages), inline system messages in place; its finish_reason is the
 # Messages API's stop_reason. A streamed answer is rebuilt from the events the meter
 # reads: text, reasoning (vLLM's `reasoning` delta) and tool calls merged by index.
-# Every assistant tool call's `arguments`, the request's and the answer's, is the JSON
-# object vLLM renders into the prompt (_arguments): a chat template writes it out again
-# with tojson, so a JSON string as sent would not give the prompt the model saw.
+# Every assistant tool call's `arguments`, the request's and the answer's, is a JSON
+# object: a chat template writes it out again with tojson, so a JSON string as sent
+# would not give the prompt the model saw. The request's are what vLLM rendered
+# (_arguments, `{}` for what is not an object); an answer whose call does not parse to
+# an object is the model's malformed call, never a training target: skipped_failed.
 #
 # It never slows serving: lines go through a bounded queue to a writer that works off the
 # event loop (a thread). A full queue drops the line, and a disk error becomes the
@@ -152,8 +154,17 @@ def _arguments(given: object) -> dict:
     return given if isinstance(given, dict) else {}
 
 
-def _rendered(messages: list) -> list:
-    """`messages` with each assistant tool call's arguments as vLLM renders them."""
+def _answered(given: object) -> dict:
+    """An answer's tool call arguments: the object they parse to. ValueError or
+    TypeError when they do not (a malformed call)."""
+    parsed = json.loads(given) if isinstance(given, str) else given
+    if not isinstance(parsed, dict):
+        raise TypeError("a tool call's arguments are not a JSON object")
+    return parsed
+
+
+def _rendered(messages: list, arguments=_arguments) -> list:
+    """`messages` with each assistant tool call's `arguments(<its arguments>)`."""
     out = []
     for m in messages:
         if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
@@ -162,7 +173,7 @@ def _rendered(messages: list) -> list:
                     **c,
                     "function": {
                         **c["function"],
-                        "arguments": _arguments(c["function"].get("arguments")),
+                        "arguments": arguments(c["function"].get("arguments")),
                     },
                 }
                 for c in m["tool_calls"]
@@ -327,7 +338,9 @@ class Record:
             other = ("messages", "tools")
         if not isinstance(messages, list):
             raise TypeError("messages is not a list")
-        line: dict = {"messages": _rendered([*messages, answer])}
+        line: dict = {
+            "messages": [*_rendered(messages), *_rendered([answer], _answered)]
+        }
         if tools:
             line["tools"] = tools
         line["meta"] = {

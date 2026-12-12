@@ -1,10 +1,10 @@
 # Copyright (c) Panocular AI.
 #
 # vLLM's structured-decisions route (gateway/routes.py DECISION_ROUTES): forwarded with a
-# key, metered from the usage record it answers with, its priority set in the body,
-# refused when the body names media, and kept out of what only generation takes. The
-# pooling tests' gateway (test_gateway_pooling.py) over a fake vLLM that answers with
-# what the engine image's vLLM (0.34.0) answered.
+# key, metered and priced from the usage record it answers with, its priority set in the
+# body, refused when the body names media or is too large, and kept out of what only
+# generation takes. The pooling tests' gateway (test_gateway_pooling.py) over a fake vLLM
+# that answers with what the engine image's vLLM (0.34.0) answered.
 
 from __future__ import annotations
 
@@ -13,8 +13,10 @@ import json
 import pytest
 from aiohttp import web
 
+from panoengine.serve.gateway.app import _DECISION_BODY_LIMIT, _TEE_LIMIT
+from panoengine.serve.gateway.cost import COST_HEADER
 from panoengine.serve.gateway.rewrite import Rewrites
-from panoengine.serve.tests.test_gateway_pooling import ADMIN, KEY, _row, _run
+from panoengine.serve.tests.test_gateway_pooling import ADMIN, KEY, PRICES, _row, _run
 
 PATH = "/v1/systemone"
 ANSWER = (b'{"id":"decision-a102413b5f1a7f41","object":"structured_decision",'
@@ -28,7 +30,8 @@ REQUEST = {"model": "m", "state": {"question": "What is 2+3?", "answer": "5"},
 
 
 def _app(seen: list[tuple[str, bytes]]) -> web.Application:
-    """A fake vLLM: every route answers with ANSWER, and records what it got."""
+    """A fake vLLM: every route answers with ANSWER, and records what it got. Like
+    vLLM, it takes bodies past aiohttp's default 1 MiB cap."""
 
     async def health(request):
         return web.Response()
@@ -37,7 +40,7 @@ def _app(seen: list[tuple[str, bytes]]) -> web.Application:
         seen.append((request.path, await request.read()))
         return web.Response(body=ANSWER, content_type="application/json")
 
-    app = web.Application()
+    app = web.Application(client_max_size=_TEE_LIMIT)
     app.add_routes([web.get("/health", health), web.post("/{path:.*}", decide)])
     return app
 
@@ -62,6 +65,20 @@ def test_a_decision_is_forwarded_as_sent_and_metered():
                    for kind in gw.fleet.latency.report(t).values())   # not timed
 
     _run(scenario, _app)
+
+
+def test_a_decision_is_priced_from_its_usage():
+    async def scenario(s, base, gw, large, other):
+        async with s.post(f"{base}{PATH}", json=REQUEST, headers=KEY) as r:
+            assert r.status == 200
+            answer = await r.json()
+            cost = r.headers[COST_HEADER]
+        assert answer["usage"]["input_tokens"] == 44
+        assert answer["answers"] == json.loads(ANSWER)["answers"]
+        assert float(cost) == answer["usage"]["cost"] == pytest.approx(
+            (44 * 0.2 + 1 * 0.6) / 1e6)
+
+    _run(scenario, _app, prices=PRICES)
 
 
 def test_a_clients_own_priority_never_reaches_the_backend():
@@ -107,6 +124,41 @@ def test_media_null_or_empty_is_forwarded(none):
         assert json.loads(large[0][1]) == sent
 
     _run(scenario, _app)
+
+
+def _sized(size: int) -> bytes:
+    """A decisions body of exactly `size` bytes, its state padded."""
+    pad = size - len(json.dumps({**REQUEST, "state": ""}))
+    body = json.dumps({**REQUEST, "state": "x" * pad}).encode()
+    assert len(body) == size
+    return body
+
+
+@pytest.mark.parametrize(("size", "status"), [(_DECISION_BODY_LIMIT, 200),
+                                              (_DECISION_BODY_LIMIT + 1, 413)])
+def test_a_body_past_the_limit_is_refused_unforwarded(size, status):
+    sent = _sized(size)
+
+    async def scenario(s, base, gw, large, other):
+        async with s.post(f"{base}{PATH}", data=sent, headers=KEY) as r:
+            assert r.status == status
+        if status == 200:
+            assert large == [(PATH, sent)]
+            return
+        assert large == []
+        row = _row(gw)
+        assert (row["requests"], row["errors"], row["input_tokens"]) == (1, 1, 0)
+        assert gw.num_bad_request == 1
+
+    _run(scenario, _app)
+
+
+def test_any_decisions_answer_is_read_whole_for_its_usage():
+    """vLLM takes at most 64 questions. An answer echoes the body's strings at most
+    about three times, plus each question's own numbers (the probabilities of at most
+    26 options: far under 16 KiB), so it stays inside the window the gateway reads
+    whole, where it finds the answer's usage (mid-answer, before `diagnostics`)."""
+    assert _DECISION_BODY_LIMIT * 3 + 64 * 16 * 1024 < _TEE_LIMIT
 
 
 def test_the_other_decisions_route_gets_404():

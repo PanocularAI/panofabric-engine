@@ -218,6 +218,12 @@ _JSON_ENCODINGS = ("float", "base64")
 # The members of a decisions body that attach media: each is refused unless null or
 # empty, vLLM's own test for attaching it, data URLs included (see routes.py).
 _MEDIA = ("images", "audio", "videos")
+# The largest decisions body forwarded (a larger one gets 413). The answer echoes the
+# body's strings (question ids, option and level names) at most about three times, and
+# vLLM takes at most 64 questions, so it stays inside the window the gateway reads whole
+# for its usage (_TEE_LIMIT): every decisions answer is metered. A decisions state needs
+# far less, as media are refused.
+_DECISION_BODY_LIMIT = 2 * 1024 * 1024
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -659,6 +665,8 @@ class Gateway:
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
+        if request.path in DECISION_ROUTES and len(body) > _DECISION_BODY_LIMIT:
+            return self._refused(counts_for(self.served_name), self._decision_too_large())
         try:
             req = parse_json(body) if scheduled(request.method, request.path) else None
         except ValueError:
@@ -799,14 +807,22 @@ class Gateway:
             status=400)
 
     def _takes_no_media(self, param: str) -> web.Response:
-        """The 400 for a decisions request naming media (`param`): vLLM would fetch any
-        URL it names."""
+        """The 400 for a decisions request naming media (`param`): vLLM fetches the URLs
+        these name, so this route takes no media for now."""
         self.num_bad_request += 1
         return web.json_response(
             {"error": {"message": "This endpoint takes no media: images, audio and videos "
                                   "are not accepted.",
                        "type": "invalid_request_error", "param": param}},
             status=400)
+
+    def _decision_too_large(self) -> web.Response:
+        """The 413 for a decisions body past _DECISION_BODY_LIMIT: its answer could
+        outgrow what the gateway reads whole for its usage, and go unmetered."""
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": "A decisions request may be at most 2 MiB.",
+                       "type": "invalid_request_error"}}, status=413)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
         """The 429 for a request every replica is too full to take (it is already

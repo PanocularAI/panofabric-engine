@@ -29,8 +29,10 @@
 #                         state, each answered with its probabilities (models without
 #                         it answer 501). It answers whole, with a `usage` of input
 #                         and output tokens. A body naming images, audio or videos is
-#                         refused with 400 (app.py): vLLM fetches whatever URL they
-#                         name.
+#                         refused with 400 (app.py): vLLM fetches the URLs they name,
+#                         so this route takes no media for now. A body over 2 MiB gets
+#                         413 (app.py), so its answer is always small enough to be read
+#                         whole for its usage.
 #   _READ_ROUTES          the tokenizer and the model list: no generation.
 #
 # Only GENERATION_ROUTES are routed by prefix, timed, checked (answers.py), split

@@ -12,7 +12,7 @@ pytest.importorskip("verifiers")
 
 import verifiers.v1 as vf  # noqa: E402
 
-from panoengine.train.rl.harness import verifiers_rollouter  # noqa: E402
+from panoengine.train.rl.harness import local_taskset_id, verifiers_rollouter  # noqa: E402
 
 _TASKSET = """
 import verifiers.v1 as vf
@@ -61,3 +61,13 @@ def test_rollouter_refuses_a_taskset_without_a_harness(tmp_path, monkeypatch):
     mod = _module(tmp_path, monkeypatch, "pf_lookup_bare", '["LookupTaskset"]')
     with pytest.raises(ValueError, match="AgentHarness"):
         verifiers_rollouter(mod.LookupConfig(), max_rollout_tokens=2048)
+
+
+def test_a_reexported_builtin_harness_is_not_the_tasksets_own(tmp_path, monkeypatch):
+    # The null harness downloads its packages at run time; bash is a shell.
+    mod = _module(tmp_path, monkeypatch, "pf_lookup_null", '["LookupTaskset", "NullHarness"]')
+    from verifiers.v1.harnesses.null import NullHarness
+
+    mod.NullHarness = NullHarness
+    with pytest.raises(ValueError, match="AgentHarness"):
+        local_taskset_id("pf_lookup_null")

@@ -61,7 +61,9 @@ panoengine/            the machinery the recipes compose
 │   ├── rl/           decentralized RL: presets, the four replica strategies,
 │   │                 the Monarch trainer actors and their launch entry points
 │   └── strategies.py the fault-tolerance defaults every recipe shares
-└── serve/            the spliced-pipeline inference plane
+├── serve/            the spliced-pipeline inference plane
+└── eval/             python -m panoengine.eval: score an OpenAI-compatible endpoint on
+                      a Verifiers taskset, resumably (see its __init__.py)
 models/               the training recipes, one package per model — llama3, qwen3,
                       gpt_oss, hf_transformers, lora, resnet. The path a run spec
                       names and the engine's loader resolves for --module

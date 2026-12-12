@@ -12,6 +12,8 @@
 # tether edge, which hands it the endpoint's clients (see launch_from). With
 # PANOFABRIC_GATEWAY_TETHER_SUFFIX and _DIAL set it reaches the replicas under that suffix
 # through the tether (tls.py); both modes may be on at once.
+# With PANOFABRIC_GATEWAY_CAPTURE_DIR set, trace capture can be turned on (capture.py): a
+# directory, absolute or relative to the working directory.
 
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
+from panoengine.serve.gateway.capture import CAPTURE_DIR_ENV
 from panoengine.serve.gateway.colocated import (
     serve_with_backend,
     split_backend_argv,
@@ -320,6 +323,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         slo=_slo(p, args, env),
         tether_targets=_tether_targets(p, env),
         prefill_targets=[t for t in args.prefill_targets.split(",") if t.strip()],
+        capture_dir=env.get(CAPTURE_DIR_ENV) or None,
     )
     tether = _tether(p, env, gw)
     return Launch("127.0.0.1" if tether else args.host, args.port, gw, backend,

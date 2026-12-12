@@ -2,9 +2,10 @@
 #
 # vLLM's structured-decisions route (gateway/routes.py DECISION_ROUTES): forwarded with a
 # key, metered and priced from the usage record it answers with, its priority set in the
-# body, refused when the body names media or is too large, and kept out of what only
-# generation takes. The pooling tests' gateway (test_gateway_pooling.py) over a fake vLLM
-# that answers with what the engine image's vLLM (0.34.0) answered.
+# body, refused when the body names media, holds what vLLM would echo longer than it came
+# or is too large, and kept out of what only generation takes. The pooling tests' gateway
+# (test_gateway_pooling.py) over a fake vLLM that answers with what the engine image's
+# vLLM (0.34.0) answered.
 
 from __future__ import annotations
 
@@ -155,10 +156,66 @@ def test_a_body_past_the_limit_is_refused_unforwarded(size, status):
 
 def test_any_decisions_answer_is_read_whole_for_its_usage():
     """vLLM takes at most 64 questions. An answer echoes the body's strings at most
-    about three times, plus each question's own numbers (the probabilities of at most
-    26 options: far under 16 KiB), so it stays inside the window the gateway reads
-    whole, where it finds the answer's usage (mid-answer, before `diagnostics`)."""
+    about three times, as they came, since only string criteria and UTF-8 bodies are
+    forwarded (the tests below), plus each question's own numbers (the probabilities of
+    at most 26 options: far under 16 KiB). So it stays inside the window the gateway
+    reads whole, where it finds the answer's usage (mid-answer, before `diagnostics`)."""
     assert _DECISION_BODY_LIMIT * 3 + 64 * 16 * 1024 < _TEE_LIMIT
+
+
+@pytest.mark.parametrize("questions", [
+    {"q": {"type": "score", "criteria": [["\x7f" * 100], "b"]}},   # str() of a list
+    {"q": {"type": "score", "criteria": [1e15, "b"]}},   # str() of a float
+    {"q": {"type": "choice", "criteria": {"a": 1, "b": None}}},
+    {"q": {"type": "choice", "criteria": "a"}},
+    {"q": "noul"},
+    ["q"],
+], ids=["list-level", "number-level", "number-description", "criteria-a-string",
+        "question-not-object", "questions-not-object"])
+def test_criteria_vllm_would_echo_longer_are_refused_unforwarded(questions):
+    """vLLM writes a criterion that is not a string through Python's str() (a list of
+    "\\x7f" comes back five times longer, 1e15 four times): its answer could then outgrow
+    the window the gateway reads whole and go unmetered."""
+    async def scenario(s, base, gw, large, other):
+        async with s.post(f"{base}{PATH}", json={**REQUEST, "questions": questions},
+                          headers=KEY) as r:
+            assert r.status == 400
+            assert (await r.json())["error"]["param"] == "questions"
+        assert large == []
+        assert (_row(gw)["errors"], gw.num_bad_request) == (1, 1)
+
+    _run(scenario, _app)
+
+
+def test_string_criteria_are_forwarded():
+    sent = {**REQUEST, "questions": {
+        "ok": {"type": "noul", "criteria": {"true": "right", "false": None}},
+        "pick": {"type": "choice", "criteria": {"a": "the first", "b": None}},
+        "rate": {"type": "score", "criteria": ["bad", "fine", "good"]},
+        "plain": {"type": "noul"}}}
+
+    async def scenario(s, base, gw, large, other):
+        async with s.post(f"{base}{PATH}", json=sent, headers=KEY) as r:
+            assert r.status == 200
+        assert json.loads(large[0][1]) == sent
+
+    _run(scenario, _app)
+
+
+def test_a_body_that_is_not_utf8_is_refused_unforwarded():
+    """An unpaired surrogate as a question id: vLLM would run every read and then fail
+    to write its answer, which would carry no usage."""
+    sent = b'{"model":"m","state":"x","questions":{"\\ud800":{"type":"noul"}}}'
+
+    async def scenario(s, base, gw, large, other):
+        async with s.post(f"{base}{PATH}", data=sent, headers=KEY) as r:
+            assert r.status == 400
+            error = (await r.json())["error"]
+            assert (error["type"], error["param"]) == ("invalid_request_error", None)
+        assert large == []
+        assert (_row(gw)["errors"], gw.num_bad_request) == (1, 1)
+
+    _run(scenario, _app)
 
 
 def test_the_other_decisions_route_gets_404():

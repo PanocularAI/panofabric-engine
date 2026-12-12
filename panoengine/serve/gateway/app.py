@@ -221,9 +221,37 @@ _MEDIA = ("images", "audio", "videos")
 # The largest decisions body forwarded (a larger one gets 413). The answer echoes the
 # body's strings (question ids, option and level names) at most about three times, and
 # vLLM takes at most 64 questions, so it stays inside the window the gateway reads whole
-# for its usage (_TEE_LIMIT): every decisions answer is metered. A decisions state needs
-# far less, as media are refused.
+# for its usage (_TEE_LIMIT): every decisions answer is metered. That holds only because
+# every echoed value is a string written back as it came (_plain_questions, and a body
+# that is valid UTF-8; see _decision_refusal). A decisions state needs far less, as media
+# are refused.
 _DECISION_BODY_LIMIT = 2 * 1024 * 1024
+
+
+def _plain_questions(questions: object) -> bool:
+    """Whether decisions `questions` are an object of question objects whose criteria
+    are null, a list of strings, or an object whose values are strings or null. vLLM
+    writes any other criterion through Python's str(), which can make the option or level
+    names its answer echoes several times longer than they came. None (no questions)
+    passes: vLLM refuses that body itself, before any read."""
+    if questions is None:
+        return True
+    if not isinstance(questions, dict):
+        return False
+    for question in questions.values():
+        if not isinstance(question, dict):
+            return False
+        criteria = question.get("criteria")
+        if isinstance(criteria, list):
+            plain = all(isinstance(c, str) for c in criteria)
+        elif isinstance(criteria, dict):
+            plain = all(c is None or isinstance(c, str) for c in criteria.values())
+        else:
+            plain = criteria is None
+        if not plain:
+            return False
+    return True
+
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -680,8 +708,8 @@ class Gateway:
                 and req.get("encoding_format", "float") not in _JSON_ENCODINGS:
             return self._refused(counts, self._unmetered_encoding())
         if request.path in DECISION_ROUTES and isinstance(req, dict) \
-                and (media := next((k for k in _MEDIA if req.get(k)), None)) is not None:
-            return self._refused(counts, self._takes_no_media(media))
+                and (refused := self._decision_refusal(req)) is not None:
+            return self._refused(counts, refused)
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE
@@ -806,14 +834,31 @@ class Gateway:
                        "type": "invalid_request_error", "param": "encoding_format"}},
             status=400)
 
-    def _takes_no_media(self, param: str) -> web.Response:
-        """The 400 for a decisions request naming media (`param`): vLLM fetches the URLs
-        these name, so this route takes no media for now."""
+    def _decision_refusal(self, req: dict) -> web.Response | None:
+        """The 400 for a decisions body that is not forwarded, else None: one naming media
+        (vLLM fetches the URLs they name, so this route takes no media for now); one whose
+        answer could echo it longer than it came (not _plain_questions); and one that
+        cannot be written as UTF-8 (an unpaired surrogate: vLLM would run every read, then
+        fail to write its answer, which would carry no usage)."""
+        if (media := next((k for k in _MEDIA if req.get(k)), None)) is not None:
+            message = ("This endpoint takes no media: images, audio and videos are not "
+                       "accepted.")
+            param = media
+        elif not _plain_questions(req.get("questions")):
+            message = ("questions must be an object of question objects, each with criteria "
+                       "that are null, a list of strings, or an object of strings or nulls.")
+            param = "questions"
+        else:
+            try:
+                json.dumps(req, ensure_ascii=False).encode()
+                return None
+            except (UnicodeEncodeError, RecursionError):
+                message = ("The request body must be UTF-8 text (no unpaired surrogates), "
+                           "nested no deeper than the gateway can read.")
+                param = None
         self.num_bad_request += 1
         return web.json_response(
-            {"error": {"message": "This endpoint takes no media: images, audio and videos "
-                                  "are not accepted.",
-                       "type": "invalid_request_error", "param": param}},
+            {"error": {"message": message, "type": "invalid_request_error", "param": param}},
             status=400)
 
     def _decision_too_large(self) -> web.Response:

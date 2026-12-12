@@ -11,19 +11,23 @@
 # capture is off.
 #
 # What: a 2xx answer on the chat completions or Messages API that reached the client
-# whole and finished on its own (the meter's answer check: done, not at the token
-# limit), streamed or not, to a request for one answer (`n` absent or 1). The rest of
-# the generation requests are skipped, and counted while capture is on:
+# whole and finished on its own (the meter's answer check: one finish reason, `stop` or
+# `tool_calls`, the Messages API's end_turn, stop_sequence or tool_use), streamed or
+# not, to a request for one answer (`n` absent or 1). The rest of the generation
+# requests are skipped, and counted while capture is on:
 #   skipped_opt_out  the request sent `X-PanoFabric-Capture: off`
 #   skipped_route    a generation route not covered: /v1/completions, /v1/responses
-#   skipped_failed   not a 2xx, cut off on the way, stopped at the token limit, or a
-#                    request or answer that does not convert
+#   skipped_failed   not a 2xx, cut off on the way, finished otherwise (the token limit,
+#                    a reason such as `repetition`), or a request or answer that does
+#                    not convert
 #   skipped_multi    `n` above 1
-#   dropped          the writer's queue was full, the line was over MAX_LINE, or the
-#                    disk refused it
+#   dropped          the request was over twice MAX_LINE, the answer grew past it, the
+#                    writer's queue was full, the line was over MAX_LINE, or the disk
+#                    refused it
 # Pooling, batch and scoring routes are not counted, and the control plane's own probes
-# (POST /gateway/probe) never pass through here. Answers that arrive once the file is
-# at its cap are not counted either: the state says cap_reached.
+# (POST /gateway/probe) never pass through here. Requests that arrive once the file is
+# at its cap are not counted either: the state says cap_reached. The playground (the
+# control plane's own chats, metered apart) is captured under the key id `_playground`.
 #
 # A line, one JSON object (the OpenAI fine-tuning shape, then `meta`):
 #   {"messages": [<the request's messages>, {"role": "assistant", "content": str|null,
@@ -31,12 +35,13 @@
 #    "tools"?: [<the request's tools>],
 #    "meta": {"id": <the backend's request id>, "ts", "route", "model", "key_id",
 #             "stream", "usage", "finish_reason", "latency_ms",
-#             "request": {<the request's other members>}}}
+#             "request": {<the request's other members>},
+#             "model_route"?: "small"|"large"|"escalated" (model routing answered)}}
 # The request is the client's own, before the gateway's rewrites (the stream usage it
 # asks for). A Messages API request is converted to the chat shape the way vLLM serves
-# it (chat_messages); its finish_reason is the Messages API's stop_reason. A streamed
-# answer is rebuilt from the events the meter reads: text, reasoning (vLLM's `reasoning`
-# delta) and tool calls merged by index.
+# it (chat_messages), inline system messages in place; its finish_reason is the
+# Messages API's stop_reason. A streamed answer is rebuilt from the events the meter
+# reads: text, reasoning (vLLM's `reasoning` delta) and tool calls merged by index.
 #
 # It never slows serving: lines go through a bounded queue to a writer that works off the
 # event loop (a thread). A full queue drops the line, and a disk error becomes the
@@ -53,12 +58,12 @@ import json
 import logging
 import os
 import time
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+
+from multidict import MultiMapping
 
 from panoengine.serve.gateway.answers import AnswerCheck, _data
 from panoengine.serve.gateway.routes import GENERATION_ROUTES
-from panoengine.serve.metering import parse_json
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +79,12 @@ MAX_LINE = 8 * 1024 * 1024
 QUEUE_LINES = 1024
 # How long shutting down waits for the queued lines.
 _DRAIN_S = 5.0
-# How far back a read looks at a time for the last whole line.
-_SCAN = 64 * 1024
 # Line breaks that json.dumps(ensure_ascii=False) leaves raw and str.splitlines splits
 # on (the fine-tuning example reads a .jsonl that way): escaped.
 _BREAKS = {0x85: "\\u0085", 0x2028: "\\u2028", 0x2029: "\\u2029"}
+# The finish reasons of an answer that finished on its own: chat's (vLLM passes others
+# through, such as `repetition`) and the Messages API's stop_reason.
+_FINISHED = frozenset({"stop", "tool_calls", "end_turn", "stop_sequence", "tool_use"})
 # What reading a request or answer that is not the expected shape raises.
 _SHAPE_ERRORS = (
     AttributeError,
@@ -150,7 +156,7 @@ class Record:
     """One request on its way to a line: the client's request (`req`, held as parsed:
     the gateway's rewrites build new objects), and its answer as it is relayed (`event`
     for a stream's events, `whole` for a whole body). `line` is set once the answer is
-    one to keep; `too_big` when its body was too big to keep whole."""
+    one to keep; `too_big` when its answer was too big to keep."""
 
     route: str
     req: object
@@ -162,22 +168,14 @@ class Record:
     line: dict | None = None
     too_big: bool = False
     _broken: bool = False
-    _finish: str | None = None
+    # the characters of the streamed parts held: past MAX_LINE the line is dropped
+    _held: int = 0
     # chat: the text and reasoning deltas, and call index -> [id, name, argument parts]
     _content: list[str] = field(default_factory=list)
     _reasoning: list[str] = field(default_factory=list)
     _calls: dict[int, list] = field(default_factory=dict)
     # Messages: block index -> [the block it started as, its delta parts]
     _blocks: dict[int, list] = field(default_factory=dict)
-
-    def watching(self, check: AnswerCheck) -> Callable[[bytes], None]:
-        """A stream's watch: each event to `check`, then to this record."""
-
-        def watch(event: bytes) -> None:
-            check.event(event)
-            self.event(event)
-
-        return watch
 
     def event(self, event: bytes) -> None:
         """One server-sent event of the answer, as the backend sent it. Never raises:
@@ -190,6 +188,12 @@ class Record:
                 (self._chat_event if self.route == CHAT else self._messages_event)(obj)
         except _SHAPE_ERRORS:
             self._broken = True
+        if self._held > MAX_LINE:  # its line would be dropped: hold no more of it
+            self.too_big = self._broken = True
+
+    def _add(self, parts: list[str], part: str) -> None:
+        self._held += len(part)
+        parts.append(part)
 
     def _chat_event(self, obj: dict) -> None:
         for choice in obj.get("choices") or ():
@@ -197,18 +201,16 @@ class Record:
                 continue
             delta = choice.get("delta") or {}
             if text := delta.get("content"):
-                self._content.append(text)
+                self._add(self._content, text)
             if text := delta.get("reasoning") or delta.get("reasoning_content"):
-                self._reasoning.append(text)
+                self._add(self._reasoning, text)
             for call in delta.get("tool_calls") or ():
                 got = self._calls.setdefault(call.get("index", 0), [None, None, []])
                 fn = call.get("function") or {}
                 got[0] = call.get("id") or got[0]
                 got[1] = fn.get("name") or got[1]
                 if part := fn.get("arguments"):
-                    got[2].append(part)
-            if finish := choice.get("finish_reason"):
-                self._finish = finish
+                    self._add(got[2], part)
 
     def _messages_event(self, obj: dict) -> None:
         kind = obj.get("type")
@@ -222,9 +224,7 @@ class Record:
                 "input_json_delta": "partial_json",
             }.get(delta.get("type"))
             if part is not None:
-                self._blocks[obj["index"]][1].append(delta[part])
-        elif kind == "message_delta" and (stop := obj["delta"].get("stop_reason")):
-            self._finish = stop
+                self._add(self._blocks[obj["index"]][1], delta[part])
 
     def streamed(self, check: AnswerCheck, usage: dict) -> None:
         """The stream ended with its usage record (`usage`): keep its line if the
@@ -255,15 +255,12 @@ class Record:
         except _SHAPE_ERRORS:
             self.line = None
 
-    def whole(self, check: AnswerCheck, body: bytes, usage: dict) -> None:
-        """The whole answer (`body`, a JSON object) with its usage record: keep its line
-        if the answer is one to keep."""
+    def whole(self, check: AnswerCheck, obj: object, usage: dict) -> None:
+        """The whole answer (`obj`, its body as the check parsed it) with its usage
+        record: keep its line if the answer is one to keep."""
         try:
-            obj = parse_json(body)
             if self.route == CHAT:
-                choice = obj["choices"][0]
-                message = choice["message"]
-                self._finish = choice.get("finish_reason")
+                message = obj["choices"][0]["message"]
                 calls = [
                     _call(
                         c.get("id"), c["function"]["name"], c["function"]["arguments"]
@@ -276,7 +273,6 @@ class Record:
                     calls,
                 )
             else:
-                self._finish = obj.get("stop_reason")
                 answer = _messages_answer(obj["content"])
             self._keep(check, answer, usage, stream=False)
         except _SHAPE_ERRORS:
@@ -286,8 +282,9 @@ class Record:
         self, check: AnswerCheck, answer: dict, usage: dict, *, stream: bool
     ) -> None:
         """Set `line` when the answer finished on its own (the meter's check)."""
-        if not check.done or check.cut_off:
+        if len(check.finish) != 1 or not check.finish <= _FINISHED:
             return
+        (finish,) = check.finish
         req = self.req
         if self.route == MESSAGES:
             messages, tools = chat_messages(req), chat_tools(req.get("tools"))
@@ -309,7 +306,7 @@ class Record:
             "stream": stream,
             # the backend's record: a cost in it is the gateway's own (cost.py)
             "usage": {k: v for k, v in usage.items() if k != "cost"},
-            "finish_reason": self._finish,
+            "finish_reason": finish,
             "latency_ms": round((time.monotonic() - self.started) * 1000),
             "request": {k: v for k, v in req.items() if k not in other},
         }
@@ -324,14 +321,14 @@ class _Wrote:
     lines: int = 0
     dropped: int = 0
     full: bool = False
-    error: str | None = None
+    error: OSError | None = None
 
 
 def _encode(line: dict) -> bytes:
     """One line as written: compact UTF-8 JSON, no raw line break inside."""
-    text = json.dumps(line, ensure_ascii=False, separators=(",", ":")).translate(
-        _BREAKS
-    )
+    text = json.dumps(line, ensure_ascii=False, separators=(",", ":"))
+    for raw, escaped in _BREAKS.items():  # str.translate is slow on non-ASCII text
+        text = text.replace(chr(raw), escaped)
     try:
         return (text + "\n").encode()
     except UnicodeEncodeError:  # a lone surrogate: the escaped form is valid UTF-8
@@ -349,26 +346,14 @@ def _whole_lines(fd: int) -> int:
     size = os.fstat(fd).st_size
     if size == 0 or os.pread(fd, 1, size - 1) == b"\n":
         return size
-    keep, end = 0, size - 1
-    while end > 0:
-        start = max(0, end - _SCAN)
-        at = os.pread(fd, end - start, start).rfind(b"\n")
-        if at >= 0:
-            keep = start + at + 1
-            break
-        end = start
+    # no line is longer than MAX_LINE: the last whole one ends in the bytes read
+    start = max(0, size - MAX_LINE - 1)
+    keep = start + os.pread(fd, size - start, start).rfind(b"\n") + 1
     os.ftruncate(fd, keep)
     logger.warning(
         "trace capture: cut a half-written last line (%d bytes)", size - keep
     )
     return keep
-
-
-def _size(path: str | None) -> int:
-    try:
-        return os.stat(path).st_size if path else 0
-    except OSError:
-        return 0
 
 
 class Capture:
@@ -384,7 +369,10 @@ class Capture:
         self.enabled = False
         self.cap_bytes = 0
         self.set_hash: str | None = None
-        self.bytes = _size(self.path)
+        self.bytes = 0  # what is on disk already counts toward the cap
+        if self.path:
+            with contextlib.suppress(OSError):
+                self.bytes = os.stat(self.path).st_size
         self.error: str | None = None
         self.captured = 0
         self.skipped_opt_out = 0
@@ -445,18 +433,25 @@ class Capture:
         self,
         path: str,
         req: object,
-        headers: Mapping[str, str],
+        headers: MultiMapping[str],
         *,
+        size: int,
         request_id: str,
         key_id: str,
         model: str,
     ) -> Record | None:
-        """The record of a request to `path` (its body parsed: `req`), or None when it
-        is not captured (counted, see the module comment, if it is a generation
-        request). `key_id` is the key it is metered under ("" for an open endpoint)."""
-        if not self.enabled or path not in GENERATION_ROUTES:
+        """The record of a request to `path` (its body parsed: `req`, `size` bytes), or
+        None when it is not captured (counted, see the module comment, if it is a
+        generation request). `key_id` is the key it is metered under ("" for an open
+        endpoint)."""
+        if not self.enabled or self.cap_reached or path not in GENERATION_ROUTES:
             return None
-        if headers.get(OPT_OUT_HEADER, "").strip().lower() == "off":
+        # any value `off`, a proxy's joined `off, off` too
+        if any(
+            v.strip().lower() == "off"
+            for header in headers.getall(OPT_OUT_HEADER, ())
+            for v in header.split(",")
+        ):
             self.skipped_opt_out += 1
             return None
         if path not in (CHAT, MESSAGES):
@@ -466,10 +461,14 @@ class Capture:
         if n not in (None, 1):
             self.skipped_multi += 1
             return None
+        if size > 2 * MAX_LINE:  # its line would almost surely top MAX_LINE
+            self.dropped += 1
+            return None
         return Record(path, req, request_id, key_id or None, model)
 
-    def settle(self, record: Record) -> None:
-        """A request's answer is over: queue its line, or count why there is none."""
+    def settle(self, record: Record, model_route: str | None = None) -> None:
+        """A request's answer is over (`model_route`: which model answered, when model
+        routing routed it): queue its line, or count why there is none."""
         if not self.enabled:
             return
         if record.line is None:
@@ -478,6 +477,8 @@ class Capture:
             else:
                 self.skipped_failed += 1
         elif not self.cap_reached:
+            if model_route:
+                record.line["meta"]["model_route"] = model_route
             try:
                 self._queue.put_nowait((self._generation, record.line))
             except asyncio.QueueFull:
@@ -498,18 +499,19 @@ class Capture:
                 self.enabled = False
                 self._generation += 1
                 async with self._lock:
-                    await asyncio.to_thread(self._close)
+                    self._close()
             return
         if self._writer is None:
             self._writer = asyncio.create_task(self._write_queued())
+        was, self.enabled = self.enabled, True
         async with self._lock:
-            if self._fd is None and (not self.enabled or self.error):
+            # not if turned off meanwhile, nor for a file a delete closed
+            if self.enabled and self._fd is None and (not was or self.error):
                 try:
                     self.bytes = await asyncio.to_thread(self._open)
                     self.error = None
                 except OSError as err:
                     self._failed(err)
-        self.enabled = True
 
     async def delete(self) -> None:
         """Delete the trace file (only that), queued lines included; capture stays on
@@ -552,15 +554,17 @@ class Capture:
                         if gen == self._generation and self.enabled
                     ]
                     if lines:
+                        cap = self.cap_bytes
                         wrote = await asyncio.to_thread(
-                            self._append, lines, self.bytes, self.cap_bytes
+                            self._append, lines, self.bytes, cap
                         )
                         self.bytes = wrote.size
                         self.captured += wrote.lines
                         self.dropped += wrote.dropped
-                        self._full |= wrote.full
+                        # a cap raised meanwhile has room
+                        self._full |= wrote.full and cap == self.cap_bytes
                         if wrote.error:
-                            self._failed_reason(wrote.error)
+                            self._failed(wrote.error)
                         elif wrote.lines:
                             self.error = None
             except Exception:  # the writer outlives any one batch
@@ -571,9 +575,7 @@ class Capture:
                     self._queue.task_done()
 
     def _failed(self, err: OSError) -> None:
-        self._failed_reason(f"cannot write {self.path}: {err.strerror or err}")
-
-    def _failed_reason(self, reason: str) -> None:
+        reason = f"cannot write {self.path}: {err.strerror or err}"
         if reason != self.error:
             logger.warning("trace capture: %s", reason)
         self.error = reason
@@ -592,7 +594,7 @@ class Capture:
         return size
 
     def _close(self) -> None:
-        """(Thread.)"""
+        """(Holding the lock, or with the writer stopped.)"""
         if self._fd is not None:
             with contextlib.suppress(OSError):
                 os.close(self._fd)
@@ -634,7 +636,7 @@ class Capture:
                         os.ftruncate(self._fd, wrote.size)
                 self._close()
                 wrote.dropped += len(lines) - i
-                wrote.error = f"cannot write {self.path}: {err.strerror or err}"
+                wrote.error = err
                 break
             wrote.size += len(data)
             wrote.lines += 1
@@ -644,11 +646,13 @@ class Capture:
 # ------------------------- the Messages API as chat ------------------------- #
 # Ported from vLLM v0.34.0 (Apache-2.0): vllm/entrypoints/anthropic/serving.py,
 # AnthropicServingMessages.to_chat_completion_request (line 431) and the helpers it
-# calls for messages, system and tools, on the request as parsed JSON. Two of its paths
-# depend on the served chat template or on a tool list the conversation edits; a request
-# that would take them is not captured (ValueError) rather than written other than as
-# the model saw it. A thinking block is written as `reasoning_content` (vLLM: `reasoning`,
-# which it also hands chat templates as `reasoning_content`).
+# calls for messages, system and tools, on the request as parsed JSON. Inline system
+# messages stay in place, as vLLM keeps them for a chat template that takes them (for
+# one that does not, it merges them into the first: training on such a template needs
+# the same merge). A conversation that edits its tool list is not captured (ValueError)
+# rather than written other than as the model saw it. A thinking block is written as
+# `reasoning_content` (vLLM: `reasoning`, which it also hands chat templates as
+# `reasoning_content`).
 
 _BILLING = "x-anthropic-billing-header"
 
@@ -657,28 +661,18 @@ def chat_messages(req: dict) -> list[dict]:
     """A Messages API request's system and messages in the OpenAI chat shape."""
     out: list[dict] = []
     for msg in req["messages"]:
-        if msg["role"] == "system":
-            raise ValueError(
-                "an inline system message: vLLM merges it by chat template"
-            )
         if not isinstance(msg["content"], str) and any(
             b.get("type") in ("tool_addition", "tool_removal") for b in msg["content"]
         ):
             raise ValueError("the conversation edits its tool list")
     system = req.get("system")
-    if isinstance(system, str):
-        parts = [system] if system else []
-    else:
-        parts = [
-            b["text"]
-            for b in system or ()
-            if b.get("type") == "text"
-            and b.get("text")
-            and not b["text"].startswith(_BILLING)
-        ]
-    if parts:
-        out.append({"role": "system", "content": "".join(parts)})
+    if text := system if isinstance(system, str) else _system_text(system or []):
+        out.append({"role": "system", "content": text})
     for msg in req["messages"]:
+        if msg["role"] == "system":
+            if text := _system_text(msg["content"]):
+                out.append({"role": "system", "content": text})
+            continue
         turn: dict = {"role": msg["role"]}
         if isinstance(msg["content"], str):
             turn["content"] = msg["content"]
@@ -687,6 +681,21 @@ def chat_messages(req: dict) -> list[dict]:
         if not (msg["role"] == "user" and "content" not in turn):
             out.append(turn)
     return out
+
+
+def _system_text(content: str | list) -> str | None:
+    """A system message's text, without the billing header (the top-level system
+    string keeps it)."""
+    if isinstance(content, str):
+        return None if content.startswith(_BILLING) else content
+    parts = [
+        b["text"]
+        for b in content
+        if b.get("type") == "text"
+        and b.get("text")
+        and not b["text"].startswith(_BILLING)
+    ]
+    return "".join(parts) or None
 
 
 def chat_tools(tools: list | None) -> list | None:

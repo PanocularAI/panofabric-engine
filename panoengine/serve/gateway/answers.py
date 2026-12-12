@@ -105,14 +105,15 @@ class AnswerCheck:
             if isinstance(obj := _data(event), dict):
                 self._tool_event(obj)
 
-    def body(self, body: bytes) -> None:
-        """The whole answer (a JSON body)."""
+    def body(self, body: bytes) -> object:
+        """The whole answer (a JSON body): returned parsed, None if it is not JSON."""
         try:
             obj = parse_json(body)
         except ValueError:
-            return
+            return None
         if isinstance(obj, dict):
             self._whole(obj)
+        return obj
 
     @property
     def done(self) -> bool:

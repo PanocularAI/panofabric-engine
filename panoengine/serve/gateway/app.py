@@ -341,8 +341,12 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
     """An event stream to the client, its usage record picked up on the way (and
     priced, with `prices`), and its events shown to `check` (and `record`, which needs
     `check`): that record, once the stream ended."""
-    watch = record.watching(check) if record else check.event if check else None
-    sse = SseUsageFilter(strip=strip, price=prices.cost if prices else None, watch=watch)
+    def watch(event: bytes) -> None:
+        check.event(event)
+        record.event(event)
+
+    sse = SseUsageFilter(strip=strip, price=prices.cost if prices else None,
+                         watch=watch if record else check.event if check else None)
     ended = False
     try:
         async for chunk in chunks:
@@ -397,10 +401,10 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
         if usage:
             counts.add_usage(usage)
             if check is not None and kept:
-                check.body(bytes(kept))
+                whole = check.body(bytes(kept))
                 tally(counts, check, usage)
                 if record is not None:
-                    record.whole(check, bytes(kept), usage)
+                    record.whole(check, whole, usage)
         if record is not None:
             record.too_big = head is not None
         ended = True
@@ -690,7 +694,7 @@ class Gateway:
                 and req.get("encoding_format", "float") not in _JSON_ENCODINGS:
             return self._refused(counts, self._unmetered_encoding())
         # The client's own request, before the rewrites (which build new objects).
-        record = self.capture.record(request.path, req, request.headers,
+        record = self.capture.record(request.path, req, request.headers, size=len(body),
                                      request_id=backend_id, key_id=meter_id, model=model)
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
@@ -736,7 +740,7 @@ class Gateway:
         finally:
             # Every way the request ends: answered whole, refused, failed, hung up.
             if record is not None:
-                self.capture.settle(record)
+                self.capture.settle(record, request.get("model_route"))
 
     def _model_route(self, request: web.Request, req: object, size: int) -> Route | None:
         """Where model routing sends a chat completion (model_routing.py): the large

@@ -15,15 +15,18 @@ import json
 import os
 import pathlib
 import stat
+import threading
 from collections.abc import Mapping
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from multidict import CIMultiDict
 
 from panoengine.serve.gateway import capture as capture_module
 from panoengine.serve.gateway.answers import AnswerCheck
 from panoengine.serve.gateway.capture import (
+    MAX_LINE,
     Capture,
     Record,
     chat_messages,
@@ -93,6 +96,9 @@ class Replica:
         self.cut = False
         self.bodies: list[dict] = []
 
+    async def health(self, request: web.Request) -> web.Response:
+        return web.Response()
+
     async def reply(self, request: web.Request) -> web.StreamResponse:
         self.bodies.append(await request.json())
         raw = (ANSWERS / self.answer).read_bytes()
@@ -111,26 +117,33 @@ class Replica:
         return resp
 
 
-def _run(directory: pathlib.Path | None, scenario) -> None:
-    """Serve a gateway capturing into `directory` (None: no directory) over a Replica,
-    and run `scenario(s, base, gw, replica)`."""
+def _run(directory: pathlib.Path | None, scenario, *, small: bool = False) -> None:
+    """Serve a gateway capturing into `directory` (None: no directory) over a Replica
+    (with `small`, model routing's small model too), and run
+    `scenario(s, base, gw, replica)`."""
 
     async def main() -> None:
         replica = Replica()
         app = web.Application()
         app.add_routes([web.post(p, replica.reply) for p in ROUTES])
+        app.add_routes([web.get("/health", replica.health)])
         server = TestServer(app)
         await server.start_server()
+        url = f"http://127.0.0.1:{server.port}"
+        routing = {"small_targets": [url], "small_max_bytes": 1 << 20} if small else {}
 
         async def scenario_(s, base, gw, fleet):
+            if small:
+                gw.small.healthy[url] = True
             await scenario(s, base, gw, replica)
 
         try:
             await _serve(
                 scenario_,
                 [],
-                extra=[f"http://127.0.0.1:{server.port}"],
+                extra=[url],
                 capture_dir=str(directory) if directory else None,
+                **routing,
             )
         finally:
             await server.close()
@@ -240,6 +253,21 @@ def test_a_chat_answer_is_the_last_turn_of_its_conversation(tmp_path, answer, te
     ).utcoffset() == datetime.timedelta(0)
     # the backend's own request id (a fresh one: the client sent none)
     assert meta["id"] == got["id"] and len(meta["id"]) == 32
+    assert "model_route" not in meta  # no model routing
+
+
+def test_a_line_says_which_model_answered_when_model_routing_did(tmp_path):
+    async def scenario(s, base, gw, replica):
+        replica.answer = "chat_whole_text.json"
+        await _push(s, base)
+        status, _, headers = await _send(
+            s, base, {"messages": [{"role": "user", "content": "Hi"}]}
+        )
+        assert (status, headers["X-Model-Route"]) == (200, "small")
+        await _until(lambda: gw.capture.captured == 1)
+
+    _run(tmp_path, scenario, small=True)
+    assert _lines(tmp_path)[0]["meta"]["model_route"] == "small"
 
 
 def test_the_line_holds_the_clients_own_request_not_the_rewritten_one(tmp_path):
@@ -317,6 +345,26 @@ def test_an_answer_cut_at_the_token_limit_is_skipped_as_failed(tmp_path, answer)
     assert (status["skipped_failed"], status["captured"], got["lines"]) == (1, 0, [])
 
 
+@pytest.mark.parametrize("finish", ["repetition", "length", None])
+def test_a_chat_answer_that_finished_otherwise_is_not_kept(finish):
+    """vLLM passes a finish reason such as `repetition` through as it is."""
+    body = json.dumps(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": finish,
+                    "message": {"role": "assistant", "content": "Hi"},
+                }
+            ]
+        }
+    ).encode()
+    record = Record(CHAT, {"messages": []}, "id", None, "m")
+    check = AnswerCheck(CHAT, frozenset())
+    record.whole(check, check.body(body), {})
+    assert record.line is None
+
+
 def test_failed_answers_are_skipped_and_the_request_still_answered(tmp_path):
     """A stream cut off on the way, a backend's error, the gateway's own 502 (no
     backend reached): each is counted once, as failed."""
@@ -348,9 +396,9 @@ def _rebuilt(route: str, events: list[dict]) -> dict:
         route, {"messages": [{"role": "user", "content": "Hi"}]}, "id", None, "m"
     )
     check = AnswerCheck(route, frozenset())
-    watch = record.watching(check)
     for event in events:
-        watch(_event(event))
+        check.event(_event(event))
+        record.event(_event(event))
     record.streamed(check, {"prompt_tokens": 1, "completion_tokens": 2})
     return record.line
 
@@ -459,11 +507,32 @@ def test_a_whole_chat_answers_reasoning_is_kept():
     ).encode()
     record = Record(CHAT, {"messages": []}, "id", None, "m")
     check = AnswerCheck(CHAT, frozenset())
-    check.body(body)
-    record.whole(check, body, {})
+    record.whole(check, check.body(body), {})
     assert record.line["messages"] == [
         {"role": "assistant", "content": "Hi", "reasoning_content": "Greet."}
     ]
+
+
+def test_a_stream_past_max_line_is_held_no_further_and_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture_module, "MAX_LINE", 8)
+    record = Record(CHAT, {"messages": []}, "id", None, "m")
+    check = AnswerCheck(CHAT, frozenset())
+    for text in ("12345", "67890", "more"):
+        event = _event({"choices": [{"index": 0, "delta": {"content": text}}]})
+        check.event(event)
+        record.event(event)
+    assert record.too_big and record._content == ["12345", "67890"]
+    record.streamed(check, {})
+    assert record.line is None
+
+    async def main():
+        c = Capture(str(tmp_path))
+        await c.push(True, 1 << 20, "h1")
+        c.settle(record)
+        assert (c.dropped, c.skipped_failed) == (1, 0)
+        await c.close()
+
+    asyncio.run(main())
 
 
 # -------------------------------------------------------------- messages -- #
@@ -564,6 +633,14 @@ def test_a_messages_request_converts_as_vllm_serves_it():
                     }
                 ],
             },
+            {"role": "system", "content": "x-anthropic-billing-header: abc"},
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "Mind "},
+                    {"type": "text", "text": "units."},
+                ],
+            },
             {"role": "user", "content": [{"type": "text", "text": "Thanks"}]},
         ],
     }
@@ -602,8 +679,13 @@ def test_a_messages_request_converts_as_vllm_serves_it():
                 {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
             ],
         },
+        # an inline system message in place, a billing header's dropped
+        {"role": "system", "content": "Mind units."},
         {"role": "user", "content": "Thanks"},
     ]
+    # the top-level system string is kept whole, as vLLM keeps it
+    billed = {"system": "x-anthropic-billing-header: abc", "messages": []}
+    assert chat_messages(billed) == [{"role": "system", "content": billed["system"]}]
     assert chat_tools([{"name": "f", "input_schema": SCHEMA, "strict": True}]) == [
         {
             "type": "function",
@@ -612,14 +694,9 @@ def test_a_messages_request_converts_as_vllm_serves_it():
     ]
 
 
-@pytest.mark.parametrize(
-    "message",
-    [
-        {"role": "system", "content": "inline"},
-        {"role": "user", "content": [{"type": "tool_addition", "tool": {"name": "f"}}]},
-    ],
-)
-def test_a_messages_request_vllm_renders_by_template_is_not_converted(message):
+@pytest.mark.parametrize("edit", ["tool_addition", "tool_removal"])
+def test_a_conversation_that_edits_its_tool_list_is_not_converted(edit):
+    message = {"role": "user", "content": [{"type": edit, "tool": {"name": "f"}}]}
     with pytest.raises(ValueError):
         chat_messages({"messages": [{"role": "user", "content": "Hi"}, message]})
 
@@ -633,6 +710,11 @@ def test_skips_are_counted_and_other_routes_are_not(tmp_path):
         chat = {"stream": True, "messages": [{"role": "user", "content": "Hi"}]}
         for name in ("X-PanoFabric-Capture", "x-panofabric-capture"):
             await _send(s, base, chat, headers={name: " OFF "})
+        await _send(s, base, chat, headers={"X-PanoFabric-Capture": "on, off"})
+        twice = CIMultiDict(KEY)
+        twice.extend([("X-PanoFabric-Capture", "on"), ("X-PanoFabric-Capture", "off")])
+        async with s.post(f"{base}{CHAT}", json=chat, headers=twice) as r:
+            assert r.status == 200
         for n in (2, 2.0, "2"):
             await _send(s, base, {**chat, "n": n})
         await _send(s, base, {**chat, "n": 1})  # one answer: captured
@@ -647,7 +729,7 @@ def test_skips_are_counted_and_other_routes_are_not(tmp_path):
             headers=ADMIN,
             json={"messages": [{"role": "user", "content": "Hi"}]},
         ) as r:
-            assert r.status == 200 and len(replica.bodies) == 10
+            assert r.status == 200 and len(replica.bodies) == 12
         # the playground (the admin token's chats) is captured, under its own key id
         async with s.post(
             f"{base}{CHAT}",
@@ -659,7 +741,7 @@ def test_skips_are_counted_and_other_routes_are_not(tmp_path):
         status = gw.capture.status()
         assert {k: status[k] for k in STATUS_KEYS[7:13]} == {
             "captured": 2,
-            "skipped_opt_out": 2,
+            "skipped_opt_out": 4,
             "skipped_route": 2,
             "skipped_failed": 0,
             "skipped_multi": 3,
@@ -867,6 +949,11 @@ def test_capture_stops_at_its_cap_until_the_cap_is_raised(tmp_path):
         status = gw.capture.status()
         assert (status["captured"], status["bytes"]) == (0, 0)
         assert "10 bytes" in status["reason"]
+        # at the cap a request is not recorded, nor counted
+        chat_req = {"messages": []}
+        args = {"size": 2, "request_id": "id", "key_id": "", "model": "m"}
+        assert gw.capture.record(CHAT, chat_req, CIMultiDict(), **args) is None
+        assert _seen(gw) == 0
         await _push(s, base, cap=10)  # pushed again unchanged: still at the cap
         assert gw.capture.status()["state"] == "cap_reached"
         await _push(s, base, cap=1 << 20)
@@ -879,6 +966,22 @@ def test_capture_stops_at_its_cap_until_the_cap_is_raised(tmp_path):
 
     _run(tmp_path, scenario)
     assert len(_lines(tmp_path)) == 1
+
+
+def test_a_request_too_big_to_write_is_dropped_before_it_is_read(tmp_path):
+    async def main():
+        c = Capture(str(tmp_path))
+        await c.push(True, 1 << 20, "h1")
+        args = {"request_id": "id", "key_id": "", "model": "m"}
+        chat = {"messages": []}
+        assert c.record(CHAT, chat, CIMultiDict(), size=2 * MAX_LINE, **args)
+        assert (
+            c.record(CHAT, chat, CIMultiDict(), size=2 * MAX_LINE + 1, **args) is None
+        )
+        assert c.dropped == 1
+        await c.close()
+
+    asyncio.run(main())
 
 
 def test_a_full_queue_drops_lines_and_never_holds_up_answers(tmp_path):
@@ -901,6 +1004,63 @@ def test_a_full_queue_drops_lines_and_never_holds_up_answers(tmp_path):
         assert gw.capture.captured == 3 - gw.capture.dropped
 
     _run(tmp_path, scenario)
+
+
+def _held(obj, name: str) -> tuple[threading.Event, threading.Event]:
+    """Hold `obj.name` (run in a worker thread) until released: (entered, release)."""
+    entered, release = threading.Event(), threading.Event()
+    real = getattr(obj, name)
+
+    def held(*args):
+        entered.set()
+        release.wait(5)
+        return real(*args)
+
+    setattr(obj, name, held)
+    return entered, release
+
+
+def test_capture_turned_off_while_the_file_opens_stays_off(tmp_path):
+    async def main():
+        c = Capture(str(tmp_path))
+        entered, release = _held(c, "_open")
+        on = asyncio.create_task(c.push(True, 1 << 20, "h1"))
+        await _until(entered.is_set)
+        off = asyncio.create_task(c.push(False, 1 << 20, "h2"))
+        await asyncio.sleep(0)  # the later push has begun
+        release.set()
+        await asyncio.gather(on, off)
+        assert (c.status()["state"], c._fd) == ("off", None)
+        await c.close()
+
+    asyncio.run(main())
+
+
+def test_a_cap_raised_while_a_batch_is_written_is_not_lost(tmp_path):
+    def keep(c: Capture) -> None:
+        record = Record(CHAT, {}, "id", None, "m")
+        record.line = {"messages": [{"role": "user", "content": "x" * 100}]}
+        c.settle(record)
+
+    async def main():
+        c = Capture(str(tmp_path))
+        await c.push(True, 200, "h1")  # room for one line
+        entered, release = _held(c, "_append")
+        for _ in range(3):
+            keep(c)
+        await _until(entered.is_set)
+        raised = asyncio.create_task(c.push(True, 1 << 20, "h2"))
+        await asyncio.sleep(0)  # the cap is raised; the push waits for the batch
+        release.set()
+        await raised
+        await c._queue.join()
+        assert (c.status()["state"], c.captured) == ("capturing", 1)
+        keep(c)
+        await c._queue.join()
+        assert c.captured == 2
+        await c.close()
+
+    asyncio.run(main())
 
 
 def test_a_disk_error_is_the_status_and_never_fails_the_request(tmp_path, monkeypatch):

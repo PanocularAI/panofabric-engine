@@ -317,6 +317,38 @@ def test_a_good_try_short_of_done_is_progress():
     assert not core.made_progress(set(), set(), [episode("k1", traces=[trace({})])])  # unscored
 
 
+def test_a_vf_run_crash_is_resumable_only_if_it_wrote_a_good_try(tmp_path, monkeypatch, capsys):
+    """vf-run raising (not exiting) after it wrote some episodes, start after start."""
+    import panoengine.eval.__main__ as runner
+
+    def crashing(writes):
+        def vf_run(config, taskset_id):
+            select = tomllib.loads(config.read_text())["select"]
+            pending = [k for k in select["include"]["keys"] if k not in select["exclude"]["keys"]]
+            (config.parent / "traces.jsonl").write_bytes(
+                b"".join(line(ep) + b"\n" for ep in writes(pending)))
+            raise RuntimeError("interception server died")
+        return vf_run
+
+    monkeypatch.setenv("PF_EVAL_API_KEY", "sk-test")
+    monkeypatch.setattr(runner, "_prepare", lambda args: ("models.x.tasks", plan(tries=1)))
+    argv = ["--taskset", "models.x.tasks", "--base-url", CONFIG["base_url"], "--model", "m"]
+    for name, writes, codes in [
+        ("good", lambda pending: [episode(pending[0])], [1, 1, 0]),
+        ("errors", lambda pending: [failed(k) for k in pending], [3]),
+        ("nothing", lambda pending: [], [3]),
+    ]:
+        monkeypatch.setattr(runner, "_vf_run", crashing(writes))
+        got = []
+        while not got or got[-1] == 1 and len(got) < 5:
+            got.append(runner.main(argv + ["--out", str(tmp_path / name)]))
+        assert got == codes, name
+    err = capsys.readouterr().err
+    assert "no progress: every task this start ran failed on every try (ProviderError " \
+           "(HTTP 500) x3); rerun by hand if the cause was temporary" in err
+    assert "not retryable: RuntimeError: interception server died" in err
+
+
 def test_error_classes_name_the_commonest_errors():
     rows = core.merge(plan(("k0", "k1", "k2"), tries=1), [[
         failed("k0"), failed("k1", 503), episode("k2", traces=[trace({})])]])

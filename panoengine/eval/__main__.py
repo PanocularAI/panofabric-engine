@@ -285,11 +285,10 @@ def run(args: argparse.Namespace) -> int:
         raise core.Refusal("vf-run ran none of the planned tasks: the taskset no longer "
                            "yields the planned keys")
     elif wrote:
-        retried = set(pending)
-        ran = [r for r in rows if r["task_key"] in retried]
+        classes = core.error_classes(core.try_row(ep, 0) for ep in ran_episodes)
         print(f"panoengine.eval: no progress: every task this start ran failed on every "
-              f"try ({core.error_classes(ran)}); rerun by hand if the cause was temporary"
-              [:core.ERROR_CHARS], file=sys.stderr, flush=True)
+              f"try ({classes[:200]}); rerun by hand if the cause was temporary",
+              file=sys.stderr, flush=True)
     else:
         detail = (str(status).splitlines() or [""])[0]
         print(f"panoengine.eval: attempt failed, not retryable: vf-run wrote no episode "

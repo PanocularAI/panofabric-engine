@@ -7,7 +7,8 @@ the token's first 4 characters as ``_token_prefix``) and the body.
 
 Replies, from the last user message:
   "What is A + B?"  -> A+B, except A % 3 == 0 -> A+B+1 (wrong on purpose)
-  contains FLAKY    -> HTTP 500 for the first --flaky-failures such requests, then normal
+  contains FLAKY    -> HTTP 500 for the first --flaky-failures such requests, then normal;
+                       with --fail-cycle N, also 500 except for every Nth such request
   contains SLOW     -> sleeps --slow seconds, then answers
   contains TRUNC    -> answers with finish_reason "length"
   tools get_weight/submit_total present -> plays examples/rl_tool_agent's parcel loop
@@ -67,7 +68,8 @@ def answer(body):
     if "FLAKY" in last:
         with LOCK:
             FLAKY_SEEN[0] += 1
-            failing = FLAKY_SEEN[0] <= ARGS.flaky_failures
+            failing = (FLAKY_SEEN[0] <= ARGS.flaky_failures
+                       or bool(ARGS.fail_cycle and FLAKY_SEEN[0] % ARGS.fail_cycle))
         if failing:
             return 500, "stand-in endpoint: forced 500", [], None
     if "SLOW" in last:
@@ -176,6 +178,7 @@ def main():
     p.add_argument("--delay", type=float, default=0.0)
     p.add_argument("--slow", type=float, default=5.0)
     p.add_argument("--flaky-failures", type=int, default=3)
+    p.add_argument("--fail-cycle", type=int, default=0)
     ARGS = p.parse_args()
     Server(("127.0.0.1", ARGS.port), Handler).serve_forever()
 

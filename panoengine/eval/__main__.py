@@ -9,8 +9,9 @@ Exit status:
   not fit, or a taskset that changed under the plan. Rerunning as is will not help.
 - 3: the attempt failed and an automatic retry will not help: vf-run wrote no episode
   and exited with an error, something raised before it ran (e.g. the overlay fails to
-  import), or no progress: every try the attempt ran errored (a taskset that never
-  scores, a total outage). One line on stderr says which. A rerun by hand still runs
+  import), or no progress: no task finished, and none got more good tries than in an
+  earlier start (a taskset that never scores, a total outage, a task that half-fails
+  every start). One line on stderr says which. A rerun by hand still runs
   the remaining tasks.
 - 130: interrupted; rerun the same command to continue.
 
@@ -274,7 +275,7 @@ def run(args: argparse.Namespace) -> int:
         print(f"panoengine.eval: the attempt crashed after writing episodes: "
               f"{type(crash).__name__}"[:core.ERROR_CHARS], file=sys.stderr, flush=True)
     code = core.exit_status(status, wrote, complete,
-                            core.made_progress(done, done_now, ran_episodes))
+                            core.made_progress(done, done_now, prior, ran_episodes))
     if code == 0:
         print(f"complete: {out / 'tries.jsonl'}", flush=True)
     elif code == 130:
@@ -286,8 +287,8 @@ def run(args: argparse.Namespace) -> int:
                            "yields the planned keys")
     elif wrote:
         classes = core.error_classes(core.try_row(ep, 0) for ep in ran_episodes)
-        print(f"panoengine.eval: no progress: every task this start ran failed on every "
-              f"try ({classes[:200]}); rerun by hand if the cause was temporary",
+        print(f"panoengine.eval: no progress: no task got more good tries than in an earlier "
+              f"start ({classes[:200]}); rerun by hand if the cause was temporary",
               file=sys.stderr, flush=True)
     else:
         detail = (str(status).splitlines() or [""])[0]

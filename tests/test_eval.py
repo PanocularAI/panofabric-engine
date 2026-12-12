@@ -301,52 +301,75 @@ def test_a_taskset_with_duplicate_keys_or_no_tasks_is_refused():
     (1, False, False, False, 3),       # crashed before writing anything
     ("bad config", False, False, False, 3),
     (0, False, False, False, 2),       # ran, matched none of the planned keys
-    (1, True, False, False, 3),        # no progress: every task it ran failed again
+    (1, True, False, False, 3),        # no progress
     (0, True, False, False, 3),        # e.g. every try unscored, which vf-run calls ok
 ])
 def test_exit_status(vf_status, wrote, complete, progressed, code):
     assert core.exit_status(vf_status, wrote, complete, progressed) == code
 
 
-def test_a_good_try_short_of_done_is_progress():
-    """--tries 2 with a flaky task: one start can score one of its two tries without
-    finishing it. That is progress; only a start whose every try errored is not."""
-    assert core.made_progress({"k0"}, {"k0"}, [failed("k1"), episode("k1")])
-    assert core.made_progress({"k0"}, {"k0", "k1"}, [episode("k1"), episode("k1")])
-    assert not core.made_progress({"k0"}, {"k0"}, [failed("k1"), failed("k1")])
-    assert not core.made_progress(set(), set(), [episode("k1", traces=[trace({})])])  # unscored
+def test_progress_is_a_task_done_or_more_good_tries_than_any_earlier_start():
+    """A flaky task can score one of its tries without finishing: progress, once. The
+    same count again is not, as the task's tries are redone whole every start."""
+    one, two = [episode("k1"), failed("k1"), failed("k1")], [episode("k1")] * 2 + [failed("k1")]
+    assert core.made_progress({"k0"}, {"k0"}, [], one)
+    assert core.made_progress({"k0"}, {"k0"}, [one], two)
+    assert not core.made_progress({"k0"}, {"k0"}, [two, one], two)       # the best of all earlier
+    assert not core.made_progress({"k0"}, {"k0"}, [], [failed("k1")] * 3)
+    assert not core.made_progress(set(), set(), [], [episode("k1", traces=[trace({})])])  # unscored
+    assert core.made_progress({"k0"}, {"k0", "k1"}, [two], two)           # done grew
+
+
+def starts(monkeypatch, out, tries, writes, *, crash=False, limit=20):
+    """Exit statuses of the runner, start after start while they are 1, with vf-run faked:
+    it writes ``writes(pending_keys, start_number)`` as its traces, then raises or exits 1."""
+    import panoengine.eval.__main__ as runner
+
+    def vf_run(config, taskset_id):
+        select = tomllib.loads(config.read_text())["select"]
+        pending = [k for k in select["include"]["keys"] if k not in select["exclude"]["keys"]]
+        (config.parent / "traces.jsonl").write_bytes(
+            b"".join(line(ep) + b"\n" for ep in writes(pending, int(config.parent.name))))
+        if crash:
+            raise RuntimeError("interception server died")
+        return 1
+
+    monkeypatch.setenv("PF_EVAL_API_KEY", "sk-test")
+    monkeypatch.setattr(runner, "_prepare", lambda args: ("models.x.tasks", plan(tries=tries)))
+    monkeypatch.setattr(runner, "_vf_run", vf_run)
+    argv = ["--taskset", "models.x.tasks", "--base-url", CONFIG["base_url"], "--model", "m",
+            "--out", str(out)]
+    codes = []
+    while not codes or codes[-1] == 1 and len(codes) < limit:
+        codes.append(runner.main(argv))
+    return codes
 
 
 def test_a_vf_run_crash_is_resumable_only_if_it_wrote_a_good_try(tmp_path, monkeypatch, capsys):
     """vf-run raising (not exiting) after it wrote some episodes, start after start."""
-    import panoengine.eval.__main__ as runner
-
-    def crashing(writes):
-        def vf_run(config, taskset_id):
-            select = tomllib.loads(config.read_text())["select"]
-            pending = [k for k in select["include"]["keys"] if k not in select["exclude"]["keys"]]
-            (config.parent / "traces.jsonl").write_bytes(
-                b"".join(line(ep) + b"\n" for ep in writes(pending)))
-            raise RuntimeError("interception server died")
-        return vf_run
-
-    monkeypatch.setenv("PF_EVAL_API_KEY", "sk-test")
-    monkeypatch.setattr(runner, "_prepare", lambda args: ("models.x.tasks", plan(tries=1)))
-    argv = ["--taskset", "models.x.tasks", "--base-url", CONFIG["base_url"], "--model", "m"]
     for name, writes, codes in [
-        ("good", lambda pending: [episode(pending[0])], [1, 1, 0]),
-        ("errors", lambda pending: [failed(k) for k in pending], [3]),
-        ("nothing", lambda pending: [], [3]),
+        ("good", lambda pending, n: [episode(pending[0])], [1, 1, 0]),
+        ("errors", lambda pending, n: [failed(k) for k in pending], [3]),
+        ("nothing", lambda pending, n: [], [3]),
     ]:
-        monkeypatch.setattr(runner, "_vf_run", crashing(writes))
-        got = []
-        while not got or got[-1] == 1 and len(got) < 5:
-            got.append(runner.main(argv + ["--out", str(tmp_path / name)]))
-        assert got == codes, name
+        assert starts(monkeypatch, tmp_path / name, 1, writes, crash=True) == codes, name
     err = capsys.readouterr().err
-    assert "no progress: every task this start ran failed on every try (ProviderError " \
+    assert "no progress: no task got more good tries than in an earlier start (ProviderError " \
            "(HTTP 500) x3); rerun by hand if the cause was temporary" in err
     assert "not retryable: RuntimeError: interception server died" in err
+
+
+def test_a_task_that_half_fails_every_start_stops_and_one_that_improves_finishes(
+        tmp_path, monkeypatch, capsys):
+    """--tries 8: four good tries every start is progress once, then no progress (3),
+    not an exit 1 forever. One more good try each start is progress up to done: at most
+    ``tries`` starts."""
+    half = lambda pending, n: [episode(k) for k in pending] * 4 + [failed(k) for k in pending] * 4
+    assert starts(monkeypatch, tmp_path / "half", 8, half) == [1, 3]
+    assert "no progress: no task got more good tries than in an earlier start" \
+        in capsys.readouterr().err
+    better = lambda pending, n: [episode(k) for k in pending] * n + [failed(k) for k in pending] * (8 - n)
+    assert starts(monkeypatch, tmp_path / "better", 8, better) == [1] * 7 + [0]
 
 
 def test_error_classes_name_the_commonest_errors():

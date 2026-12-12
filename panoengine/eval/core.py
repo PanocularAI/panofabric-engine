@@ -355,14 +355,14 @@ def progress(plan: dict, rows: list[dict]) -> str:
 def exit_status(vf_status: int | str | None, wrote_episodes: bool, complete: bool,
                 progressed: bool) -> int:
     """The runner's exit status after a start; ``vf_status`` is None when no attempt ran,
-    ``progressed`` whether the attempt grew the set of done tasks.
+    ``progressed`` is ``made_progress``.
 
     0 complete; 130 interrupted; 2 vf-run ran but matched none of the planned keys (the
     taskset changed); 3 the attempt failed without writing a single episode (vf-run
-    crashed or refused its config), or made no progress (``made_progress``: every try
-    it ran errored, as for a taskset that never scores or a total outage): an automatic
-    retry would only resend the same requests, though a rerun by hand still runs them;
-    1 some tasks still need tries, which a rerun of the same command retries."""
+    crashed or refused its config), or made no progress (a taskset that never scores, a
+    total outage, a task that half-fails every start): an automatic retry would only
+    resend the same requests, though a rerun by hand still runs them; 1 some tasks still
+    need tries, which a rerun of the same command retries."""
     if complete:
         return 0
     if vf_status == 130:
@@ -374,10 +374,22 @@ def exit_status(vf_status: int | str | None, wrote_episodes: bool, complete: boo
     return 1
 
 
-def made_progress(done_before: set[str], done_after: set[str], attempt: list[dict]) -> bool:
-    """Whether a start finished a task, or at least recorded a try that did not error
-    (a task needing several good tries can take more than one start)."""
-    return len(done_after) > len(done_before) or any(classify(ep) != "error" for ep in attempt)
+def good_tries(episodes: Iterable[dict]) -> Counter:
+    """Tries that did not error, per task key."""
+    return Counter(ep["task"]["key"] for ep in episodes if classify(ep) != "error")
+
+
+def made_progress(done_before: set[str], done_after: set[str], prior: list[list[dict]],
+                  attempt: list[dict]) -> bool:
+    """Whether a start finished a task, or gave a pending task more good tries than any
+    earlier attempt (``prior``) did. A task short of good tries is run again whole, so its
+    good tries never add up across starts: this caps the starts that exit 1 at ``tries``
+    per task, where "any good try" would let a task that half-fails every start loop."""
+    best = Counter()
+    for episodes in prior:
+        best |= good_tries(episodes)
+    return len(done_after) > len(done_before) or any(
+        n > best[key] for key, n in good_tries(attempt).items() if key not in done_before)
 
 
 def error_classes(rows: Iterable[dict], top: int = 3) -> str:

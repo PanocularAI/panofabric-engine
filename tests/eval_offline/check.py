@@ -17,6 +17,7 @@ throwaway container. No GPU, no network. Exits non-zero on the first failed chec
 4. A taskset that never scores exits 3 (no progress), also on a rerun by hand; a
    sibling module of an installed taskset, edited under an existing --out, is refused.
 5. --tries 2 with a flaky task that needs three starts: 1, 1, then 0, never "no progress".
+6. --tries 8 with a task that half-fails every start: 1, then 3 (no progress), not 1 forever.
 """
 
 import json
@@ -355,7 +356,7 @@ def scenario_no_progress_and_installed_code():
     cmd = runner_cmd(WORK / "noreward", WORK / "noreward", "models.eval_noreward", "--tasks", "2")
     rc, _, err = run(cmd)
     last = err.strip().splitlines()[-1]
-    check(rc == 3 and "no progress: every task this start ran failed on every try "
+    check(rc == 3 and "no progress: no task got more good tries than in an earlier start "
           "(Unscored x2); rerun by hand if the cause was temporary" in last,
           f"a taskset that never scores exits 3, no progress ({last[:90]!r})")
     _, rows, _ = outputs(WORK / "noreward")
@@ -402,12 +403,38 @@ def scenario_flaky_tail():
     stub.stop()
 
 
+def scenario_half_fails_every_start():
+    print("== a task that half-fails every start stops with 3, not 1 forever", flush=True)
+    # A failed try sends 3 requests (the client retries twice), a good one 1: a cycle of 4
+    # alternates failed and good tries at --concurrency 1, 4 good of 8 every start.
+    stub = Stub("half", "--flaky-failures", "0", "--fail-cycle", "4")
+    source = TOY_SOURCE()
+    rows_src = source[source.index("        rows = ["):source.index("        return [")]
+    one = source.replace(rows_src, '        rows = [("fault-FLAKY", "FLAKY ", 7, 8)]\n')
+    pkg = WORK / "half" / "models" / "eval_half"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text(one)
+    cmd = runner_cmd(WORK / "half-out", WORK / "half", "models.eval_half", "--tries", "8",
+                     "--concurrency", "1")
+    codes, err = [], ""
+    while not codes or codes[-1] == 1 and len(codes) < 4:
+        rc, _, err = run(cmd)
+        codes.append(rc)
+    _, rows, _ = outputs(WORK / "half-out")
+    check(codes == [1, 3] and sum(r["status"] == "scored" for r in rows) == 4
+          and "no progress: no task got more good tries than in an earlier start" in err,
+          f"4 good tries of 8 again on start 2 is no progress ({codes}, "
+          f"{[r['status'] for r in rows]})")
+    stub.stop()
+
+
 def main():
     scenario_overlay_interrupt_resume()
     toy_cmd = scenario_statuses_and_redo()
     scenario_refusals(toy_cmd)
     scenario_no_progress_and_installed_code()
     scenario_flaky_tail()
+    scenario_half_fails_every_start()
     print("ALL CHECKS PASSED", flush=True)
 
 

@@ -63,7 +63,7 @@ PARIS = {
     "tool_calls": [
         {
             "type": "function",
-            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+            "function": {"name": "get_weather", "arguments": {"city": "Paris"}},
         }
     ],
 }
@@ -404,13 +404,14 @@ def _rebuilt(route: str, events: list[dict]) -> dict:
 
 
 def _calls(*calls: tuple[str, str]) -> list[dict]:
+    """(call id, city) pairs as get_weather calls."""
     return [
         {
             "id": i,
             "type": "function",
-            "function": {"name": "get_weather", "arguments": args},
+            "function": {"name": "get_weather", "arguments": {"city": city}},
         }
-        for i, args in calls
+        for i, city in calls
     ]
 
 
@@ -448,7 +449,7 @@ def test_a_chat_stream_merges_reasoning_text_and_calls_by_index():
         "role": "assistant",
         "content": "Checking.",
         "reasoning_content": "Two cities.",
-        "tool_calls": _calls(("c0", '{"city": "Paris"}'), ("c1", '{"city": "Rome"}')),
+        "tool_calls": _calls(("c0", "Paris"), ("c1", "Rome")),
     }
     assert line["meta"]["finish_reason"] == "tool_calls"
 
@@ -484,7 +485,7 @@ def test_a_messages_stream_merges_thinking_text_and_a_tool_call():
         "role": "assistant",
         "content": "Checking.",
         "reasoning_content": "Use the tool.",
-        "tool_calls": _calls(("t1", '{"city": "Paris"}')),
+        "tool_calls": _calls(("t1", "Paris")),
     }
     assert line["meta"]["finish_reason"] == "tool_use"
 
@@ -511,6 +512,110 @@ def test_a_whole_chat_answers_reasoning_is_kept():
     assert record.line["messages"] == [
         {"role": "assistant", "content": "Hi", "reasoning_content": "Greet."}
     ]
+
+
+def _arguments_written(line: dict) -> list:
+    return [
+        call["function"]["arguments"]
+        for turn in line["messages"]
+        for call in turn.get("tool_calls", ())
+    ]
+
+
+def test_tool_call_arguments_are_the_object_vllm_renders():
+    """vLLM parses an assistant tool call's arguments before its chat template writes
+    them out again with tojson: kept as a string, '{"city":"Paris"}' would not give
+    the prompt the model saw. Not JSON or not an object: {}."""
+    given = ['{"city":"Paris"}', {"city": "Paris"}, '{"city": ', "[1]", "", None]
+    req = {
+        "messages": [
+            {"role": "user", "content": "Hi"},
+            *(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": args},
+                        }
+                    ],
+                }
+                for args in given
+            ),
+        ]
+    }
+    body = json.dumps(
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "d",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": '{"city":"Rome"}',
+                                },
+                            }
+                        ],
+                    },
+                }
+            ]
+        }
+    ).encode()
+    record = Record(CHAT, req, "id", None, "m")
+    check = AnswerCheck(CHAT, frozenset())
+    record.whole(check, check.body(body), {})
+    paris, rome = {"city": "Paris"}, {"city": "Rome"}
+    assert _arguments_written(record.line) == [paris, paris, {}, {}, {}, {}, rome]
+    assert req["messages"][1]["tool_calls"][0]["function"]["arguments"] == given[0]
+
+
+def test_a_messages_tool_input_is_kept_as_given_and_written_unescaped():
+    zurich = {"city": "Z\u00fcrich"}
+    req = {
+        "messages": [
+            {"role": "user", "content": "Weather in Zurich?"},
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "get_weather",
+                        "input": zurich,
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "Sunny"}
+                ],
+            },
+        ]
+    }
+    body = json.dumps(
+        {
+            "type": "message",
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "tool_use", "id": "t2", "name": "get_weather", "input": zurich}
+            ],
+        }
+    ).encode()  # the answer as JSON escapes
+    record = Record(MESSAGES, req, "id", None, "m")
+    check = AnswerCheck(MESSAGES, frozenset())
+    record.whole(check, check.body(body), {})
+    assert _arguments_written(record.line) == [zurich, zurich]
+    assert "Z\u00fcrich".encode() in capture_module._encode(record.line)
 
 
 def test_a_stream_past_max_line_is_held_no_further_and_dropped(tmp_path, monkeypatch):
@@ -666,7 +771,7 @@ def test_a_messages_request_converts_as_vllm_serves_it():
                     "type": "function",
                     "function": {
                         "name": "get_weather",
-                        "arguments": '{"city": "Paris"}',
+                        "arguments": {"city": "Paris"},
                     },
                 }
             ],

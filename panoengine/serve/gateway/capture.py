@@ -42,6 +42,9 @@
 # it (chat_messages), inline system messages in place; its finish_reason is the
 # Messages API's stop_reason. A streamed answer is rebuilt from the events the meter
 # reads: text, reasoning (vLLM's `reasoning` delta) and tool calls merged by index.
+# Every assistant tool call's `arguments`, the request's and the answer's, is the JSON
+# object vLLM renders into the prompt (_arguments): a chat template writes it out again
+# with tojson, so a JSON string as sent would not give the prompt the model saw.
 #
 # It never slows serving: lines go through a bounded queue to a writer that works off the
 # event loop (a thread). A full queue drops the line, and a disk error becomes the
@@ -129,7 +132,7 @@ def _assistant(content: str | None, reasoning: str | None, calls: list[dict]) ->
     return turn
 
 
-def _call(call_id: object, name: object, arguments: str) -> dict:
+def _call(call_id: object, name: object, arguments: object) -> dict:
     return {
         "id": call_id,
         "type": "function",
@@ -137,14 +140,45 @@ def _call(call_id: object, name: object, arguments: str) -> dict:
     }
 
 
+def _arguments(given: object) -> dict:
+    """A tool call's arguments as vLLM 0.34.0 renders them (vllm/renderers/chat_utils/
+    chat_message.py, _postprocess_messages): a JSON string parsed; empty, not JSON or
+    not an object: {}."""
+    if given and isinstance(given, str):
+        try:
+            given = json.loads(given)
+        except json.JSONDecodeError:
+            return {}
+    return given if isinstance(given, dict) else {}
+
+
+def _rendered(messages: list) -> list:
+    """`messages` with each assistant tool call's arguments as vLLM renders them."""
+    out = []
+    for m in messages:
+        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            calls = [
+                {
+                    **c,
+                    "function": {
+                        **c["function"],
+                        "arguments": _arguments(c["function"].get("arguments")),
+                    },
+                }
+                for c in m["tool_calls"]
+            ]
+            m = {**m, "tool_calls": calls}
+        out.append(m)
+    return out
+
+
 def _messages_answer(blocks: list[dict]) -> dict:
-    """A Messages API answer's content blocks (a tool call's `input` parsed) as the
-    assistant turn: its text joined, its thinking as reasoning, its tool calls with
-    their input as a JSON string as vLLM sends it back (json.dumps)."""
+    """A Messages API answer's content blocks as the assistant turn: its text joined,
+    its thinking as reasoning, its tool calls with their input as given."""
     text = "".join(b["text"] for b in blocks if b.get("type") == "text")
     thinking = "".join(b["thinking"] for b in blocks if b.get("type") == "thinking")
     calls = [
-        _call(b["id"], b["name"], json.dumps(b.get("input") or {}))
+        _call(b["id"], b["name"], b.get("input"))
         for b in blocks
         if b.get("type") == "tool_use"
     ]
@@ -244,9 +278,8 @@ class Record:
                 blocks = []
                 for _, (block, parts) in sorted(self._blocks.items()):
                     kind, joined = block["type"], "".join(parts)
-                    if kind == "tool_use":
-                        given = json.loads(joined) if joined else block.get("input")
-                        block = {**block, "input": given}
+                    if kind == "tool_use":  # its input streamed as JSON fragments
+                        block = {**block, "input": joined or block.get("input")}
                     elif kind in ("text", "thinking"):
                         block = {**block, kind: block.get(kind, "") + joined}
                     blocks.append(block)
@@ -294,7 +327,7 @@ class Record:
             other = ("messages", "tools")
         if not isinstance(messages, list):
             raise TypeError("messages is not a list")
-        line: dict = {"messages": [*messages, answer]}
+        line: dict = {"messages": _rendered([*messages, answer])}
         if tools:
             line["tools"] = tools
         line["meta"] = {
@@ -650,9 +683,10 @@ class Capture:
 # messages stay in place, as vLLM keeps them for a chat template that takes them (for
 # one that does not, it merges them into the first: training on such a template needs
 # the same merge). A conversation that edits its tool list is not captured (ValueError)
-# rather than written other than as the model saw it. A thinking block is written as
-# `reasoning_content` (vLLM: `reasoning`, which it also hands chat templates as
-# `reasoning_content`).
+# rather than written other than as the model saw it. A tool call's input is kept as
+# the object it is (vLLM sends json.dumps(input), which it parses back to render). A
+# thinking block is written as `reasoning_content` (vLLM: `reasoning`, which it also
+# hands chat templates as `reasoning_content`).
 
 _BILLING = "x-anthropic-billing-header"
 
@@ -750,7 +784,7 @@ def _convert_content(blocks: list, role: str, turn: dict, out: list[dict]) -> No
                 _call(
                     block.get("id") or f"call_{int(time.time())}",
                     block.get("name") or "",
-                    json.dumps(block.get("input") or {}),
+                    block.get("input") or {},  # vLLM: json.dumps, parsed back
                 )
             )
         elif kind == "tool_result":

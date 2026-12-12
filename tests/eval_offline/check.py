@@ -1,0 +1,274 @@
+# Copyright (c) Panocular AI.
+"""End-to-end check of ``python -m panoengine.eval`` inside the engine image, offline.
+
+Run by scripts/eval_offline_check.sh in ``docker run --rm --network none``: the runner,
+a stand-in OpenAI endpoint (stub_server.py) on 127.0.0.1 and a fake key share one
+throwaway container. No GPU, no network. Exits non-zero on the first failed check.
+
+1. examples/rl_tool_agent as the overlay: SIGINT once the first try is written, then a
+   resume that runs exactly the missing tasks, with the planned hashes.
+2. eval_toy (this directory's overlay): every try status, a task with one errored try
+   redone whole on the next start, and a rerun of a complete eval doing nothing.
+3. Refusals before any request: key var name, unset key, changed config, a taskset with
+   no harness, a differing overlay package, an overlay target outside the image venv.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from importlib.metadata import version
+from pathlib import Path
+
+import verifiers.v1 as vf
+
+from panoengine.eval import core
+from panoengine.train.rl.harness import local_taskset_id
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+WORK = Path(tempfile.mkdtemp(prefix="eval-check-"))
+KEY = "sk-offline-check-0000"
+PORT = 18080
+BASE_URL = f"http://127.0.0.1:{PORT}/v1"
+REPLY_TEXT = ("The answer is", "Submitted the total", "I do not know")
+ENV = {**os.environ, "PF_EVAL_API_KEY": KEY}
+TOY_FLAGS = ("--tries", "2", "--concurrency", "1", "--timeout-s", "4")
+
+
+def check(cond, what):
+    if not cond:
+        sys.exit(f"FAIL: {what}")
+    print(f"ok   {what}", flush=True)
+
+
+class Stub:
+    def __init__(self, name, *args):
+        self.log = WORK / f"{name}.stub.jsonl"
+        self.log.touch()
+        self.proc = subprocess.Popen([sys.executable, str(HERE / "stub_server.py"),
+                                      "--port", str(PORT), "--log", str(self.log), *args])
+        for _ in range(100):
+            if subprocess.run([sys.executable, "-c", "import socket; socket.create_connection("
+                               f"('127.0.0.1', {PORT}), 0.2)"], capture_output=True).returncode == 0:
+                return
+            time.sleep(0.1)
+        sys.exit("FAIL: the stand-in endpoint did not start")
+
+    def requests(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait()
+
+
+def runner_cmd(out, overlay, taskset, *extra):
+    return [sys.executable, "-m", "panoengine.eval", "--overlay", str(overlay),
+            "--taskset", taskset, "--base-url", BASE_URL, "--model", "served-name",
+            "--out", str(out), *extra]
+
+
+def run(cmd, env=ENV, cwd=WORK):
+    p = subprocess.run(cmd, env=env, cwd=cwd, capture_output=True, text=True, timeout=600)
+    sys.stderr.write(p.stderr[-3000:] if p.returncode not in (0, 1) else "")
+    return p.returncode, p.stdout, p.stderr
+
+
+def episodes(out, attempt):
+    path = out / "attempts" / attempt / "traces.jsonl"
+    return core.read_episodes(path.read_text())[0] if path.exists() else []
+
+
+def outputs(out):
+    rows = [json.loads(line) for line in (out / "tries.jsonl").read_text().splitlines()]
+    return json.loads((out / "plan.json").read_text()), rows, json.loads((out / "eval.json").read_text())
+
+
+def first_user(messages):
+    return next(m["content"] for m in messages if m["role"] == "user")
+
+
+def common_checks(out, stub, stdouts):
+    plan, rows, head = outputs(out)
+    planned = dict(map(tuple, plan["tasks"]))
+    local_taskset_id(plan["taskset"])  # Verifiers' models resolve the harness by this alias
+    check(all(planned[r["task_key"]] == r["task_hash"] for r in rows), "row hashes match the plan")
+    for attempt in sorted(p.name for p in (out / "attempts").iterdir()):
+        for raw in episodes(out, attempt):
+            ep = vf.Episode.model_validate(raw)
+            ours = core.try_row(raw, 0)
+            theirs = [t.reward for t in ep.traces]
+            want = None if ours["status"] == "error" else sum(theirs) / len(theirs)
+            if ours["score"] != want:
+                sys.exit(f"FAIL: score {ours['score']} != Verifiers' own {want} ({attempt})")
+            if planned.get(ep.task.key) != ep.task.hash:
+                sys.exit(f"FAIL: attempt {attempt} traced an unplanned key/hash")
+    check(True, "every score equals Verifiers' own trace reward; every trace is planned")
+    reqs = stub.requests()
+    check(reqs and all(r["headers"].get("X-PanoFabric-Capture") == "off" for r in reqs),
+          f"all {len(reqs)} requests carry X-PanoFabric-Capture: off")
+    check(all(r["headers"].get("_token_prefix") == KEY[:4] for r in reqs),
+          "every request sends the key from PF_EVAL_API_KEY")
+    check(all(r["body"]["model"] == "served-name" for r in reqs), "the model name is sent verbatim")
+    files = [p for p in out.rglob("*") if p.is_file()]
+    check(not any(KEY.encode() in p.read_bytes() for p in files) and
+          not any(KEY in s for s in stdouts), "the key is in no output file and not on stdout")
+    shipped = (out / "tries.jsonl").read_text() + (out / "eval.json").read_text()
+    check(not any(t in s for t in REPLY_TEXT for s in [*stdouts, shipped]),
+          "no model text on stdout, in tries.jsonl or in eval.json")
+    check(head["taskset_fingerprint"] == core.fingerprint(planned.values())
+          and head["tasks"] == len(planned) and head["base_url"] == BASE_URL
+          and head["verifiers_version"] == version("verifiers") and head["model"] == "served-name",
+          "eval.json header fields")
+    return plan, rows, head
+
+
+def scenario_overlay_interrupt_resume():
+    print("== examples/rl_tool_agent: SIGINT mid-run, then resume", flush=True)
+    stub = Stub("parcels", "--delay", "0.4")
+    out = WORK / "parcels"
+    cmd = runner_cmd(out, REPO / "examples" / "rl_tool_agent", "models.rl_tool_agent.parcels",
+                     "--tasks", "6", "--tries", "2", "--concurrency", "2")
+    proc = subprocess.Popen(cmd, env=ENV, cwd=WORK, stdout=subprocess.PIPE, text=True)
+    traces = out / "attempts" / "001" / "traces.jsonl"
+    deadline = time.time() + 300
+    while not (traces.exists() and traces.read_text().count("\n") >= 1):
+        if proc.poll() is not None or time.time() > deadline:
+            sys.exit(f"FAIL: no trace line before the runner ended (rc={proc.poll()})")
+        time.sleep(0.1)
+    plan_bytes = (out / "plan.json").read_bytes()
+    proc.send_signal(signal.SIGINT)
+    stdout1 = proc.communicate(timeout=300)[0]
+    check(proc.returncode == 130, f"SIGINT exits 130 (got {proc.returncode})")
+    plan, rows, head = outputs(out)
+    check(head["complete"] is False and head["finished_at"] is None, "interrupted eval is incomplete")
+    first = episodes(out, "001")
+    done1 = core.done_keys(core.merge(plan, [first]), 2)
+    check(len(done1) < 6, f"the interrupt left tasks to do ({len(done1)}/6 done)")
+    prompts1 = {ep["task"]["data"]["prompt"]: ep["task"]["key"] for ep in first}
+    n1 = len(stub.requests())
+    with traces.open("a") as f:  # what a SIGKILL mid-write leaves behind
+        f.write('{"id": "torn-by-a-kill", "task": {"key"')
+
+    rc, stdout2, _ = run(cmd)
+    check(rc == 0, f"the resume completes (rc={rc})")
+    check("1 torn trace line(s) skipped" in stdout2, "the resume skips and counts a torn line")
+    print("     runner stdout, start then resume:\n" + "".join(
+        f"     | {line}\n" for line in (stdout1 + stdout2).splitlines()), end="", flush=True)
+    check((out / "plan.json").read_bytes() == plan_bytes, "plan.json is unchanged by the resume")
+    second = episodes(out, "002")
+    missing = {key for key, _ in plan["tasks"]} - done1
+    check({ep["task"]["key"] for ep in second} == missing,
+          f"the resume ran exactly the {len(missing)} missing tasks")
+    check(len(second) == 2 * len(missing), "each missing task was run whole (2 tries)")
+    done_prompts = {p for p, key in prompts1.items() if key in done1}
+    resumed = [first_user(r["body"]["messages"]) for r in stub.requests()[n1:]]
+    check(resumed and not any(p in done_prompts for p in resumed),
+          "the resume sent no request for a task already done")
+    plan, rows, head = common_checks(out, stub, [stdout1, stdout2])
+    check(head["complete"] is True and head["finished_at"], "the resumed eval is complete")
+    check(len(rows) == 12 and all(r["status"] == "scored" for r in rows),
+          "12 rows, all scored")
+    by_task = {}
+    for r in rows:
+        by_task.setdefault(r["task_key"], []).append(r["try"])
+    check(all(t == [0, 1] for t in by_task.values()), "tries are numbered 0, 1 per task")
+    check(all(r["score"] == 1.0 for r in rows), "the stand-in's parcel loop scores 1.0")
+    stub.stop()
+
+
+def scenario_statuses_and_redo():
+    print("== eval_toy: statuses, a partly failed task redone whole", flush=True)
+    stub = Stub("toy", "--slow", "8", "--flaky-failures", "3")
+    out = WORK / "toy"
+    cmd = runner_cmd(out, HERE, "models.eval_toy", *TOY_FLAGS)
+    rc, stdout1, _ = run(cmd)
+    check(rc == 1, f"a start with an errored try exits 1 (got {rc})")
+    plan, rows, head = outputs(out)
+    names = {ep["task"]["key"]: ep["task"]["data"]["id"] for ep in episodes(out, "001")}
+    status = {}
+    for r in rows:
+        status.setdefault(names[r["task_key"]], []).append((r["status"], r["score"]))
+    check(status["add-0-10"] == [("scored", 0.0)] * 2 and status["add-4-11"] == [("scored", 1.0)] * 2,
+          "scored tries, wrong and right")
+    check(status["fault-TRUNC"] == [("truncated", 1.0)] * 2, "a length-cut reply is truncated, still scored")
+    check(status["fault-SLOW"] == [("timeout", 0.0)] * 2, "a try past --timeout-s is timeout, scored 0")
+    check(sorted(status["fault-FLAKY"], key=str) == [("error", None), ("scored", 1.0)],
+          "an upstream 500 try is error with a null score")
+    err = next(r for r in rows if r["status"] == "error")
+    check(err["error"] == "ProviderError (HTTP 500)", f"the error is class + status ({err['error']!r})")
+    check(head["complete"] is False, "an eval with an errored try is incomplete")
+
+    rc, stdout2, _ = run(cmd)
+    check(rc == 0, f"the next start completes it (rc={rc})")
+    second = episodes(out, "002")
+    check({names[ep["task"]["key"]] for ep in second} == {"fault-FLAKY"} and len(second) == 2,
+          "only the partly failed task ran again, whole")
+    plan, rows, head = common_checks(out, stub, [stdout1, stdout2])
+    flaky = [r for r in rows if names[r["task_key"]] == "fault-FLAKY"]
+    check([(r["try"], r["status"]) for r in flaky] == [(0, "scored"), (1, "scored")],
+          "its old rows are dropped and the new ones numbered 0, 1")
+    check(head["complete"] is True and len(rows) == 14, "complete, 7 tasks x 2 tries")
+
+    n = len(stub.requests())
+    rc, _, _ = run(cmd)
+    check(rc == 0 and len(stub.requests()) == n and not (out / "attempts" / "003").exists(),
+          "rerunning a complete eval sends nothing")
+    stub.stop()
+    return cmd
+
+
+def scenario_refusals(toy_cmd):
+    print("== refusals, before any request", flush=True)
+    stub = Stub("refusals")
+
+    def refused(cmd, needle, env=ENV, cwd=WORK, what=""):
+        rc, out, err = run(cmd, env=env, cwd=cwd)
+        check(rc == 2 and needle in err and not stub.requests(),
+              f"refuses {what or needle!r} (rc={rc}) with no request sent")
+
+    toy = lambda out, *x: runner_cmd(WORK / out, HERE, "models.eval_toy", *x)  # noqa: E731
+    refused([*toy("r1"), "--api-key-env", "PF_EVAL_TOKEN"], "must contain API_KEY",
+            env={**ENV, "PF_EVAL_TOKEN": KEY}, what="a key var not named *API_KEY*")
+    refused(toy("r2"), "unset or empty",
+            env={k: v for k, v in ENV.items() if k != "PF_EVAL_API_KEY"}, what="an unset key")
+    refused([*toy_cmd, "--temperature", "0.5"], "config changed", what="a changed config")
+    refused([*toy_cmd[:-len(TOY_FLAGS)], "--tries", "3", *TOY_FLAGS[2:]],
+            "--tries changed", what="changed --tries")
+
+    bare = WORK / "bare" / "models" / "eval_bare"
+    bare.mkdir(parents=True)
+    (bare / "__init__.py").write_text(
+        "import verifiers.v1 as vf\n"
+        "class T(vf.Task[vf.TaskData]):\n    pass\n"
+        "class S(vf.Taskset[T, vf.TasksetConfig]):\n"
+        "    def load(self):\n        return [T(vf.TaskData(prompt='hi'), self.config.task)]\n"
+        "__all__ = ['S']\n")
+    refused(runner_cmd(WORK / "r3", WORK / "bare", "models.eval_bare"),
+            "must export its AgentHarness", what="a taskset with no harness of its own")
+
+    differ = WORK / "differ" / "models" / "eval_toy"
+    differ.mkdir(parents=True)
+    (differ / "__init__.py").write_text((HERE / "models" / "eval_toy" / "__init__.py")
+                                        .read_text() + "\n# changed\n")
+    refused(runner_cmd(WORK / "r4", WORK / "differ", "models.eval_toy"), "differs",
+            what="an overlay package that differs from the installed one")
+    # From the repo root, `models` resolves to the checkout, not the image venv.
+    refused(runner_cmd(WORK / "r5", HERE, "models.eval_toy"), "outside the engine image's venv",
+            cwd=REPO, what="installing the overlay outside the image venv")
+    stub.stop()
+
+
+def main():
+    scenario_overlay_interrupt_resume()
+    toy_cmd = scenario_statuses_and_redo()
+    scenario_refusals(toy_cmd)
+    print("ALL CHECKS PASSED", flush=True)
+
+
+if __name__ == "__main__":
+    main()

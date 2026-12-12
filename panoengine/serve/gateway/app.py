@@ -129,6 +129,7 @@ from panoengine.serve.gateway.probe import probe_body, probe_targets
 from panoengine.serve.gateway.rewrite import Rewrites
 from panoengine.serve.gateway.routes import (
     CLIENT_HEADERS,
+    DECISION_ROUTES,
     FORWARDED,
     GENERATION_ROUTES,
     POOLING_ROUTES,
@@ -207,11 +208,50 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # a pooling model's routes are forwarded and metered (routes.py)
                 "pooling",
                 # usage counters count each key's sessions per model (metering.py)
-                "session-count")
+                "session-count",
+                # vLLM's structured-decisions route is forwarded and metered (routes.py)
+                "decisions")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.
 _JSON_ENCODINGS = ("float", "base64")
+# The members of a decisions body that attach media: each is refused unless null or
+# empty, vLLM's own test for attaching it, data URLs included (see routes.py).
+_MEDIA = ("images", "audio", "videos")
+# The largest decisions body forwarded (a larger one gets 413). The answer echoes the
+# body's strings (question ids, option and level names) at most about three times, and
+# vLLM takes at most 64 questions, so it stays inside the window the gateway reads whole
+# for its usage (_TEE_LIMIT): every decisions answer is metered. That holds only because
+# every echoed value is a string written back as it came (_plain_questions, and a body
+# that is valid UTF-8; see _decision_refusal). A decisions state needs far less, as media
+# are refused.
+_DECISION_BODY_LIMIT = 2 * 1024 * 1024
+
+
+def _plain_questions(questions: object) -> bool:
+    """Whether decisions `questions` are an object of question objects whose criteria
+    are null, a list of strings, or an object whose values are strings or null. vLLM
+    writes any other criterion through Python's str(), which can make the option or level
+    names its answer echoes several times longer than they came. None (no questions)
+    passes: vLLM refuses that body itself, before any read."""
+    if questions is None:
+        return True
+    if not isinstance(questions, dict):
+        return False
+    for question in questions.values():
+        if not isinstance(question, dict):
+            return False
+        criteria = question.get("criteria")
+        if isinstance(criteria, list):
+            plain = all(isinstance(c, str) for c in criteria)
+        elif isinstance(criteria, dict):
+            plain = all(c is None or isinstance(c, str) for c in criteria.values())
+        else:
+            plain = criteria is None
+        if not plain:
+            return False
+    return True
+
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -653,6 +693,8 @@ class Gateway:
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
+        if request.path in DECISION_ROUTES and len(body) > _DECISION_BODY_LIMIT:
+            return self._refused(counts_for(self.served_name), self._decision_too_large())
         try:
             req = parse_json(body) if scheduled(request.method, request.path) else None
         except ValueError:
@@ -665,6 +707,9 @@ class Gateway:
         if request.path in POOLING_ROUTES and isinstance(req, dict) \
                 and req.get("encoding_format", "float") not in _JSON_ENCODINGS:
             return self._refused(counts, self._unmetered_encoding())
+        if request.path in DECISION_ROUTES and isinstance(req, dict) \
+                and (refused := self._decision_refusal(req, body)) is not None:
+            return self._refused(counts, refused)
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE
@@ -788,6 +833,45 @@ class Gateway:
                                   "float or base64.",
                        "type": "invalid_request_error", "param": "encoding_format"}},
             status=400)
+
+    def _decision_refusal(self, req: dict, body: bytes) -> web.Response | None:
+        """The 400 for a decisions body (`body`, parsed: `req`) that is not forwarded, else
+        None: one naming media (vLLM fetches the URLs they name, so this route takes no
+        media for now); one whose answer could echo it longer than it came (not
+        _plain_questions, or not sent as UTF-8: JSON may come as UTF-16, whose text is up to
+        1.5 times longer in vLLM's UTF-8 answer); and one that cannot be written as UTF-8
+        (an unpaired surrogate: vLLM would run every read, then fail to write its answer,
+        which would carry no usage)."""
+        if (media := next((k for k in _MEDIA if req.get(k)), None)) is not None:
+            message = ("This endpoint takes no media: images, audio and videos are not "
+                       "accepted.")
+            param = media
+        elif not _plain_questions(req.get("questions")):
+            message = ("questions must be an object of question objects, each with criteria "
+                       "that are null, a list of strings, or an object of strings or nulls.")
+            param = "questions"
+        else:
+            try:
+                if json.detect_encoding(body).startswith("utf-8"):
+                    json.dumps(req, ensure_ascii=False).encode()
+                    return None
+            except (UnicodeEncodeError, RecursionError):
+                pass
+            message = ("The request body must be UTF-8 text (no unpaired surrogates), "
+                       "nested no deeper than the gateway can read.")
+            param = None
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": message, "type": "invalid_request_error", "param": param}},
+            status=400)
+
+    def _decision_too_large(self) -> web.Response:
+        """The 413 for a decisions body past _DECISION_BODY_LIMIT: its answer could
+        outgrow what the gateway reads whole for its usage, and go unmetered."""
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": "A decisions request may be at most 2 MiB.",
+                       "type": "invalid_request_error"}}, status=413)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
         """The 429 for a request every replica is too full to take (it is already

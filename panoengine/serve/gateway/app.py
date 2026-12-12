@@ -129,6 +129,7 @@ from panoengine.serve.gateway.probe import probe_body, probe_targets
 from panoengine.serve.gateway.rewrite import Rewrites
 from panoengine.serve.gateway.routes import (
     CLIENT_HEADERS,
+    DECISION_ROUTES,
     FORWARDED,
     GENERATION_ROUTES,
     POOLING_ROUTES,
@@ -207,11 +208,16 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # a pooling model's routes are forwarded and metered (routes.py)
                 "pooling",
                 # usage counters count each key's sessions per model (metering.py)
-                "session-count")
+                "session-count",
+                # vLLM's structured-decisions route is forwarded and metered (routes.py)
+                "decisions")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.
 _JSON_ENCODINGS = ("float", "base64")
+# The members of a decisions body that attach media: each is refused unless null or
+# empty, vLLM's own test for attaching it, data URLs included (see routes.py).
+_MEDIA = ("images", "audio", "videos")
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -665,6 +671,9 @@ class Gateway:
         if request.path in POOLING_ROUTES and isinstance(req, dict) \
                 and req.get("encoding_format", "float") not in _JSON_ENCODINGS:
             return self._refused(counts, self._unmetered_encoding())
+        if request.path in DECISION_ROUTES and isinstance(req, dict) \
+                and (media := next((k for k in _MEDIA if req.get(k)), None)) is not None:
+            return self._refused(counts, self._takes_no_media(media))
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE
@@ -787,6 +796,16 @@ class Gateway:
             {"error": {"message": "This endpoint answers in JSON: encoding_format must be "
                                   "float or base64.",
                        "type": "invalid_request_error", "param": "encoding_format"}},
+            status=400)
+
+    def _takes_no_media(self, param: str) -> web.Response:
+        """The 400 for a decisions request naming media (`param`): vLLM would fetch any
+        URL it names."""
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": "This endpoint takes no media: images, audio and videos "
+                                  "are not accepted.",
+                       "type": "invalid_request_error", "param": param}},
             status=400)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:

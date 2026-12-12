@@ -1,0 +1,126 @@
+# Copyright (c) Panocular AI.
+#
+# vLLM's structured-decisions route (gateway/routes.py DECISION_ROUTES): forwarded with a
+# key, metered from the usage record it answers with, its priority set in the body,
+# refused when the body names media, and kept out of what only generation takes. The
+# pooling tests' gateway (test_gateway_pooling.py) over a fake vLLM that answers with
+# what the engine image's vLLM (0.34.0) answered.
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from aiohttp import web
+
+from panoengine.serve.gateway.rewrite import Rewrites
+from panoengine.serve.tests.test_gateway_pooling import ADMIN, KEY, _row, _run
+
+PATH = "/v1/systemone"
+ANSWER = (b'{"id":"decision-a102413b5f1a7f41","object":"structured_decision",'
+          b'"created":1797059918,"model":"Qwen/Qwen3-0.6B","answers":{"ok":{"type":"noul",'
+          b'"noul":0.995390427976598,"probabilities":{"yes":0.995390427976598,'
+          b'"no":0.004609572023402056},"confidence":0.9934185462908737}},"usage":{'
+          b'"input_tokens":44,"output_tokens":1},"diagnostics":{"ok":{'
+          b'"label_mass":0.9980189866907473,"argmax_is_label":true}},"joint":null}')
+REQUEST = {"model": "m", "state": {"question": "What is 2+3?", "answer": "5"},
+           "questions": {"ok": {"type": "noul", "instructions": "Is the answer right?"}}}
+
+
+def _app(seen: list[tuple[str, bytes]]) -> web.Application:
+    """A fake vLLM: every route answers with ANSWER, and records what it got."""
+
+    async def health(request):
+        return web.Response()
+
+    async def decide(request):
+        seen.append((request.path, await request.read()))
+        return web.Response(body=ANSWER, content_type="application/json")
+
+    app = web.Application()
+    app.add_routes([web.get("/health", health), web.post("/{path:.*}", decide)])
+    return app
+
+
+def test_a_decision_is_forwarded_as_sent_and_metered():
+    sent = json.dumps(REQUEST).encode()
+
+    async def scenario(s, base, gw, large, other):
+        async with s.post(f"{base}{PATH}", data=sent, headers=KEY) as r:
+            assert r.status == 200
+            assert await r.read() == ANSWER
+        assert large == [(PATH, sent)]
+        assert other == []   # neither the small model nor the prefill server
+        row = _row(gw)
+        assert (row["requests"], row["errors"], row["incomplete"]) == (1, 0, 0)
+        assert (row["input_tokens"], row["output_tokens"]) == (44, 1)
+        assert (row["answers"], row["tool_offers"]) == (0, 0)   # not checked
+        assert (gw.fleet.prefix_hits, gw.fleet.prefix_misses) == (0, 0)
+        assert (gw.routes.small, gw.routes.large, gw.routes.escalated) == (0, 0, 0)
+        assert (gw.prefill.handed_off, gw.prefill.whole) == (0, 0)
+        assert all(kind["samples"] == 0 for t in gw.targets
+                   for kind in gw.fleet.latency.report(t).values())   # not timed
+
+    _run(scenario, _app)
+
+
+def test_a_clients_own_priority_never_reaches_the_backend():
+    """vLLM reads this route's priority from the body only: the key's tier sets it there
+    (standard: 0)."""
+    async def scenario(s, base, gw, large, other):
+        async with s.post(f"{base}{PATH}", json={**REQUEST, "priority": -100},
+                          headers=KEY) as r:
+            assert r.status == 200
+        assert json.loads(large[0][1]) == {**REQUEST, "priority": 0}
+
+    _run(scenario, _app, rewrites=Rewrites(priority=True))
+
+
+@pytest.mark.parametrize(("media", "param"), [
+    ({"images": ["https://example.com/a.png"]}, "images"),
+    ({"images": ["data:image/png;base64,iVBORw0KGgo="]}, "images"),
+    ({"audio": ["https://example.com/a.wav"]}, "audio"),
+    ({"videos": ["https://example.com/a.mp4"]}, "videos"),
+    ({"images": [], "audio": None, "videos": ["https://example.com/a.mp4"]}, "videos"),
+])
+def test_a_body_naming_media_is_refused_unforwarded(media, param):
+    """vLLM fetches whatever URL a body's media name: none ever reaches it."""
+    async def scenario(s, base, gw, large, other):
+        async with s.post(f"{base}{PATH}", json={**REQUEST, **media}, headers=KEY) as r:
+            assert r.status == 400
+            assert (await r.json())["error"]["param"] == param
+        assert large == []
+        row = _row(gw)
+        assert (row["requests"], row["errors"], row["input_tokens"]) == (1, 1, 0)
+        assert gw.num_bad_request == 1
+
+    _run(scenario, _app)
+
+
+@pytest.mark.parametrize("none", [None, []])
+def test_media_null_or_empty_is_forwarded(none):
+    sent = {**REQUEST, "images": none, "audio": none, "videos": none}
+
+    async def scenario(s, base, gw, large, other):
+        async with s.post(f"{base}{PATH}", json=sent, headers=KEY) as r:
+            assert r.status == 200
+        assert json.loads(large[0][1]) == sent
+
+    _run(scenario, _app)
+
+
+def test_the_other_decisions_route_gets_404():
+    async def scenario(s, base, gw, large, other):
+        async with s.post(f"{base}/v1/decisions", json=REQUEST, headers=KEY) as r:
+            assert r.status == 404
+        assert large == []
+
+    _run(scenario, _app)
+
+
+def test_admin_health_reports_the_decisions_capability():
+    async def scenario(s, base, gw, large, other):
+        async with s.get(f"{base}/gateway/health", headers=ADMIN) as r:
+            assert "decisions" in (await r.json())["capabilities"]
+
+    _run(scenario, _app)

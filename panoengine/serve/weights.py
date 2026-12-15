@@ -133,10 +133,11 @@ def fetch_manifest(base_url: str, files_sha256: dict[str, str],
 
 
 def main() -> None:
-    """Fetch-then-exec wrapper for PLAIN inference islands: verified manifest
-    download into a local dir, then exec vLLM's OpenAI server on it, replacing
-    this process (signals/teardown flow to vLLM directly; the control plane
-    sees ONE process either way). Splice stages have their own path
+    """Fetch-then-serve wrapper for PLAIN inference islands: verified manifest
+    download into a local dir, then vLLM's OpenAI server on it, run in this
+    process with its image formats narrowed (vllm_server.run_api_server; signals
+    and teardown reach vLLM directly, and the control plane sees ONE process
+    either way). Splice stages have their own path
     (engine_stage --manifest-url / --ensure-from); this covers ordinary
     serving runs whose weights come from a relay/private artifact store
     instead of the HF hub:
@@ -149,8 +150,6 @@ def main() -> None:
     panoengine.serve.vllm_server does.
     """
     import argparse
-    import os
-    import sys
 
     p = argparse.ArgumentParser(
         description="verified-fetch wrapper around the vLLM OpenAI server")
@@ -162,16 +161,13 @@ def main() -> None:
                         "api_server verbatim (do NOT pass --model)")
     args = p.parse_args()
 
-    from .vllm_server import resolve_chat_template
+    from .vllm_server import resolve_chat_template, run_api_server
 
     model_dir = fetch_model_dir(args.manifest_url, Path(args.dest))
     vllm_args = [a for a in args.vllm_args if a != "--"]
     if "--model" in vllm_args:
         raise SystemExit("--model is set by the wrapper (the fetched dir)")
-    os.execv(sys.executable, [
-        sys.executable, "-m", "vllm.entrypoints.openai.api_server",
-        "--model", str(model_dir), *resolve_chat_template(vllm_args),
-    ])
+    run_api_server(["--model", str(model_dir), *resolve_chat_template(vllm_args)])
 
 
 if __name__ == "__main__":

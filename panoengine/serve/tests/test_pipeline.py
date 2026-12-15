@@ -648,7 +648,8 @@ def test_a_stream_is_relayed_whole():
 
 
 def _stage_engine_kwargs(tmp_path, monkeypatch, **stage_kw) -> dict:
-    """The kwargs a stage builds its vLLM engine with (a fake vllm.LLM)."""
+    """The kwargs a stage builds its vLLM engine with (a fake vllm.LLM), and under
+    `formats` vLLM's image formats when it was built."""
     pytest.importorskip("torch")
     import json
     import sys
@@ -658,8 +659,11 @@ def _stage_engine_kwargs(tmp_path, monkeypatch, **stage_kw) -> dict:
 
     built = []
     fake = ModuleType("vllm")
-    fake.LLM = lambda **kw: built.append(kw)
+    image = ModuleType("vllm.multimodal.image")
+    image.ALLOWED_IMAGE_FORMATS = ("ICNS", "PCD", "PNG")
+    fake.LLM = lambda **kw: built.append({**kw, "formats": image.ALLOWED_IMAGE_FORMATS})
     monkeypatch.setitem(sys.modules, "vllm", fake)
+    monkeypatch.setitem(sys.modules, "vllm.multimodal.image", image)
     monkeypatch.setattr(engine_stage, "compile_grammars_on_step_thread",
                         lambda llm: None)
     (tmp_path / "config.json").write_text(json.dumps({"panofabric_stage": {
@@ -683,3 +687,9 @@ def test_every_stage_engine_refuses_image_links_and_video(tmp_path, monkeypatch)
     kwargs = _stage_engine_kwargs(tmp_path, monkeypatch)
     assert kwargs["allowed_media_domains"] == ["links-disabled/use-data-urls"]
     assert kwargs["limit_mm_per_prompt"] == {"video": 0}
+
+
+def test_every_stage_engine_is_built_with_four_image_formats(tmp_path, monkeypatch):
+    """Narrowed before the engine is built (image_formats.py)."""
+    assert _stage_engine_kwargs(tmp_path, monkeypatch)["formats"] == (
+        "PNG", "JPEG", "WEBP", "GIF")

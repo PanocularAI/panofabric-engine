@@ -56,6 +56,7 @@ from pathlib import Path
 
 from . import link_auth
 from . import stage_transport as tp
+from .image_formats import narrow
 
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
@@ -313,6 +314,7 @@ class EngineStage:
         # Named, a schema only another backend compiles is refused as
         # unsupported when the request is validated, rather than by
         # grammar_init's one-backend-per-engine check.
+        narrow()   # the image formats this engine opens (image_formats.py)
         self.llm = LLM(model=str(stage_dir), enforce_eager=True,
                        gpu_memory_utilization=gpu_memory_utilization,
                        max_model_len=max_model_len, dtype="bfloat16",

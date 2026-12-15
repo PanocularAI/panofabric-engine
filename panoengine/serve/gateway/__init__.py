@@ -17,6 +17,7 @@
 #                     metered under
 #   colocated.py      co-located mode: the backend runs as the gateway's child
 #   model_routing.py  one served name over a small and a large model, with escalation
+#   capture.py        trace capture: chat answers saved as fine-tuning lines, off by default
 #   cli.py            the command line
 # This package re-exports the names callers import from `panoengine.serve.gateway`.
 

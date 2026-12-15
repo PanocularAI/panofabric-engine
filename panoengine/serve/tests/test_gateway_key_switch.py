@@ -45,7 +45,8 @@ class GuardedBackend(Backend):
     set: the PUT gets that answer instead. Counts the GETs of the switch route and keeps
     the bearer of each PUT; each waits for its method's gate before it is answered.
     While `answers` lasts, each GET takes the next one instead: a status, "odd" (some
-    other body) or "hang" (no answer for a second)."""
+    other JSON), "junk" (not JSON), "drop" (the connection cut mid-answer) or "hang"
+    (no answer for a second)."""
 
     def __init__(self, name: str, key: str, *, switchable: bool = True,
                  put_status: int | None = None) -> None:
@@ -75,6 +76,14 @@ class GuardedBackend(Backend):
                     await asyncio.sleep(1)
                 elif answer == "odd":
                     return web.json_response({"switch": "yes"})
+                elif answer == "junk":
+                    return web.Response(text="not json")
+                elif answer == "drop":
+                    cut = web.StreamResponse(headers={"Content-Length": "20"})
+                    await cut.prepare(request)
+                    await cut.write(b'{"switch"')
+                    request.transport.close()
+                    return cut
                 elif answer is not None:
                     return web.Response(status=answer)
             if switch and request.method == "GET":
@@ -366,9 +375,9 @@ def test_the_switch_route_is_read_once_and_again_when_the_target_comes_back_up()
              previous_upstream_keys=keys)
 
 
-@pytest.mark.parametrize("answer", [502, "odd"])
+@pytest.mark.parametrize("answer", [502, "odd", "junk", "drop"])
 def test_an_unsure_answer_from_the_switch_route_is_read_again(answer):
-    """Something in front of the guard answered, not the guard: it says nothing either
+    """Something other than the guard answered, or nothing did: it says nothing either
     way, and the next probe reads the route again."""
     async def scenario(s, base, gw, fleet):
         flaky, _ = fleet

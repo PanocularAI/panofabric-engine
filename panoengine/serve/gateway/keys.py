@@ -32,8 +32,9 @@
 # pays its tier's multiple of the prices (rewrite.py, cost.py).
 #
 # Model lists: a key pushed with `"models": [...]` (1 to 32 different served names) may
-# use only those: its requests for any other model get 403 from the gateway, and its
-# GET /v1/models lists only those (app.py). Absent: every model.
+# use only those this endpoint serves: its requests for any other model get 403 from the
+# gateway, its GET /v1/models lists only those, and its GET /metrics gets 403 too
+# (app.py). Absent: every model.
 
 from __future__ import annotations
 

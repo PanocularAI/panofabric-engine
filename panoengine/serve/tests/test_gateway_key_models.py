@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from dataclasses import dataclass, field
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from panoengine.serve.gateway import app as gateway_app
 from panoengine.serve.gateway import key_digest, parse_key_set
 from panoengine.serve.gateway.cost import Prices
 from panoengine.serve.gateway.rewrite import Rewrites
@@ -21,24 +23,32 @@ from panoengine.serve.gateway.routes import FORWARDED
 from panoengine.serve.tests.test_gateway_routing import ADMIN, _serve
 
 CHAT = "/v1/chat/completions"
+BATCH = "/v1/chat/completions/batch"
+MESSAGES = "/v1/messages"
 LEGACY = {"Authorization": "Bearer k"}   # _serve's legacy plaintext key
 BASE = {"Authorization": "Bearer kb"}       # held to the served name, "m"
 ADAPTER = {"Authorization": "Bearer ka"}    # held to the adapter, "ad"
 MADE_UP = {"Authorization": "Bearer kn"}    # held to a name nothing serves
 OPEN = {"Authorization": "Bearer ku"}       # no model list
 TEXT = {"Authorization": "Bearer kt"}       # held to names a non-string reads as
+BOTH = {"Authorization": "Bearer k2"}       # held to the served name and the adapter
+PARTLY = {"Authorization": "Bearer kp"}     # held to the adapter and a name not served
 KEY_SET = {"set_hash": "h", "keys": [
     {"key_id": "base", "sha256": key_digest("kb"), "models": ["m"]},
     {"key_id": "adapter", "sha256": key_digest("ka"), "models": ["ad"]},
     {"key_id": "made-up", "sha256": key_digest("kn"), "models": ["nothing-serves-this"]},
     {"key_id": "open", "sha256": key_digest("ku")},
     {"key_id": "text", "sha256": key_digest("kt"), "models": ["1", "True", "['m']", "{}"]},
+    {"key_id": "both", "sha256": key_digest("k2"), "models": ["m", "ad"]},
+    {"key_id": "partly", "sha256": key_digest("kp"), "models": ["ad", "other"]},
 ]}
 REFUSED = b'{"error":{"message":"This key can\'t use that model.","type":"permission_error"}}'
 USAGE = {"prompt_tokens": 7, "completion_tokens": 3}
-# vLLM's model list: the base model, and an adapter whose parent it is.
+# vLLM's model list: the base model, an adapter whose parent it is, and a model the
+# gateway does not know this endpoint serves.
 LISTED = [{"id": "m", "object": "model", "root": "/models/m", "parent": None},
-          {"id": "ad", "object": "model", "root": "/adapters/ad", "parent": "m"}]
+          {"id": "ad", "object": "model", "root": "/adapters/ad", "parent": "m"},
+          {"id": "other", "object": "model", "root": "/models/other", "parent": None}]
 POSTS = sorted(path for method, path in FORWARDED if method == "POST")
 
 
@@ -67,14 +77,15 @@ def _backend(name: str, seen: Seen) -> web.Application:
         seen.got.append((name, request.path, await request.read()))
         return web.json_response({"choices": [], "usage": USAGE})
 
-    app = web.Application()
+    app = web.Application(client_max_size=64 * 1024 * 1024)
     app.add_routes([web.get("/health", health), web.get("/v1/models", models),
                     web.post("/{path:.*}", answer)])
     return app
 
 
-def _with(scenario, *, small: bool = False, **gateway_kw) -> None:
-    """Run `scenario(s, base, gw, seen)` against a gateway (served name "m", adapter "ad",
+def _with(scenario, *, small: bool = False, adapters: frozenset[str] = frozenset({"ad"}),
+          **gateway_kw) -> None:
+    """Run `scenario(s, base, gw, seen)` against a gateway (served name "m", `adapters`,
     keys KEY_SET plus the legacy "k") over a fake backend, and with `small` a small
     model's too (model routing)."""
     seen = Seen()
@@ -89,7 +100,7 @@ def _with(scenario, *, small: bool = False, **gateway_kw) -> None:
         try:
             await _serve(lambda s, base, gw, fleet: scenario(s, base, gw, seen), [],
                          extra=urls[:1], key_set=KEY_SET,
-                         rewrites=Rewrites(adapters=frozenset({"ad"})), **gateway_kw)
+                         rewrites=Rewrites(adapters=adapters), **gateway_kw)
         finally:
             for server in servers:
                 await server.close()
@@ -223,6 +234,18 @@ def test_a_model_that_is_not_a_listed_name_is_refused(model):
             assert await _post(s, base, {"model": model}, key) == (403, REFUSED)
         assert seen.got == []
 
+    _with(scenario, adapters=frozenset({"ad", "1", "True", "['m']", "{}"}))
+
+
+def test_a_listed_name_this_endpoint_does_not_serve_is_refused_here():
+    """It would reach vLLM, whose 404 names the models this endpoint serves."""
+    async def scenario(s, base, gw, seen):
+        assert await _post(s, base, {"model": "other"}, PARTLY) == (403, REFUSED)
+        assert await _post(s, base, {"model": "nothing-serves-this"}, MADE_UP) \
+            == (403, REFUSED)
+        assert seen.got == []
+        assert (await _post(s, base, {"model": "ad"}, PARTLY))[0] == 200
+
     _with(scenario)
 
 
@@ -310,6 +333,143 @@ def test_a_refused_request_is_counted_but_never_metered():
     _with(scenario)
 
 
+# A part vLLM renders by its other keys, whatever its type, that would run adapter "ad".
+SMUGGLED = {"type": "input_ad", "uuid": "u", "tool_reference": True, "name": "x"}
+HI = {"type": "text", "text": "hi"}
+
+
+def _chat(*parts: dict, **fields) -> dict:
+    return {"model": "m", "messages": [{"role": "user", "content": [*parts, HI]}], **fields}
+
+
+PART_TYPED = {
+    "chat": (CHAT, _chat(SMUGGLED)),
+    "chat, a type up to its _": (CHAT, _chat({"type": "ad_anything", "uuid": "u"})),
+    "chat naming no model": (CHAT, {"messages": [{"role": "user", "content": [SMUGGLED]}]}),
+    "chat, an assistant's part": (CHAT, {"model": "m", "messages": [
+        {"role": "user", "content": "hi"}, {"role": "assistant", "content": [SMUGGLED]}]}),
+    "batched chat": (BATCH, {"model": "m", "messages": [
+        [{"role": "user", "content": "hi"}], [{"role": "user", "content": [SMUGGLED]}]]}),
+    "messages": (MESSAGES, {"model": "m", "max_tokens": 1, "messages": [
+        {"role": "user", "content": [SMUGGLED]}]}),
+}
+
+
+@pytest.mark.parametrize(("path", "body"), PART_TYPED.values(), ids=PART_TYPED.keys())
+def test_a_part_typed_like_an_adapter_the_key_may_not_use_is_refused(path, body):
+    """vLLM runs an adapter named like a content part's type for a request that names
+    the base model."""
+    async def scenario(s, base, gw, seen):
+        assert await _post(s, base, body, BASE, path=path) == (403, REFUSED)
+        assert seen.got == []
+        assert gw.num_model_refused == 1
+        assert _rows(gw) == {}
+
+    _with(scenario)
+
+
+MESSAGES_AS_CHAT = {
+    "an image": ("image", {"type": "image", "source": {"type": "url", "url": "u"}}),
+    "a tool result's text": ("text", {"type": "tool_result", "tool_use_id": "t",
+                                       "content": "ok"}),
+    "a tool result's image": ("image", {"type": "tool_result", "tool_use_id": "t",
+                                         "content": [{"type": "image", "source": {}}]}),
+    "a tool result's reference": ("tool", {"type": "tool_result", "tool_use_id": "t",
+                                            "content": [{"type": "tool_reference",
+                                                         "name": "x"}]}),
+}
+
+
+@pytest.mark.parametrize(("adapter", "block"), MESSAGES_AS_CHAT.values(),
+                         ids=MESSAGES_AS_CHAT.keys())
+def test_a_messages_block_is_typed_as_the_chat_parts_vllm_makes_of_it(adapter, block):
+    async def scenario(s, base, gw, seen):
+        body = {"model": "m", "max_tokens": 1,
+                "messages": [{"role": "user", "content": [block]}]}
+        assert await _post(s, base, body, BASE, path=MESSAGES) == (403, REFUSED)
+        assert (await _post(s, base, body, BOTH, path=MESSAGES))[0] == 403   # not "ad"
+        assert seen.got == []
+
+    _with(scenario, adapters=frozenset({"ad", adapter}))
+
+
+def test_a_part_typed_like_an_adapter_the_key_may_use_goes_on():
+    async def scenario(s, base, gw, seen):
+        for path, body in PART_TYPED.values():
+            assert (await _post(s, base, body, BOTH, path=path))[0] == 200
+        assert [json.loads(raw) for _, _, raw in seen.got] == [
+            body for _, body in PART_TYPED.values()]
+
+    _with(scenario)
+
+
+def test_a_request_naming_its_adapter_is_not_typed_by_its_parts():
+    """vLLM runs the adapter a request names, whatever its parts."""
+    async def scenario(s, base, gw, seen):
+        body = _chat({"type": "input_image", "uuid": "u"}, model="ad")
+        assert (await _post(s, base, body, ADAPTER))[0] == 200
+
+    _with(scenario, adapters=frozenset({"ad", "image"}))
+
+
+@pytest.mark.parametrize("parts", [
+    [{"type": "image_url", "image_url": {"url": "u"}}, {"type": "input_audio"}],
+    [1, "type", None, {"type": 5}, {"no": "type"}],
+], ids=["types naming no adapter", "parts that are not typed objects"])
+def test_parts_naming_no_adapter_go_on(parts):
+    async def scenario(s, base, gw, seen):
+        body = {"model": "m", "messages": [{"role": "user", "content": parts},
+                                           {"role": "user", "content": {"type": "ad"}}]}
+        assert (await _post(s, base, body, BASE))[0] == 200
+
+    _with(scenario)
+
+
+@pytest.mark.parametrize("path", sorted(set(POSTS) - {CHAT, BATCH, MESSAGES}))
+def test_only_the_routes_vllm_types_by_part_are_checked_for_it(path):
+    """Responses, the tokenizer routes, pooling and decisions never pick an adapter by a
+    part's type."""
+    async def scenario(s, base, gw, seen):
+        assert (await _post(s, base, _chat(SMUGGLED), BASE, path=path))[0] == 200
+
+    _with(scenario)
+
+
+def test_keys_with_no_model_list_send_a_part_typed_like_an_adapter_as_before():
+    async def scenario(s, base, gw, seen):
+        for key in (ADMIN, OPEN, LEGACY):
+            assert (await _post(s, base, _chat(SMUGGLED), key))[0] == 200
+        assert len(seen.got) == 3
+
+    _with(scenario)
+
+
+def test_a_big_body_from_a_held_key_is_parsed_off_the_event_loop(monkeypatch):
+    on_loop: list[bool] = []
+    parse = gateway_app._parse_naming_model
+
+    def watched(body):
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        return parse(body)
+
+    monkeypatch.setattr(gateway_app, "_parse_naming_model", watched)
+    pad = {"type": "text", "text": "x" * (gateway_app._THREAD_BODY + 1)}
+    deep = gateway_app._THREAD_BODY
+
+    async def scenario(s, base, gw, seen):
+        assert (await _post(s, base, _chat(pad), BASE))[0] == 200
+        assert await _post(s, base, _chat(pad, model="ad"), BASE) == (403, REFUSED)
+        assert (await _post(s, base, None, BASE, raw=b'{"model":"m","model":"m","x":"'
+                            + b"x" * deep + b'"}'))[0] == 400
+        assert (await _post(s, base, _chat(), BASE))[0] == 200
+        status, body = await _post(s, base, None, BASE, raw=b"[" * deep + b"]" * deep)
+        assert (status, json.loads(body)["error"]["type"]) == (400, "invalid_request_error")
+        assert len(seen.got) == 2
+        assert on_loop == [False, False, False, True, False]
+
+    _with(scenario)
+
+
 def test_model_routing_holds_a_key_to_its_models_the_same_way():
     """Routing picks a fleet by the request, not its model: a refused request reaches
     neither fleet, an allowed one is routed as usual."""
@@ -328,17 +488,38 @@ def test_model_routing_holds_a_key_to_its_models_the_same_way():
 # ------------------------------------------------------------- model lists -- #
 
 
+BASE_ENTRY = {"id": "m", "object": "model", "root": "m", "parent": None}
+ADAPTER_ENTRY = {"id": "ad", "object": "model", "root": "ad", "parent": None}
+
+
 @pytest.mark.parametrize("prices", [None, Prices(input=0.2, output=0.6, cached_input=0.2)],
                          ids=["no prices", "priced"])
-def test_a_held_keys_model_list_shows_only_its_models(prices):
-    """Priced answers are read whole too: the filtered list is what gets read."""
+def test_a_held_keys_model_list_shows_only_its_models_this_endpoint_serves(prices):
+    """Each entry's root is its own name (an adapter's is where it was loaded from), and
+    its parent only one the key may use. "other" is listed by the backend, but not served
+    here as far as the gateway knows. Priced answers are read whole too: the filtered
+    list is what gets read."""
     async def scenario(s, base, gw, seen):
-        assert await _listed(s, base, BASE) == (200, {"object": "list", "data": LISTED[:1]})
-        assert await _listed(s, base, ADAPTER) == (200, {"object": "list",
-                                                        "data": LISTED[1:]})
-        assert await _listed(s, base, MADE_UP) == (200, {"object": "list", "data": []})
+        for key, data in [(BASE, [BASE_ENTRY]), (ADAPTER, [ADAPTER_ENTRY]),
+                          (PARTLY, [ADAPTER_ENTRY]), (MADE_UP, []),
+                          (BOTH, [BASE_ENTRY, {**ADAPTER_ENTRY, "parent": "m"}])]:
+            assert await _listed(s, base, key) == (200, {"object": "list", "data": data})
 
     _with(scenario, prices=prices)
+
+
+def test_a_held_key_may_not_read_the_metrics():
+    """They name the served model and the adapters running."""
+    async def scenario(s, base, gw, seen):
+        for key in (BASE, ADAPTER):
+            async with s.get(f"{base}/metrics", headers=key) as r:
+                assert (r.status, await r.read()) == (403, REFUSED)
+        for key in (ADMIN, OPEN, LEGACY):
+            async with s.get(f"{base}/metrics", headers=key) as r:
+                assert r.status == 200
+        assert gw.num_model_refused == 2
+
+    _with(scenario)
 
 
 def test_keys_with_no_model_list_see_the_model_list_as_it_came():

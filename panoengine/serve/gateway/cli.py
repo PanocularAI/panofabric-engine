@@ -14,6 +14,9 @@
 # through the tether (tls.py); both modes may be on at once.
 # With PANOFABRIC_GATEWAY_CAPTURE_DIR set, trace capture can be turned on (capture.py): a
 # directory, absolute or relative to the working directory.
+# PANOFABRIC_GATEWAY_UPSTREAM_KEYS_PREVIOUS: the upstream keys of the gateways this one
+# replaces, a JSON list of at most 3, newest first; the replicas are switched to this
+# gateway's own key before it routes to them (app.py). An empty list is as unset.
 
 from __future__ import annotations
 
@@ -57,6 +60,7 @@ from panoengine.serve.gateway.tls import (
 )
 from panoengine.serve.tether.agent import Config as TetherConfig
 from panoengine.serve.tether.agent import config_from as tether_config_from
+from panoengine.serve.upstream_guard import usable_key
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +75,7 @@ _SMALL_BYTES_ENV = "PANOFABRIC_GATEWAY_SMALL_MAX_BYTES"
 _SMALL_BYTES = 16384
 _FIRST_TOKEN_ENV = "PANOFABRIC_GATEWAY_GOODPUT_FIRST_TOKEN_MS"
 _TOKEN_ENV = "PANOFABRIC_GATEWAY_GOODPUT_TOKEN_MS"
+_PREVIOUS_KEYS_ENV = "PANOFABRIC_GATEWAY_UPSTREAM_KEYS_PREVIOUS"
 
 
 def _setting(env: Mapping[str, str], name: str, flag_value: str, flag: str) -> tuple[str, str]:
@@ -98,6 +103,28 @@ def _load_by(p: argparse.ArgumentParser, args: argparse.Namespace,
     if mode == "size":
         return "size"
     p.error(f"{where} must be requests or size, not {mode!r}")
+
+
+def _previous_keys(p: argparse.ArgumentParser, env: Mapping[str, str],
+                   upstream_key: str) -> tuple[str, ...]:
+    """The earlier gateways' upstream keys (empty: none). Exits on a value that is not
+    a JSON list of at most 3 keys the replicas' guard takes, or, with keys, when this
+    gateway's own key is not one (the replicas switch to it). Never says what a key
+    is."""
+    raw = env.get(_PREVIOUS_KEYS_ENV, "")
+    if not raw:
+        return ()
+    try:
+        keys = json.loads(raw)
+    except (ValueError, RecursionError):
+        keys = None
+    if not (isinstance(keys, list) and len(keys) <= 3 and all(map(usable_key, keys))):
+        p.error(f"{_PREVIOUS_KEYS_ENV} must be a JSON list of at most 3 upstream keys, "
+                "each 32 to 512 visible ASCII characters")
+    if keys and not usable_key(upstream_key):
+        p.error(f"{_PREVIOUS_KEYS_ENV} needs an upstream key of 32 to 512 visible ASCII "
+                "characters (PANOFABRIC_GATEWAY_UPSTREAM_KEY): the replicas switch to it")
+    return tuple(keys)
 
 
 def _slo(p: argparse.ArgumentParser, args: argparse.Namespace,
@@ -297,6 +324,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
     admin_token = env.get("PANOFABRIC_GATEWAY_ADMIN_TOKEN",
                                  args.admin_token)
     key_set_env = env.get("PANOFABRIC_GATEWAY_KEY_SET", "")
+    upstream_key = env.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY", args.upstream_key)
     gw = Gateway(
         [t for t in args.targets.split(",") if t.strip()],
         api_keys=[k for k in api_keys.split(",") if k.strip()],
@@ -304,8 +332,8 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         auth_required=(args.auth_required
                        or env.get("PANOFABRIC_GATEWAY_AUTH_REQUIRED") == "1"),
         admin_token=admin_token,
-        upstream_key=env.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY",
-                                    args.upstream_key),
+        upstream_key=upstream_key,
+        previous_upstream_keys=_previous_keys(p, env, upstream_key),
         served_name=args.served_name,
         max_inflight=int(env.get("PANOFABRIC_GATEWAY_MAX_INFLIGHT")
                          or args.max_inflight_per_target),

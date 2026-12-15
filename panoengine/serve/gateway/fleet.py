@@ -58,6 +58,19 @@
 # better than none: the last healthy target is never held (it is, on a later probe,
 # once another healthy one is there), and should every healthy target left be held,
 # they take requests again, nothing ended at their deadline.
+#
+# Upstream keys (serve/upstream_guard.py): each probe of a fleet that checks keys also
+# reads the target's open GET /panoengine/upstream-key; a 200 `{"switch": true}` makes
+# it `switchable`. A gateway that replaces another, given the earlier gateways' keys
+# (newest first), routes to a target only once it is KEYED: once a PUT of the route
+# with body `{"key": <its own key>}` got a 204, authorized first by its own key (the
+# target already switched), then by each earlier key in turn. A target that refuses
+# them all stays out of rotation and is tried again with backoff (doubling from the
+# probe interval to 60 s). A 401 to this gateway's key, on a request sent to a keyed
+# target or on its /gpu/health probe, unkeys it until a probe keys it again (its guard
+# restarted holding its launch key). A target that is not switchable (or whose PUT
+# got 404 or 405) is never sent a key and never keyed. Without earlier keys every
+# target counts as keyed, and nothing is sent.
 
 from __future__ import annotations
 
@@ -75,6 +88,7 @@ from typing import Literal
 import aiohttp
 
 from panoengine.serve.gateway.latency import Goodput, Kind, Latency, Slo
+from panoengine.serve.upstream_guard import SWITCH_PATH
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +98,8 @@ logger = logging.getLogger(__name__)
 _DEAD_AFTER_PROBES = 3
 _STALLED_S = 15.0
 PROBE_TIMEOUT_S = 4.0
+# The longest wait before a target that refused every key is tried again.
+_KEY_BACKOFF_MAX_S = 60.0
 
 DRAIN_S = 120.0
 # The fault codes a replica's /gpu/health may report (serve/gpu_health.py); any other
@@ -159,8 +175,18 @@ class Fleet:
                  clock: Callable[[], float],
                  probe_http: Callable[[], aiohttp.ClientSession],
                  probe_headers: dict[str, str] | None = None,
-                 load_by: LoadBy = "requests", slo: Slo = Slo()) -> None:
+                 load_by: LoadBy = "requests", slo: Slo = Slo(),
+                 check_keys: bool = False, key_with: tuple[str, ...] = ()) -> None:
         self.drain_s = drain_s
+        # Upstream keys (see the module comment): whether probes read the switch route,
+        # and the keys a target is keyed with, the first its own (empty: none).
+        self.check_keys = check_keys
+        self._key_with = key_with
+        self.switchable: dict[str, bool] = {}
+        self._holding: set[str] = set()   # keyed targets
+        self._key_wait: dict[str, float] = {}   # the last backoff, while refusing
+        self._key_after: dict[str, float] = {}   # no keying before then
+        self._no_switch: set[str] = set()   # their PUT got 404 or 405
         self._probe_headers = probe_headers or {}   # /gpu/health sits behind the key guard
         self.load_by = load_by
         self.health_interval_s = health_interval_s
@@ -257,6 +283,11 @@ class Fleet:
         """What is left of a dropped target: its requests can only hang now."""
         self._misses.pop(target, None)
         self.held.pop(target, None)
+        self.switchable.pop(target, None)
+        self._holding.discard(target)
+        self._key_wait.pop(target, None)
+        self._key_after.pop(target, None)
+        self._no_switch.discard(target)
         self._spared.discard(target)
         self.latency.forget(target)
         self.goodput.forget(target)
@@ -355,7 +386,7 @@ class Fleet:
 
     def _room(self, exclude: frozenset[str], cap: int) -> list[str]:
         """The targets pick() chooses from (see there); no side effects."""
-        pool = [t for t in self.targets if t not in exclude]
+        pool = [t for t in self.targets if t not in exclude and self.holds_key(t)]
         pool = ([t for t in pool if self.healthy[t] and t not in self.held]
                 or [t for t in pool if self.healthy[t]] or pool)
         return [t for t in pool if not cap or self.inflight[t] < cap]
@@ -426,6 +457,8 @@ class Fleet:
                 self._end_requests(t, silent_s=_STALLED_S)
             elif up and t not in self.held and (fault := await self._gpu_fault(t)):
                 self._hold(t, *fault)
+            if up and self.check_keys:
+                await self._check_key(t)
 
     async def _gpu_fault(self, target: str) -> tuple[str, str] | None:
         """The fault `target`'s /gpu/health reports, if any (see gpu_fault)."""
@@ -435,6 +468,8 @@ class Fleet:
                 timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S),
             ) as resp:
                 if resp.status != 200:
+                    if resp.status == 401:   # the route sits behind the key guard
+                        self.key_refused(target)
                     return None
                 body = b""
                 async for chunk in resp.content.iter_chunked(8192):
@@ -445,10 +480,81 @@ class Fleet:
             return None
         return gpu_fault(body)
 
+    # ------------------------- upstream keys -------------------------- #
+
+    def holds_key(self, target: str) -> bool:
+        """Whether `target` may be routed to as far as keys go (see the module comment)."""
+        return not self._key_with or target in self._holding
+
+    def key_refused(self, target: str) -> bool:
+        """`target` answered this gateway's key with 401: unkeyed until a probe keys it
+        again. Whether this fleet keys its targets (else nothing changes)."""
+        if not self._key_with:
+            return False
+        if target in self._holding:
+            self._holding.discard(target)
+            logger.warning("target %s refused this gateway's upstream key: out of "
+                           "rotation until it is keyed again", target)
+        return True
+
+    async def _check_key(self, target: str) -> None:
+        """Whether `target` can switch keys, and when it can and this fleet keys its
+        targets, key it unless it holds the key already or is waiting out a backoff."""
+        try:
+            async with self._probe_http().get(
+                f"{target}{SWITCH_PATH}", allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S),
+            ) as resp:
+                size = resp.content_length
+                can = (resp.status == 200 and size is not None and size <= 64
+                       and json.loads(await resp.read()) == {"switch": True})
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError):
+            return   # says nothing new: the last answer stands
+        if target not in self.healthy:
+            return   # dropped by a retarget meanwhile
+        can = can and target not in self._no_switch
+        self.switchable[target] = can
+        if (can and self._key_with and target not in self._holding
+                and self._clock() >= self._key_after.get(target, 0.0)):
+            await self._key(target)
+
+    async def _key(self, target: str) -> None:
+        """PUT this gateway's key to `target`, authorized by each key in turn (see the
+        module comment)."""
+        own = self._key_with[0]
+        for key in self._key_with:
+            try:
+                async with self._probe_http().put(
+                    f"{target}{SWITCH_PATH}", json={"key": own},
+                    headers={"Authorization": f"Bearer {key}"}, allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S),
+                ) as resp:
+                    status = resp.status
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                status = 0
+            if target not in self.healthy:
+                return
+            if status == 204:
+                self._holding.add(target)
+                self._key_wait.pop(target, None)
+                logger.info("target %s keyed", target)
+                return
+            if status in (404, 405):
+                self._no_switch.add(target)
+                self.switchable[target] = False
+            if status != 401:
+                break
+        last = self._key_wait.get(target)
+        wait = self._key_wait[target] = min(_KEY_BACKOFF_MAX_S,
+                                            2 * last if last else self.health_interval_s)
+        self._key_after[target] = self._clock() + wait
+        logger.warning("target %s not keyed (last answer: %s): out of rotation, tried "
+                       "again in %.0f s", target, status or "no answer", wait)
+
     def _serving_others(self, but: str | None = None) -> bool:
-        """Whether a healthy target (other than `but`) is not held."""
+        """Whether a healthy, keyed target (other than `but`) is not held."""
         return any(t != but and t not in self.held and self.healthy[t]
-                   for t in self.targets)
+                   and self.holds_key(t) for t in self.targets)
 
     def _hold(self, target: str, fault: str, detail: str) -> None:
         """Take `target` out of rotation for a GPU fault (see the module comment)."""

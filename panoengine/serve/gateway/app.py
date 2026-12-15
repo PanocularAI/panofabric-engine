@@ -19,6 +19,13 @@
 # GET /gateway/health has the per-target detail, including backend addresses, so
 # it takes the admin token.
 #
+# Upstream key switch: given the earlier gateways' keys too (env
+# PANOFABRIC_GATEWAY_UPSTREAM_KEYS_PREVIOUS), a gateway that replaces another first
+# switches each replica's guard to its own key, which retires the old one's key there,
+# and routes to a replica only once it switched (fleet.py, serve/upstream_guard.py).
+# /gateway/health says which targets are `keyed` and which `switchable`. Only the
+# --targets are keyed, not the small model's servers or the prefill servers.
+#
 # TLS (tls.py): launched with a key and a chain, the gateway serves HTTPS from its first
 # bind and takes a newer chain for the same key on PUT /gateway/tls/chain (admin token);
 # launched with a CA, it reaches https:// backends only if that CA signed them. Launched
@@ -242,7 +249,10 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # vLLM's structured-decisions route is forwarded and metered (routes.py)
                 "decisions",
                 # a pushed key may be held to models (keys.py, _model_refusal)
-                "key-models")
+                "key-models",
+                # replicas whose guard can switch keys are `switchable`, and with
+                # earlier gateways' keys are keyed before they are routed to (fleet.py)
+                "upstream-key-switch")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.
@@ -613,6 +623,7 @@ class Gateway:
     def __init__(self, targets: list[str], *, api_keys: list[str] | None = None,
                  key_set: dict | None = None, auth_required: bool = False,
                  admin_token: str = "", upstream_key: str = "",
+                 previous_upstream_keys: tuple[str, ...] = (),
                  served_name: str = "", health_interval_s: float = 5.0,
                  max_inflight: int = 0, drain_s: float = DRAIN_S,
                  read_timeout_s: float = READ_TIMEOUT_S, prefix_chars: int = PREFIX_CHARS,
@@ -674,7 +685,9 @@ class Gateway:
         self._last_metrics: dict[str, str] = {}
         self.fleet = Fleet(targets, drain_s=drain_s, health_interval_s=health_interval_s,
                            clock=clock, probe_http=self.probe_http, load_by=load_by,
-                           slo=slo, probe_headers=self._upstream_auth())
+                           slo=slo, probe_headers=self._upstream_auth(), check_keys=True,
+                           key_with=((upstream_key, *previous_upstream_keys)
+                                     if previous_upstream_keys else ()))
         # Model routing (model_routing.py): the small model's fleet, or None.
         self.small = (Fleet(small_targets, drain_s=drain_s,
                             health_interval_s=health_interval_s, clock=clock,
@@ -1190,7 +1203,10 @@ class Gateway:
                     flight.last_byte = self._clock()
                     out_headers = {k: v for k, v in upstream.headers.items()
                                    if k.lower() not in _DROPPED_HEADERS}
-                    if retries_left and upstream.status in _RETRY_STATUSES:
+                    # A replica refusing a keying gateway's key holds an older one:
+                    # unkeyed (fleet.py), and the request may go to another.
+                    refused = upstream.status == 401 and fleet.key_refused(target)
+                    if retries_left and (upstream.status in _RETRY_STATUSES or refused):
                         logger.warning("target %s answered %d", target, upstream.status)
                         kept = await _read_up_to(upstream.content, _FAILED_BODY_LIMIT,
                                                  _FAILED_BODY_S)
@@ -1323,6 +1339,8 @@ class Gateway:
                             "drain_reason": held.fault if (held := fleet.held.get(t))
                             else None,
                             "weight": fleet.weights.get(t, 1.0),
+                            "keyed": fleet.holds_key(t),
+                            "switchable": fleet.switchable.get(t, False),
                             "latency": fleet.latency.report(t),
                             "goodput": fleet.goodput.report(t)}
                         for t in [*fleet.targets, *fleet.draining]},
@@ -1354,7 +1372,7 @@ class Gateway:
         """Liveness for monitors and load balancers: no backend detail."""
         del request
         up = sum(self.fleet.healthy[t] and t not in self.fleet.held
-                 for t in self.fleet.targets)
+                 and self.fleet.holds_key(t) for t in self.fleet.targets)
         return web.json_response({"healthy_targets": up}, status=200 if up else 503)
 
     async def handle_metrics(self, request: web.Request) -> web.Response:

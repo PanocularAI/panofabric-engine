@@ -17,8 +17,7 @@ from aiohttp.test_utils import TestServer
 
 from panoengine.serve.gateway import REQUEST_ID_HEADER, Gateway
 from panoengine.serve.gateway.images import refused_image
-from panoengine.serve.gateway.routes import FORWARDED, scheduled
-from panoengine.serve.metering import parse_json
+from panoengine.serve.gateway.routes import FORWARDED
 from panoengine.serve.tests.test_gateway_routing import ADMIN, KEY, _serve
 
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(8)
@@ -296,21 +295,20 @@ def test_of_duplicate_keys_the_last_is_checked_as_vllm_reads_it(part, allowed):
         _refused(CHAT, sent)
 
 
-@pytest.mark.parametrize("path", [CHAT, "/tokenize"])
-def test_a_deeply_nested_body_gets_no_500(path):
-    """Whether this parses depends on the Python's JSON parser: a scheduled route
-    refuses what does not parse, another forwards it."""
-    depth = 5000
-    sent = (b'{"messages":' + b"[" * depth + b'{"image_url":"' + _url(ICNS).encode()
-            + b'"}' + b"]" * depth + b"}")
-    try:
-        parse_json(sent)
-        parses = True
-    except ValueError:
-        parses = False
+@pytest.mark.parametrize("depth", [5000, 100_000])
+@pytest.mark.parametrize("where", ["at-the-bottom", "beside"])
+@pytest.mark.parametrize("path", [CHAT, "/tokenize", "/v1/messages/count_tokens"])
+def test_a_deeply_nested_body_with_an_image_never_reaches_a_backend(path, where, depth):
+    """How deep the JSON parser reads depends on the Python (the image's 3.12 reads
+    5000 levels, not 10,000): an image the gateway parsed is refused, and a body it
+    could not parse is refused whole, never forwarded unchecked."""
+    part = b'{"image_url":"' + _url(ICNS).encode() + b'"}'
+    deep = b"[" * depth + (part if where == "at-the-bottom" else b"") + b"]" * depth
+    sent = b'{"messages":[{"role":"user","content":[' + (
+        part + b"]}]," if where == "beside" else b"]}],") + b'"tools":' + deep + b"}"
     status, _, got, _ = _send(path, sent)
-    assert status == (400 if parses or scheduled("POST", path) else 200)
-    assert got == ([(path, sent)] if status == 200 else [])
+    assert status == 400
+    assert got == []
 
 
 def test_the_check_walks_without_recursion():

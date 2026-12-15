@@ -5,12 +5,13 @@
 # refused cannot drift apart. Any other method and path is answered 404 by the gateway
 # itself and never reaches a backend.
 #
-# Every forwarded request from a key is metered (gateway/app.py). The routes that run
-# the model (SCHEDULED_ROUTES) also have their body read: it must be JSON (else 400),
-# it names the model the request is metered under (rewrite.py), and with priority on,
-# its priority is set (rewrite.py: by header on GENERATION_ROUTES, where the image's
-# vLLM reads X-Vllm-Priority over the body's, and in the body on BODY_PRIORITY_ROUTES,
-# where vLLM reads the body only).
+# Every forwarded request from a key is metered (gateway/app.py). A POST's body must be
+# JSON (else 400), and its inline images are checked (images.py). The routes that run
+# the model (SCHEDULED_ROUTES) also have their body read: it names the model the
+# request is metered under (rewrite.py), and with priority on, its priority is set
+# (rewrite.py: by header on GENERATION_ROUTES, where the image's vLLM reads
+# X-Vllm-Priority over the body's, and in the body on BODY_PRIORITY_ROUTES, where vLLM
+# reads the body only).
 #
 #   GENERATION_ROUTES     chat and text completions, Anthropic-style messages and
 #                         responses: the model APIs clients use. Their streams are

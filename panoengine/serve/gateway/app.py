@@ -657,17 +657,13 @@ class Gateway:
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
-        # Every POST body is parsed, for its inline images (images.py). Only a scheduled
-        # route's must parse, and only that parse (`req`) is metered, rewritten and
-        # routed on.
-        is_scheduled = scheduled(request.method, request.path)
+        # Every POST body must parse, for its inline images to be checked (images.py);
+        # only a scheduled route's parse (`req`) is metered, rewritten and routed on.
         try:
             parsed = parse_json(body) if request.method == "POST" else None
         except ValueError:
-            if is_scheduled:
-                return self._refused(counts_for(self.served_name), self._unreadable())
-            parsed = None   # another route's body goes on as sent
-        req = parsed if is_scheduled else None
+            return self._refused(counts_for(self.served_name), self._unreadable())
+        req = parsed if scheduled(request.method, request.path) else None
         model = self.rewrites.metered_model(req, self.served_name)
         counts = counts_for(model)
         if request.path == "/v1/responses" and isinstance(req, dict) \
@@ -774,8 +770,9 @@ class Gateway:
         return response
 
     def _unreadable(self) -> web.Response:
-        """The 400 for a generation request whose body is not JSON the gateway can
-        parse (nested too deep included): no backend could do useful work with it."""
+        """The 400 for a request whose body is not JSON the gateway can parse (nested too
+        deep included): its inline images could not be checked (images.py), and no
+        backend could do useful work with it."""
         self.num_bad_request += 1
         return web.json_response(
             {"error": {"message": "The request body is not valid JSON, or is nested "

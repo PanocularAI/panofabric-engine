@@ -10,7 +10,8 @@
 # no longer be sent. What it does not: Pillow tries vLLM's formats in list order and
 # hands bytes a reader fails on to the next one, and some readers test bytes past the
 # few an allowed magic fixes (AVIF, FLI, GBR) or test none (IM, IMT, PhotoCD, SPIDER),
-# so crafted bytes that start like an allowed image can still reach those.
+# so crafted bytes that start like an allowed image can still reach those (seen on
+# Pillow 13; IPTC and TGA test none either, but their headers rule out those bytes).
 #
 # Where vLLM (0.34) finds an image in a request body:
 #   - any object with an `image_url`: a string, or {"url": ...} (chat parts with or

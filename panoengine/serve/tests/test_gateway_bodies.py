@@ -3,9 +3,9 @@
 # Bodies the gateway cannot read the way it hopes to: a request nested past the
 # JSON parser's depth or not JSON at all, a backend's odd usage record, admin
 # pushes that are not JSON. None of them may end in a 500 from the gateway itself.
-# A generation request (chat, completions, messages, responses) whose body the
-# gateway cannot parse gets a 400, counted as a request and an error of its key;
-# on any other route the body is forwarded untouched. An admin push it cannot
+# A request whose body the gateway cannot parse gets a 400, on every route it
+# forwards a body on (its inline images could not be checked: images.py), counted as
+# a request and an error of its key. An admin push it cannot
 # parse gets a 400. So does a Responses request naming `previous_response_id`: the
 # replicas keep no responses for it to name.
 
@@ -149,7 +149,10 @@ def test_a_responses_request_naming_no_earlier_response_is_forwarded(body):
     _run(scenario, lambda: [Backend("b")])
 
 
-def test_a_body_too_deep_on_another_route_is_forwarded_untouched():
+@pytest.mark.parametrize("route", ["/tokenize", "/detokenize", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize("body", [DEEP, b"not json"])
+def test_a_body_the_gateway_cannot_parse_gets_400_on_another_route_too(route, body):
+    """Its inline images could not be checked (images.py)."""
     got: list[bytes] = []
 
     async def take(request):
@@ -160,9 +163,10 @@ def test_a_body_too_deep_on_another_route_is_forwarded_untouched():
     app.add_routes([web.post("/{path:.*}", take)])
 
     async def scenario(s, base, gw, fleet):
-        async with s.post(f"{base}/tokenize", data=DEEP, headers=KEY) as r:
-            assert r.status == 200
-        assert got == [DEEP]
+        async with s.post(f"{base}{route}", data=body, headers=KEY) as r:
+            assert r.status == 400
+            assert (await r.json())["error"]["type"] == "invalid_request_error"
+        assert got == []
 
     async def main():
         server = TestServer(app)

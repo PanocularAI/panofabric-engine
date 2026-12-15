@@ -25,11 +25,13 @@ BASE = {"Authorization": "Bearer kb"}       # held to the served name, "m"
 ADAPTER = {"Authorization": "Bearer ka"}    # held to the adapter, "ad"
 MADE_UP = {"Authorization": "Bearer kn"}    # held to a name nothing serves
 OPEN = {"Authorization": "Bearer ku"}       # no model list
+TEXT = {"Authorization": "Bearer kt"}       # held to names a non-string reads as
 KEY_SET = {"set_hash": "h", "keys": [
     {"key_id": "base", "sha256": key_digest("kb"), "models": ["m"]},
     {"key_id": "adapter", "sha256": key_digest("ka"), "models": ["ad"]},
     {"key_id": "made-up", "sha256": key_digest("kn"), "models": ["nothing-serves-this"]},
     {"key_id": "open", "sha256": key_digest("ku")},
+    {"key_id": "text", "sha256": key_digest("kt"), "models": ["1", "True", "['m']", "{}"]},
 ]}
 REFUSED = b'{"error":{"message":"This key can\'t use that model.","type":"permission_error"}}'
 USAGE = {"prompt_tokens": 7, "completion_tokens": 3}
@@ -210,12 +212,13 @@ def test_a_body_naming_no_model_asks_for_the_served_name(body):
     _with(scenario)
 
 
-@pytest.mark.parametrize("model", [1, True, ["m"], {"m": 1}, ""],
+@pytest.mark.parametrize("model", [1, True, ["m"], {}, ""],
                          ids=["a number", "true", "a list", "an object", "empty"])
 def test_a_model_that_is_not_a_listed_name_is_refused(model):
-    """Not the served name either: vLLM would serve "" as the base model."""
+    """Not the served name either (vLLM would serve "" as the base model), nor a listed
+    name it reads as."""
     async def scenario(s, base, gw, seen):
-        for key in (BASE, ADAPTER):
+        for key in (BASE, ADAPTER, TEXT):
             assert await _post(s, base, {"model": model}, key) == (403, REFUSED)
         assert seen.got == []
 

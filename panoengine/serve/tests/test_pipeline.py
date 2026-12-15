@@ -647,10 +647,8 @@ def test_a_stream_is_relayed_whole():
     assert asyncio.run(_relay(events)) == (200, "".join(events))
 
 
-def test_every_stage_engine_names_xgrammar_its_grammar_backend(tmp_path, monkeypatch):
-    """Every stage's engine names xgrammar, the backend its grammar warm-up selects
-    under `auto` anyway: a schema only another backend compiles is refused as
-    unsupported when the request is validated."""
+def _stage_engine_kwargs(tmp_path, monkeypatch, **stage_kw) -> dict:
+    """The kwargs a stage builds its vLLM engine with (a fake vllm.LLM)."""
     pytest.importorskip("torch")
     import json
     import sys
@@ -667,6 +665,21 @@ def test_every_stage_engine_names_xgrammar_its_grammar_backend(tmp_path, monkeyp
     (tmp_path / "config.json").write_text(json.dumps({"panofabric_stage": {
         "engine_mode": True, "layer_start": 0, "layer_end": 2,
         "num_source_layers": 2}}))
-    engine_stage.EngineStage(tmp_path, reasoning_parser="qwen3")
-    assert built[0]["structured_outputs_config"] == {"backend": "xgrammar"}
-    assert built[0]["reasoning_parser"] == "qwen3"
+    engine_stage.EngineStage(tmp_path, **stage_kw)
+    return built[0]
+
+
+def test_every_stage_engine_names_xgrammar_its_grammar_backend(tmp_path, monkeypatch):
+    """Every stage's engine names xgrammar, the backend its grammar warm-up selects
+    under `auto` anyway: a schema only another backend compiles is refused as
+    unsupported when the request is validated."""
+    kwargs = _stage_engine_kwargs(tmp_path, monkeypatch, reasoning_parser="qwen3")
+    assert kwargs["structured_outputs_config"] == {"backend": "xgrammar"}
+    assert kwargs["reasoning_parser"] == "qwen3"
+
+
+def test_every_stage_engine_refuses_image_links_and_video(tmp_path, monkeypatch):
+    """vLLM's defaults would fetch an image link from any host and take video."""
+    kwargs = _stage_engine_kwargs(tmp_path, monkeypatch)
+    assert kwargs["allowed_media_domains"] == ["links-disabled/use-data-urls"]
+    assert kwargs["limit_mm_per_prompt"] == {"video": 0}

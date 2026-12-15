@@ -2,20 +2,24 @@
 #
 # Inline images (gateway/images.py): a request with a base64 image that is not a PNG,
 # JPEG, WebP or GIF gets a 400 from the gateway, on every route it forwards, and never
-# reaches a backend; links, data URLs vLLM does not read as base64, video and audio go
-# on as sent. Each image is only as long as the check reads: its first bytes.
+# reaches a backend; so does a video/jpeg data URL with such a frame. Links, data URLs
+# vLLM does not read as base64, other video and audio go on as sent, and so does what
+# vLLM never decodes (tools, output formats, a tool_use block's input). Each image is
+# only as long as the check reads: its first bytes.
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
+import threading
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from panoengine.serve.gateway import REQUEST_ID_HEADER, Gateway
+from panoengine.serve.gateway import app as gateway_app
 from panoengine.serve.gateway.images import refused_image
 from panoengine.serve.gateway.routes import FORWARDED
 from panoengine.serve.tests.test_gateway_routing import ADMIN, KEY, _serve
@@ -29,7 +33,11 @@ ICNS = b"icns\x00\x00\x00\x20ic07" + bytes(8)
 BMP = b"BM" + bytes(20)
 TIFF = b"II*\x00" + bytes(16)
 ALLOWED = {"png": PNG, "jpeg": JPEG, "gif87a": GIF87, "gif89a": GIF89, "webp": WEBP}
-REFUSED = {"icns": ICNS, "bmp": BMP, "tiff": TIFF}
+REFUSED = {"icns": ICNS, "bmp": BMP, "tiff": TIFF,
+           # each allowed magic, whole: a near miss is refused
+           "png-first-4": b"\x89PNGjunk" + bytes(12),
+           "ff-d8-00": b"\xff\xd8\x00\xe0" + bytes(16),
+           "riff-wave": b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(8)}
 
 CHAT = "/v1/chat/completions"
 
@@ -50,6 +58,16 @@ def _chat(*parts: object) -> dict:
 def _messages(*blocks: object) -> dict:
     return {"model": "m", "max_tokens": 8,
             "messages": [{"role": "user", "content": list(blocks)}]}
+
+
+def _frames(*frames: bytes | str, media_type: str = "video/jpeg") -> str:
+    """A video as vLLM takes a sequence of frames: base64 images, comma-separated."""
+    return f"data:{media_type};base64," + ",".join(
+        f if isinstance(f, str) else _b64(f) for f in frames)
+
+
+def _image_part(image: bytes) -> dict:
+    return {"type": "image_url", "image_url": {"url": _url(image)}}
 
 
 def _source(image: bytes, kind: str = "base64", media_type: str = "image/png") -> dict:
@@ -79,6 +97,21 @@ SHAPES = {
         _messages({"type": "tool_result", "tool_use_id": "t1", "content": [
             {"type": "text", "text": "the screenshot"}, _source(i)]}),
         "source"),
+    "score": lambda i: ("/score", {"model": "m", "data_1": "What is in this picture?",
+                                   "data_2": {"content": [_image_part(i)]}}, "image_url"),
+    "rerank": lambda i: ("/rerank", {"model": "m", "query": "a cat",
+                                     "documents": {"content": [_image_part(i)]}},
+                         "image_url"),
+    # a video as frames: the second is `image`
+    "video-frames": lambda i: (CHAT, _chat({"type": "video_url",
+                                            "video_url": {"url": _frames(JPEG, i)}}),
+                               "video_url"),
+    "video-frames-untyped": lambda i: (CHAT, _chat({"video_url": {"url": _frames(JPEG, i)}}),
+                                       "video_url"),
+    # with a uuid vLLM reads the part as if it had no type
+    "video-frames-uuid": lambda i: (CHAT, _chat({"type": "video_url", "uuid": "v1",
+                                                 "video_url": _frames(JPEG, i)}),
+                                    "video_url"),
 }
 
 
@@ -93,7 +126,7 @@ def _send(path: str, sent: bytes | dict) -> tuple[int, dict, list[tuple[str, byt
         got.append((request.path, await request.read()))
         return web.json_response({"ok": True})
 
-    app = web.Application()
+    app = web.Application(client_max_size=64 * 1024 * 1024)   # as big as the gateway takes
     app.add_routes([web.post("/{path:.*}", take)])
 
     async def scenario(s, base, gw, fleet):
@@ -201,6 +234,45 @@ def test_every_forwarded_route_is_checked(path):
     _passes(path, _on(path, PNG))
 
 
+@pytest.mark.parametrize("path", POST_ROUTES)
+def test_every_forwarded_route_checks_video_frames(path):
+    _refused(path, SHAPES["video-frames"](ICNS)[1], "video_url")
+    _passes(path, SHAPES["video-frames"](JPEG)[1])
+
+
+# What vLLM never decodes: an SVG (refused anywhere it would be) in each.
+SVG = "data:image/svg+xml;base64," + _b64(b'<svg xmlns="http://www.w3.org/2000/svg"/>')
+EXAMPLE = {"examples": [{"image_url": SVG}]}
+NOT_READ = {
+    "tools": [{"type": "function", "function": {"name": "draw", "parameters": EXAMPLE}}],
+    "tool_choice": {"type": "function", "function": {"name": "draw"}, "image_url": SVG},
+    "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": EXAMPLE}},
+    "metadata": {"image_url": SVG},
+    "structured_outputs": {"json": EXAMPLE},
+    "guided_json": EXAMPLE,
+}
+
+
+@pytest.mark.parametrize("member", NOT_READ)
+def test_a_member_vllm_never_decodes_images_from_is_not_checked(member):
+    _passes(CHAT, {**_chat(), member: NOT_READ[member]})
+    _refused(CHAT, {**_chat(_image_part(ICNS)), member: NOT_READ[member]})
+
+
+@pytest.mark.parametrize("kind", ["tool_use", "server_tool_use"])
+def test_a_tool_use_blocks_input_is_not_checked(kind):
+    """An agent replays it every turn: refusing it would end the conversation."""
+    use = {"type": kind, "id": "t1", "name": "draw", "input": {"image_url": SVG}}
+    sent = {"model": "m", "max_tokens": 8, "messages": [
+        {"role": "user", "content": "Draw a box."},
+        {"role": "assistant", "content": [use]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                      "content": "done"}]}]}
+    _passes("/v1/messages", sent)
+    sent["messages"][2]["content"].append(_source(ICNS))
+    _refused("/v1/messages", sent, "source")
+
+
 @pytest.mark.parametrize(("image", "media_type", "allowed"), [
     (ICNS, "image/png", False),   # vLLM opens the bytes whatever the type says
     (PNG, "text/plain", True),
@@ -248,7 +320,8 @@ def test_a_payload_too_short_or_not_strict_base64_is_refused(payload):
     {"type": "image_url", "image_url": {"url": "data:image/png;base64" + _b64(ICNS)}},
     {"type": "image_url", "image_url": {"url": " data:image/png;base64," + _b64(ICNS)}},
     # not images
-    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64," + _b64(ICNS)}},
+    {"type": "video_url", "video_url": {"url": _frames(ICNS, media_type="video/mp4")}},
+    {"type": "video_url", "video_url": {"url": _frames(ICNS, media_type="video/webm")}},
     {"type": "input_audio", "input_audio": {"data": _b64(ICNS), "format": "wav"}},
     {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64," + _b64(ICNS)}},
     # malformed: left to vLLM
@@ -256,9 +329,40 @@ def test_a_payload_too_short_or_not_strict_base64_is_refused(payload):
     {"type": "image_url", "image_url": None},
     {"type": "image_url", "image_url": 7},
 ], ids=["https", "http", "file", "no-base64", "BASE64", "no-semicolon", "no-comma",
-        "leading-space", "video", "input-audio", "audio-url", "no-url", "null", "number"])
+        "leading-space", "video-mp4", "video-webm", "input-audio", "audio-url", "no-url",
+        "null", "number"])
 def test_what_is_not_an_inline_image_goes_on_as_sent(part):
     _passes(CHAT, _chat(part))
+
+
+@pytest.mark.parametrize(("frames", "allowed"), [
+    ((PNG, ICNS), False),
+    ((ICNS, JPEG), False),
+    ((JPEG, ""), False),   # an empty frame
+    ((JPEG,), True),
+    ((JPEG, JPEG, JPEG), True),
+    ((PNG, GIF89, WEBP), True),
+])
+def test_every_frame_of_a_video_is_checked(frames, allowed):
+    sent = _chat({"type": "video_url", "video_url": {"url": _frames(*frames)}})
+    if allowed:
+        _passes(CHAT, sent)
+    else:
+        _refused(CHAT, sent, "video_url")
+
+
+@pytest.mark.parametrize("media_type", ["video/jpeg", "VIDEO/JPEG", "Video/Jpeg",
+                                        "video/jpeg;x=y", "video/jpeg;base64"])
+def test_a_frame_sequence_is_told_by_vllms_own_media_type_test(media_type):
+    """vLLM drops the parameters and compares lower-case: `;base64;base64` included."""
+    _refused(CHAT, _chat({"video_url": {"url": _frames(JPEG, ICNS, media_type=media_type)}}),
+             "video_url")
+
+
+@pytest.mark.parametrize("media_type", [" video/jpeg", "video/jpg", "image/jpeg",
+                                        "video/mp4"])
+def test_another_video_type_goes_on_as_sent(media_type):
+    _passes(CHAT, _chat({"video_url": {"url": _frames(JPEG, ICNS, media_type=media_type)}}))
 
 
 @pytest.mark.parametrize("block", [
@@ -303,12 +407,34 @@ def test_a_deeply_nested_body_with_an_image_never_reaches_a_backend(path, where,
     5000 levels, not 10,000): an image the gateway parsed is refused, and a body it
     could not parse is refused whole, never forwarded unchecked."""
     part = b'{"image_url":"' + _url(ICNS).encode() + b'"}'
-    deep = b"[" * depth + (part if where == "at-the-bottom" else b"") + b"]" * depth
-    sent = b'{"messages":[{"role":"user","content":[' + (
-        part + b"]}]," if where == "beside" else b"]}],") + b'"tools":' + deep + b"}"
+    if where == "at-the-bottom":
+        sent = b'{"messages":' + b"[" * depth + part + b"]" * depth + b"}"
+    else:   # a tool's schema nested deep, an image in the message
+        sent = (b'{"messages":[{"role":"user","content":[' + part + b']}],"tools":'
+                + b"[" * depth + b"]" * depth + b"}")
     status, _, got, _ = _send(path, sent)
     assert status == 400
     assert got == []
+
+
+def test_a_big_body_is_read_off_the_event_loop(monkeypatch):
+    """Past _THREAD_BODY a body is parsed and checked in a worker thread, still before
+    the pick; a smaller one inline."""
+    on_loop: list[bool] = []
+
+    def watched(body):
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        return refused_image(body)
+
+    monkeypatch.setattr(gateway_app, "refused_image", watched)
+    pad = {"type": "text", "text": "x" * (gateway_app._THREAD_BODY + 1)}
+    _refused(CHAT, _chat(pad, _image_part(ICNS)))
+    _passes(CHAT, _chat(pad, _image_part(PNG)))
+    _passes(CHAT, _chat(_image_part(PNG)))
+    assert on_loop == [False, False, True]
+    deep = gateway_app._THREAD_BODY
+    status, answer, got, _ = _send(CHAT, b"[" * deep + b"]" * deep)   # too deep, in a thread
+    assert (status, answer["error"]["type"], got) == (400, "invalid_request_error", [])
 
 
 def test_the_check_walks_without_recursion():

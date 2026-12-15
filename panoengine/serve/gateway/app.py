@@ -240,6 +240,12 @@ _MAX_REQUEST_ID = 128
 # headers went out before its usage was seen.
 _TEE_LIMIT = 8 * 1024 * 1024
 
+# A request body past this is parsed and checked for inline images in a worker thread:
+# a 64 MiB body takes seconds, which would hold up every other request on the event
+# loop. The parser holds the GIL, so it still pauses the loop for its share (about a
+# sixth of that); the check, in Python, gives it way. Smaller ones are read inline.
+_THREAD_BODY = 1024 * 1024
+
 
 # The routes a 404 names.
 _SERVED = ", ".join(f"{m} {p}" for m, p in sorted(FORWARDED, key=lambda r: r[1]))
@@ -279,6 +285,13 @@ def _uncapped_session(upstream_tls: ssl.SSLContext | None,
     tethered ones dialed through the tether (tls.py)."""
     return aiohttp.ClientSession(connector=aiohttp.TCPConnector(
         limit=0, ssl=upstream_tls or True, resolver=TetherResolver(tether) if tether else None))
+
+
+def _read_body(body: bytes) -> tuple[object, str | None]:
+    """(`body` parsed, the field of an inline image in it the gateway refuses or None:
+    images.py). Raises ValueError for a body that is not JSON (see parse_json)."""
+    parsed = parse_json(body)
+    return parsed, refused_image(parsed)
 
 
 async def _read_up_to(content: aiohttp.StreamReader, limit: int,
@@ -658,11 +671,15 @@ class Gateway:
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
         # Every POST body must parse, for its inline images to be checked (images.py);
-        # only a scheduled route's parse (`req`) is metered, rewritten and routed on.
-        try:
-            parsed = parse_json(body) if request.method == "POST" else None
-        except ValueError:
-            return self._refused(counts_for(self.served_name), self._unreadable())
+        # only a scheduled route's parse (`req`) is metered, rewritten and routed on. A
+        # big one is read in a thread (_THREAD_BODY): still before the pick.
+        parsed, image = None, None
+        if request.method == "POST":
+            try:
+                parsed, image = (await asyncio.to_thread(_read_body, body)
+                                 if len(body) > _THREAD_BODY else _read_body(body))
+            except ValueError:
+                return self._refused(counts_for(self.served_name), self._unreadable())
         req = parsed if scheduled(request.method, request.path) else None
         model = self.rewrites.metered_model(req, self.served_name)
         counts = counts_for(model)
@@ -672,8 +689,8 @@ class Gateway:
         if request.path in POOLING_ROUTES and isinstance(req, dict) \
                 and req.get("encoding_format", "float") not in _JSON_ENCODINGS:
             return self._refused(counts, self._unmetered_encoding())
-        if (field := refused_image(parsed)) is not None:
-            return self._refused(counts, self._not_an_image(field))
+        if image is not None:
+            return self._refused(counts, self._not_an_image(image))
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE

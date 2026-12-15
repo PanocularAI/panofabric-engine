@@ -168,6 +168,7 @@ def test_a_restarted_server_resumes_from_its_checkpoint(tmp_path):
     model = _make_model()
     server = build_server(model, checkpoint_path=path, checkpoint_every=1)
     push_pull(server.address(), model, grad_value=1.0)
+    server.wait_for_checkpoint()
     assert os.path.exists(path)
     saved = {n: p.detach().clone() for n, p in server._model.named_parameters()}
 

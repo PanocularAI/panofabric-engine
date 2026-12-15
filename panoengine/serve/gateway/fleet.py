@@ -59,9 +59,10 @@
 # once another healthy one is there), and should every healthy target left be held,
 # they take requests again, nothing ended at their deadline.
 #
-# Upstream keys (serve/upstream_guard.py): each probe of a fleet that checks keys also
-# reads the target's open GET /panoengine/upstream-key; a 200 `{"switch": true}` makes
-# it `switchable`. A gateway that replaces another, given the earlier gateways' keys
+# Upstream keys (serve/upstream_guard.py): a fleet that checks keys reads each healthy
+# target's open GET /panoengine/upstream-key until it answers, and again each time the
+# target comes back up; a 200 `{"switch": true}` makes it `switchable`, any other answer
+# not. A gateway that replaces another, given the earlier gateways' keys
 # (newest first), routes to a target only once it is KEYED: once a PUT of the route
 # with body `{"key": <its own key>}` got a 204, authorized first by its own key (the
 # target already switched), then by each earlier key in turn. A target that refuses
@@ -69,8 +70,9 @@
 # probe interval to 60 s). A 401 to this gateway's key, on a request sent to a keyed
 # target or on its /gpu/health probe, unkeys it until a probe keys it again (its guard
 # restarted holding its launch key). A target that is not switchable (or whose PUT
-# got 404 or 405) is never sent a key and never keyed. Without earlier keys every
-# target counts as keyed, and nothing is sent.
+# got 404 or 405, until it comes back up) is never sent a key. An answer that arrives
+# after its target was dropped is ignored, even if the target was listed again
+# meanwhile. Without earlier keys every target counts as keyed, and no key is sent.
 
 from __future__ import annotations
 
@@ -186,7 +188,9 @@ class Fleet:
         self._holding: set[str] = set()   # keyed targets
         self._key_wait: dict[str, float] = {}   # the last backoff, while refusing
         self._key_after: dict[str, float] = {}   # no keying before then
-        self._no_switch: set[str] = set()   # their PUT got 404 or 405
+        # Bumped each time a target is dropped (see the module comment): an int per
+        # address ever dropped.
+        self._epochs: Counter[str] = Counter()
         self._probe_headers = probe_headers or {}   # /gpu/health sits behind the key guard
         self.load_by = load_by
         self.health_interval_s = health_interval_s
@@ -287,7 +291,7 @@ class Fleet:
         self._holding.discard(target)
         self._key_wait.pop(target, None)
         self._key_after.pop(target, None)
-        self._no_switch.discard(target)
+        self._epochs[target] += 1
         self._spared.discard(target)
         self.latency.forget(target)
         self.goodput.forget(target)
@@ -447,6 +451,7 @@ class Fleet:
             # don't resurrect it, and don't abort the rest of the pass
             if t not in self.healthy:
                 continue
+            came_up = up and not self.healthy[t]
             if up != self.healthy[t]:
                 logger.info("target %s -> %s", t, "up" if up else "down")
             self.healthy[t] = up
@@ -458,7 +463,7 @@ class Fleet:
             elif up and t not in self.held and (fault := await self._gpu_fault(t)):
                 self._hold(t, *fault)
             if up and self.check_keys:
-                await self._check_key(t)
+                await self._check_key(t, ask=came_up or t not in self.switchable)
 
     async def _gpu_fault(self, target: str) -> tuple[str, str] | None:
         """The fault `target`'s /gpu/health reports, if any (see gpu_fault)."""
@@ -497,28 +502,35 @@ class Fleet:
                            "rotation until it is keyed again", target)
         return True
 
-    async def _check_key(self, target: str) -> None:
-        """Whether `target` can switch keys, and when it can and this fleet keys its
-        targets, key it unless it holds the key already or is waiting out a backoff."""
-        try:
-            async with self._probe_http().get(
-                f"{target}{SWITCH_PATH}", allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S),
-            ) as resp:
-                size = resp.content_length
-                can = (resp.status == 200 and size is not None and size <= 64
-                       and json.loads(await resp.read()) == {"switch": True})
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError):
-            return   # says nothing new: the last answer stands
-        if target not in self.healthy:
-            return   # dropped by a retarget meanwhile
-        can = can and target not in self._no_switch
-        self.switchable[target] = can
-        if (can and self._key_with and target not in self._holding
+    async def _check_key(self, target: str, *, ask: bool) -> None:
+        """With `ask`, whether `target` can switch keys (its open GET); then, when it can
+        and this fleet keys its targets, key it unless it holds the key already or is
+        waiting out a backoff."""
+        epoch = self._epochs[target]
+        if ask:
+            try:
+                async with self._probe_http().get(
+                    f"{target}{SWITCH_PATH}", allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S),
+                ) as resp:
+                    size = resp.content_length
+                    can = (resp.status == 200 and size is not None and size <= 64
+                           and json.loads(await resp.read()) == {"switch": True})
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError):
+                return   # no answer: the last one stands
+            if not self._same(target, epoch):
+                return
+            self.switchable[target] = can
+        if (self.switchable.get(target) and self._key_with
+                and target not in self._holding
                 and self._clock() >= self._key_after.get(target, 0.0)):
-            await self._key(target)
+            await self._key(target, epoch)
 
-    async def _key(self, target: str) -> None:
+    def _same(self, target: str, epoch: int) -> bool:
+        """Whether `target` is still the one that was there at `epoch` (not dropped)."""
+        return target in self.healthy and self._epochs[target] == epoch
+
+    async def _key(self, target: str, epoch: int) -> None:
         """PUT this gateway's key to `target`, authorized by each key in turn (see the
         module comment)."""
         own = self._key_with[0]
@@ -532,15 +544,14 @@ class Fleet:
                     status = resp.status
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 status = 0
-            if target not in self.healthy:
+            if not self._same(target, epoch):
                 return
             if status == 204:
                 self._holding.add(target)
                 self._key_wait.pop(target, None)
                 logger.info("target %s keyed", target)
                 return
-            if status in (404, 405):
-                self._no_switch.add(target)
+            if status in (404, 405):   # holds until it is asked again
                 self.switchable[target] = False
             if status != 401:
                 break

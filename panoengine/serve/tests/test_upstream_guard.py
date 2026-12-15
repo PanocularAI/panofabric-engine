@@ -32,12 +32,13 @@ class Replica:
 
         self.guard = UpstreamKeyGuard(app)
 
-    def call(self, scope: dict, body: bytes = b"") -> list[dict]:
-        """What the guard sent for one request with `body`."""
+    def call(self, scope: dict, body: bytes | list[bytes] = b"") -> list[dict]:
+        """What the guard sent for one request with `body` (a list: in those pieces)."""
         sent: list[dict] = []
+        pieces = list(body) if isinstance(body, list) else [body]
 
         async def receive():
-            return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.request", "body": pieces.pop(0), "more_body": bool(pieces)}
 
         async def send(message):
             sent.append(message)
@@ -195,6 +196,37 @@ def test_any_visible_ascii_key_of_32_to_512_characters_is_taken(monkeypatch, key
     replica = Replica()
     assert replica.switch(f"Bearer {KEY}", {"key": key})[0]["status"] == 204
     assert replica.status("POST", "/invocations", f"Bearer {key}") == 200
+
+
+def test_a_switch_body_may_arrive_in_pieces(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", KEY)
+    replica = Replica()
+    raw = json.dumps({"key": NEW}).encode()
+    sent = replica.call(_http("PUT", SWITCH_PATH, f"Bearer {KEY}"), [raw[:5], raw[5:9], raw[9:]])
+    assert sent[0]["status"] == 204
+    assert replica.status("POST", "/invocations", f"Bearer {NEW}") == 200
+
+
+def test_a_switch_without_the_key_is_refused_before_its_body_arrives(monkeypatch):
+    """A caller without the key cannot hold the route open by never sending a body."""
+    monkeypatch.setenv("VLLM_API_KEY", KEY)
+    guard = Replica().guard
+
+    async def main() -> list[dict]:
+        sent: list[dict] = []
+
+        async def never():
+            await asyncio.Event().wait()
+
+        async def send(message):
+            sent.append(message)
+
+        await asyncio.wait_for(guard(_http("PUT", SWITCH_PATH, "Bearer wrong"), never, send),
+                               timeout=5)
+        return sent
+
+    sent = asyncio.run(main())
+    assert (sent[0]["status"], sent[1]["body"]) == (401, DENIED)
 
 
 def test_a_switch_whose_body_arrives_after_another_switch_is_refused(monkeypatch):

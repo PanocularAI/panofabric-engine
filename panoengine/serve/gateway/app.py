@@ -23,8 +23,10 @@
 # PANOFABRIC_GATEWAY_UPSTREAM_KEYS_PREVIOUS), a gateway that replaces another first
 # switches each replica's guard to its own key, which retires the old one's key there,
 # and routes to a replica only once it switched (fleet.py, serve/upstream_guard.py).
-# /gateway/health says which targets are `keyed` and which `switchable`. Only the
-# --targets are keyed, not the small model's servers or the prefill servers.
+# /gateway/health says which targets are `keyed` and which `switchable`. A request a
+# replica refuses for that key is retried on another, else answered 503 (retry), never
+# with the replica's 401. Only the --targets are keyed (the launch refuses earlier keys
+# with small-model or prefill servers, which would keep taking those keys).
 #
 # TLS (tls.py): launched with a key and a chain, the gateway serves HTTPS from its first
 # bind and takes a newer chain for the same key on PUT /gateway/tls/chain (admin token);
@@ -1204,9 +1206,14 @@ class Gateway:
                     out_headers = {k: v for k, v in upstream.headers.items()
                                    if k.lower() not in _DROPPED_HEADERS}
                     # A replica refusing a keying gateway's key holds an older one:
-                    # unkeyed (fleet.py), and the request may go to another.
-                    refused = upstream.status == 401 and fleet.key_refused(target)
-                    if retries_left and (upstream.status in _RETRY_STATUSES or refused):
+                    # unkeyed (fleet.py), and the request may go to another. The client
+                    # is not told its own key failed: a 503 it may retry.
+                    if upstream.status == 401 and fleet.key_refused(target):
+                        if counts is not None and not retries_left:
+                            counts.errors += 1
+                        failed = self._rekeying(target)
+                        return failed if retries_left else failed.response()
+                    if retries_left and upstream.status in _RETRY_STATUSES:
                         logger.warning("target %s answered %d", target, upstream.status)
                         kept = await _read_up_to(upstream.content, _FAILED_BODY_LIMIT,
                                                  _FAILED_BODY_S)
@@ -1274,6 +1281,13 @@ class Gateway:
 
     def _unavailable(self, target: str) -> str:
         return f"replica {self.replica_label(target)} unavailable"
+
+    def _rekeying(self, target: str) -> _Failed:
+        """The answer for a request `target` refused for this gateway's upstream key."""
+        body = json.dumps({"error": f"replica {self.replica_label(target)} is switching "
+                                    "keys; retry shortly"}).encode()
+        return _Failed(503, {"Content-Type": "application/json",
+                             "Retry-After": str(_RETRY_AFTER_S)}, body)
 
     async def _chunks(self, upstream: aiohttp.ClientResponse, flight: InFlight,
                       kind: Kind | None, fleet: Fleet) -> AsyncIterator[bytes]:
@@ -1566,7 +1580,8 @@ class Gateway:
             body = await probe_body(request)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        live = [t for t in self.fleet.targets if self.fleet.healthy.get(t)]
+        live = [t for t in self.fleet.targets
+                if self.fleet.healthy.get(t) and self.fleet.holds_key(t)]
         headers = ({"Authorization": f"Bearer {self.upstream_key}"}
                    if self.upstream_key else {})
         replies = await probe_targets(self.probe_http(), live, body, headers)

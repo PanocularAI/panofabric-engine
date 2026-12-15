@@ -6,22 +6,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
+import aiohttp
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 
+from panoengine.serve.gateway.app import app_runner
 from panoengine.serve.gateway.cli import launch_from
 from panoengine.serve.tests.test_gateway_gpu_health import GpuBackend, _sick
+from panoengine.serve.tests.test_gateway_probe import BODY, _probe
 from panoengine.serve.tests.test_gateway_routing import (
     Backend,
     Clock,
     _chat,
     _health,
     _run,
+    _until,
 )
-from panoengine.serve.upstream_guard import SWITCH_PATH
+from panoengine.serve.upstream_guard import SWITCH_PATH, UpstreamKeyGuard
 
 NEW = "upstream-key-of-this-gateway-" + "1" * 20   # this gateway's own
 OLD = "upstream-key-of-the-last-one-" + "2" * 20   # the gateway it replaces
@@ -35,14 +41,19 @@ class GuardedBackend(Backend):
     switches to the key named by a PUT of the switch route authorized by it, and
     refuses anything else without it but its open GETs. `switchable` False: a guard
     from before switching, to which the switch route is any other route; `put_status`
-    set: the PUT gets that answer instead. Keeps the bearer of each PUT."""
+    set: the PUT gets that answer instead. Counts the GETs of the switch route and keeps
+    the bearer of each PUT; each waits for its method's gate before it is answered."""
 
     def __init__(self, name: str, key: str, *, switchable: bool = True,
                  put_status: int | None = None) -> None:
         self.key = key
         self.switchable = switchable
         self.put_status = put_status
+        self.gets = 0
         self.puts: list[str | None] = []
+        self.gates = {"GET": asyncio.Event(), "PUT": asyncio.Event()}
+        for gate in self.gates.values():
+            gate.set()
         super().__init__(name)
 
     def _app(self) -> web.Application:
@@ -54,10 +65,13 @@ class GuardedBackend(Backend):
             if request.method == "GET" and request.path in ("/health", "/metrics"):
                 return await handler(request)
             if switch and request.method == "GET":
+                self.gets += 1
+                await self.gates["GET"].wait()
                 return web.json_response({"switch": True})
             auth = request.headers.get("Authorization")
             if request.path == SWITCH_PATH and request.method == "PUT":
                 self.puts.append(auth)
+                await self.gates["PUT"].wait()
                 if self.put_status is not None:
                     return web.Response(status=self.put_status)
             if auth != f"Bearer {self.key}":
@@ -294,6 +308,83 @@ def test_a_gpu_fault_on_the_only_keyed_target_does_not_hold_it():
          upstream_key=NEW, previous_upstream_keys=(OLD,))
 
 
+def test_a_request_every_replica_refuses_for_the_key_gets_a_503_to_retry():
+    """Not the replica's 401: the client's own key is fine, and SDKs read a 401 as final."""
+    async def scenario(s, base, gw, fleet):
+        await gw.probe_once()
+        for b in fleet:
+            b.key = OLD   # every guard restarted on its launch key
+        status, body, headers = await _chat(s, base)
+        tried = min(len(fleet), 3)   # retried twice at most, as ever
+        assert (status, gw.num_retries) == (503, tried - 1)
+        assert body["error"].endswith("is switching keys; retry shortly")
+        assert headers["Retry-After"] == "1"
+        assert gw.meter.snapshot()["counters"][0]["errors"] == 1
+        keyed = [k for k, _ in _targets(await _health(s, base)).values()]
+        assert keyed.count(False) == tried
+        await gw.probe_once()
+        assert (await _chat(s, base))[0] == 200
+
+    for n in (1, 4):   # one: no other to try; four: the third try answers it
+        _run(scenario, lambda: [GuardedBackend(str(i), OLD) for i in range(n)],
+             upstream_key=NEW, previous_upstream_keys=(OLD,))
+
+
+def test_the_switch_route_is_read_once_and_again_when_the_target_comes_back_up():
+    async def scenario(s, base, gw, fleet):
+        (a,) = fleet
+        for _ in range(3):
+            await gw.probe_once()
+        assert a.gets == 1
+        a.health_status = 503
+        await gw.probe_once()
+        a.health_status = 200
+        await gw.probe_once()
+        await gw.probe_once()
+        assert a.gets == 2
+
+    for keys in ((), (OLD,)):
+        _run(scenario, lambda: [GuardedBackend("a", NEW)], upstream_key=NEW,
+             previous_upstream_keys=keys)
+
+
+@pytest.mark.parametrize("stalls", ["get", "put"])
+def test_an_answer_for_a_target_dropped_meanwhile_is_ignored(stalls):
+    """A replica at the same address listed again is asked afresh: the old one's 405
+    (or its switch route's answer) says nothing about it."""
+    async def scenario(s, base, gw, fleet):
+        a, b = fleet
+        if stalls == "put":
+            a.put_status = 405
+        a.gates[stalls.upper()].clear()
+        probing = asyncio.ensure_future(gw.probe_once())
+        await _until(lambda: (a.gets if stalls == "get" else len(a.puts)) == 1)
+        gw.retarget([b.url])
+        gw.retarget([a.url, b.url])
+        gw.healthy[a.url] = True
+        a.switchable, a.put_status = stalls == "put", None   # the replica there now
+        a.gates[stalls.upper()].set()
+        await probing
+        assert _targets(await _health(s, base))[a.url] == (False, False)
+        await gw.probe_once()
+        assert _targets(await _health(s, base))[a.url] == (
+            (True, True) if stalls == "put" else (False, False))
+
+    _run(scenario, lambda: [GuardedBackend("a", OLD), GuardedBackend("b", OLD)],
+         upstream_key=NEW, previous_upstream_keys=(OLD,))
+
+
+def test_a_probe_chat_goes_only_to_keyed_targets():
+    async def scenario(s, base, gw, fleet):
+        _, good = fleet
+        await gw.probe_once()
+        status, got = await _probe(s, base, BODY)
+        assert (status, list(got["replies"])) == (200, [good.url])
+
+    _run(scenario, lambda: [GuardedBackend("stray", STRAY), GuardedBackend("good", OLD)],
+         upstream_key=NEW, previous_upstream_keys=(OLD,))
+
+
 def test_without_earlier_keys_nothing_is_keyed_and_routing_is_as_before():
     async def scenario(s, base, gw, fleet):
         guarded, plain = fleet
@@ -327,6 +418,94 @@ def test_a_draining_target_shows_its_key_state():
          upstream_key=NEW, previous_upstream_keys=(OLD,))
 
 
+# ------------------------------------------------- the real guard, served -- #
+
+LAUNCH = "launch-key-of-the-replica-" + "5" * 20   # its VLLM_API_KEY
+
+
+async def _vllm_like(scope, receive, send) -> None:
+    """vLLM's own check (entrypoints/serve/middleware/authenticate.py): its API prefixes
+    need `Authorization: Bearer <launch key>`, the first such header."""
+    auth = next((v for k, v in scope["headers"] if k == b"authorization"), b"")
+    if scope["path"].startswith("/v1") and auth != f"Bearer {LAUNCH}".encode():
+        status, body = 401, b'{"error": "Unauthorized"}'
+    elif scope["path"] in ("/health", "/v1/chat/completions"):
+        status, body = 200, b'{"backend": "real"}'
+    else:
+        status, body = 404, b'{"detail": "Not Found"}'
+    await send({"type": "http.response.start", "status": status,
+                "headers": [(b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode())]})
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _asgi_server(app) -> TestServer:
+    """`app` (ASGI) served over real sockets by aiohttp (the engine's serve install has
+    no ASGI server): each request's scope, its body in the pieces it arrives in, and the
+    app's answer as it sends it."""
+    async def handle(request: web.Request) -> web.StreamResponse:
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                 "method": request.method, "path": request.path, "root_path": "",
+                 "raw_path": request.raw_path.encode(),
+                 "query_string": request.query_string.encode(),
+                 "headers": [(k.lower(), v) for k, v in request.raw_headers]}
+        resp = web.StreamResponse()
+
+        async def receive():
+            chunk = await request.content.readany()
+            return {"type": "http.request", "body": chunk,
+                    "more_body": not request.content.at_eof()}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                resp.set_status(message["status"])
+                resp.headers.update({k.decode(): v.decode()
+                                     for k, v in message.get("headers", [])})
+                await resp.prepare(request)
+            else:
+                await resp.write(message.get("body", b""))
+                if not message.get("more_body"):
+                    await resp.write_eof()
+
+        await app(scope, receive, send)
+        return resp
+
+    served = web.Application()
+    served.router.add_route("*", "/{path:.*}", handle)
+    server = TestServer(served)
+    await server.start_server()
+    return server
+
+
+def test_the_real_guard_served_behind_the_real_gateway(monkeypatch):
+    monkeypatch.setenv("VLLM_API_KEY", LAUNCH)
+
+    async def main() -> None:
+        replica = await _asgi_server(UpstreamKeyGuard(_vllm_like))
+        url = f"http://127.0.0.1:{replica.port}"
+        env = {"PANOFABRIC_GATEWAY_API_KEYS": "k", "PANOFABRIC_GATEWAY_ADMIN_TOKEN": "adm",
+               "PANOFABRIC_GATEWAY_UPSTREAM_KEY": NEW, ENV: json.dumps([LAUNCH])}
+        gw = launch_from(["--targets", url], env).gateway
+        runner = app_runner(gw)   # its own health loop keys the replica
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            await _until(lambda: gw.fleet.holds_key(url))
+            async with aiohttp.ClientSession() as s:
+                assert (await _chat(s, base))[:2] == (200, {"backend": "real"})
+                for key, status in ((LAUNCH, 401), (NEW, 200)):
+                    async with s.post(f"{url}/v1/chat/completions", json={},
+                                      headers={"Authorization": f"Bearer {key}"}) as r:
+                        assert r.status == status
+                assert _targets(await _health(s, base)) == {url: (True, True)}
+        finally:
+            await runner.cleanup()
+            await replica.close()
+
+    asyncio.run(main())
+
+
 # --------------------------------------------------------------- launch -- #
 
 TARGETS = ["--targets", "http://127.0.0.1:1"]
@@ -340,6 +519,16 @@ def test_earlier_keys_come_from_the_environment():
         fleet = launch_from(TARGETS, {"PANOFABRIC_GATEWAY_UPSTREAM_KEY": NEW, **unset}
                             ).gateway.fleet
         assert fleet.holds_key("http://127.0.0.1:1")
+
+
+@pytest.mark.parametrize("flag", ["--small-targets", "--prefill-targets"])
+def test_earlier_keys_refuse_servers_that_are_not_keyed(flag, capsys):
+    env = {"PANOFABRIC_GATEWAY_UPSTREAM_KEY": NEW, ENV: json.dumps([OLD])}
+    with pytest.raises(SystemExit) as exit_:
+        launch_from([*TARGETS, flag, "http://127.0.0.1:2"], env)
+    err = capsys.readouterr().err
+    assert exit_.value.code == 2 and flag in err and OLD not in err
+    assert launch_from([*TARGETS, flag, "http://127.0.0.1:2"], {}).gateway   # alone: fine
 
 
 @pytest.mark.parametrize(("raw", "own"), [

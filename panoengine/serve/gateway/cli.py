@@ -325,6 +325,11 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
                                  args.admin_token)
     key_set_env = env.get("PANOFABRIC_GATEWAY_KEY_SET", "")
     upstream_key = env.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY", args.upstream_key)
+    previous_keys = _previous_keys(p, env, upstream_key)
+    if previous_keys and (small_targets or args.prefill_targets.strip()):
+        p.error(f"{_PREVIOUS_KEYS_ENV} cannot go with --small-targets or "
+                "--prefill-targets: only --targets are switched to this gateway's key, "
+                "so an earlier key would still work on those servers")
     gw = Gateway(
         [t for t in args.targets.split(",") if t.strip()],
         api_keys=[k for k in api_keys.split(",") if k.strip()],
@@ -333,7 +338,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
                        or env.get("PANOFABRIC_GATEWAY_AUTH_REQUIRED") == "1"),
         admin_token=admin_token,
         upstream_key=upstream_key,
-        previous_upstream_keys=_previous_keys(p, env, upstream_key),
+        previous_upstream_keys=previous_keys,
         served_name=args.served_name,
         max_inflight=int(env.get("PANOFABRIC_GATEWAY_MAX_INFLIGHT")
                          or args.max_inflight_per_target),

@@ -25,9 +25,11 @@
 # came).
 #
 # The key the guard holds is in memory, per process: a restarted server holds its
-# launch key again. One server process per replica holds it: vLLM's
-# --api-server-count (data parallelism) would start servers a switch does not reach,
-# and is not used for replicas behind the gateway.
+# launch key again. A switch reaches one API-server process, so a replica must run
+# exactly one. `vllm serve` starts --api-server-count of them, which defaults to the
+# --data-parallel-size: a replica behind the gateway sets neither above 1 (the
+# `python -m vllm.entrypoints.openai.api_server` form above always runs one).
+# Requests and websocket sessions admitted before a switch run until they end.
 
 from __future__ import annotations
 
@@ -97,6 +99,9 @@ class UpstreamKeyGuard:
 
     async def _switch(self, scope: Scope, receive: Receive, send: Send) -> None:
         """PUT SWITCH_PATH (see the module comment)."""
+        if not self._has_key(scope):   # before waiting for a body that may never come
+            await _answer(send, 401, _DENIED)
+            return
         body = b""
         while True:
             message = await receive()
@@ -107,7 +112,7 @@ class UpstreamKeyGuard:
             key = json.loads(body).get("key") if len(body) <= _SWITCH_BODY_LIMIT else None
         except (ValueError, RecursionError, AttributeError):
             key = None
-        # Checked once the body is in: a switch may have landed while it was arriving.
+        # Again: a switch may have landed while the body was arriving.
         if not self._has_key(scope):
             await _answer(send, 401, _DENIED)
             return

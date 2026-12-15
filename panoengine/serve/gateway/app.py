@@ -87,6 +87,12 @@
 # Inline images (images.py): a forwarded request with a base64 image that is not a PNG,
 # JPEG, WebP or GIF gets a 400 from the gateway, on every route it forwards; on a pooling
 # route, so does one with any video or audio.
+#
+# Trace capture (capture.py; launched with PANOFABRIC_GATEWAY_CAPTURE_DIR, off until the
+# control plane turns it on with PUT /gateway/capture): each chat or Messages answer that
+# finished on its own is written as a fine-tuning line, from the client's own request and
+# the answer as relayed. DELETE /gateway/capture deletes the file; GET /gateway/usage
+# reports its state as `capture`.
 
 from __future__ import annotations
 
@@ -110,6 +116,7 @@ from aiohttp import web
 from yarl import URL
 
 from panoengine.serve.gateway.answers import AnswerCheck, offered_tools, tally
+from panoengine.serve.gateway.capture import Capture, Record, capture_push
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
 from panoengine.serve.gateway.disagg import SPLIT_PATHS, Prefill
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
@@ -136,6 +143,7 @@ from panoengine.serve.gateway.probe import probe_body, probe_targets
 from panoengine.serve.gateway.rewrite import Rewrites
 from panoengine.serve.gateway.routes import (
     CLIENT_HEADERS,
+    DECISION_ROUTES,
     FORWARDED,
     GENERATION_ROUTES,
     POOLING_ROUTES,
@@ -214,11 +222,53 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # a pooling model's routes are forwarded and metered (routes.py)
                 "pooling",
                 # usage counters count each key's sessions per model (metering.py)
-                "session-count")
+                "session-count",
+                # PUT/DELETE /gateway/capture: chat answers saved as fine-tuning lines,
+                # their state in /gateway/usage (capture.py)
+                "trace-capture",
+                # vLLM's structured-decisions route is forwarded and metered (routes.py)
+                "decisions")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.
 _JSON_ENCODINGS = ("float", "base64")
+# The members of a decisions body that attach media: each is refused unless null or
+# empty, vLLM's own test for attaching it, data URLs included (see routes.py).
+_MEDIA = ("images", "audio", "videos")
+# The largest decisions body forwarded (a larger one gets 413). The answer echoes the
+# body's strings (question ids, option and level names) at most about three times, and
+# vLLM takes at most 64 questions, so it stays inside the window the gateway reads whole
+# for its usage (_TEE_LIMIT): every decisions answer is metered. That holds only because
+# every echoed value is a string written back as it came (_plain_questions, and a body
+# that is valid UTF-8; see _decision_refusal). A decisions state needs far less, as media
+# are refused.
+_DECISION_BODY_LIMIT = 2 * 1024 * 1024
+
+
+def _plain_questions(questions: object) -> bool:
+    """Whether decisions `questions` are an object of question objects whose criteria
+    are null, a list of strings, or an object whose values are strings or null. vLLM
+    writes any other criterion through Python's str(), which can make the option or level
+    names its answer echoes several times longer than they came. None (no questions)
+    passes: vLLM refuses that body itself, before any read."""
+    if questions is None:
+        return True
+    if not isinstance(questions, dict):
+        return False
+    for question in questions.values():
+        if not isinstance(question, dict):
+            return False
+        criteria = question.get("criteria")
+        if isinstance(criteria, list):
+            plain = all(isinstance(c, str) for c in criteria)
+        elif isinstance(criteria, dict):
+            plain = all(c is None or isinstance(c, str) for c in criteria.values())
+        else:
+            plain = criteria is None
+        if not plain:
+            return False
+    return True
+
 
 # Retries and admission (see the module comment).
 _MAX_RETRIES = 2
@@ -326,6 +376,8 @@ class _Upstream:
     check: Callable[[bytes], bool] | None = None
     # The request as sent, when it is prefilled elsewhere first (disagg.py).
     split: dict | None = None
+    # Its trace capture, when its answer may be captured (capture.py).
+    record: Record | None = None
 
 
 @dataclass(frozen=True)
@@ -343,12 +395,17 @@ class _Failed:
 
 async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                         counts: Counts, *, strip: Strip, prices: Prices | None,
-                        check: AnswerCheck | None) -> dict | None:
+                        check: AnswerCheck | None,
+                        record: Record | None = None) -> dict | None:
     """An event stream to the client, its usage record picked up on the way (and
-    priced, with `prices`), and its events shown to `check`: that record, once the
-    stream ended."""
+    priced, with `prices`), and its events shown to `check` (and `record`, which needs
+    `check`): that record, once the stream ended."""
+    def watch(event: bytes) -> None:
+        check.event(event)
+        record.event(event)
+
     sse = SseUsageFilter(strip=strip, price=prices.cost if prices else None,
-                         watch=check.event if check else None)
+                         watch=watch if record else check.event if check else None)
     ended = False
     try:
         async for chunk in chunks:
@@ -363,6 +420,8 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
             counts.add_usage(sse.usage)
             if check is not None:
                 tally(counts, check, sse.usage)
+            if record is not None:
+                record.streamed(check, sse.usage)
         else:
             # Cut off before its final usage: the tokens its chunks' running usage
             # counted until then (none without it; a usage such as Anthropic's
@@ -374,10 +433,11 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
 
 async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                       counts: Counts, *, content_type: str, usage: dict | None,
-                      check: AnswerCheck | None) -> dict | None:
+                      check: AnswerCheck | None,
+                      record: Record | None = None) -> dict | None:
     """A whole body to the client, its usage record read from it at the end (`usage`
-    when the gateway read it already, pricing the answer), and shown to `check`: that
-    record, if any."""
+    when the gateway read it already, pricing the answer), and shown to `check` (and
+    `record`, which needs `check`): that record, if any."""
     ended = False
     try:
         # Only a JSON body can hold a usage record; a body over the limit is
@@ -400,8 +460,12 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
         if usage:
             counts.add_usage(usage)
             if check is not None and kept:
-                check.body(bytes(kept))
+                whole = check.body(bytes(kept))
                 tally(counts, check, usage)
+                if record is not None:
+                    record.whole(check, whole, usage)
+        if record is not None:
+            record.too_big = head is not None
         ended = True
         return usage
     finally:
@@ -473,6 +537,7 @@ class Gateway:
                  tether_targets: TetherTargets | None = None,
                  small_targets: list[str] | None = None, small_max_bytes: int = 0,
                  prefill_targets: list[str] | None = None,
+                 capture_dir: str | None = None,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -539,6 +604,8 @@ class Gateway:
                         if prefill_targets else None)
         if self.prefill is not None:
             self.capabilities = (*self.capabilities, "pd-split")
+        # Trace capture (capture.py): unavailable without a directory, off until pushed.
+        self.capture = Capture(capture_dir)
 
     # The fleet's state and routing, as callers of the gateway reach them.
 
@@ -593,6 +660,7 @@ class Gateway:
         return self._probe_session
 
     async def close(self) -> None:
+        await self.capture.close()
         for s in (self._session, self._probe_session):
             if s is not None and not s.closed:
                 await s.close()
@@ -672,6 +740,8 @@ class Gateway:
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
+        if request.path in DECISION_ROUTES and len(body) > _DECISION_BODY_LIMIT:
+            return self._refused(counts_for(self.served_name), self._decision_too_large())
         # Every POST body must parse, for its inline images to be checked (images.py;
         # a pooling route takes no video or audio); only a scheduled route's parse
         # (`req`) is metered, rewritten and routed on. A big one is checked in a thread
@@ -695,8 +765,14 @@ class Gateway:
         if request.path in POOLING_ROUTES and isinstance(req, dict) \
                 and req.get("encoding_format", "float") not in _JSON_ENCODINGS:
             return self._refused(counts, self._unmetered_encoding())
+        if request.path in DECISION_ROUTES and isinstance(req, dict) \
+                and (refused := self._decision_refusal(req, body)) is not None:
+            return self._refused(counts, refused)
         if part is not None:
             return self._refused(counts, self._refused_part(*part))
+        # The client's own request, before the rewrites (which build new objects).
+        record = self.capture.record(request.path, req, request.headers, size=len(body),
+                                     request_id=backend_id, key_id=meter_id, model=model)
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE
@@ -725,18 +801,23 @@ class Gateway:
             split = sent if isinstance(sent, dict) else None
         upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), body,
                              counts, strip, request.path, prices,
-                             offered_tools(request.path, req), split=split)
-        if (route := self._model_route(request, req, len(body))) is not None:
-            answered = await self._on_small(request, upstream, route, req,
-                                            session=session, cap=cap)
-            if answered is not None:
-                return answered
-        target = self.fleet.pick(session, prefix=prefix, cap=cap, size=len(body))
-        if target is None:
-            return self._overloaded(entry, counts)
-        with self.fleet.keyed(prefix):   # entered with no await since the pick
-            return await self._with_retries(request, target, upstream, session=session,
-                                            cap=cap)
+                             offered_tools(request.path, req), split=split, record=record)
+        try:
+            if (route := self._model_route(request, req, len(body))) is not None:
+                answered = await self._on_small(request, upstream, route, req,
+                                                session=session, cap=cap)
+                if answered is not None:
+                    return answered
+            target = self.fleet.pick(session, prefix=prefix, cap=cap, size=len(body))
+            if target is None:
+                return self._overloaded(entry, counts)
+            with self.fleet.keyed(prefix):   # entered with no await since the pick
+                return await self._with_retries(request, target, upstream,
+                                                session=session, cap=cap)
+        finally:
+            # Every way the request ends: answered whole, refused, failed, hung up.
+            if record is not None:
+                self.capture.settle(record, request.get("model_route"))
 
     def _model_route(self, request: web.Request, req: object, size: int) -> Route | None:
         """Where model routing sends a chat completion (model_routing.py): the large
@@ -830,6 +911,45 @@ class Gateway:
         return web.json_response(
             {"error": {"message": message, "type": "invalid_request_error", "param": field}},
             status=400)
+
+    def _decision_refusal(self, req: dict, body: bytes) -> web.Response | None:
+        """The 400 for a decisions body (`body`, parsed: `req`) that is not forwarded, else
+        None: one naming media (vLLM fetches the URLs they name, so this route takes no
+        media for now); one whose answer could echo it longer than it came (not
+        _plain_questions, or not sent as UTF-8: JSON may come as UTF-16, whose text is up to
+        1.5 times longer in vLLM's UTF-8 answer); and one that cannot be written as UTF-8
+        (an unpaired surrogate: vLLM would run every read, then fail to write its answer,
+        which would carry no usage)."""
+        if (media := next((k for k in _MEDIA if req.get(k)), None)) is not None:
+            message = ("This endpoint takes no media: images, audio and videos are not "
+                       "accepted.")
+            param = media
+        elif not _plain_questions(req.get("questions")):
+            message = ("questions must be an object of question objects, each with criteria "
+                       "that are null, a list of strings, or an object of strings or nulls.")
+            param = "questions"
+        else:
+            try:
+                if json.detect_encoding(body).startswith("utf-8"):
+                    json.dumps(req, ensure_ascii=False).encode()
+                    return None
+            except (UnicodeEncodeError, RecursionError):
+                pass
+            message = ("The request body must be UTF-8 text (no unpaired surrogates), "
+                       "nested no deeper than the gateway can read.")
+            param = None
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": message, "type": "invalid_request_error", "param": param}},
+            status=400)
+
+    def _decision_too_large(self) -> web.Response:
+        """The 413 for a decisions body past _DECISION_BODY_LIMIT: its answer could
+        outgrow what the gateway reads whole for its usage, and go unmetered."""
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": "A decisions request may be at most 2 MiB.",
+                       "type": "invalid_request_error"}}, status=413)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
         """The 429 for a request every replica is too full to take (it is already
@@ -1016,11 +1136,12 @@ class Gateway:
             return None
         check = (AnswerCheck(up.path, up.tools)
                  if 200 <= upstream.status < 300 and up.path in GENERATION_ROUTES else None)
+        record = up.record if check is not None else None
         if upstream.content_type == "text/event-stream":
             return await _relay_stream(chunks, resp, counts, strip=up.strip,
-                                       prices=up.prices, check=check)
+                                       prices=up.prices, check=check, record=record)
         return await _relay_body(chunks, resp, counts, content_type=upstream.content_type,
-                                 usage=usage, check=check)
+                                 usage=usage, check=check, record=record)
 
     # ---------------------------- admin ------------------------------ #
 
@@ -1231,7 +1352,34 @@ class Gateway:
     async def handle_usage(self, request: web.Request) -> web.Response:
         if (denied := self._require_admin(request)) is not None:
             return denied
-        return web.json_response(self.meter.snapshot())
+        return web.json_response({**self.meter.snapshot(), "capture": self.capture.status()})
+
+    async def handle_capture(self, request: web.Request) -> web.Response:
+        """The control plane's trace capture setting (capture.py), echoing its hash."""
+        if (denied := self._require_admin(request)) is not None:
+            return denied
+        try:
+            enabled, cap_bytes, set_hash = capture_push(await request.json())
+        except (TypeError, ValueError, RecursionError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if enabled and not self.capture.available:
+            return web.json_response(
+                {"error": "capture unavailable: no capture directory"}, status=409)
+        await self.capture.push(enabled, cap_bytes, set_hash)
+        return web.json_response({"set_hash": set_hash, "capture": self.capture.status()})
+
+    async def handle_capture_delete(self, request: web.Request) -> web.Response:
+        """Delete the trace file (capture.py); capture stays on or off."""
+        if (denied := self._require_admin(request)) is not None:
+            return denied
+        try:
+            await self.capture.delete()
+        except OSError as exc:
+            return web.json_response(
+                {"error": f"cannot delete {self.capture.path}: {exc.strerror or exc}",
+                 "capture": self.capture.status()}, status=500)
+        logger.info("trace capture: deleted %s", self.capture.path)
+        return web.json_response({"capture": self.capture.status()})
 
     async def handle_probe(self, request: web.Request) -> web.Response:
         """One chat request to every healthy target that is not draining, for the
@@ -1274,6 +1422,8 @@ class Gateway:
             web.post("/gateway/targets", self.handle_retarget),
             web.put("/gateway/keys", self.handle_keys),
             web.get("/gateway/usage", self.handle_usage),
+            web.put("/gateway/capture", self.handle_capture),
+            web.delete("/gateway/capture", self.handle_capture_delete),
             web.post("/gateway/probe", self.handle_probe),
             web.put("/gateway/tls/chain", self.handle_tls_chain),
             web.get("/metrics", self.handle_metrics),

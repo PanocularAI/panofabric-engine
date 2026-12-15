@@ -269,6 +269,8 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "target-weights",
                                         "pooling",
                                         "session-count",
+                                        "trace-capture",
+                                        "decisions",
                                         "prefix-routing"]
 
     _run(scenario)

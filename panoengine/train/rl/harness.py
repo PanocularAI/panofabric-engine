@@ -23,7 +23,7 @@
 
 from __future__ import annotations
 
-import sys
+import importlib
 from typing import Any
 
 import verifiers.v1 as vf
@@ -81,26 +81,38 @@ class AgentHarness(vf.Harness[vf.HarnessConfig]):
         return vf.ProgramResult(exit_code=0, stdout="", stderr="")
 
 
-def _local(taskset: vf.TasksetConfig) -> vf.TasksetConfig:
-    """``taskset`` with its id set to the importable alias of its module.
+def local_taskset_id(module_name: str) -> str:
+    """The Verifiers taskset id of the taskset module ``module_name``.
 
     Verifiers resolves a taskset (and the harness it exports) by a plain module
     name; an overlay's ``models.<pkg>.<mod>`` is dotted, which its lookup
     rejects. torchtitan registers the alias here and again in each rollout
     worker process, which loads the environment.
 
-    The module must also export a Harness: Verifiers falls back to its built-in
-    ``bash`` harness for a taskset that ships none, which hands the model a
-    shell on the island -- never the intent here, so refuse instead."""
-    module = sys.modules[type(taskset).__module__]
+    The module must also export its own Harness: Verifiers falls back to its
+    built-in ``bash`` harness for a taskset that ships none, which hands the
+    model a shell on the island -- never the intent here, so refuse instead.
+    Re-exporting one of Verifiers' built-in harnesses is refused for the same
+    reason (``null`` also downloads its packages at run time)."""
+    module = importlib.import_module(module_name)
     exported = [getattr(module, name, None) for name in getattr(module, "__all__", ())]
-    if not any(isinstance(o, type) and issubclass(o, vf.Harness) for o in exported):
+    if not any(
+        isinstance(o, type)
+        and issubclass(o, vf.Harness)
+        and not o.__module__.startswith("verifiers.")
+        for o in exported
+    ):
         raise ValueError(
-            f"{module.__name__} must export its AgentHarness subclass in __all__ "
+            f"{module_name} must export its AgentHarness subclass in __all__ "
             "next to the Taskset (Verifiers would otherwise run its bash harness)"
         )
+    return register_local_taskset_alias(module_name)
+
+
+def _local(taskset: vf.TasksetConfig) -> vf.TasksetConfig:
+    """``taskset`` with its id set to the importable alias of its module."""
     return taskset.model_copy(
-        update={"id": register_local_taskset_alias(type(taskset).__module__)}
+        update={"id": local_taskset_id(type(taskset).__module__)}
     )
 
 

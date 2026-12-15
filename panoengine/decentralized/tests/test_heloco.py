@@ -253,3 +253,55 @@ def test_a_failed_server_upload_is_reported_and_the_server_goes_on(tmp_path):
 def test_a_folder_destination_keeps_no_server_state():
     assert server_mod.install_ps_from_env(object(), {"PF_CKPT_DEST": "file"}) is None
     assert server_mod.install_ps_from_env(object(), {}) is None
+
+
+_STOPPING_SERVER = """
+import signal, sys, time
+from panoengine.decentralized import parameter_server as ps
+from panoengine.decentralized.tests.async_diloco_test import _make_model, push_pull
+
+root, slow_rclone = sys.argv[1], sys.argv[2]
+model = _make_model()
+server = ps.build_server(model, checkpoint_path=root + "/server.pt", checkpoint_every=1)
+saves = ps.install_ps_from_env(server, {"PF_CKPT_DEST": "s3", "PF_CKPT_REMOTE": root + "/bucket"})
+server.on_checkpoint.rclone.binary = slow_rclone
+signal.signal(signal.SIGTERM, ps._interrupt)
+push_pull(server.address(), model, grad_value=1.0)  # starts a save and its slow upload
+try:
+    print("READY", flush=True)  # inside: the TERM can come before the next line
+    while True:
+        time.sleep(3600)
+except KeyboardInterrupt:
+    pass
+server.wait_for_checkpoint(saves.drain_s)  # as main() does
+print("DONE", flush=True)
+"""
+
+
+@pytest.mark.skipif(_rclone() is None, reason="rclone is not installed")
+def test_sigterm_waits_for_the_save_being_uploaded(tmp_path):
+    """Teardown sends SIGTERM (twice, here) while a save is uploading: the server
+    finishes the upload before it exits."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    slow = tmp_path / "slow-rclone"
+    slow.write_text(f'#!/bin/sh\nsleep 1\nexec {_rclone()} "$@"\n')
+    slow.chmod(0o755)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _STOPPING_SERVER, str(tmp_path), str(slow)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout.readline().strip() == "READY"
+        proc.send_signal(signal.SIGTERM)
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=120)
+    finally:
+        proc.kill()
+    assert proc.returncode == 0 and "DONE" in out
+    assert (tmp_path / "bucket" / "ps" / "rev-1" / "manifest.json").exists()

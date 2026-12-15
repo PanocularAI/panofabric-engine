@@ -862,6 +862,9 @@ def main() -> None:
 
 
 def _interrupt(signum, frame) -> None:
+    """SIGTERM stops the server like ctrl-c. A second one is ignored, so it cannot cut
+    short the wait for the save being uploaded."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise KeyboardInterrupt
 
 

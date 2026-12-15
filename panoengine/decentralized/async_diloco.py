@@ -999,6 +999,7 @@ class AsyncDiLoCoServer:
             # Optimizer state tensors are references — clone before leaving the lock
             state["outer_optimizer"] = _clone_tensors(state["outer_optimizer"])
         tmp = f"{path}.tmp"
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         torch.save(state, tmp)
         os.replace(tmp, path)
         logger.info(f"Checkpointed server state at revision {state['revision']} to {path}")

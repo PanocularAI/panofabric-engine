@@ -4,6 +4,8 @@
 # protocol end to end), the applied=False re-baseline path (stubbed wire),
 # and build_server's outer-method dispatch.
 
+import os
+
 import pytest
 import torch
 from torch import nn
@@ -155,6 +157,24 @@ def test_build_server_selects_outer_method(monkeypatch):
 
     with pytest.raises(ValueError, match="unknown outer_method"):
         build_server(nn.Linear(2, 2), outer_method="bogus")
+
+
+def test_a_restarted_server_resumes_from_its_checkpoint(tmp_path):
+    """--checkpoint_path: the server saves as it commits, and a server started on
+    the same path comes back at the saved revision with the saved weights."""
+    from panoengine.decentralized.tests.async_diloco_test import _make_model, push_pull
+
+    path = str(tmp_path / "ps" / "server.ckpt")  # the folder is made on first save
+    model = _make_model()
+    server = build_server(model, checkpoint_path=path, checkpoint_every=1)
+    push_pull(server.address(), model, grad_value=1.0)
+    assert os.path.exists(path)
+    saved = {n: p.detach().clone() for n, p in server._model.named_parameters()}
+
+    again = build_server(_make_model(), checkpoint_path=path)
+    assert again._revision == 1
+    for n, p in again._model.named_parameters():
+        torch.testing.assert_close(p.data, saved[n])
 
 
 def test_the_global_model_keeps_its_complex_rope_cache(monkeypatch):

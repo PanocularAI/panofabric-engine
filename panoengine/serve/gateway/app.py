@@ -101,7 +101,9 @@ import secrets
 import ssl
 import time
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import partial
 
 import aiohttp
 from aiohttp import web
@@ -247,6 +249,11 @@ _TEE_LIMIT = 8 * 1024 * 1024
 # on a thread's smaller stack a deeply nested body can overflow it before Python's
 # recursion limit stops it. Smaller bodies are checked inline.
 _THREAD_BODY = 1024 * 1024
+# The one thread big bodies are checked in, one after another: not asyncio's default
+# pool, which DNS lookups (aiohttp's resolver) use too, and several checks at once would
+# only fight over the GIL and stall the loop longer. Its thread starts on first use. A
+# check that started runs to its end even if its client hangs up.
+_CHECKS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-image-check")
 
 
 # The routes a 404 names.
@@ -676,8 +683,9 @@ class Gateway:
             except ValueError:
                 return self._refused(counts_for(self.served_name), self._unreadable())
             media = request.path not in POOLING_ROUTES
-            part = (await asyncio.to_thread(refused_part, parsed, media=media)
-                    if len(body) > _THREAD_BODY else refused_part(parsed, media=media))
+            check = partial(refused_part, parsed, media=media)
+            part = (await asyncio.get_running_loop().run_in_executor(_CHECKS, check)
+                    if len(body) > _THREAD_BODY else check())
         req = parsed if scheduled(request.method, request.path) else None
         model = self.rewrites.metered_model(req, self.served_name)
         counts = counts_for(model)

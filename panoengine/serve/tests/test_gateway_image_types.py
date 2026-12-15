@@ -38,7 +38,8 @@ REFUSED = {"icns": ICNS, "bmp": BMP, "tiff": TIFF,
            # each allowed magic, whole: a near miss is refused
            "png-first-4": b"\x89PNGjunk" + bytes(12),
            "ff-d8-00": b"\xff\xd8\x00\xe0" + bytes(16),
-           "riff-wave": b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(8)}
+           "riff-wave": b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(8),
+           "gif88a": b"GIF88a" + bytes(10)}
 
 CHAT = "/v1/chat/completions"
 
@@ -271,6 +272,9 @@ NOT_READ = {
     "metadata": {"image_url": SVG},
     "structured_outputs": {"json": EXAMPLE},
     "guided_json": EXAMPLE,
+    "text": {"format": {"type": "json_schema", "name": "x", "schema": EXAMPLE}},   # Responses
+    "output_config": {"format": {"type": "json_schema", "schema": EXAMPLE}},   # Messages
+    "chat_template_kwargs": {"image_url": SVG},
 }
 
 
@@ -278,6 +282,16 @@ NOT_READ = {
 def test_a_member_vllm_never_decodes_images_from_is_not_checked(member):
     _passes(CHAT, {**_chat(), member: NOT_READ[member]})
     _refused(CHAT, {**_chat(_image_part(ICNS)), member: NOT_READ[member]})
+
+
+def test_a_developer_messages_tools_are_not_checked():
+    developer = {"role": "developer", "content": "Draw when asked.",
+                 "tools": NOT_READ["tools"]}
+    sent = _chat()
+    sent["messages"].insert(0, developer)
+    _passes(CHAT, sent)
+    sent["messages"][1]["content"].append(_image_part(ICNS))
+    _refused(CHAT, sent)
 
 
 @pytest.mark.parametrize("kind", ["tool_use", "server_tool_use"])
@@ -325,6 +339,9 @@ def test_a_data_url_is_read_the_way_vllm_reads_it(prefix):
     " " + _b64(PNG),   # vLLM decodes strictly: no whitespace
     _b64(PNG)[:11],   # not a whole base64 group
     "aVZCT1J3MEtHZ29BQUFBTlNVaEVVZ0FBQUFF",   # a PNG's base64, encoded again
+    # a PNG's start that only strict decoding refuses (vLLM's is strict)
+    "iVB\nORw\n0KG\ngo\nAAAANSUhEUg",   # wrapped lines
+    "iVBORw0KGgo=AAAA",   # data after the padding
 ])
 def test_a_payload_too_short_or_not_strict_base64_is_refused(payload):
     _refused(CHAT, _chat({"image_url": {"url": f"data:image/png;base64,{payload}"}}))
@@ -363,6 +380,8 @@ def test_what_is_not_an_inline_image_goes_on_as_sent(part):
     ((JPEG,), True),
     ((JPEG, JPEG, JPEG), True),
     ((PNG, GIF89, WEBP), True),
+    ((JPEG,) * 34 + (ICNS,) + (JPEG,) * 5, False),   # past vLLM's default 32 frames
+    ((JPEG,) * 40, True),
 ])
 def test_every_frame_of_a_video_is_checked(frames, allowed):
     sent = _chat({"type": "video_url", "video_url": {"url": _frames(*frames)}})
@@ -395,6 +414,23 @@ def test_another_video_type_goes_on_as_sent(media_type):
 ])
 def test_a_messages_block_that_is_not_an_inline_image_goes_on_as_sent(block):
     _passes("/v1/messages", _messages(block))
+
+
+@pytest.mark.parametrize("size", ["small", "big"])
+@pytest.mark.parametrize("field", ["media_type", "data"])
+@pytest.mark.parametrize("value", [None, 7, ["image/png"], "deep"])
+def test_a_messages_source_field_that_is_not_a_string_is_refused_unread(value, field, size):
+    """vLLM would format it into a data URL; formatting a deep one recurses (a thread's
+    small stack would overflow), so it is refused without."""
+    if value == "deep":
+        value = [[]]
+        for _ in range(3000):
+            value = [value]
+    block = _source(PNG)
+    block["source"][field] = value
+    blocks = [block] if size == "small" else [
+        {"type": "text", "text": "x" * (gateway_app._THREAD_BODY + 1)}, block]
+    _refused("/v1/messages", _messages(*blocks), "source")
 
 
 def test_a_messages_url_source_holding_a_data_url_is_checked():
@@ -452,7 +488,9 @@ def test_a_big_body_is_read_off_the_event_loop(monkeypatch):
     _refused(CHAT, _chat(pad, _image_part(ICNS)))
     _passes(CHAT, _chat(pad, _image_part(PNG)))
     _passes(CHAT, _chat(_image_part(PNG)))
-    assert on_loop == [False, False, True]
+    status, answer, got, _ = _send("/v1/embeddings", _chat(pad, MEDIA_PARTS["audio_url"]))
+    assert (status, answer["error"]["message"], got) == (400, NO_MEDIA, [])   # pooling
+    assert on_loop == [False, False, True, False]
     deep = gateway_app._THREAD_BODY
     status, answer, got, _ = _send(CHAT, b"[" * deep + b"]" * deep)   # too deep to parse
     assert (status, answer["error"]["type"], got) == (400, "invalid_request_error", [])

@@ -42,11 +42,13 @@ NO_MEDIA = "Video and audio are not accepted on this route."
 # A video or audio part: by its key, or its type.
 _MEDIA = ("video_url", "input_video", "audio_url", "input_audio")
 
-# Where vLLM never decodes an image, so the check does not look: a request's tools and
-# output formats (top-level members), and the input a tool_use block echoes back. An
-# agent's conversation replays them every turn, so a refusal there would end it.
+# Where vLLM never decodes an image, so the check does not look: a request's tools,
+# output formats and template arguments (top-level members), the input a tool_use block
+# echoes back, and a developer message's tools. An agent's conversation replays them
+# every turn, so a refusal there would end it.
 _NOT_READ = frozenset({"tools", "tool_choice", "response_format", "metadata",
-                       "structured_outputs", "guided_json"})
+                       "structured_outputs", "guided_json", "text", "output_config",
+                       "chat_template_kwargs"})
 _TOOL_USES = ("tool_use", "server_tool_use")
 
 
@@ -69,6 +71,8 @@ def refused_part(body: object, *, media: bool = True) -> tuple[str, str] | None:
             kind = node.get("type")
             if kind in _TOOL_USES:
                 stack.extend(v for k, v in node.items() if k != "input")
+            elif node.get("role") == "developer":
+                stack.extend(v for k, v in node.items() if k != "tools")
             else:
                 stack.extend(node.values())
             if not media:
@@ -80,7 +84,7 @@ def refused_part(body: object, *, media: bool = True) -> tuple[str, str] | None:
             if "video_url" in node and _refused_frames(_url(node["video_url"])):
                 return "video_url", NOT_AN_IMAGE
             if kind == "image" and isinstance(source := node.get("source"), dict) and source \
-                    and _refused_image(_source_url(source)):
+                    and _refused_source(source):
                 return "source", NOT_AN_IMAGE
     return None
 
@@ -90,46 +94,62 @@ def _url(value: object) -> object:
     return value.get("url") if isinstance(value, dict) else value
 
 
-def _source_url(source: dict) -> object:
-    """The URL vLLM makes of a Messages image source."""
+def _refused_source(source: dict) -> bool:
+    """Whether a Messages image source is refused: vLLM makes a `url` source its `url`,
+    any other data:<media_type>;base64,<data>. A media_type or data that is not a string
+    is refused unread: vLLM would format it into the URL, and formatting a value nested
+    deep recurses."""
     if source.get("type") == "url":
-        return source.get("url")
-    return f"data:{source.get('media_type', 'image/jpeg')};base64,{source.get('data', '')}"
+        return _refused_image(source.get("url"))
+    media_type, data = source.get("media_type", "image/jpeg"), source.get("data", "")
+    if not isinstance(media_type, str) or not isinstance(data, str):
+        return True
+    return _refused_image(f"data:{media_type};base64,{data}")
 
 
-def _base64_data(url: object) -> tuple[str, str] | None:
-    """(media type, payload) of `url` when vLLM reads it as a base64 data URL; else None."""
+def _base64_data(url: object) -> tuple[str, int] | None:
+    """(media type, where the payload starts in `url`) when vLLM reads `url` as a base64
+    data URL; else None. An offset, not a copy: a payload can be most of a 64 MiB body."""
     if not isinstance(url, str) or url[:5].lower() != "data:":
         return None
-    spec, comma, data = url[5:].partition(",")
-    media_type, semicolon, encoding = spec.rpartition(";")
-    if not comma or not semicolon or encoding != "base64":
+    comma = url.find(",", 5)
+    if comma < 0:
         return None
-    return media_type.partition(";")[0], data
+    media_type, semicolon, encoding = url[5:comma].rpartition(";")
+    if not semicolon or encoding != "base64":
+        return None
+    return media_type.partition(";")[0], comma + 1
 
 
 def _refused_image(url: object) -> bool:
     """Whether `url` is a base64 data URL that is not an allowed image (any media type:
     vLLM ignores it for images)."""
     inline = _base64_data(url)
-    return inline is not None and not _allowed(inline[1])
+    return inline is not None and not _allowed(url[inline[1]:inline[1] + 16])
 
 
 def _refused_frames(url: object) -> bool:
     """Whether `url` is a base64 data URL of type video/jpeg, by vLLM's test, with a
     frame that is not an allowed image: vLLM opens each comma-separated frame (all, or
-    its first num_frames) as an image."""
+    its first num_frames) as an image. Frames are read in place, one at a time."""
     inline = _base64_data(url)
-    return inline is not None and inline[0].lower() == "video/jpeg" \
-        and not all(map(_allowed, inline[1].split(",")))
+    if inline is None or inline[0].lower() != "video/jpeg":
+        return False
+    start = inline[1]
+    while (end := url.find(",", start)) >= 0:
+        if not _allowed(url[start:min(end, start + 16)]):
+            return True
+        start = end + 1
+    return not _allowed(url[start:start + 16])
 
 
-def _allowed(data: str) -> bool:
-    """Whether a base64 payload starts like a PNG, JPEG, WebP or GIF. 16 characters
-    decode to the 12 bytes the longest test reads; a start that is not strict base64 is
-    not allowed, as vLLM would refuse it whole."""
+def _allowed(start: str) -> bool:
+    """Whether a base64 payload whose first (up to) 16 characters are `start` begins
+    like a PNG, JPEG, WebP or GIF. 16 characters decode to the 12 bytes the longest test
+    reads; a start that is not strict base64 is not allowed, as vLLM would refuse it
+    whole."""
     try:
-        head = base64.b64decode(data[:16], validate=True)
+        head = base64.b64decode(start, validate=True)
     except (binascii.Error, ValueError):   # ValueError: not ASCII
         return False
     return head.startswith(_MAGIC) or head[:4] == b"RIFF" and head[8:12] == b"WEBP"

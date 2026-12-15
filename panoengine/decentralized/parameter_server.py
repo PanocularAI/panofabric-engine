@@ -32,12 +32,16 @@
 
 import argparse
 import asyncio
+import json
 import logging
 import os
+import signal
 import socket
 import threading
 import time
 import uuid
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 
 import aiohttp
@@ -57,6 +61,7 @@ from panoengine.decentralized.relay import (
     RelayClient,
     shard_state_dict,
 )
+from panoengine.bucket import MANIFEST, Rclone, Report, SaveSettings, report_save
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -634,6 +639,59 @@ class HeLoCoRLClient(AsyncDiLoCo):
         self.last_dylu_steps = new_steps
 
 
+# A parameter server's revisions kept in the run's bucket.
+KEEP_PS = 2
+
+
+class PsUpload:
+    """A HeLoCo parameter server's saves in the run's bucket, as ``ps/rev-<R>/``
+    (``server.pt``, then ``manifest.json``), the newest ``KEEP_PS`` revisions kept. The
+    server calls it after each periodic save, on that save's thread, so the next save
+    waits until this one is uploaded. Each outcome is a PFSAVE line with
+    ``"source": "ps"``."""
+
+    def __init__(self, rclone: Rclone, *, report: Report = report_save) -> None:
+        self.rclone = rclone
+        self.report = report
+
+    def __call__(self, path: str, revision: int) -> None:
+        rel = f"ps/rev-{revision}"
+        try:
+            size = os.path.getsize(path)
+            self.rclone.put(Path(path), f"{rel}/server.pt")
+            manifest = {
+                "format": 1,
+                "revision": revision,
+                "files": {"server.pt": {"size": size}},
+                "total_bytes": size,
+                "written_at": datetime.now(UTC).isoformat(timespec="seconds"),
+            }
+            self.rclone.put_bytes(json.dumps(manifest, indent=1).encode(), f"{rel}/{MANIFEST}")
+        except Exception as e:  # boundary: the server goes on; the next save tries again
+            logger.exception("uploading the parameter server's revision %d failed", revision)
+            error = str(e) or type(e).__name__
+            self.report(source="ps", step=revision, status="failed", error=error)
+            return
+        self.report(source="ps", step=revision, status="ready", size_bytes=size)
+        try:
+            self.rclone.prune("ps", "rev", {MANIFEST}, KEEP_PS)
+        except Exception:  # boundary: the next save prunes again
+            logger.exception("removing old parameter-server saves from the bucket failed")
+
+
+def install_ps_from_env(server, env: Mapping[str, str] = os.environ) -> SaveSettings | None:
+    """Keep a saving parameter server's saves in the run's bucket when the control
+    plane set one (``PF_CKPT_DEST=s3``). A folder destination keeps nothing for it: the
+    server does not run on that cluster. Returns the settings when installed, for the
+    drain at shutdown."""
+    settings = SaveSettings.from_env(env)
+    if settings is None or settings.dest != "s3":
+        return None
+    assert settings.remote is not None
+    server.on_checkpoint = PsUpload(Rclone(settings.remote, env=env))
+    return settings
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(
@@ -763,6 +821,11 @@ def main() -> None:
         checkpoint_every=args.checkpoint_every,
     )
 
+    # Saves kept in the run's bucket (PF_CKPT_*), when it has one and the server saves.
+    saves = install_ps_from_env(server) if args.checkpoint_path else None
+    # Teardown sends SIGTERM: stop like ctrl-c, so the save uploading is waited for.
+    signal.signal(signal.SIGTERM, _interrupt)
+
     # Replicas read these from the environment (launchers export them).
     print(f"DILOCO_SERVER_ADDR={server.address()}", flush=True)
     print(f"DILOCO_HB_ADDR={server.heartbeat_address()}", flush=True)
@@ -794,6 +857,12 @@ def main() -> None:
                 time.sleep(3600)
         except KeyboardInterrupt:
             logger.info("server shutting down")
+    if saves is not None:
+        server.wait_for_checkpoint(saves.drain_s)
+
+
+def _interrupt(signum, frame) -> None:
+    raise KeyboardInterrupt
 
 
 if __name__ == "__main__":

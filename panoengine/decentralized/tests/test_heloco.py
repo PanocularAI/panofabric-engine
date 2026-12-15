@@ -191,3 +191,65 @@ def test_the_global_model_keeps_its_complex_rope_cache(monkeypatch):
     model = build_server(model, outer_method="heloco")
     assert {p.dtype for p in model.parameters()} == {torch.float32}
     assert torch.complex64 in {b.dtype for b in model.buffers()}
+
+
+def _rclone():
+    import shutil
+    import sys
+    from pathlib import Path
+
+    beside = Path(sys.executable).with_name("rclone")
+    return os.environ.get("PF_TEST_RCLONE") or shutil.which("rclone") or (
+        str(beside) if beside.exists() else None
+    )
+
+
+@pytest.mark.skipif(_rclone() is None, reason="rclone is not installed")
+def test_a_server_s_saves_go_to_the_bucket_newest_two_kept(tmp_path):
+    """PF_CKPT_DEST=s3: each periodic save is uploaded as ps/rev-<R>/ (server.pt, then
+    manifest.json) on the save's own thread; the bucket keeps the newest 2."""
+    import json
+
+    from panoengine.decentralized.tests.async_diloco_test import _make_model, push_pull
+
+    bucket = tmp_path / "bucket"
+    env = {"PF_CKPT_DEST": "s3", "PF_CKPT_REMOTE": str(bucket)}
+    model = _make_model()
+    server = build_server(model, checkpoint_path=str(tmp_path / "server.pt"), checkpoint_every=1)
+    rows = []
+    settings = server_mod.install_ps_from_env(server, env)
+    assert settings is not None
+    server.on_checkpoint.rclone.binary = _rclone()
+    server.on_checkpoint.report = lambda **f: rows.append(f)
+    for _ in range(3):
+        push_pull(server.address(), model, grad_value=1.0)
+        server.wait_for_checkpoint()
+    assert sorted(p.name for p in (bucket / "ps").iterdir()) == ["rev-2", "rev-3"]
+    assert sorted(p.name for p in (bucket / "ps" / "rev-3").iterdir()) == [
+        "manifest.json", "server.pt",
+    ]  # fmt: skip
+    manifest = json.loads((bucket / "ps" / "rev-3" / "manifest.json").read_text())
+    size = (bucket / "ps" / "rev-3" / "server.pt").stat().st_size
+    assert manifest["revision"] == 3 and manifest["total_bytes"] == size
+    assert [(r["source"], r["step"], r["status"]) for r in rows] == [
+        ("ps", 1, "ready"), ("ps", 2, "ready"), ("ps", 3, "ready"),
+    ]  # fmt: skip
+
+
+def test_a_failed_server_upload_is_reported_and_the_server_goes_on(tmp_path):
+    from panoengine.bucket import UploadError
+
+    class Broken:
+        def put(self, *a):
+            raise UploadError("the bucket said no")
+
+    rows = []
+    (tmp_path / "server.pt").write_bytes(b"x")
+    upload = server_mod.PsUpload(Broken(), report=lambda **f: rows.append(f))
+    upload(str(tmp_path / "server.pt"), 4)
+    assert rows == [{"source": "ps", "step": 4, "status": "failed", "error": "the bucket said no"}]
+
+
+def test_a_folder_destination_keeps_no_server_state():
+    assert server_mod.install_ps_from_env(object(), {"PF_CKPT_DEST": "file"}) is None
+    assert server_mod.install_ps_from_env(object(), {}) is None

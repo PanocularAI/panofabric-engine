@@ -19,6 +19,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
+from panoengine import bucket
 from panoengine.train import save_upload as su
 
 
@@ -96,9 +97,9 @@ class FakeRclone:
         if self.gate is not None:
             self.gate.wait()
         if self.killed:
-            raise su.UploadError("the upload was stopped at the trainer's end")
+            raise bucket.UploadError("the upload was stopped at shutdown")
         if self.fail:
-            raise su.UploadError(self.fail)
+            raise bucket.UploadError(self.fail)
         self.puts.append((Path(local).name, rel))
         d, _, n = rel.partition("/")
         self.there.setdefault(d, {})[n] = Path(local).stat().st_size
@@ -109,11 +110,8 @@ class FakeRclone:
     def sizes(self, rel):
         return dict(self.there.get(rel, {}))
 
-    def complete_steps(self):
-        return []
-
-    def all_steps(self):
-        return []
+    def prune(self, *args):
+        pass
 
     def kill(self):
         self.killed = True
@@ -122,9 +120,9 @@ class FakeRclone:
 
 
 def _keeper(dest="s3", *, remote=None, rclone=None, rank=0, drain_s=60.0, keep=2, lines=None):
-    settings = su.SaveSettings(dest, remote, drain_s)
+    settings = bucket.SaveSettings(dest, remote, drain_s)
     if rclone is None and dest == "s3":
-        rclone = su.Rclone(remote, binary=RCLONE)
+        rclone = bucket.Rclone(remote, binary=RCLONE)
     return su.SaveUpload(
         settings,
         replica=1,
@@ -160,15 +158,15 @@ def _remote_tree(root: Path) -> dict[str, list[str]]:
     ("env", "expected"),
     [
         ({}, None),
-        ({"PF_CKPT_DEST": "file"}, su.SaveSettings("file")),
+        ({"PF_CKPT_DEST": "file"}, bucket.SaveSettings("file")),
         (
             {"PF_CKPT_DEST": "s3", "PF_CKPT_REMOTE": "pfstore:b/p/w/r", "PF_CKPT_DRAIN_S": "90"},
-            su.SaveSettings("s3", "pfstore:b/p/w/r", 90.0),
+            bucket.SaveSettings("s3", "pfstore:b/p/w/r", 90.0),
         ),
     ],
 )
 def test_settings_read_from_the_environment(env, expected):
-    assert su.SaveSettings.from_env(env) == expected
+    assert bucket.SaveSettings.from_env(env) == expected
 
 
 @pytest.mark.parametrize(
@@ -182,7 +180,7 @@ def test_settings_read_from_the_environment(env, expected):
 )
 def test_settings_refuse_bad_values(env, match):
     with pytest.raises(ValueError, match=match):
-        su.SaveSettings.from_env(env)
+        bucket.SaveSettings.from_env(env)
 
 
 def test_install_needs_checkpointing_and_a_resumable_last_save(tmp_path):
@@ -276,7 +274,7 @@ def test_rclone_errors_never_show_the_bucket_keys():
         "RCLONE_CONFIG_PFSTORE_ACCESS_KEY_ID": "AKIDEXAMPLE1234",
         "RCLONE_CONFIG_PFSTORE_SECRET_ACCESS_KEY": "s3cr3t/value",
     }
-    rclone = su.Rclone("pfstore:b", binary="rclone", env=env)
+    rclone = bucket.Rclone("pfstore:b", binary="rclone", env=env)
     err = (
         "2026/12/15 10:00:00 ERROR : step-1/x: Failed to copy: InvalidAccessKeyId: "
         "key AKIDEXAMPLE1234 / s3cr3t/value not found\n"
@@ -442,10 +440,10 @@ def _rank_main(rank: int, root: Path, rclone: str) -> None:
     try:
         mesh = init_device_mesh("cpu", (2,))
         lines = Lines()
-        settings = su.SaveSettings("s3", str(root / "bucket"), 60.0)
+        settings = bucket.SaveSettings("s3", str(root / "bucket"), 60.0)
         keeper = su.SaveUpload(
             settings, replica=0, dp_world_size=2, group_size=1, keep=1,
-            rclone=su.Rclone(settings.remote, binary=rclone), report=lines, poll_s=0.05,
+            rclone=bucket.Rclone(settings.remote, binary=rclone), report=lines, poll_s=0.05,
         )  # fmt: skip
         for step in (1, 2):
             w = DTensor.from_local(torch.full((4,), float(rank + step)), mesh, [Shard(0)])

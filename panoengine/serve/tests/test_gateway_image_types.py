@@ -439,8 +439,8 @@ def test_a_deeply_nested_body_with_an_image_never_reaches_a_backend(path, where,
 
 
 def test_a_big_body_is_read_off_the_event_loop(monkeypatch):
-    """Past _THREAD_BODY a body is parsed and checked in a worker thread, still before
-    the pick; a smaller one inline."""
+    """Past _THREAD_BODY a body is checked in a worker thread, still before the pick; a
+    smaller one inline. Its parse stays on the loop, whose stack takes a deep body."""
     on_loop: list[bool] = []
 
     def watched(body, **kw):
@@ -454,7 +454,7 @@ def test_a_big_body_is_read_off_the_event_loop(monkeypatch):
     _passes(CHAT, _chat(_image_part(PNG)))
     assert on_loop == [False, False, True]
     deep = gateway_app._THREAD_BODY
-    status, answer, got, _ = _send(CHAT, b"[" * deep + b"]" * deep)   # too deep, in a thread
+    status, answer, got, _ = _send(CHAT, b"[" * deep + b"]" * deep)   # too deep to parse
     assert (status, answer["error"]["type"], got) == (400, "invalid_request_error", [])
 
 

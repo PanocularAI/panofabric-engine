@@ -241,10 +241,11 @@ _MAX_REQUEST_ID = 128
 # headers went out before its usage was seen.
 _TEE_LIMIT = 8 * 1024 * 1024
 
-# A request body past this is parsed and checked for inline images in a worker thread:
-# a 64 MiB body takes seconds, which would hold up every other request on the event
-# loop. The parser holds the GIL, so it still pauses the loop for its share (about a
-# sixth of that); the check, in Python, gives it way. Smaller ones are read inline.
+# A request body past this is checked for inline images in a worker thread: a 64 MiB
+# body takes seconds, which would hold up every other request on the event loop. Its
+# parse stays on the loop (about a sixth of that): the parser holds the GIL anyway, and
+# on a thread's smaller stack a deeply nested body can overflow it before Python's
+# recursion limit stops it. Smaller bodies are checked inline.
 _THREAD_BODY = 1024 * 1024
 
 
@@ -286,14 +287,6 @@ def _uncapped_session(upstream_tls: ssl.SSLContext | None,
     tethered ones dialed through the tether (tls.py)."""
     return aiohttp.ClientSession(connector=aiohttp.TCPConnector(
         limit=0, ssl=upstream_tls or True, resolver=TetherResolver(tether) if tether else None))
-
-
-def _read_body(body: bytes, media: bool) -> tuple[object, tuple[str, str] | None]:
-    """(`body` parsed, the part in it the gateway refuses or None: images.py, with video
-    and audio refused unless `media`). Raises ValueError for a body that is not JSON
-    (see parse_json)."""
-    parsed = parse_json(body)
-    return parsed, refused_part(parsed, media=media)
 
 
 async def _read_up_to(content: aiohttp.StreamReader, limit: int,
@@ -674,16 +667,17 @@ class Gateway:
         body = await request.read()
         # Every POST body must parse, for its inline images to be checked (images.py;
         # a pooling route takes no video or audio); only a scheduled route's parse
-        # (`req`) is metered, rewritten and routed on. A big one is read in a thread
+        # (`req`) is metered, rewritten and routed on. A big one is checked in a thread
         # (_THREAD_BODY): still before the pick.
         parsed, part = None, None
         if request.method == "POST":
-            media = request.path not in POOLING_ROUTES
             try:
-                parsed, part = (await asyncio.to_thread(_read_body, body, media)
-                                if len(body) > _THREAD_BODY else _read_body(body, media))
+                parsed = parse_json(body)
             except ValueError:
                 return self._refused(counts_for(self.served_name), self._unreadable())
+            media = request.path not in POOLING_ROUTES
+            part = (await asyncio.to_thread(refused_part, parsed, media=media)
+                    if len(body) > _THREAD_BODY else refused_part(parsed, media=media))
         req = parsed if scheduled(request.method, request.path) else None
         model = self.rewrites.metered_model(req, self.served_name)
         counts = counts_for(model)

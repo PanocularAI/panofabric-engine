@@ -1004,7 +1004,10 @@ class Gateway:
         body parsed: `req`) that names the base model: one named like a content part's type
         (_part_types). Messages are turned into chat first, whose parts are text, images,
         and a tool result's tool references, text and images, so there a tool result
-        counts as all three."""
+        counts as all three.
+
+        This relies on the gateway's adapter list naming every adapter the replica loaded:
+        an adapter loaded without being on it (a runtime load, a plugin) would slip past."""
         others = self.rewrites.adapters.difference(allowed)
         if path not in _PART_TYPED or not others or not isinstance(req, dict):
             return False

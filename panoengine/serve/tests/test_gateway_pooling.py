@@ -93,16 +93,16 @@ def _app(seen: list[tuple[str, bytes]]) -> web.Application:
     return app
 
 
-def _run(scenario, **gateway_kw) -> None:
+def _run(scenario, backend=_app, **gateway_kw) -> None:
     """`scenario(s, base, gw, large, other)` against a gateway with prefix routing over
     two large-model replicas, a small model and a prefill server (model routing and the
-    prefill/decode split on): `large` records what the large replicas got, `other` what
-    the small model and the prefill server got."""
+    prefill/decode split on), each a `backend` fake: `large` records what the large
+    replicas got, `other` what the small model and the prefill server got."""
     async def main() -> None:
         large: list[tuple[str, bytes]] = []
         other: list[tuple[str, bytes]] = []
-        servers = [TestServer(_app(large)), TestServer(_app(large)),
-                   TestServer(_app(other)), TestServer(_app(other))]
+        servers = [TestServer(backend(large)), TestServer(backend(large)),
+                   TestServer(backend(other)), TestServer(backend(other))]
         for server in servers:
             await server.start_server()
         url = [f"http://127.0.0.1:{server.port}" for server in servers]

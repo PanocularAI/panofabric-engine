@@ -96,6 +96,8 @@ def build_server(
     should_quantize: bool = False,
     max_sessions: int | None = None,
     num_fragments: int | None = None,
+    checkpoint_path: str | None = None,
+    checkpoint_every: int = 10,
 ):
     """Build the parameter server around an unsharded CPU model.
 
@@ -108,6 +110,10 @@ def build_server(
       - ``diloco``: plain async DiLoCo with Delayed-Nesterov momentum
         (``nesterov_period`` controls how often the momentum correction applies;
         set >= number of workers).
+
+    ``checkpoint_path`` saves the global model, outer optimizer and revision
+    there every ``checkpoint_every`` revisions, and a server started with a
+    path that already holds a save resumes from it.
     """
     model = model.to(device="cpu")
     # fp32 parameters only: torchtitan Modules refuse to recast a buffer (the
@@ -162,6 +168,8 @@ def build_server(
         grace_period=grace_period,
         heartbeat_timeout=heartbeat_timeout,
         should_quantize=should_quantize,
+        checkpoint_path=checkpoint_path,
+        checkpoint_every=checkpoint_every,
         **extra_kwargs,
     )
 
@@ -681,6 +689,19 @@ def main() -> None:
         "match the workers' ft.num_fragments. heloco only. Unset/1: legacy "
         "whole-model sync",
     )
+    parser.add_argument(
+        "--checkpoint_path",
+        type=str,
+        default=None,
+        help="file to save the server state to (global model, outer optimizer, "
+        "revision); a restart with the same path resumes from it (unset: no saves)",
+    )
+    parser.add_argument(
+        "--checkpoint_every",
+        type=int,
+        default=10,
+        help="revisions (outer-step commits) between saves to --checkpoint_path",
+    )
     # Relay publishing (the heloco_async_inference hub role). Leave
     # --relay_addr unset for plain HeLoCo/DiLoCo (no generator pool to feed).
     parser.add_argument(
@@ -738,6 +759,8 @@ def main() -> None:
         should_quantize=args.should_quantize,
         max_sessions=args.max_sessions,
         num_fragments=args.num_fragments,
+        checkpoint_path=args.checkpoint_path,
+        checkpoint_every=args.checkpoint_every,
     )
 
     # Replicas read these from the environment (launchers export them).

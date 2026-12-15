@@ -46,6 +46,7 @@ class Seen:
 
     got: list[tuple[str, str, bytes]] = field(default_factory=list)
     models: bytes = json.dumps({"object": "list", "data": LISTED}).encode()
+    models_status: int = 200
 
     def paths(self) -> list[str]:
         return [path for _, path, _ in self.got]
@@ -56,7 +57,8 @@ def _backend(name: str, seen: Seen) -> web.Application:
         return web.Response(status=200)
 
     async def models(request):
-        return web.Response(body=seen.models, content_type="application/json")
+        return web.Response(body=seen.models, status=seen.models_status,
+                            content_type="application/json")
 
     async def answer(request):
         seen.got.append((name, request.path, await request.read()))
@@ -257,9 +259,16 @@ def test_a_held_key_may_not_name_the_model_twice(raw):
     _with(scenario)
 
 
-def test_a_model_named_twice_deeper_in_the_body_is_not_the_requests_model():
-    raw = b'{"model":"m","metadata":{"model":"a","model":"b"},"messages":[{"model":1}]}'
+NOT_REPEATED = {
+    "deeper": b'{"model":"m","metadata":{"model":"a","model":"b"},"messages":[{"model":1}]}',
+    "in a list body": b'[{"model":"ad","model":"m"}]',
+    "another member": b'{"model":"m","messages":[],"messages":[]}',
+}
 
+
+@pytest.mark.parametrize("raw", NOT_REPEATED.values(), ids=NOT_REPEATED.keys())
+def test_only_a_model_named_twice_at_the_top_is_refused(raw):
+    """Only the top-level object's `model` is the request's (a list body names none)."""
     async def scenario(s, base, gw, seen):
         assert (await _post(s, base, None, BASE, raw=raw))[0] == 200
         assert seen.got[0][2] == raw
@@ -330,6 +339,16 @@ def test_keys_with_no_model_list_see_the_model_list_as_it_came():
         for key in (ADMIN, OPEN, LEGACY):
             async with s.get(f"{base}/v1/models", headers=key) as r:
                 assert (r.status, await r.read()) == (200, seen.models)
+
+    _with(scenario)
+
+
+def test_a_model_list_error_reaches_a_held_key_as_it_came():
+    """An error is not a model list: its status and body go on."""
+    async def scenario(s, base, gw, seen):
+        seen.models, seen.models_status = b'{"error": "down"}', 500
+        async with s.get(f"{base}/v1/models", headers=BASE) as r:
+            assert (r.status, await r.read()) == (500, b'{"error": "down"}')
 
     _with(scenario)
 

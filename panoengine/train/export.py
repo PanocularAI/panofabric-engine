@@ -288,7 +288,7 @@ def _is_rank0() -> bool:
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
-def export_group():
+def export_group(timeout: timedelta = GROUP_TIMEOUT):
     """A new gloo group of every rank for one export's collectives, or None when the
     trainer runs alone. Every rank makes it at the same point (an export), as
     ``new_group`` requires, and a new one per export means a group a timeout broke is
@@ -297,7 +297,7 @@ def export_group():
 
     if not dist.is_initialized():
         return None
-    return dist.new_group(backend="gloo", timeout=GROUP_TIMEOUT)
+    return dist.new_group(backend="gloo", timeout=timeout)
 
 
 def _all(obj: object, group) -> list:

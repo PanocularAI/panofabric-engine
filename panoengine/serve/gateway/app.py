@@ -83,6 +83,9 @@
 # Prefill/decode split (disagg.py): with prefill targets, a generation request is
 # prefilled on one of them first and its KV cache handed to the decode target it is
 # routed to as usual; its in-flight slot there is held from the start.
+#
+# Inline images (images.py): a forwarded request with a base64 image that is not a PNG,
+# JPEG, WebP or GIF gets a 400 from the gateway, on every route it forwards.
 
 from __future__ import annotations
 
@@ -108,6 +111,7 @@ from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced
 from panoengine.serve.gateway.disagg import SPLIT_PATHS, Prefill
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
+from panoengine.serve.gateway.images import refused_image
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,
     PLAYGROUND_KEY_ID,
@@ -653,10 +657,17 @@ class Gateway:
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
+        # Every POST body is parsed, for its inline images (images.py). Only a scheduled
+        # route's must parse, and only that parse (`req`) is metered, rewritten and
+        # routed on.
+        is_scheduled = scheduled(request.method, request.path)
         try:
-            req = parse_json(body) if scheduled(request.method, request.path) else None
+            parsed = parse_json(body) if request.method == "POST" else None
         except ValueError:
-            return self._refused(counts_for(self.served_name), self._unreadable())
+            if is_scheduled:
+                return self._refused(counts_for(self.served_name), self._unreadable())
+            parsed = None   # another route's body goes on as sent
+        req = parsed if is_scheduled else None
         model = self.rewrites.metered_model(req, self.served_name)
         counts = counts_for(model)
         if request.path == "/v1/responses" and isinstance(req, dict) \
@@ -665,6 +676,8 @@ class Gateway:
         if request.path in POOLING_ROUTES and isinstance(req, dict) \
                 and req.get("encoding_format", "float") not in _JSON_ENCODINGS:
             return self._refused(counts, self._unmetered_encoding())
+        if (field := refused_image(parsed)) is not None:
+            return self._refused(counts, self._not_an_image(field))
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE
@@ -788,6 +801,14 @@ class Gateway:
                                   "float or base64.",
                        "type": "invalid_request_error", "param": "encoding_format"}},
             status=400)
+
+    def _not_an_image(self, field: str) -> web.Response:
+        """The 400 for a request with an inline image that is not a PNG, JPEG, WebP or
+        GIF (images.py); `field` is where it was."""
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": "Inline images must be PNG, JPEG, WebP or GIF.",
+                       "type": "invalid_request_error", "param": field}}, status=400)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
         """The 429 for a request every replica is too full to take (it is already

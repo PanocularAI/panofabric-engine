@@ -84,6 +84,10 @@
 # prefilled on one of them first and its KV cache handed to the decode target it is
 # routed to as usual; its in-flight slot there is held from the start.
 #
+# Inline images (images.py): a forwarded request with a base64 image that is not a PNG,
+# JPEG, WebP or GIF gets a 400 from the gateway, on every route it forwards; on a pooling
+# route, so does one with any video or audio.
+#
 # Trace capture (capture.py; launched with PANOFABRIC_GATEWAY_CAPTURE_DIR, off until the
 # control plane turns it on with PUT /gateway/capture): each chat or Messages answer that
 # finished on its own is written as a fine-tuning line, from the client's own request and
@@ -103,7 +107,9 @@ import secrets
 import ssl
 import time
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import partial
 
 import aiohttp
 from aiohttp import web
@@ -115,6 +121,7 @@ from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced
 from panoengine.serve.gateway.disagg import SPLIT_PATHS, Prefill
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
+from panoengine.serve.gateway.images import refused_part
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,
     PLAYGROUND_KEY_ID,
@@ -285,6 +292,18 @@ _MAX_REQUEST_ID = 128
 # usage read from its two ends (metering.usage_from_ends); it carries no cost, as its
 # headers went out before its usage was seen.
 _TEE_LIMIT = 8 * 1024 * 1024
+
+# A request body past this is checked for inline images in a worker thread: a 64 MiB
+# body takes seconds, which would hold up every other request on the event loop. Its
+# parse stays on the loop (about a sixth of that): the parser holds the GIL anyway, and
+# on a thread's smaller stack a deeply nested body can overflow it before Python's
+# recursion limit stops it. Smaller bodies are checked inline.
+_THREAD_BODY = 1024 * 1024
+# The one thread big bodies are checked in, one after another: not asyncio's default
+# pool, which DNS lookups (aiohttp's resolver) use too, and several checks at once would
+# only fight over the GIL and stall the loop longer. Its thread starts on first use. A
+# check that started runs to its end even if its client hangs up.
+_CHECKS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-image-check")
 
 
 # The routes a 404 names.
@@ -723,10 +742,21 @@ class Gateway:
         body = await request.read()
         if request.path in DECISION_ROUTES and len(body) > _DECISION_BODY_LIMIT:
             return self._refused(counts_for(self.served_name), self._decision_too_large())
-        try:
-            req = parse_json(body) if scheduled(request.method, request.path) else None
-        except ValueError:
-            return self._refused(counts_for(self.served_name), self._unreadable())
+        # Every POST body must parse, for its inline images to be checked (images.py;
+        # a pooling route takes no video or audio); only a scheduled route's parse
+        # (`req`) is metered, rewritten and routed on. A big one is checked in a thread
+        # (_THREAD_BODY): still before the pick.
+        parsed, part = None, None
+        if request.method == "POST":
+            try:
+                parsed = parse_json(body)
+            except ValueError:
+                return self._refused(counts_for(self.served_name), self._unreadable())
+            media = request.path not in POOLING_ROUTES
+            check = partial(refused_part, parsed, media=media)
+            part = (await asyncio.get_running_loop().run_in_executor(_CHECKS, check)
+                    if len(body) > _THREAD_BODY else check())
+        req = parsed if scheduled(request.method, request.path) else None
         model = self.rewrites.metered_model(req, self.served_name)
         counts = counts_for(model)
         if request.path == "/v1/responses" and isinstance(req, dict) \
@@ -738,6 +768,8 @@ class Gateway:
         if request.path in DECISION_ROUTES and isinstance(req, dict) \
                 and (refused := self._decision_refusal(req, body)) is not None:
             return self._refused(counts, refused)
+        if part is not None:
+            return self._refused(counts, self._refused_part(*part))
         # The client's own request, before the rewrites (which build new objects).
         record = self.capture.record(request.path, req, request.headers, size=len(body),
                                      request_id=backend_id, key_id=meter_id, model=model)
@@ -842,8 +874,9 @@ class Gateway:
         return response
 
     def _unreadable(self) -> web.Response:
-        """The 400 for a generation request whose body is not JSON the gateway can
-        parse (nested too deep included): no backend could do useful work with it."""
+        """The 400 for a request whose body is not JSON the gateway can parse (nested too
+        deep included): its inline images could not be checked (images.py), and no
+        backend could do useful work with it."""
         self.num_bad_request += 1
         return web.json_response(
             {"error": {"message": "The request body is not valid JSON, or is nested "
@@ -868,6 +901,15 @@ class Gateway:
             {"error": {"message": "This endpoint answers in JSON: encoding_format must be "
                                   "float or base64.",
                        "type": "invalid_request_error", "param": "encoding_format"}},
+            status=400)
+
+    def _refused_part(self, field: str, message: str) -> web.Response:
+        """The 400 for a request with a part the gateway refuses (images.py): an inline
+        image that is not a PNG, JPEG, WebP or GIF, or video or audio on a pooling route;
+        `field` is where it was."""
+        self.num_bad_request += 1
+        return web.json_response(
+            {"error": {"message": message, "type": "invalid_request_error", "param": field}},
             status=400)
 
     def _decision_refusal(self, req: dict, body: bytes) -> web.Response | None:

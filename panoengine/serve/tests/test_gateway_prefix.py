@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 
@@ -470,9 +471,11 @@ def test_conversations_opening_with_one_long_template_spread_and_each_sticks():
 
 def test_conversations_that_open_with_only_an_image_spread():
     async def scenario(s, base, gw, fleet):
+        # each a PNG's first bytes (images.py), then its own
+        pngs = [base64.b64encode(b"\x89PNG\r\n\x1a\n%04d" % i).decode() for i in range(12)]
         homes = {await _send(s, base, {"messages": _messages(
-            [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{i:04d}"}}])})
-            for i in range(12)}
+            [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}}])})
+            for png in pngs}
         assert len(homes) > 1
 
     _run(scenario, _three)

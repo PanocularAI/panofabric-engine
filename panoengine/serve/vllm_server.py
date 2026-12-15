@@ -4,7 +4,8 @@
 # engine ships (panoengine/serve/chat_templates/). Whoever launches a node knows the
 # template it wants, not where the engine is installed there (a container image's
 # site-packages, or a source tree synced to the node), so it passes the name and this
-# resolves it to the installed file, then execs the server in this process's place:
+# resolves it to the installed file, then runs the server in this process, its image
+# formats narrowed first (image_formats.py):
 #
 #   python -m panoengine.serve.vllm_server --model <repo> \
 #       --chat-template tool_chat_template_llama3.1_json.jinja ...
@@ -13,9 +14,11 @@
 
 from __future__ import annotations
 
-import os
+import runpy
 import sys
 from pathlib import Path
+
+from panoengine.serve.image_formats import narrow
 
 TEMPLATES_DIR = Path(__file__).parent / "chat_templates"
 _FLAG = "--chat-template"
@@ -38,12 +41,19 @@ def resolve_chat_template(argv: list[str]) -> list[str]:
     return out
 
 
+def run_api_server(args: list[str]) -> None:
+    """vLLM's OpenAI server with `args`, run in this process as `python -m` would run
+    it, once its image formats are narrowed (image_formats.py): an exec would start a
+    fresh interpreter without that."""
+    narrow()
+    sys.argv = [sys.argv[0], *args]   # argv[0] becomes the module's path
+    runpy.run_module("vllm.entrypoints.openai.api_server", run_name="__main__",
+                     alter_sys=True)
+
+
 def main() -> None:
-    """Exec vLLM's OpenAI server with this process's arguments, resolved."""
-    args = resolve_chat_template(sys.argv[1:])
-    os.execv(sys.executable, [
-        sys.executable, "-m", "vllm.entrypoints.openai.api_server", *args,
-    ])
+    """vLLM's OpenAI server with this process's arguments, resolved."""
+    run_api_server(resolve_chat_template(sys.argv[1:]))
 
 
 if __name__ == "__main__":

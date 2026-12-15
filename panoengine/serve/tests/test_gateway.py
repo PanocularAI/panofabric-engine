@@ -271,6 +271,7 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "session-count",
                                         "trace-capture",
                                         "decisions",
+                                        "key-models",
                                         "prefix-routing"]
 
     _run(scenario)

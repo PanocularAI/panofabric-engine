@@ -30,6 +30,10 @@
 # Tiers: a key pushed with `"tier": "fast"` or `"flex"` (absent: standard) is
 # scheduled ahead of or behind standard keys where the gateway sets priorities, and
 # pays its tier's multiple of the prices (rewrite.py, cost.py).
+#
+# Model lists: a key pushed with `"models": [...]` (1 to 32 different served names) may
+# use only those: its requests for any other model get 403 from the gateway, and its
+# GET /v1/models lists only those (app.py). Absent: every model.
 
 from __future__ import annotations
 
@@ -62,12 +66,27 @@ class KeyEntry:
     rpm_limit: int | None = None     # requests a minute here; None: no limit
     blocked: str | None = None       # why it is refused with 402; None: not blocked
     tier: str | None = None          # "fast" or "flex"; None: standard
+    models: tuple[str, ...] | None = None  # the served names it may use; None: any
+
+
+# A key's model list: how many served names, and how long each may be.
+_MAX_MODELS = 32
+_MAX_MODEL_NAME = 256
+
+
+def _model_list(models: object) -> bool:
+    """Whether a key's `models` is 1 to _MAX_MODELS different non-empty strings of at
+    most _MAX_MODEL_NAME characters (checked for strings before any is hashed)."""
+    return (type(models) is list and 1 <= len(models) <= _MAX_MODELS
+            and all(type(m) is str and 0 < len(m) <= _MAX_MODEL_NAME for m in models)
+            and len(set(models)) == len(models))
 
 
 def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
     """(set_hash, digest -> entry) from the control plane's key-set document:
     {"set_hash": str,
-     "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?, "blocked"?, "tier"?}]}.
+     "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?, "blocked"?, "tier"?,
+               "models"?}]}.
     Raises ValueError on anything else, so a malformed push never clears the keys."""
     if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
         raise ValueError('key set must be {"set_hash": ..., "keys": [...]}')
@@ -92,7 +111,12 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
         tier = k.get("tier")
         if tier is not None and tier not in TIERS:
             raise ValueError(f"tier must be {' or '.join(TIERS)} or null, not {tier!r}")
-        keys[digest.lower()] = KeyEntry(key_id, expires, rpm, blocked, tier)
+        models = k.get("models")
+        if "models" in k and not _model_list(models):
+            raise ValueError(f"models must be a list of 1 to {_MAX_MODELS} different served "
+                             f"names of 1 to {_MAX_MODEL_NAME} characters")
+        keys[digest.lower()] = KeyEntry(key_id, expires, rpm, blocked, tier,
+                                        tuple(models) if "models" in k else None)
     return str(body.get("set_hash") or ""), keys
 
 

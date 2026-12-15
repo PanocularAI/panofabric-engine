@@ -56,11 +56,14 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
 
-def parse_json(body: bytes) -> object:
-    """`body` parsed. Raises ValueError for anything that is not JSON, nested past
-    the parser's depth included (json.loads raises RecursionError for that)."""
+def parse_json(body: bytes, *,
+               object_pairs_hook: Callable[[list[tuple[str, object]]], object] | None = None,
+               ) -> object:
+    """`body` parsed, each object built by `object_pairs_hook` when given (json.loads).
+    Raises ValueError for anything that is not JSON, nested past the parser's depth
+    included (json.loads raises RecursionError for that)."""
     try:
-        return json.loads(body)
+        return json.loads(body, object_pairs_hook=object_pairs_hook)
     except RecursionError as err:
         raise ValueError("JSON nested too deep") from err
 

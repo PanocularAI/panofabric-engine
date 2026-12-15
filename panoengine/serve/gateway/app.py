@@ -93,6 +93,14 @@
 # finished on its own is written as a fine-tuning line, from the client's own request and
 # the answer as relayed. DELETE /gateway/capture deletes the file; GET /gateway/usage
 # reports its state as `capture`.
+#
+# Model lists (keys.py): a request from a key held to models is refused with 403 unless
+# the model its body names is one of them, on every POST it forwards; a missing or null
+# `model` names the served name, as vLLM reads it. A model not served gets the same
+# answer as one the key may not use, which names neither. A body naming `model` twice
+# gets 400: the gateway forwards the client's bytes, and a backend's parser may read a
+# different one of the two. Refused requests are counted (rejected_total, reason
+# "model") but never metered. The key's GET /v1/models answer lists only its models.
 
 from __future__ import annotations
 
@@ -227,7 +235,9 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # their state in /gateway/usage (capture.py)
                 "trace-capture",
                 # vLLM's structured-decisions route is forwarded and metered (routes.py)
-                "decisions")
+                "decisions",
+                # a pushed key may be held to models (keys.py, _model_refusal)
+                "key-models")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.
@@ -243,6 +253,30 @@ _MEDIA = ("images", "audio", "videos")
 # that is valid UTF-8; see _decision_refusal). A decisions state needs far less, as media
 # are refused.
 _DECISION_BODY_LIMIT = 2 * 1024 * 1024
+
+
+# The answer for a request from a key held to models that asks for another one (see
+# _model_refusal), as its exact bytes.
+_MODEL_REFUSED = (b'{"error":{"message":"This key can\'t use that model.",'
+                  b'"type":"permission_error"}}')
+_MODELS = "/v1/models"
+
+
+def _parse_naming_model(body: bytes) -> tuple[object, bool]:
+    """`body` parsed (parse_json), and whether its top-level object names `model` more
+    than once (a member name is compared as it reads, escapes decoded). Slower than a
+    plain parse on a body of many objects, so only for a key held to models."""
+    repeated = False
+
+    def pairs(items: list[tuple[str, object]]) -> dict:
+        nonlocal repeated
+        obj = dict(items)
+        # Objects are built inside out: the top-level one is the last to set this.
+        repeated = len(obj) < len(items) and sum(k == "model" for k, _ in items) > 1
+        return obj
+
+    parsed = parse_json(body, object_pairs_hook=pairs)
+    return parsed, repeated and isinstance(parsed, dict)
 
 
 def _plain_questions(questions: object) -> bool:
@@ -378,6 +412,8 @@ class _Upstream:
     split: dict | None = None
     # Its trace capture, when its answer may be captured (capture.py).
     record: Record | None = None
+    # The models a model list answer is cut to: a GET /v1/models from a key held to them.
+    models: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -503,6 +539,22 @@ async def _then(head: bytes, rest: AsyncIterator[bytes]) -> AsyncIterator[bytes]
         yield chunk
 
 
+async def _listed(chunks: AsyncIterator[bytes],
+                  models: tuple[str, ...]) -> AsyncIterator[bytes]:
+    """A model list answer (GET /v1/models) read whole, with only `models` in its
+    `data`. One that does not read as a list, or is past the tee's limit, lists none:
+    the rest of it is never relayed."""
+    body, whole = await _read_whole(chunks)
+    try:
+        listed = parse_json(body) if whole else None
+    except ValueError:
+        listed = None
+    data = listed.get("data") if isinstance(listed, dict) else None
+    kept = ([m for m in data if isinstance(m, dict) and m.get("id") in models]
+            if isinstance(data, list) else [])
+    yield compact_json({"object": "list", "data": kept})
+
+
 async def _priced(chunks: AsyncIterator[bytes], headers: dict[str, str],
                   prices: Prices) -> tuple[AsyncIterator[bytes], dict | None]:
     """A JSON answer read whole, with its cost added to its usage record and to
@@ -558,6 +610,7 @@ class Gateway:
         self.num_rate_limited = 0
         self.num_blocked = 0
         self.num_bad_request = 0
+        self.num_model_refused = 0
         # Admission: requests in flight per target before the gateway answers
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
@@ -749,9 +802,14 @@ class Gateway:
         parsed, part = None, None
         if request.method == "POST":
             try:
-                parsed = parse_json(body)
+                parsed, repeated = (_parse_naming_model(body) if entry.models is not None
+                                    else (parse_json(body), False))
             except ValueError:
                 return self._refused(counts_for(self.served_name), self._unreadable())
+            # Never metered: no usage row for a model the key may not use.
+            if entry.models is not None and (refused := self._model_refusal(
+                    entry.models, parsed, repeated)) is not None:
+                return self._refused(None, refused)
             media = request.path not in POOLING_ROUTES
             check = partial(refused_part, parsed, media=media)
             part = (await asyncio.get_running_loop().run_in_executor(_CHECKS, check)
@@ -801,7 +859,8 @@ class Gateway:
             split = sent if isinstance(sent, dict) else None
         upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), body,
                              counts, strip, request.path, prices,
-                             offered_tools(request.path, req), split=split, record=record)
+                             offered_tools(request.path, req), split=split, record=record,
+                             models=entry.models if request.path == _MODELS else None)
         try:
             if (route := self._model_route(request, req, len(body))) is not None:
                 answered = await self._on_small(request, upstream, route, req,
@@ -872,6 +931,25 @@ class Gateway:
             counts.requests += 1
             counts.errors += 1
         return response
+
+    def _model_refusal(self, models: tuple[str, ...], req: object,
+                       repeated: bool) -> web.Response | None:
+        """The answer for a request from a key held to `models` whose body (parsed: `req`)
+        asks for another model, else None (see the module comment). A missing or null
+        `model` asks for the served name; any other value must be one of `models` as it
+        is. `repeated`: the body names `model` more than once."""
+        if repeated:
+            refused = web.json_response(
+                {"error": {"message": "The request body names model more than once.",
+                           "type": "invalid_request_error", "param": "model"}}, status=400)
+        else:
+            model = req.get("model") if isinstance(req, dict) else None
+            if (self.served_name if model is None else model) in models:
+                return None
+            refused = web.Response(status=403, body=_MODEL_REFUSED,
+                                   content_type="application/json")
+        self.num_model_refused += 1
+        return refused
 
     def _unreadable(self) -> web.Response:
         """The 400 for a request whose body is not JSON the gateway can parse (nested too
@@ -1052,6 +1130,8 @@ class Gateway:
                         if (held := await _held(upstream, chunks, up.check)) is None:
                             return _Failed(upstream.status, out_headers, b"")
                         chunks = _then(held, chunks)
+                    if up.models is not None and 200 <= upstream.status < 300:
+                        chunks = _listed(chunks, up.models)
                     if (up.prices is not None and upstream.status < 400
                             and upstream.content_type == "application/json"):
                         chunks, usage = await _priced(chunks, out_headers, up.prices)
@@ -1265,8 +1345,8 @@ class Gateway:
                          lambda t: int(self.fleet.healthy.get(t, False))),
             *single("panofabric_gateway_requests_total", "counter",
                     "Requests to the model API past auth, those then refused for a "
-                    "blocked key, a rate limit, capacity or a body that could not be "
-                    "read included (see rejected_total).",
+                    "blocked key, a rate limit, a model the key may not use, capacity or "
+                    "a body that could not be read included (see rejected_total).",
                     f"panofabric_gateway_requests_total {self.num_requests}"),
             *single("panofabric_gateway_retries_total", "counter",
                     "Requests retried on another replica.",
@@ -1281,7 +1361,9 @@ class Gateway:
                     f'panofabric_gateway_rejected_total{{reason="blocked"}} '
                     f"{self.num_blocked}",
                     f'panofabric_gateway_rejected_total{{reason="bad_request"}} '
-                    f"{self.num_bad_request}"),
+                    f"{self.num_bad_request}",
+                    f'panofabric_gateway_rejected_total{{reason="model"}} '
+                    f"{self.num_model_refused}"),
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
                     "panofabric_gateway_draining "

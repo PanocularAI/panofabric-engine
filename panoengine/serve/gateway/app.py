@@ -1354,7 +1354,7 @@ class Gateway:
                             else None,
                             "weight": fleet.weights.get(t, 1.0),
                             "keyed": fleet.holds_key(t),
-                            "switchable": fleet.switchable.get(t, False),
+                            "switchable": fleet.can_switch(t),
                             "latency": fleet.latency.report(t),
                             "goodput": fleet.goodput.report(t)}
                         for t in [*fleet.targets, *fleet.draining]},

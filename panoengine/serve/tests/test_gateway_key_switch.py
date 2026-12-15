@@ -15,6 +15,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from panoengine.serve.gateway import fleet as fleet_module
 from panoengine.serve.gateway.app import app_runner
 from panoengine.serve.gateway.cli import launch_from
 from panoengine.serve.tests.test_gateway_gpu_health import GpuBackend, _sick
@@ -42,7 +43,9 @@ class GuardedBackend(Backend):
     refuses anything else without it but its open GETs. `switchable` False: a guard
     from before switching, to which the switch route is any other route; `put_status`
     set: the PUT gets that answer instead. Counts the GETs of the switch route and keeps
-    the bearer of each PUT; each waits for its method's gate before it is answered."""
+    the bearer of each PUT; each waits for its method's gate before it is answered.
+    While `answers` lasts, each GET takes the next one instead: a status, "odd" (some
+    other body) or "hang" (no answer for a second)."""
 
     def __init__(self, name: str, key: str, *, switchable: bool = True,
                  put_status: int | None = None) -> None:
@@ -50,6 +53,7 @@ class GuardedBackend(Backend):
         self.switchable = switchable
         self.put_status = put_status
         self.gets = 0
+        self.answers: list[int | str] = []
         self.puts: list[str | None] = []
         self.gates = {"GET": asyncio.Event(), "PUT": asyncio.Event()}
         for gate in self.gates.values():
@@ -64,8 +68,16 @@ class GuardedBackend(Backend):
             switch = self.switchable and request.path == SWITCH_PATH
             if request.method == "GET" and request.path in ("/health", "/metrics"):
                 return await handler(request)
-            if switch and request.method == "GET":
+            if request.method == "GET" and request.path == SWITCH_PATH:
                 self.gets += 1
+                answer = self.answers.pop(0) if self.answers else None
+                if answer == "hang":
+                    await asyncio.sleep(1)
+                elif answer == "odd":
+                    return web.json_response({"switch": "yes"})
+                elif answer is not None:
+                    return web.Response(status=answer)
+            if switch and request.method == "GET":
                 await self.gates["GET"].wait()
                 return web.json_response({"switch": True})
             auth = request.headers.get("Authorization")
@@ -217,22 +229,28 @@ def test_a_replica_that_cannot_switch_is_sent_no_key_and_never_routed_to(old_eng
          upstream_key=NEW, previous_upstream_keys=(OLD,))
 
 
+@pytest.mark.parametrize("back", ["up", "listed"])
 @pytest.mark.parametrize("status", [404, 405])
-def test_a_replica_whose_put_is_not_found_cannot_switch(status):
+def test_a_replica_whose_put_is_not_found_cannot_switch(status, back):
     clock = Clock()
 
     async def scenario(s, base, gw, fleet):
         gone, other = fleet
-        for at in (0.0, 3600.0):   # its GET still says it can: the PUT's answer holds
+        for at in (0.0, 3600.0):   # the PUT's answer holds while it stays up
             clock.now = at
             await gw.probe_once()
             assert gone.puts == [f"Bearer {NEW}"]   # no earlier key is tried
             assert _targets(await _health(s, base))[gone.url] == (False, False)
-        # Dropped, then listed again: a new replica there may switch.
+        # Back up, or dropped and listed again: perhaps a new replica, which may switch.
         gone.put_status = None
-        gw.retarget([other.url])
-        gw.retarget([gone.url, other.url])
-        gw.healthy[gone.url] = True
+        if back == "up":   # its GET then says nothing: the GET's last answer stands
+            gone.health_status = 503
+            await gw.probe_once()
+            gone.health_status, gone.answers = 200, [502]
+        else:
+            gw.retarget([other.url])
+            gw.retarget([gone.url, other.url])
+            gw.healthy[gone.url] = True
         await gw.probe_once()
         assert _targets(await _health(s, base))[gone.url] == (True, True)
 
@@ -346,6 +364,67 @@ def test_the_switch_route_is_read_once_and_again_when_the_target_comes_back_up()
     for keys in ((), (OLD,)):
         _run(scenario, lambda: [GuardedBackend("a", NEW)], upstream_key=NEW,
              previous_upstream_keys=keys)
+
+
+@pytest.mark.parametrize("answer", [502, "odd"])
+def test_an_unsure_answer_from_the_switch_route_is_read_again(answer):
+    """Something in front of the guard answered, not the guard: it says nothing either
+    way, and the next probe reads the route again."""
+    async def scenario(s, base, gw, fleet):
+        flaky, _ = fleet
+        flaky.answers = [answer]
+        await gw.probe_once()
+        assert (_targets(await _health(s, base))[flaky.url], flaky.gets) == (
+            (False, False), 1)
+        await gw.probe_once()
+        assert (_targets(await _health(s, base))[flaky.url], flaky.gets) == (
+            (True, True), 2)
+        assert {(await _chat(s, base))[1]["backend"] for _ in range(2)} == {"flaky",
+                                                                           "good"}
+        await gw.probe_once()
+        assert flaky.gets == 2   # answered for sure: not read again while it stays up
+
+    _run(scenario, lambda: [GuardedBackend("flaky", OLD), GuardedBackend("good", OLD)],
+         upstream_key=NEW, previous_upstream_keys=(OLD,))
+
+
+def test_no_answer_once_back_up_keeps_the_last_sure_one(monkeypatch):
+    monkeypatch.setattr(fleet_module, "PROBE_TIMEOUT_S", 0.2)
+
+    async def scenario(s, base, gw, fleet):
+        (a,) = fleet
+        await gw.probe_once()
+        a.health_status = 503
+        await gw.probe_once()
+        a.health_status, a.answers = 200, ["hang"]
+        await gw.probe_once()   # back up: read again, no answer in time
+        assert (_targets(await _health(s, base))[a.url], a.gets) == ((True, True), 2)
+        await gw.probe_once()   # read again
+        await gw.probe_once()
+        assert a.gets == 3
+
+    _run(scenario, lambda: [GuardedBackend("a", OLD)], upstream_key=NEW,
+         previous_upstream_keys=(OLD,))
+
+
+@pytest.mark.parametrize("status", [401, 404, 405])
+def test_a_sure_no_from_the_switch_route_is_not_read_again_while_up(status):
+    """An older guard (401) or no such route (404, 405): one GET per time it is up."""
+    async def scenario(s, base, gw, fleet):
+        old, _ = fleet
+        old.answers = [status] * 3
+        for _ in range(3):
+            await gw.probe_once()
+        assert (old.gets, old.puts) == (1, [])
+        assert _targets(await _health(s, base))[old.url] == (False, False)
+        old.health_status = 503
+        await gw.probe_once()
+        old.health_status = 200
+        await gw.probe_once()
+        assert old.gets == 2
+
+    _run(scenario, lambda: [GuardedBackend("old", OLD), GuardedBackend("new", OLD)],
+         upstream_key=NEW, previous_upstream_keys=(OLD,))
 
 
 @pytest.mark.parametrize("stalls", ["get", "put"])

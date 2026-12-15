@@ -60,19 +60,22 @@
 # they take requests again, nothing ended at their deadline.
 #
 # Upstream keys (serve/upstream_guard.py): a fleet that checks keys reads each healthy
-# target's open GET /panoengine/upstream-key until it answers, and again each time the
-# target comes back up; a 200 `{"switch": true}` makes it `switchable`, any other answer
-# not. A gateway that replaces another, given the earlier gateways' keys
-# (newest first), routes to a target only once it is KEYED: once a PUT of the route
-# with body `{"key": <its own key>}` got a 204, authorized first by its own key (the
-# target already switched), then by each earlier key in turn. A target that refuses
-# them all stays out of rotation and is tried again with backoff (doubling from the
-# probe interval to 60 s). A 401 to this gateway's key, on a request sent to a keyed
-# target or on its /gpu/health probe, unkeys it until a probe keys it again (its guard
-# restarted holding its launch key). A target that is not switchable (or whose PUT
-# got 404 or 405, until it comes back up) is never sent a key. An answer that arrives
-# after its target was dropped is ignored, even if the target was listed again
-# meanwhile. Without earlier keys every target counts as keyed, and no key is sent.
+# target's open GET /panoengine/upstream-key until it answers for sure, and again each
+# time the target comes back up. A 200 `{"switch": true}` makes it `switchable`; a 401
+# (a guard from before switching), 404 or 405 (no such route) makes it not. Any other
+# answer, or none, says nothing: the last sure answer stands (none: not switchable),
+# and the route is read again on the next probe. A gateway that replaces another,
+# given the earlier gateways' keys (newest first), routes to a target only once it is
+# KEYED: once a PUT of the route with body `{"key": <its own key>}` got a 204,
+# authorized first by its own key (the target already switched), then by each earlier
+# key in turn. A target that refuses them all stays out of rotation and is tried
+# again with backoff (doubling from the probe interval to 60 s). A 401 to this
+# gateway's key, on a request sent to a keyed target or on its /gpu/health probe,
+# unkeys it until a probe keys it again (its guard restarted holding its launch key).
+# A target that is not switchable (or whose PUT got 404 or 405, until it comes back
+# up) is never sent a key. An answer that arrives after its target was dropped is
+# ignored, even if the target was listed again meanwhile. Without earlier keys every
+# target counts as keyed, and no key is sent.
 
 from __future__ import annotations
 
@@ -184,7 +187,9 @@ class Fleet:
         # and the keys a target is keyed with, the first its own (empty: none).
         self.check_keys = check_keys
         self._key_with = key_with
-        self.switchable: dict[str, bool] = {}
+        self._can_switch: dict[str, bool] = {}   # its switch route's last sure answer
+        self._settled: set[str] = set()   # answered for sure since it came up
+        self._put_refused: set[str] = set()   # its PUT got 404 or 405 since it came up
         self._holding: set[str] = set()   # keyed targets
         self._key_wait: dict[str, float] = {}   # the last backoff, while refusing
         self._key_after: dict[str, float] = {}   # no keying before then
@@ -287,7 +292,9 @@ class Fleet:
         """What is left of a dropped target: its requests can only hang now."""
         self._misses.pop(target, None)
         self.held.pop(target, None)
-        self.switchable.pop(target, None)
+        self._can_switch.pop(target, None)
+        self._settled.discard(target)
+        self._put_refused.discard(target)
         self._holding.discard(target)
         self._key_wait.pop(target, None)
         self._key_after.pop(target, None)
@@ -451,7 +458,9 @@ class Fleet:
             # don't resurrect it, and don't abort the rest of the pass
             if t not in self.healthy:
                 continue
-            came_up = up and not self.healthy[t]
+            if up and not self.healthy[t]:   # perhaps a new process: asked again
+                self._settled.discard(t)
+                self._put_refused.discard(t)
             if up != self.healthy[t]:
                 logger.info("target %s -> %s", t, "up" if up else "down")
             self.healthy[t] = up
@@ -463,7 +472,7 @@ class Fleet:
             elif up and t not in self.held and (fault := await self._gpu_fault(t)):
                 self._hold(t, *fault)
             if up and self.check_keys:
-                await self._check_key(t, ask=came_up or t not in self.switchable)
+                await self._check_key(t)
 
     async def _gpu_fault(self, target: str) -> tuple[str, str] | None:
         """The fault `target`'s /gpu/health reports, if any (see gpu_fault)."""
@@ -502,29 +511,43 @@ class Fleet:
                            "rotation until it is keyed again", target)
         return True
 
-    async def _check_key(self, target: str, *, ask: bool) -> None:
-        """With `ask`, whether `target` can switch keys (its open GET); then, when it can
-        and this fleet keys its targets, key it unless it holds the key already or is
-        waiting out a backoff."""
+    def can_switch(self, target: str) -> bool:
+        """Whether `target`'s guard can switch keys, as far as this fleet knows."""
+        return self._can_switch.get(target, False) and target not in self._put_refused
+
+    async def _check_key(self, target: str) -> None:
+        """Read `target`'s switch route unless it answered for sure since it came up; then,
+        when it can switch and this fleet keys its targets, key it unless it holds the
+        key already or is waiting out a backoff."""
         epoch = self._epochs[target]
-        if ask:
-            try:
-                async with self._probe_http().get(
-                    f"{target}{SWITCH_PATH}", allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S),
-                ) as resp:
-                    size = resp.content_length
-                    can = (resp.status == 200 and size is not None and size <= 64
-                           and json.loads(await resp.read()) == {"switch": True})
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError):
-                return   # no answer: the last one stands
+        if target not in self._settled:
+            answer = await self._switch_answer(target)
             if not self._same(target, epoch):
                 return
-            self.switchable[target] = can
-        if (self.switchable.get(target) and self._key_with
-                and target not in self._holding
+            if answer is not None:
+                self._can_switch[target] = answer
+                self._settled.add(target)
+        if (self.can_switch(target) and self._key_with and target not in self._holding
                 and self._clock() >= self._key_after.get(target, 0.0)):
             await self._key(target, epoch)
+
+    async def _switch_answer(self, target: str) -> bool | None:
+        """What `target`'s open GET of the switch route says for sure, None when nothing
+        (see the module comment)."""
+        try:
+            async with self._probe_http().get(
+                f"{target}{SWITCH_PATH}", allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S),
+            ) as resp:
+                if resp.status in (401, 404, 405):
+                    return False
+                size = resp.content_length
+                if (resp.status == 200 and size is not None and size <= 64
+                        and json.loads(await resp.read()) == {"switch": True}):
+                    return True
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, RecursionError):
+            pass
+        return None
 
     def _same(self, target: str, epoch: int) -> bool:
         """Whether `target` is still the one that was there at `epoch` (not dropped)."""
@@ -551,8 +574,8 @@ class Fleet:
                 self._key_wait.pop(target, None)
                 logger.info("target %s keyed", target)
                 return
-            if status in (404, 405):   # holds until it is asked again
-                self.switchable[target] = False
+            if status in (404, 405):   # until it comes back up
+                self._put_refused.add(target)
             if status != 401:
                 break
         last = self._key_wait.get(target)

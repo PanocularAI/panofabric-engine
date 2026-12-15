@@ -15,6 +15,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from panoengine.serve.gateway import key_digest, parse_key_set
+from panoengine.serve.gateway.cost import Prices
 from panoengine.serve.gateway.rewrite import Rewrites
 from panoengine.serve.gateway.routes import FORWARDED
 from panoengine.serve.tests.test_gateway_routing import ADMIN, _serve
@@ -327,14 +328,17 @@ def test_model_routing_holds_a_key_to_its_models_the_same_way():
 # ------------------------------------------------------------- model lists -- #
 
 
-def test_a_held_keys_model_list_shows_only_its_models():
+@pytest.mark.parametrize("prices", [None, Prices(input=0.2, output=0.6, cached_input=0.2)],
+                         ids=["no prices", "priced"])
+def test_a_held_keys_model_list_shows_only_its_models(prices):
+    """Priced answers are read whole too: the filtered list is what gets read."""
     async def scenario(s, base, gw, seen):
         assert await _listed(s, base, BASE) == (200, {"object": "list", "data": LISTED[:1]})
         assert await _listed(s, base, ADAPTER) == (200, {"object": "list",
                                                         "data": LISTED[1:]})
         assert await _listed(s, base, MADE_UP) == (200, {"object": "list", "data": []})
 
-    _with(scenario)
+    _with(scenario, prices=prices)
 
 
 def test_keys_with_no_model_list_see_the_model_list_as_it_came():

@@ -2,8 +2,9 @@
 #
 # Inline images (gateway/images.py): a request with a base64 image that is not a PNG,
 # JPEG, WebP or GIF gets a 400 from the gateway, on every route it forwards, and never
-# reaches a backend; so does a video/jpeg data URL with such a frame. Links, data URLs
-# vLLM does not read as base64, other video and audio go on as sent, and so does what
+# reaches a backend; so does a video/jpeg data URL with such a frame, and on a pooling
+# route any video or audio. Links, data URLs vLLM does not read as base64, other video
+# and audio go on as sent elsewhere, and so does what
 # vLLM never decodes (tools, output formats, a tool_use block's input). Each image is
 # only as long as the check reads: its first bytes.
 
@@ -20,8 +21,8 @@ from aiohttp.test_utils import TestServer
 
 from panoengine.serve.gateway import REQUEST_ID_HEADER, Gateway
 from panoengine.serve.gateway import app as gateway_app
-from panoengine.serve.gateway.images import refused_image
-from panoengine.serve.gateway.routes import FORWARDED
+from panoengine.serve.gateway.images import NO_MEDIA, refused_part
+from panoengine.serve.gateway.routes import FORWARDED, POOLING_ROUTES
 from panoengine.serve.tests.test_gateway_routing import ADMIN, KEY, _serve
 
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(8)
@@ -234,10 +235,30 @@ def test_every_forwarded_route_is_checked(path):
     _passes(path, _on(path, PNG))
 
 
-@pytest.mark.parametrize("path", POST_ROUTES)
+@pytest.mark.parametrize("path", sorted(set(POST_ROUTES) - POOLING_ROUTES))
 def test_every_forwarded_route_checks_video_frames(path):
     _refused(path, SHAPES["video-frames"](ICNS)[1], "video_url")
     _passes(path, SHAPES["video-frames"](JPEG)[1])
+
+
+MEDIA_PARTS = {
+    "video_url": {"type": "video_url", "video_url": {"url": _frames(JPEG)}},
+    "video_url-mp4": {"type": "video_url",
+                      "video_url": {"url": _frames(ICNS, media_type="video/mp4")}},
+    "video_url-link": {"video_url": "https://example.com/a.mp4"},
+    "input_video": {"type": "input_video", "video_url": "https://example.com/a.mp4"},
+    "audio_url": {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,AAAA"}},
+    "input_audio": {"input_audio": {"data": "AAAA", "format": "wav"}},
+}
+
+
+@pytest.mark.parametrize("name", MEDIA_PARTS)
+@pytest.mark.parametrize("path", sorted(POOLING_ROUTES))
+def test_a_pooling_route_refuses_video_and_audio(path, name):
+    """vLLM 0.34 decodes media there before applying per-prompt limits."""
+    status, answer, got, _ = _send(path, _chat(MEDIA_PARTS[name]))
+    assert (status, answer["error"]["message"], got) == (400, NO_MEDIA, [])
+    assert answer["error"]["param"] == name.partition("-")[0]
 
 
 # What vLLM never decodes: an SVG (refused anywhere it would be) in each.
@@ -422,11 +443,11 @@ def test_a_big_body_is_read_off_the_event_loop(monkeypatch):
     the pick; a smaller one inline."""
     on_loop: list[bool] = []
 
-    def watched(body):
+    def watched(body, **kw):
         on_loop.append(threading.current_thread() is threading.main_thread())
-        return refused_image(body)
+        return refused_part(body, **kw)
 
-    monkeypatch.setattr(gateway_app, "refused_image", watched)
+    monkeypatch.setattr(gateway_app, "refused_part", watched)
     pad = {"type": "text", "text": "x" * (gateway_app._THREAD_BODY + 1)}
     _refused(CHAT, _chat(pad, _image_part(ICNS)))
     _passes(CHAT, _chat(pad, _image_part(PNG)))
@@ -441,4 +462,4 @@ def test_the_check_walks_without_recursion():
     body: object = {"image_url": {"url": _url(ICNS)}}
     for _ in range(100_000):
         body = [{"content": body}]
-    assert refused_image(body) == "image_url"
+    assert refused_part(body) == ("image_url", "Inline images must be PNG, JPEG, WebP or GIF.")

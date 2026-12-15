@@ -85,7 +85,8 @@
 # routed to as usual; its in-flight slot there is held from the start.
 #
 # Inline images (images.py): a forwarded request with a base64 image that is not a PNG,
-# JPEG, WebP or GIF gets a 400 from the gateway, on every route it forwards.
+# JPEG, WebP or GIF gets a 400 from the gateway, on every route it forwards; on a pooling
+# route, so does one with any video or audio.
 
 from __future__ import annotations
 
@@ -111,7 +112,7 @@ from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced
 from panoengine.serve.gateway.disagg import SPLIT_PATHS, Prefill
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
-from panoengine.serve.gateway.images import refused_image
+from panoengine.serve.gateway.images import refused_part
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,
     PLAYGROUND_KEY_ID,
@@ -287,11 +288,12 @@ def _uncapped_session(upstream_tls: ssl.SSLContext | None,
         limit=0, ssl=upstream_tls or True, resolver=TetherResolver(tether) if tether else None))
 
 
-def _read_body(body: bytes) -> tuple[object, str | None]:
-    """(`body` parsed, the field of an inline image in it the gateway refuses or None:
-    images.py). Raises ValueError for a body that is not JSON (see parse_json)."""
+def _read_body(body: bytes, media: bool) -> tuple[object, tuple[str, str] | None]:
+    """(`body` parsed, the part in it the gateway refuses or None: images.py, with video
+    and audio refused unless `media`). Raises ValueError for a body that is not JSON
+    (see parse_json)."""
     parsed = parse_json(body)
-    return parsed, refused_image(parsed)
+    return parsed, refused_part(parsed, media=media)
 
 
 async def _read_up_to(content: aiohttp.StreamReader, limit: int,
@@ -670,14 +672,16 @@ class Gateway:
         # request in flight there must be no await, or a burst of requests would
         # all pass the in-flight cap before any of them took its slot.
         body = await request.read()
-        # Every POST body must parse, for its inline images to be checked (images.py);
-        # only a scheduled route's parse (`req`) is metered, rewritten and routed on. A
-        # big one is read in a thread (_THREAD_BODY): still before the pick.
-        parsed, image = None, None
+        # Every POST body must parse, for its inline images to be checked (images.py;
+        # a pooling route takes no video or audio); only a scheduled route's parse
+        # (`req`) is metered, rewritten and routed on. A big one is read in a thread
+        # (_THREAD_BODY): still before the pick.
+        parsed, part = None, None
         if request.method == "POST":
+            media = request.path not in POOLING_ROUTES
             try:
-                parsed, image = (await asyncio.to_thread(_read_body, body)
-                                 if len(body) > _THREAD_BODY else _read_body(body))
+                parsed, part = (await asyncio.to_thread(_read_body, body, media)
+                                if len(body) > _THREAD_BODY else _read_body(body, media))
             except ValueError:
                 return self._refused(counts_for(self.served_name), self._unreadable())
         req = parsed if scheduled(request.method, request.path) else None
@@ -689,8 +693,8 @@ class Gateway:
         if request.path in POOLING_ROUTES and isinstance(req, dict) \
                 and req.get("encoding_format", "float") not in _JSON_ENCODINGS:
             return self._refused(counts, self._unmetered_encoding())
-        if image is not None:
-            return self._refused(counts, self._not_an_image(image))
+        if part is not None:
+            return self._refused(counts, self._refused_part(*part))
         if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE
@@ -816,13 +820,14 @@ class Gateway:
                        "type": "invalid_request_error", "param": "encoding_format"}},
             status=400)
 
-    def _not_an_image(self, field: str) -> web.Response:
-        """The 400 for a request with an inline image that is not a PNG, JPEG, WebP or
-        GIF (images.py); `field` is where it was."""
+    def _refused_part(self, field: str, message: str) -> web.Response:
+        """The 400 for a request with a part the gateway refuses (images.py): an inline
+        image that is not a PNG, JPEG, WebP or GIF, or video or audio on a pooling route;
+        `field` is where it was."""
         self.num_bad_request += 1
         return web.json_response(
-            {"error": {"message": "Inline images must be PNG, JPEG, WebP or GIF.",
-                       "type": "invalid_request_error", "param": field}}, status=400)
+            {"error": {"message": message, "type": "invalid_request_error", "param": field}},
+            status=400)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
         """The 429 for a request every replica is too full to take (it is already

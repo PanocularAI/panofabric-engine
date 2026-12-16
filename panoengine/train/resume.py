@@ -120,11 +120,15 @@ def _skips_data_position(engine, manifest: dict) -> bool:
     when another replica or another data-parallel layout wrote it (this replica's data
     starts over, as when it heals from a peer). Without fault tolerance another layout is
     refused in words, before torchtitan fails on it."""
+    from torchtitan.components.data.token_files import TokenFileDataLoader
+
     from panoengine.train.save_upload import _dp_shape
 
     checkpointer = engine.checkpointer
     if "dataloader" in checkpointer.exclude_from_loading or "dataloader" not in checkpointer.states:
         return False
+    if isinstance(checkpointer.states["dataloader"], TokenFileDataLoader):
+        return False  # token files read where the step says: there is no position to load
     replica, dp, group = _dp_shape(engine)
     saved = (manifest["replica"], manifest["dp_world_size"], manifest["group_size"])
     if saved == (replica, dp, group):

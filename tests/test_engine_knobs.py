@@ -108,10 +108,11 @@ def test_a_token_dataset_replaces_the_presets_dataloader():
     from torchtitan.components.data.token_files import TokenFileDataLoader
 
     cfg = _parse("--token_dataset=pf-datasets/ab/files", "--token_data_step_samples=24",
-                 "--token_data_offset=8")
+                 "--token_data_offset=8", "--token_data_island_samples=8")
     dl = cfg.dataloader
     assert isinstance(dl, TokenFileDataLoader.Config)
-    assert (dl.path, dl.step_samples, dl.offset) == ("pf-datasets/ab/files", 24, 8)
+    assert (dl.path, dl.step_samples, dl.offset, dl.island_samples) == (
+        "pf-datasets/ab/files", 24, 8, 8)
     assert (dl.max_num_documents, dl.seed, dl.shuffle) == (32, 42, True)  # the preset's
     cfg = apply_cli_knobs(_training("--token_dataset=d", "--local_batch_size=2",
                                     "--seq_len=1024"))
@@ -121,6 +122,30 @@ def test_a_token_dataset_replaces_the_presets_dataloader():
 def test_a_token_dataset_with_another_dataset_is_refused():
     with pytest.raises(ValueError, match="drop --dataset"):
         _parse("--token_dataset=d", "--dataset_path=./assets/c4_test")
+
+
+def test_a_token_dataset_refuses_a_preset_that_masks_chat_turns():
+    import dataclasses
+
+    from torchtitan.components.data.text_datasets import ChatProcessor
+
+    cfg = _training("--token_dataset=d")
+    packing = cfg.dataloader.dataset
+    chat = dataclasses.replace(packing.dataset, processor=ChatProcessor.Config(messages_fn=list))
+    cfg = dataclasses.replace(cfg, dataloader=dataclasses.replace(
+        cfg.dataloader, dataset=dataclasses.replace(packing, dataset=chat)))
+    with pytest.raises(ValueError, match="reads its data with ChatProcessor.Config"):
+        apply_cli_knobs(cfg)
+
+
+def test_a_token_dataset_refuses_a_document_cap_below_a_microbatch_s_samples():
+    import dataclasses
+
+    cfg = _training("--token_dataset=d", "--local_batch_size=4")
+    cfg = dataclasses.replace(cfg, dataloader=dataclasses.replace(
+        cfg.dataloader, max_num_documents=3))
+    with pytest.raises(ValueError, match="max_num_documents=3 is below the 4 samples"):
+        apply_cli_knobs(cfg)
 
 
 def test_token_data_is_placed_at_the_step_with_the_islands_own_dp():

@@ -12,9 +12,10 @@ A pretokenized dataset (``panoengine.tokenize``'s token files) replaces the pres
 dataset and is read at a position that follows the step, so a resumed run picks up
 its data where it was without a saved cursor:
 
-    --token_dataset=<dir>   [--token_data_step_samples=<samples> --token_data_offset=<samples>]
+    --token_dataset=<dir>   [--token_data_step_samples=<samples> --token_data_offset=<samples>
+                             --token_data_island_samples=<samples>]
 
-The last two give this island its slice of each step's samples when several islands
+The last three give this island its slice of each step's samples when several islands
 read the same files (torchtitan's ``TokenFileDataLoader``).
 
 It also keeps the control plane's batch shape, in samples, which upstream replaced
@@ -44,7 +45,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
-from torchtitan.components.data.text_datasets import DATASETS
+from torchtitan.components.data.text_datasets import DATASETS, TextProcessor
 from torchtitan.components.data.token_files import TokenFileDataLoader
 from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
 from torchtitan_recipes.data import c4_document_capacity
@@ -102,6 +103,10 @@ class EngineTrainer(FaultTolerantTrainer):
 
         token_data_offset: int = 0
         """Where this island's samples start in each step's block."""
+
+        token_data_island_samples: int | None = None
+        """The samples this island's slice holds; the loader refuses to read another
+        number per step."""
 
         def __post_init__(self) -> None:
             # Accelerator graphs (on by default) need a fixed document capacity
@@ -250,7 +255,25 @@ def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:
             changes["dataloader"] = dataclasses.replace(
                 dataloader, max_num_documents=c4_document_capacity(new)
             )
-    return dataclasses.replace(config, **changes) if changes else config
+    config = dataclasses.replace(config, **changes) if changes else config
+    if config.token_dataset is not None:
+        _check_document_cap(config)
+    return config
+
+
+def _check_document_cap(config: EngineTrainer.Config) -> None:
+    """A token-file microbatch holds whole samples, each starting a document: a document
+    cap below their number cannot hold one microbatch."""
+    samples = (
+        config.training.num_tokens_per_microbatch_per_dp_rank
+        // config.model.max_context_length
+    )
+    cap = config.dataloader.max_num_documents
+    if cap is not None and cap < samples:
+        raise ValueError(
+            f"dataloader.max_num_documents={cap} is below the {samples} samples in one "
+            f"token-file microbatch: raise it to at least {samples}"
+        )
 
 
 def _with_batch_shape(config: EngineTrainer.Config):
@@ -274,10 +297,19 @@ def _token_loader(config: EngineTrainer.Config) -> TokenFileDataLoader.Config:
     seed and shuffle carry over."""
     dataloader = config.dataloader
     assert config.token_dataset is not None
+    single = getattr(dataloader, "dataset", None)
+    single = getattr(single, "dataset", single)  # inside a packing config
+    processor = getattr(single, "processor", None)
+    if processor is not None and not isinstance(processor, TextProcessor.Config):
+        raise ValueError(
+            f"--token_dataset trains on plain next-token prediction, and this preset "
+            f"reads its data with {type(processor).__qualname__}: use a pretraining preset"
+        )
     return TokenFileDataLoader.Config(
         path=config.token_dataset,
         step_samples=config.token_data_step_samples,
         offset=config.token_data_offset,
+        island_samples=config.token_data_island_samples,
         max_num_documents=dataloader.max_num_documents,
         num_mtp_layers=dataloader.num_mtp_layers,
         seed=getattr(dataloader, "seed", 42),

@@ -29,14 +29,24 @@ Every recipe under ``models/`` returns an ``EngineTrainer.Config`` (or a subclas
 from __future__ import annotations
 
 import dataclasses
+import logging
+import time
 from dataclasses import dataclass
+from datetime import timedelta
 
 from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
 from torchtitan_recipes.data import c4_document_capacity
 
 from panoengine.train import resume, save_upload
-from panoengine.train.export import install_from_env
+from panoengine.train.export import (
+    UPLOAD_WAIT_S,
+    _destroy,
+    export_group,
+    install_from_env,
+)
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["EngineTrainer", "apply_cli_knobs", "fault_tolerant"]
 
@@ -102,13 +112,57 @@ class EngineTrainer(FaultTolerantTrainer):
             # with it the export a `final` run exists for: export the state it ended on.
             if self._serving_export is not None:
                 self._serving_export.finish(self.engine)
-                self._serving_export.publisher.wait()
             ended = True
         finally:
-            # Also after a failure: what was saved still goes up. Only a normal end
-            # waits for the other ranks, which a failed one may never reach.
+            self._wait_for_uploads(ended)
+
+    def _wait_for_uploads(self, ended: bool) -> None:
+        """What was saved or exported still goes up, after a failure too, within one
+        deadline from training's end: PF_CKPT_DRAIN_S with a storage destination, else
+        the export's own. The fault-tolerance manager stops first, so a peer still
+        training forms its quorums without this replica instead of timing out on it.
+        A normal end then waits for every rank, so no node's exit takes the job down
+        while rank 0 still uploads. The group for that wait is made before rank 0's
+        waits, while every rank arrives together; a failed rank may never arrive, so a
+        failure skips it."""
+        if self._save_upload is None and self._serving_export is None:
+            return
+        _stop_fault_tolerance(self.engine)
+        budget = self._save_upload.settings.drain_s if self._save_upload else UPLOAD_WAIT_S
+        deadline = time.monotonic() + budget
+        group = None
+        try:
+            if ended:
+                group = export_group(timeout=timedelta(seconds=budget + 120))
+        except Exception:  # boundary: the uploads are waited for regardless
+            logger.exception("joining the other ranks at the trainer's end failed")
+        try:
+            if self._serving_export is not None:
+                self._serving_export.publisher.wait(budget)
             if self._save_upload is not None:
-                self._save_upload.drain(barrier=ended)
+                self._save_upload.drain(max(0.0, deadline - time.monotonic()))
+            if group is not None:
+                import torch.distributed as dist
+
+                dist.barrier(group=group)
+        except Exception:  # boundary: the trainer's exit must not fail on this
+            logger.exception("waiting for the uploads at the trainer's end failed")
+        finally:
+            _destroy(group)
+
+
+def _stop_fault_tolerance(engine) -> None:
+    """Stop this replica's torchft manager, and with it its heartbeats to the
+    lighthouse, once training is over. Otherwise the lighthouse counts a replica that
+    only waits on its uploads as healthy, and a peer still training (a relaunched one
+    counts its own steps) cannot form a quorum without it."""
+    ft = getattr(engine, "ft_manager", None)
+    if ft is None or not ft.enabled:
+        return
+    try:
+        ft.manager.shutdown(wait=False)
+    except Exception:  # boundary: the uploads are waited for regardless
+        logger.exception("stopping the fault-tolerance manager failed")
 
 
 def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:

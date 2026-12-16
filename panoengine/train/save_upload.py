@@ -19,8 +19,9 @@ oldest queued one is dropped and reported failed, so a slow bucket never fills t
 
 **file.** Rank 0 writes ``manifest.json`` into the step's folder; nothing is copied.
 
-At its end the trainer waits up to ``PF_CKPT_DRAIN_S`` for the uploads (``drain``), so
-the job ending means they are done. Each save's outcome is ONE stdout line from rank 0::
+At its end the trainer waits for the uploads (``drain``) within ``PF_CKPT_DRAIN_S`` of
+training's end, a deadline it shares with an export's upload, so the job ending means
+they are done. Each save's outcome is ONE stdout line from rank 0::
 
     PFSAVE {"replica": 0, "step": 100, "status": "ready", "size_bytes": 123, "resumable": true}
     PFSAVE {"replica": 0, "step": 100, "status": "failed", "error": "..."}
@@ -37,7 +38,7 @@ import time
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 from panoengine.bucket import (
@@ -48,7 +49,7 @@ from panoengine.bucket import (
     UploadError,
     report_save,
 )
-from panoengine.train.export import _cause, export_group
+from panoengine.train.export import _cause
 
 logger = logging.getLogger(__name__)
 
@@ -190,21 +191,17 @@ class SaveUpload:
         for gone in dropped:
             self._fail(gone, "a newer save replaced it before its upload started")
 
-    def drain(self, *, barrier: bool) -> None:
-        """At the trainer's end: wait up to ``drain_s`` for the queued saves, then stop
-        the rest and report them failed. ``barrier`` (training ended normally) then
-        waits for every rank, so no node's exit takes the job down while rank 0 still
-        writes a manifest. Never raises."""
-        group = None
+    def drain(self, timeout: float | None = None) -> None:
+        """At the trainer's end: wait up to ``timeout`` (default ``drain_s``) for the
+        queued saves, then stop the rest and report them failed. Never raises."""
+        wait_s = self.settings.drain_s if timeout is None else timeout
+        start = time.monotonic()
         try:
-            if barrier:
-                # Every rank makes it here together; the timeout outlasts rank 0's wait.
-                group = export_group(timeout=timedelta(seconds=self.settings.drain_s + 120))
             with self._cv:
-                self._deadline = time.monotonic() + self.settings.drain_s
+                self._deadline = start + wait_s
                 self._closing = True
                 self._cv.notify_all()
-            self._thread.join(self.settings.drain_s)
+            self._thread.join(wait_s)
             if self._thread.is_alive():
                 if self.rclone is not None:
                     self.rclone.kill()
@@ -218,17 +215,10 @@ class SaveUpload:
                         f"the upload did not finish within {self.settings.drain_s:.0f}s "
                         "of training's end",
                     )
-            if group is not None:
-                import torch.distributed as dist
-
-                dist.barrier(group=group)
+            if (waited := time.monotonic() - start) >= 1:
+                logger.info("waited %.0fs for the save uploads at the trainer's end", waited)
         except Exception:  # boundary: the trainer's exit must not fail on this
             logger.exception("waiting for the save uploads at the trainer's end failed")
-        finally:
-            if group is not None:
-                from panoengine.train.export import _destroy
-
-                _destroy(group)
 
     # ------------------------------------------------------------ the upload thread
 

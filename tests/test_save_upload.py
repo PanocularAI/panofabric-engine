@@ -118,6 +118,14 @@ class FakeRclone:
 
     def put_bytes(self, data, rel):
         self.puts.append(("<bytes>", rel))
+        d, _, n = rel.partition("/")
+        self.there.setdefault(d, {})[n] = len(data)
+
+    def delete_dir(self, rel):
+        self.there.pop(rel, None)
+
+    def dirs(self, sub, kind):
+        return sorted(int(d.split("-")[1]) for d in self.there if d.startswith(f"{kind}-"))
 
     def sizes(self, rel):
         return dict(self.there.get(rel, {}))
@@ -131,13 +139,15 @@ class FakeRclone:
             self.gate.set()
 
 
-def _keeper(dest="s3", *, remote=None, rclone=None, rank=0, drain_s=60.0, keep=2, lines=None):
+def _keeper(
+    dest="s3", *, remote=None, rclone=None, rank=0, drain_s=60.0, keep=2, lines=None, replica=1
+):
     settings = bucket.SaveSettings(dest, remote, drain_s)
     if rclone is None and dest == "s3":
         rclone = bucket.Rclone(remote, binary=RCLONE)
     return su.SaveUpload(
         settings,
-        replica=1,
+        replica=replica,
         dp_world_size=8,
         group_size=2,
         keep=keep,
@@ -226,7 +236,9 @@ def test_a_save_lands_in_the_bucket_with_its_manifest_last(tmp_path):
     keeper.install(engine)
     engine.step()
     keeper.drain()
-    assert _remote_tree(bucket) == {"step-1": [".metadata", "__0_0.distcp", "manifest.json"]}
+    tree = {"step-1": [".claim", ".metadata", "__0_0.distcp", "manifest.json"]}
+    assert _remote_tree(bucket) == tree
+    assert json.loads((bucket / "step-1" / ".claim").read_text()) == {"replica": 1}
     manifest = json.loads((bucket / "step-1" / "manifest.json").read_text())
     shard = (tmp_path / "ckpt" / "step-1" / "__0_0.distcp").stat().st_size
     assert manifest["files"] == {"__0_0.distcp": {"size": shard}}
@@ -375,6 +387,22 @@ def test_saves_queued_beyond_the_limit_are_dropped_oldest_first(tmp_path):
     assert lines.statuses == [(2, "failed"), (1, "ready"), (3, "ready"), (4, "ready")]
 
 
+def test_a_dropped_step_s_claim_is_removed_from_the_bucket(tmp_path):
+    gate = threading.Event()
+    rclone = FakeRclone(gate)
+    keeper = _keeper(rclone=rclone)
+    engine = FakeEngine(tmp_path / "ckpt")
+    keeper.install(engine)
+    engine.step()
+    while not keeper._jobs[0].started:
+        time.sleep(0.01)
+    engine.step(3)  # step 2 is dropped: two saves wait at most
+    assert sorted(rclone.there) == ["step-1", "step-2", "step-3", "step-4"]
+    gate.set()
+    keeper.drain()
+    assert sorted(rclone.there) == ["step-1", "step-3", "step-4"]
+
+
 def test_the_trainer_s_end_waits_only_as_long_as_asked_and_stops_the_upload(tmp_path):
     lines = Lines()
     rclone = FakeRclone(threading.Event())  # never opens
@@ -491,18 +519,108 @@ def test_two_ranks_each_upload_their_shard_and_rank_zero_completes_the_step(tmp_
     assert loaded["model.w"].tolist() == [2.0] * 4 + [3.0] * 4
 
 
+def _agree_main(rank: int, root: Path, rclone: str) -> None:
+    """One rank of a two-rank gloo job: rank 0 decides, from the bucket, which saves go
+    there, and rank 1 follows (it never lists the bucket itself)."""
+    dist.init_process_group("gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2)
+    try:
+        settings = bucket.SaveSettings("s3", str(root / "bucket"), 60.0)
+        keeper = su.SaveUpload(
+            settings, replica=0, dp_world_size=2, group_size=1, keep=1,
+            rclone=bucket.Rclone(settings.remote, binary=rclone), report=Lines(),
+        )  # fmt: skip
+        queued: list[int] = []
+        keeper.saved = lambda step, folder, future=None: queued.append(step)
+        engine = SimpleNamespace(
+            checkpointer=FakeCheckpointer(root / f"ckpt{rank}"), num_completed_steps=0
+        )
+        engine.save_checkpoint = lambda *, last_step=False: True
+        keeper.install(engine)
+        for step in (4, 10):
+            engine.num_completed_steps = step
+            engine.save_checkpoint()
+        (root / f"rank{rank}.json").write_text(json.dumps(queued))
+    finally:
+        dist.destroy_process_group()
+
+
 @needs_rclone
-def test_a_step_saved_again_replaces_what_a_crashed_attempt_left_in_the_bucket(tmp_path):
+def test_every_rank_follows_rank_zero_s_choice_of_what_goes_to_the_bucket(tmp_path):
+    (tmp_path / "bucket" / "step-9").mkdir(parents=True)
+    (tmp_path / "bucket" / "step-9" / "__0_0.distcp").write_bytes(b"a peer's")
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_agree_main, args=(r, tmp_path, RCLONE)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(120)
+        assert [p.exitcode for p in procs] == [0, 0]  # None: a rank hung
+    finally:
+        for p in procs:
+            p.kill()
+    assert [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1)] == [[10], [10]]
+    assert (tmp_path / "bucket" / "step-10" / ".claim").is_file()
+
+
+@needs_rclone
+def test_a_step_a_crashed_attempt_left_in_the_bucket_is_left_alone(tmp_path):
     bucket = tmp_path / "bucket"
     stale = bucket / "step-1"
     stale.mkdir(parents=True)
     (stale / "__1_0.distcp").write_bytes(b"left by the attempt that crashed")
-    keeper = _keeper(remote=str(bucket))
+    lines = Lines()
+    keeper = _keeper(remote=str(bucket), lines=lines)
     engine = FakeEngine(tmp_path / "ckpt")
     keeper.install(engine)
-    engine.step()
+    engine.step(2)
     keeper.drain()
-    assert _remote_tree(bucket) == {"step-1": [".metadata", "__0_0.distcp", "manifest.json"]}
+    assert _remote_tree(bucket) == {
+        "step-1": ["__1_0.distcp"],  # resume skips it: it has no manifest
+        "step-2": [".claim", ".metadata", "__0_0.distcp", "manifest.json"],
+    }
+    assert [(r["step"], r["status"]) for r in lines.rows] == [(2, "ready")]
+    assert keeper.held(1) is False  # torchtitan's purge may drop it
+
+
+class GatedRclone(bucket.Rclone):
+    """A real rclone whose uploads of files wait for ``gate``."""
+
+    def __init__(self, remote, gate):
+        super().__init__(remote, binary=RCLONE)
+        self.gate = gate
+
+    def put(self, local, rel):
+        self.gate.wait(30)
+        super().put(local, rel)
+
+
+@needs_rclone
+def test_a_lagging_replica_never_writes_into_a_step_its_peer_is_still_uploading(tmp_path):
+    bucket = tmp_path / "bucket"
+    gate = threading.Event()
+    first = _keeper(rclone=GatedRclone(str(bucket), gate), replica=0)
+    leader = FakeEngine(tmp_path / "a")
+    first.install(leader)
+    leader.num_completed_steps = 4
+    leader.step()  # step 5 claimed, its upload queued behind the gate
+    lines = Lines()
+    second = _keeper(remote=str(bucket), lines=lines, replica=1)
+    laggard = FakeEngine(tmp_path / "b")
+    second.install(laggard)
+    laggard.num_completed_steps = 2
+    laggard.step(4)  # steps 3 to 6: owns the saves now that the leader left
+    _uploaded(second)
+    gate.set()
+    first.drain()
+    second.drain()
+    tree = _remote_tree(bucket)
+    assert tree["step-5"] == [".claim", ".metadata", "__0_0.distcp", "manifest.json"]
+    assert json.loads((bucket / "step-5" / "manifest.json").read_text())["replica"] == 0
+    loaded = {"model.w": torch.zeros(64), "train_state": {"step": 0}}
+    dcp.load(loaded, checkpoint_id=str(bucket / "step-5"))
+    assert loaded["model.w"].tolist() == (torch.arange(64.0) + 5).tolist()
+    assert [(r["step"], r["status"]) for r in lines.rows] == [(6, "ready")]
 
 
 @needs_rclone
@@ -523,5 +641,5 @@ def test_a_replica_that_does_not_own_a_step_never_touches_it_in_the_bucket(tmp_p
     second.save_checkpoint()
     other.drain()
     assert _remote_tree(bucket) == uploaded == {
-        "step-1": [".metadata", "__0_0.distcp", "manifest.json"]
+        "step-1": [".claim", ".metadata", "__0_0.distcp", "manifest.json"]
     }

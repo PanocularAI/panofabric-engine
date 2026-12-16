@@ -11,8 +11,12 @@ The control plane turns this on per run through the environment (``install_from_
 (``__<rank>_*.distcp``) with rclone, on a background thread, so training goes on. Global
 rank 0 then waits until every shard the save's ``.metadata`` lists is in the bucket,
 uploads ``.metadata`` and writes ``manifest.json`` last: a step is complete once its
-manifest is there. Every replica uploads into the same ``<run>/step-N``: only the replica
-that owns the checkpoint saves a step. The bucket keeps the run's newest ``KEEP_REMOTE``
+manifest is there. Every replica uploads into the same ``<run>/step-N``, so a step has one
+writer: rank 0 of the replica that owns the save claims ``step-N`` (``.claim``) as it saves,
+only when the bucket holds no step that high yet, and tells its other ranks. A step a
+peer or an earlier attempt already wrote, or one older than the newest there, stays on
+local disk only: a replica that lags its peers (relaunched, it resumed an older step)
+uploads again once it passes them. The bucket keeps the run's newest ``KEEP_REMOTE``
 complete steps. A step not uploaded yet stays on local disk past ``keep_latest_k``
 (torchtitan's ``purge_exempt``), at most ``MAX_WAITING`` of them queued; past that the
 oldest queued one is dropped and reported failed, so a slow bucket never fills the disk.
@@ -58,6 +62,8 @@ KEEP_REMOTE = 3
 POLL_S = 10.0
 # Uploads queued behind the running one on rank 0. Past it the oldest queued is dropped.
 MAX_WAITING = 2
+# Rank 0's mark on a step it is about to save, so no other replica writes into it.
+CLAIM = ".claim"
 SHARD = re.compile(r"__(\d+)_\d+\.distcp")
 @dataclass
 class _Job:
@@ -118,6 +124,7 @@ class SaveUpload:
         self.rclone = rclone
         self._jobs: deque[_Job] = deque()
         self._held: set[int] = set()  # rank 0: steps whose local copy must stay
+        self._unclaim: list[int] = []  # rank 0: dropped steps whose claim to remove
         self._done: list[_Job] = []  # saves this rank finished, oldest first
         self._cv = threading.Condition()
         self._closing = False
@@ -136,12 +143,16 @@ class SaveUpload:
         checkpointer = engine.checkpointer
 
         def save_then_keep(*, last_step: bool = False) -> bool:
-            if self.uploads and self.rank == 0 and _owns_saves(checkpointer):
-                step = engine.num_completed_steps
-                if checkpointer._should_save(step, last_step):
-                    self._clear_remote(step)
+            step = engine.num_completed_steps
+            to_bucket = True
+            if (
+                self.uploads
+                and _owns_saves(checkpointer)
+                and checkpointer._should_save(step, last_step)
+            ):
+                to_bucket = _agree(self._claim(step) if self.rank == 0 else True)
             saved = save(last_step=last_step)
-            if saved:
+            if saved and to_bucket:
                 step = engine.num_completed_steps
                 folder = Path(checkpointer.folder) / f"step-{step}"
                 # Taken now: the next save would replace it.
@@ -153,21 +164,29 @@ class SaveUpload:
             prior = checkpointer.purge_exempt
             checkpointer.purge_exempt = lambda s: self.held(s) or bool(prior and prior(s))
 
-    def _clear_remote(self, step: int) -> None:
-        """Before saving ``step`` again (a resumed run re-saves the steps its crashed
-        attempt had begun), remove what that attempt left of it in the bucket: its
-        stale shards have the same names and sizes as the new ones, so the wait for the
-        other ranks' shards would pass on them. Only one replica saves a step, and the
-        other ranks upload theirs only after this rank has joined the save. Called on
-        the replica that owns this save only: another replica reaching the same step
-        must never touch the step the owner uploaded."""
+    def _claim(self, step: int) -> bool:
+        """Rank 0: whether this replica's save of ``step`` goes to the bucket. Only into a
+        step no one has written, newer than every step there; claimed at once, so a
+        replica that later reaches the same step (it lags, and owns the saves now that
+        this one left) never writes into it while this one's upload is still queued."""
         assert self.rclone is not None
         try:
-            if step in self.rclone.dirs("", "step"):
-                logger.info("removing the bucket's earlier copy of step %d before saving it", step)
-                self.rclone.delete_dir(f"step-{step}")
-        except Exception:  # boundary: the save goes ahead; its manifest may then be early
-            logger.exception("removing the bucket's earlier copy of step %d failed", step)
+            there = self.rclone.dirs("", "step")
+            if there and there[-1] >= step:
+                logger.info(
+                    "step %d stays on local disk: the bucket already has step %d, from "
+                    "another replica or an earlier attempt",
+                    step,
+                    there[-1],
+                )
+                return False
+            claim = json.dumps({"replica": self.replica}).encode()
+            self.rclone.put_bytes(claim, f"step-{step}/{CLAIM}")
+            return True
+        except Exception as e:  # boundary: training goes on; this save stays local only
+            logger.exception("claiming step %d in the bucket failed", step)
+            self._fail(step, _cause(e))
+            return False
 
     def held(self, step: int) -> bool:
         with self._cv:
@@ -187,6 +206,7 @@ class SaveUpload:
                     self._jobs.remove(job)
                     self._held.discard(job.step)
                     dropped.append(job.step)
+                self._unclaim.extend(dropped)
             self._cv.notify_all()
         for gone in dropped:
             self._fail(gone, "a newer save replaced it before its upload started")
@@ -249,6 +269,7 @@ class SaveUpload:
         if job.future is not None:
             job.future.result()  # an async save: its files are written when it is done
         name = f"step-{job.step}"
+        self._release_dropped()
         if self.uploads:
             assert self.rclone is not None
             for f in sorted(job.folder.glob(f"__{self.rank}_*.distcp")):
@@ -286,6 +307,19 @@ class SaveUpload:
         )
         if self.uploads:
             self._prune_remote()
+
+    def _release_dropped(self) -> None:
+        """Rank 0: remove the claimed steps it dropped (a newer save came first), with
+        any shards the other ranks uploaded for them, so no folder of a claim alone
+        stays behind. No one else writes there: newer steps are claimed."""
+        with self._cv:
+            steps, self._unclaim = self._unclaim, []
+        for step in steps:
+            try:
+                assert self.rclone is not None
+                self.rclone.delete_dir(f"step-{step}")
+            except Exception:  # boundary: pruning removes it later
+                logger.exception("removing the dropped step %d from the bucket failed", step)
 
     def _await_shards(self, name: str, files: dict[str, int]) -> None:
         """Wait until each of ``files`` is in the bucket at its full size: the other
@@ -339,6 +373,17 @@ class SaveUpload:
     def _fail(self, step: int, error: str) -> None:
         if self.rank == 0:
             self.report(replica=self.replica, step=step, status="failed", error=error)
+
+
+def _agree(mine: bool) -> bool:
+    """Rank 0's ``mine`` on every rank of this replica (its own process group)."""
+    import torch.distributed as dist
+
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return mine
+    box = [mine]
+    dist.broadcast_object_list(box, src=0)
+    return box[0]
 
 
 def _owns_saves(checkpointer) -> bool:

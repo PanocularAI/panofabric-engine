@@ -1,26 +1,47 @@
 """The run's bucket, as the trainer and a HeLoCo parameter server reach it: settings
 from the environment the control plane sets, the rclone calls, and the PFSAVE line each
-kept save is reported on (``panoengine.train.save_upload`` has the details)."""
+kept save is reported on (``panoengine.train.save_upload`` has the details).
+
+The bucket's keys are either in the environment (``RCLONE_CONFIG_<REMOTE>_*``) or, with
+an AWS role, short-lived ones the control plane hands out::
+
+    PF_CKPT_CREDENTIALS_URL=<control plane>/v1/runs/<run>/storage-credentials
+    PF_CKPT_CREDENTIALS_TOKEN=<the run's token, sent as a bearer token>
+
+answered with ``{"access_key_id", "secret_access_key", "session_token", "expires_at"}``
+(unix seconds). They are fetched before the first rclone call and again once less than
+``REFRESH_S`` is left, once per process for every remote that uses them."""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 DRAIN_S = 1800.0
+# Short-lived keys are fetched again once less than this is left (they last an hour). If
+# that fails, the current ones are used while more than KEEP_S is left, and the fetch is
+# tried again RETRY_S later: a control plane restarting mid-run must not cost a save.
+REFRESH_S = 1800.0
+KEEP_S = 300.0
+RETRY_S = 60.0
 MANIFEST = "manifest.json"
 # The env names that hold a bucket's keys, as rclone reads them for any remote name.
 _KEY_ENV = re.compile(r"RCLONE_CONFIG_[A-Z0-9_]+_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)")
 
 Report = Callable[..., None]
+logger = logging.getLogger(__name__)
 
 
 def report_save(**fields: object) -> None:
@@ -32,6 +53,68 @@ def report_save(**fields: object) -> None:
 
 class UploadError(Exception):
     """An rclone call failed; the message is shown to the user."""
+
+
+class _Keys:
+    """Short-lived bucket keys from the control plane (see the module docstring)."""
+
+    def __init__(self, url: str, token: str) -> None:
+        self.url = url
+        self._token = token
+        self._lock = threading.Lock()
+        self._keys: dict[str, str] = {}
+        self._expires = 0.0
+        self._retry_at = 0.0
+
+    def get(self) -> dict[str, str]:
+        """``{access_key_id, secret_access_key, session_token}``, fresh enough."""
+        with self._lock:
+            now = time.time()
+            left = self._expires - now
+            if left < REFRESH_S and (left < KEEP_S or now >= self._retry_at):
+                try:
+                    self._keys, self._expires = self._fetch()
+                except UploadError as e:
+                    if left < KEEP_S:
+                        raise
+                    self._retry_at = now + RETRY_S
+                    logger.warning(
+                        "%s; the current bucket keys last %d more minutes", e, left // 60
+                    )
+            return dict(self._keys)
+
+    def _fetch(self) -> tuple[dict[str, str], float]:
+        req = urllib.request.Request(self.url, headers={"Authorization": f"Bearer {self._token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = json.loads(resp.read())
+            keys = {k: str(body[k]) for k in ("access_key_id", "secret_access_key", "session_token")}
+            return keys, float(body["expires_at"])
+        except urllib.error.HTTPError as e:
+            raise UploadError(
+                f"the control plane refused fresh bucket keys (HTTP {e.code}): {_detail(e)}"
+            ) from None
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise UploadError(f"could not get fresh bucket keys from the control plane: {e}") from None
+
+
+def _detail(e: urllib.error.HTTPError) -> str:
+    try:
+        return str(json.loads(e.read())["detail"])[:300]
+    except (OSError, ValueError, KeyError, TypeError):
+        return str(e.reason or "no reason given")
+
+
+_SHARED_KEYS: dict[tuple[str, str], _Keys] = {}
+_SHARED_LOCK = threading.Lock()
+
+
+def _keys_from(env: Mapping[str, str]) -> _Keys | None:
+    url, token = env.get("PF_CKPT_CREDENTIALS_URL"), env.get("PF_CKPT_CREDENTIALS_TOKEN")
+    if not url or not token:
+        return None
+    with _SHARED_LOCK:
+        return _SHARED_KEYS.setdefault((url, token), _Keys(url, token))
 
 
 @dataclass(frozen=True)
@@ -74,6 +157,9 @@ class Rclone:
         self.remote = remote.rstrip("/")
         self.binary = binary or _rclone_binary()
         self._secrets = [v for k, v in env.items() if _KEY_ENV.fullmatch(k) and v]
+        self._keys = _keys_from(env)
+        # rclone reads a remote's settings from RCLONE_CONFIG_<NAME>_*.
+        self._config = f"RCLONE_CONFIG_{self.remote.split(':', 1)[0].upper()}_"
         self._procs: set[subprocess.Popen] = set()
         self._lock = threading.Lock()
         self._killed = False
@@ -81,8 +167,10 @@ class Rclone:
     def path(self, rel: str) -> str:
         return f"{self.remote}/{rel}" if rel else self.remote
 
+    # Never ask for an object that may not be there: S3 answers 403, not 404, to a caller
+    # that may list only a folder (a run's session policy, or the customer's role).
     def put(self, local: Path, rel: str) -> None:
-        self._run(["copyto", str(local), self.path(rel)])
+        self._run(["copyto", str(local), self.path(rel), "--no-check-dest"])
 
     def put_bytes(self, data: bytes, rel: str) -> None:
         self._run(["rcat", self.path(rel)], data=data)
@@ -123,7 +211,7 @@ class Rclone:
 
     def delete_dir(self, rel: str) -> None:
         """Remove ``rel``: its manifest first, so it stops counting as complete."""
-        self._run(["deletefile", self.path(f"{rel}/{MANIFEST}")], missing_ok=True)
+        self._run(["delete", self.path(rel), "--include", f"/{MANIFEST}"], missing_ok=True)
         self._run(["purge", self.path(rel)], missing_ok=True)
 
     def prune(self, sub: str, kind: str, needs: set[str], keep: int) -> None:
@@ -144,6 +232,7 @@ class Rclone:
 
     def _run(self, args: list[str], *, data: bytes | None = None, missing_ok=False) -> str:
         cmd = [self.binary, *args, "--config", "", "--s3-no-check-bucket", "--log-level", "ERROR"]
+        env = self._env()
         with self._lock:
             if self._killed:
                 raise UploadError("the upload was stopped at shutdown")
@@ -152,6 +241,7 @@ class Rclone:
                 stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                env=env,
             )
             self._procs.add(proc)
         try:
@@ -168,6 +258,15 @@ class Rclone:
         if self._killed:
             raise UploadError("the upload was stopped at shutdown")
         raise UploadError(self._redact(err.decode(errors="replace")))
+
+    def _env(self) -> dict[str, str] | None:
+        """The env for one rclone call: this process's, with fresh keys when they are
+        short-lived (None: rclone inherits it as it is)."""
+        if self._keys is None:
+            return None
+        keys = self._keys.get()
+        self._secrets.extend(v for v in keys.values() if v not in self._secrets)
+        return {**os.environ, **{self._config + k.upper(): v for k, v in keys.items()}}
 
     def _redact(self, text: str) -> str:
         """rclone's last error line, without the bucket's keys in it."""

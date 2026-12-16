@@ -131,11 +131,14 @@ def test_token_files_resume_on_another_layout_as_they_save_no_data_position(tmp_
     from torchtitan.components.data.token_files import TokenFileDataLoader
 
     run = tmp_path / "bucket" / "run"
-    _upload(run, tmp_path / "old", 1)  # 8 data-parallel ranks, groups of 2
-    engine = _engine(tmp_path / "a", dp=4, group=1, ft=False)
-    engine.checkpointer.states["dataloader"] = object.__new__(TokenFileDataLoader)
-    assert resume.seed_from_env(engine, _env(run)) == 1
-    assert engine.checkpointer.exclude_from_loading == []
+    _upload(run, tmp_path / "old", 1)  # written by replica 1: 8 ranks in groups of 2
+    alone = _engine(tmp_path / "a", dp=4, group=1, ft=False)
+    other_replica = _engine(tmp_path / "b")
+    other_replica.ft_manager.replica_id = 0
+    for engine in (alone, other_replica):
+        engine.checkpointer.states["dataloader"] = object.__new__(TokenFileDataLoader)
+        assert resume.seed_from_env(engine, _env(run)) == 1
+        assert engine.checkpointer.exclude_from_loading == []
 
 
 def test_with_fault_tolerance_another_replica_s_save_loads_without_its_data_position(tmp_path):

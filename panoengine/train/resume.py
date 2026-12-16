@@ -17,7 +17,7 @@ schedule and step count. An island that rejoins live peers heals from them as us
 When the control plane relaunches an island while another one trains (PF_CKPT_PEER), the
 download would be wasted: at its first quorum the island heals the full state (weights,
 optimizer, DiLoCo's outer state, step) from that peer. It skips it, and the trainer stops
-if its first step healed nothing (``EngineTrainer.train_step``), so its next relaunch,
+if its first quorum healed nothing (``EngineTrainer.train_step``), so its next relaunch,
 with no live peer, downloads the save instead of training from scratch.
 
 Downloading: global rank 0 downloads; then each node whose disk does not show the step

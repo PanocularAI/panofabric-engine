@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import time
 from dataclasses import dataclass
 from datetime import timedelta
@@ -125,8 +126,9 @@ class EngineTrainer(FaultTolerantTrainer):
             check_tokenizer(Path(config.token_dataset), Path(config.hf_assets_path))
         super().__init__(config)
         # A save from the run's bucket to start from (PF_CKPT_RESUME), fetched before
-        # train() loads the checkpoint folder.
+        # train() loads the checkpoint folder; none when a live peer heals this island.
         resume.seed_from_env(self.engine)
+        self._must_heal = os.environ.get("PF_CKPT_PEER") == "1"
         # Saves kept on the run's storage destination (PF_CKPT_*). Installed first, so
         # an export (wrapped around it) never delays a save's upload.
         self._save_upload = save_upload.install_from_env(self.engine)
@@ -148,6 +150,9 @@ class EngineTrainer(FaultTolerantTrainer):
     def train_step(self, data_iterator):
         _place_token_data(self)
         super().train_step(data_iterator)
+        if self._must_heal:
+            self._must_heal = False
+            _check_healed(self.engine)
 
     def _wait_for_uploads(self, ended: bool) -> None:
         """What was saved or exported still goes up, after a failure too, within one
@@ -182,6 +187,18 @@ class EngineTrainer(FaultTolerantTrainer):
             logger.exception("waiting for the uploads at the trainer's end failed")
         finally:
             _destroy(group)
+
+
+def _check_healed(engine) -> None:
+    """After the first step of an island that skipped the run's save for a live peer
+    (PF_CKPT_PEER): it must hold the run's state, healed from the peer (whose step it
+    takes) or loaded from its own disk. Still at step 1, it would train from scratch and
+    save over the run's progress: it stops instead, and its relaunch downloads the save."""
+    if engine.num_completed_steps <= 1:
+        raise resume.ResumeError(
+            "this island skipped the run's save for a live peer, but no peer healed it at "
+            "its first step: it stops, and its relaunch downloads the save"
+        )
 
 
 def _stop_fault_tolerance(engine) -> None:

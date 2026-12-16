@@ -148,6 +148,33 @@ def test_a_token_dataset_refuses_a_document_cap_below_a_microbatch_s_samples():
         apply_cli_knobs(cfg)
 
 
+def test_an_island_that_skipped_the_save_stops_unless_its_first_step_healed(monkeypatch):
+    """PF_CKPT_PEER: a peer must heal it at its first step (it takes the peer's step);
+    still at step 1 it would train from scratch, so it stops and its relaunch downloads
+    the save. Later steps are not checked."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    from panoengine.train import config, resume
+
+    def one_step(trainer, _it):
+        trainer.engine.num_completed_steps += 1
+
+    monkeypatch.setattr(config.FaultTolerantTrainer, "train_step", one_step)
+    trainer = object.__new__(config.EngineTrainer)
+    trainer.dataloader = object()
+    trainer.engine = SimpleNamespace(num_completed_steps=0)
+    trainer._must_heal = True
+    with pytest.raises(resume.ResumeError, match="no peer healed it"):
+        config.EngineTrainer.train_step(trainer, iter(()))
+
+    trainer.engine.num_completed_steps, trainer._must_heal = 290, True  # healed to 290
+    config.EngineTrainer.train_step(trainer, iter(()))
+    trainer.engine.num_completed_steps = 0
+    config.EngineTrainer.train_step(trainer, iter(()))  # only the first step is checked
+
+
 def test_token_data_is_placed_at_the_step_with_the_islands_own_dp():
     from types import SimpleNamespace
 

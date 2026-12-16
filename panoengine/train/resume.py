@@ -5,6 +5,7 @@ The control plane turns this on per trainer through the environment::
     PF_CKPT_RESUME=1              look in this run's bucket (PF_CKPT_REMOTE) first
     [PF_CKPT_RESUME_FROM=<rclone remote of a step-N dir>]
                                   else this save (``resume_from``: another run's)
+    [PF_CKPT_PEER=1]              but download nothing: a live peer heals this island
 
 The newest complete step of the run's own saves wins: an island relaunched after a crash
 picks up where the run's saves left off, and a resumed run that has saved since never
@@ -12,6 +13,12 @@ goes back to its source. A step counts when its ``manifest.json`` says it is res
 The step is downloaded into the checkpoint folder as ``step-N``, checked against the
 manifest, and torchtitan's own load then resumes from it: weights, optimizer, LR
 schedule and step count. An island that rejoins live peers heals from them as usual.
+
+When the control plane relaunches an island while another one trains (PF_CKPT_PEER), the
+download would be wasted: at its first quorum the island heals the full state (weights,
+optimizer, DiLoCo's outer state, step) from that peer. It skips it, and the trainer stops
+if its first step healed nothing (``EngineTrainer.train_step``), so its next relaunch,
+with no live peer, downloads the save instead of training from scratch.
 
 Downloading: global rank 0 downloads; then each node whose disk does not show the step
 yet (no shared disk) downloads its own copy, since any rank may read any shard.
@@ -175,6 +182,9 @@ def _plan(engine, settings: SaveSettings, env: Mapping[str, str]) -> dict:
     plane asked for one (PF_CKPT_RESUME) and the checkpoint folder has none, and whether
     the save torchtitan then loads goes without its data position (``skip_data``)."""
     resume = settings.dest == "s3" and env.get("PF_CKPT_RESUME") == "1"
+    if resume and env.get("PF_CKPT_PEER") == "1":
+        logger.info("a live peer heals this island: no save is downloaded")
+        resume = False
     chosen = None
     if resume and engine.checkpointer._find_load_step() == -1:
         chosen = choose(settings, env)

@@ -105,6 +105,14 @@ def test_a_source_that_cannot_be_resumed_says_why(tmp_path, leaf, match):
         resume.seed_from_env(_engine(tmp_path / "ckpt"), env)
 
 
+def test_an_island_a_live_peer_heals_downloads_nothing(tmp_path):
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 2)
+    engine = _engine(tmp_path / "ckpt")
+    assert resume.seed_from_env(engine, _env(run, PF_CKPT_PEER="1")) is None
+    assert not (tmp_path / "ckpt").exists()
+
+
 def test_a_download_missing_a_listed_file_never_becomes_a_step(tmp_path):
     run = tmp_path / "bucket" / "run"
     _upload(run, tmp_path / "old", 1)

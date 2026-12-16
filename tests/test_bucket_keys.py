@@ -251,3 +251,15 @@ def test_saving_never_needs_a_missing_object_to_read_404(plane, tmp_path, monkey
         assert rclone.sizes("step-2") == {"__0_0.distcp": 7, ".claim": 2}
         rclone.delete_dir("step-2")  # it has no manifest yet
         assert not (root / "ws" / "run" / "step-2").exists()
+        # The resume and retention paths, on folders that are and are not there.
+        assert rclone.complete("", "step", {"manifest.json"}) == []
+        assert rclone.dirs("", "step") == []
+        assert rclone.sizes("step-9") == {}
+        for n in (3, 4, 5):
+            rclone.put_bytes(b"{}", f"step-{n}/manifest.json")
+        rclone.put_bytes(b"x", "step-6/__0_0.distcp")  # an upload that never finished
+        assert rclone.complete("", "step", {"manifest.json"}) == [3, 4, 5]
+        rclone.get("step-5", tmp_path / "fetched")
+        assert (tmp_path / "fetched" / "manifest.json").read_bytes() == b"{}"
+        rclone.prune("", "step", {"manifest.json"}, keep=2)
+        assert rclone.dirs("", "step") == [4, 5, 6]

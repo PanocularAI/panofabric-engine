@@ -67,7 +67,12 @@ class _Keys:
         self._retry_at = 0.0
 
     def get(self) -> dict[str, str]:
-        """``{access_key_id, secret_access_key, session_token}``, fresh enough."""
+        """``{access_key_id, secret_access_key, session_token}``, fresh enough.
+
+        ponytail: keys are fixed for one rclone process, which gets at least 30 minutes
+        of them (5 after a failed refresh). A single call longer than that (a huge shard
+        on a slow link, a large resume copy) fails on expired keys, and its retries reuse
+        them. Give rclone a credentials helper if calls get that long (3.4)."""
         with self._lock:
             now = time.time()
             left = self._expires - now
@@ -167,6 +172,12 @@ class Rclone:
     def path(self, rel: str) -> str:
         return f"{self.remote}/{rel}" if rel else self.remote
 
+    def folder(self, rel: str) -> str:
+        """``rel`` as a folder. The trailing ``/`` stops rclone asking first whether the
+        path is a file, which S3 answers 403 (not 404) to keys that may list only a
+        folder, and rclone then takes for a file."""
+        return self.path(rel).rstrip("/") + "/"
+
     # Never ask for an object that may not be there: S3 answers 403, not 404, to a caller
     # that may list only a folder (a run's session policy, or the customer's role).
     def put(self, local: Path, rel: str) -> None:
@@ -181,18 +192,18 @@ class Rclone:
 
     def get(self, rel: str, local: Path) -> None:
         """Download the folder ``rel`` into ``local``."""
-        self._run(["copy", self.path(rel), str(local), "--transfers", "8"])
+        self._run(["copy", self.folder(rel), str(local), "--transfers", "8"])
 
     def sizes(self, rel: str) -> dict[str, int]:
         """The files directly under ``rel`` with their sizes ({} when there is none)."""
-        out = self._run(["lsjson", self.path(rel), "--files-only"], missing_ok=True)
+        out = self._run(["lsjson", self.folder(rel), "--files-only"], missing_ok=True)
         return {e["Path"]: e["Size"] for e in json.loads(out or "[]")}
 
     def complete(self, sub: str, kind: str, needs: set[str]) -> list[int]:
         """The ``<kind>-N`` dirs under ``sub`` holding every file in ``needs``, by N."""
         includes = [a for n in sorted(needs) for a in ("--include", f"/{kind}-*/{n}")]
         out = self._run(
-            ["lsjson", self.path(sub), "-R", "--files-only", "--max-depth", "2", *includes],
+            ["lsjson", self.folder(sub), "-R", "--files-only", "--max-depth", "2", *includes],
             missing_ok=True,
         )
         found: dict[int, set[str]] = {}
@@ -204,15 +215,15 @@ class Rclone:
 
     def dirs(self, sub: str, kind: str) -> list[int]:
         """Every ``<kind>-N`` dir under ``sub``, complete or not, by N."""
-        out = self._run(["lsf", self.path(sub), "--dirs-only"], missing_ok=True)
+        out = self._run(["lsf", self.folder(sub), "--dirs-only"], missing_ok=True)
         return sorted(
             int(m.group(1)) for d in out.split() if (m := re.fullmatch(rf"{kind}-(\d+)/?", d))
         )
 
     def delete_dir(self, rel: str) -> None:
         """Remove ``rel``: its manifest first, so it stops counting as complete."""
-        self._run(["delete", self.path(rel), "--include", f"/{MANIFEST}"], missing_ok=True)
-        self._run(["purge", self.path(rel)], missing_ok=True)
+        self._run(["delete", self.folder(rel), "--include", f"/{MANIFEST}"], missing_ok=True)
+        self._run(["purge", self.folder(rel)], missing_ok=True)
 
     def prune(self, sub: str, kind: str, needs: set[str], keep: int) -> None:
         """Keep the newest ``keep`` complete ``<kind>-N`` dirs under ``sub``, and drop

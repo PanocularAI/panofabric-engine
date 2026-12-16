@@ -288,6 +288,24 @@ def tokenizer_files(path: Path) -> dict[str, str]:
     }
 
 
+def check_tokenizer(tokens: Path, assets: Path) -> None:
+    """Refuse to train on the token files in `tokens` with the tokenizer in `assets`
+    unless it is the one they were made with: each tokenizer file both have must match.
+    Ids from another tokenizer train the model on the wrong tokens, silently."""
+    made = json.loads((tokens / INDEX).read_text())["tokenizer"]
+    have = tokenizer_files(assets) if assets.is_dir() else {}
+    both = sorted(made["files"].keys() & have.keys())
+    differ = [name for name in both if made["files"][name] != have[name]]
+    if both and not differ:
+        return
+    what = f"differs in {', '.join(differ)}" if differ else "has none of its files"
+    raise DataError(
+        f"the token files in {tokens} were made with {made['repo']} at "
+        f"{made['revision'][:12]}; the model's tokenizer in {assets} {what}. "
+        f"Tokenize the dataset again with this model's tokenizer"
+    )
+
+
 def fetch_tokenizer(repo: str, revision: str, dest: Path) -> Path:
     """The tokenizer files of `repo` at `revision` (a commit), downloaded into `dest`.
     HF_TOKEN in the environment reads a gated repo."""

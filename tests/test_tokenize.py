@@ -214,3 +214,18 @@ def test_main_writes_pushes_and_says_so_in_one_line(tmp_path, tok_dir, control_p
     assert capsys.readouterr().err.startswith("[tokenize] FAILED: ")
     assert tokenize.main([str(src), str(tmp_path / "o3"), "--tokenizer", "org/repo"]) == 1
     assert "--revision" in capsys.readouterr().err
+
+
+def test_a_trainer_with_another_tokenizer_is_refused(tmp_path, tok_dir):
+    meta = {"repo": "org/tok", "revision": "c" * 40, "files": tokenize.tokenizer_files(tok_dir)}
+    src, out = _fetched(tmp_path / "src"), tmp_path / "out"
+    tokenize.tokenize(src, out, tokenizer=str(tok_dir), tokenizer_meta=meta)
+    tokens = out / "files"
+    tokenize.check_tokenizer(tokens, tok_dir)  # the same tokenizer
+    (tok_dir / "vocab.json").write_text("{}")  # a file the tokens were not made with
+    tokenize.check_tokenizer(tokens, tok_dir)
+    (tok_dir / "tokenizer_config.json").write_text(json.dumps({"bos_token": "<s>"}))
+    with pytest.raises(DataError, match=r"org/tok at cccccccccccc.*differs in tokenizer_config\.json"):
+        tokenize.check_tokenizer(tokens, tok_dir)
+    with pytest.raises(DataError, match="has none of its files"):
+        tokenize.check_tokenizer(tokens, tmp_path / "no-model")

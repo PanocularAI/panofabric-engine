@@ -40,6 +40,9 @@ class Checkpointer:
         self.folder = str(folder)
         self.exclude_from_loading = list(exclude)
         self.states = {"model": None, "dataloader": None}
+        self.initial_load_path = None
+        self.initial_load_model_only = False
+        self.initial_load_in_hf = False
 
     def _find_load_step(self):
         steps = [int(p.name[5:]) for p in Path(self.folder).glob("step-*") if (p / ".metadata").is_file()]
@@ -118,6 +121,7 @@ def test_without_fault_tolerance_the_data_position_needs_the_same_layout(tmp_pat
     _upload(run, tmp_path / "old", 1)  # 8 data-parallel ranks, groups of 2
     with pytest.raises(resume.ResumeError, match="8 data-parallel ranks in groups of 2, and this run has 4 in groups of 1"):
         resume.seed_from_env(_engine(tmp_path / "a", dp=4, group=1, ft=False), _env(run))
+    assert not (tmp_path / "a").exists()  # refused before the download
     excluded = _engine(tmp_path / "b", dp=4, group=1, ft=False, exclude=["dataloader"])
     assert resume.seed_from_env(excluded, _env(run)) == 1
     assert excluded.checkpointer.exclude_from_loading == ["dataloader"]
@@ -136,6 +140,30 @@ def test_with_fault_tolerance_another_replica_s_save_loads_without_its_data_posi
     for engine in (other, smaller):
         assert resume.seed_from_env(engine, _env(run)) == 1
         assert engine.checkpointer.exclude_from_loading == ["dataloader"]
+    # It never saves a newer step of its own: its next start loads the fetched one again.
+    again = _engine(tmp_path / "b")
+    again.ft_manager.replica_id = 0
+    assert resume.seed_from_env(again, _env(run)) is None
+    assert again.checkpointer.exclude_from_loading == ["dataloader"]
+
+
+def test_a_save_in_a_folder_destination_is_checked_the_same_way(tmp_path):
+    source = tmp_path / "shared" / "replica-1"
+    keeper = _keeper("file")  # writes the manifest next to the save
+    keeper.saved(1, _save(source, 1))
+    keeper.drain(barrier=False)
+    env = {"PF_CKPT_DEST": "file"}
+    engine = _engine(tmp_path / "ckpt")
+    engine.ft_manager.replica_id = 0
+    engine.checkpointer.initial_load_path = str(source / "step-1")
+    assert resume.seed_from_env(engine, env) is None
+    assert engine.checkpointer.exclude_from_loading == ["dataloader"]
+    weights_only = _engine(tmp_path / "ckpt")
+    weights_only.ft_manager.replica_id = 0
+    weights_only.checkpointer.initial_load_path = str(source / "step-1")
+    weights_only.checkpointer.initial_load_model_only = True
+    assert resume.seed_from_env(weights_only, env) is None
+    assert weights_only.checkpointer.exclude_from_loading == []
 
 
 def test_a_trainer_s_wrapped_save_still_saves_after_the_fetch(tmp_path):

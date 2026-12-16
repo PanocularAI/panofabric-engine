@@ -19,11 +19,15 @@ yet (no shared disk) downloads its own copy, since any rank may read any shard.
 The data position in a save holds the ranks that wrote it. With fault tolerance a save
 is written by whichever replica owned saves then; another replica, or one with another
 data-parallel layout, loads it without the data position, which starts over (as it does
-when healing from a peer). Without fault tolerance the layout must match.
+when healing from a peer). Without fault tolerance the layout must match. This is checked
+against the manifest of whatever save torchtitan loads: a fetched step (it keeps its
+manifest, so a later start on the same disk is checked again) or a save in a folder
+destination (``initial_load_path``).
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -110,31 +114,30 @@ def fetch(rclone: Rclone, rel: str, step: int, manifest: dict, folder: Path) -> 
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _fit_data_position(engine, manifest: dict) -> None:
-    """A save's data position (``dataloader``) holds the ranks that wrote it: it loads only
-    on the same replica with the same data-parallel layout. Otherwise, with fault
-    tolerance this replica's data position starts over, as when it heals from a peer;
-    without it the layout is refused in words, before torchtitan fails on it."""
+def _skips_data_position(engine, manifest: dict) -> bool:
+    """Whether the save ``manifest`` describes loads without its data position
+    (``dataloader``), which holds only the ranks that wrote it: yes with fault tolerance
+    when another replica or another data-parallel layout wrote it (this replica's data
+    starts over, as when it heals from a peer). Without fault tolerance another layout is
+    refused in words, before torchtitan fails on it."""
     from panoengine.train.save_upload import _dp_shape
 
     checkpointer = engine.checkpointer
-    if "dataloader" in checkpointer.exclude_from_loading:
-        return
+    if "dataloader" in checkpointer.exclude_from_loading or "dataloader" not in checkpointer.states:
+        return False
     replica, dp, group = _dp_shape(engine)
     saved = (manifest["replica"], manifest["dp_world_size"], manifest["group_size"])
     if saved == (replica, dp, group):
-        return
+        return False
     ft = getattr(engine, "ft_manager", None)
     if ft is not None and ft.enabled:
-        if "dataloader" in checkpointer.states:
-            logger.info(
-                "the save was written by replica %d with %d data-parallel ranks in groups "
-                "of %d: replica %d starts its data position over",
-                *saved,
-                replica,
-            )
-            checkpointer.exclude_from_loading.append("dataloader")
-        return
+        logger.info(
+            "the save was written by replica %d with %d data-parallel ranks in groups of "
+            "%d: replica %d starts its data position over",
+            *saved,
+            replica,
+        )
+        return True
     raise ResumeError(
         f"the save was written by {saved[1]} data-parallel ranks in groups of {saved[2]}, "
         f"and this run has {dp} in groups of {group}: its data position cannot be "
@@ -143,45 +146,77 @@ def _fit_data_position(engine, manifest: dict) -> None:
     )
 
 
+def _loaded_manifest(engine) -> dict | None:
+    """The manifest of the save torchtitan will load in full, if it has one: the
+    checkpoint folder's newest step (a fetched one keeps its manifest; a save this
+    trainer wrote to a bucket has none on disk), else ``initial_load_path`` (a save in a
+    folder destination)."""
+    checkpointer = engine.checkpointer
+    step = checkpointer._find_load_step()
+    if step != -1:
+        path = Path(checkpointer.folder) / f"step-{step}" / MANIFEST
+    elif checkpointer.initial_load_path and not (
+        checkpointer.initial_load_model_only or checkpointer.initial_load_in_hf
+    ):
+        path = Path(checkpointer.initial_load_path) / MANIFEST
+    else:
+        return None
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def _plan(engine, settings: SaveSettings, env: Mapping[str, str]) -> dict:
+    """Rank 0's decision for every rank: the save to fetch (``fetch``), if the control
+    plane asked for one (PF_CKPT_RESUME) and the checkpoint folder has none, and whether
+    the save torchtitan then loads goes without its data position (``skip_data``)."""
+    resume = settings.dest == "s3" and env.get("PF_CKPT_RESUME") == "1"
+    chosen = None
+    if resume and engine.checkpointer._find_load_step() == -1:
+        chosen = choose(settings, env)
+        if chosen is None:
+            logger.info("no save to resume from in the bucket")
+    if chosen is None:
+        manifest = _loaded_manifest(engine)
+        return {"skip_data": manifest is not None and _skips_data_position(engine, manifest)}
+    skip = _skips_data_position(engine, chosen[3])  # refused before the download
+    fetch(Rclone(chosen[0], env=env), *chosen[1:], Path(engine.checkpointer.folder))
+    return {"fetch": chosen, "skip_data": skip}
+
+
 def seed_from_env(engine, env: Mapping[str, str] = os.environ) -> int | None:
-    """Fetch the save this trainer starts from, if the control plane asked for one and
-    rank 0's checkpoint folder holds none. Returns the step fetched, or None."""
+    """Before torchtitan loads its checkpoint folder: fetch the save this trainer starts
+    from (``_plan``), and load the save it starts from without its data position when
+    that holds other ranks. Returns the step fetched, or None."""
     settings = SaveSettings.from_env(env)
-    if settings is None or settings.dest != "s3" or env.get("PF_CKPT_RESUME") != "1":
+    if settings is None:
         return None
     import torch.distributed as dist
 
     rank = dist.get_rank() if dist.is_initialized() else 0
     local_rank = int(env.get("LOCAL_RANK", "0"))
-    folder = Path(engine.checkpointer.folder)
+    checkpointer = engine.checkpointer
     group = export_group(timeout=FETCH_TIMEOUT)
     try:
-        # Rank 0 decides for every rank (each rank's own disk may differ), picks the
-        # save and downloads it; every rank learns the outcome.
+        # Rank 0 decides for every rank (each rank's own disk may differ) and downloads
+        # first; every rank learns the outcome.
         plan: dict = {}
         if rank == 0:
             try:
-                if engine.checkpointer._find_load_step() != -1:
-                    plan = {"local": True}  # its own save on disk wins (torchtitan loads it)
-                elif chosen := choose(settings, env):
-                    fetch(Rclone(chosen[0], env=env), *chosen[1:], folder)
-                    plan = {"fetch": chosen}
+                plan = _plan(engine, settings, env)
             except Exception as e:  # noqa: BLE001  every rank raises it below
                 plan = {"error": str(e) or type(e).__name__}
         plan = _all(plan, group)[0]
         if "error" in plan:
             raise ResumeError(plan["error"])
+        if plan["skip_data"]:
+            checkpointer.exclude_from_loading.append("dataloader")
         if "fetch" not in plan:
-            if not plan:
-                logger.info("no save to resume from: a fresh start")
             return None
         root, rel, step, manifest = plan["fetch"]
-        _fit_data_position(engine, manifest)
         # Then each other node, unless it shares rank 0's disk and so sees the step.
         error = None
         if rank != 0 and local_rank == 0:
             try:
-                fetch(Rclone(root, env=env), rel, step, manifest, folder)
+                fetch(Rclone(root, env=env), rel, step, manifest, Path(checkpointer.folder))
             except Exception as e:  # noqa: BLE001  every rank raises it below
                 error = str(e) or type(e).__name__
         errors = [e for e in _all(error, group) if e]

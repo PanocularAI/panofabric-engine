@@ -64,11 +64,15 @@ class FakeCheckpointer:
         self.purge_exempt = None
         self.keep_latest_k = 2
         self.last_save_model_only = False
+        self.states = {"model": None, "dataloader": None}
 
     def _should_save(self, step, last_step=False):
         return True  # interval 1
 
     owner = True
+    initial_load_path = None
+    initial_load_model_only = False
+    initial_load_in_hf = False
 
     def _is_checkpoint_owner(self):
         return self.owner

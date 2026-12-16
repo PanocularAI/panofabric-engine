@@ -35,7 +35,7 @@ from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
 from torchtitan_recipes.data import c4_document_capacity
 
-from panoengine.train import save_upload
+from panoengine.train import resume, save_upload
 from panoengine.train.export import install_from_env
 
 __all__ = ["EngineTrainer", "apply_cli_knobs", "fault_tolerant"]
@@ -85,6 +85,9 @@ class EngineTrainer(FaultTolerantTrainer):
     def __init__(self, config: Config):
         config = apply_cli_knobs(config)
         super().__init__(config)
+        # A save from the run's bucket to start from (PF_CKPT_RESUME), fetched before
+        # train() loads the checkpoint folder.
+        resume.seed_from_env(self.engine)
         # Saves kept on the run's storage destination (PF_CKPT_*). Installed first, so
         # an export (wrapped around it) never delays a save's upload.
         self._save_upload = save_upload.install_from_env(self.engine)

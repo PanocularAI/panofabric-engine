@@ -35,6 +35,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import signal
 import socket
 import threading
@@ -692,6 +693,42 @@ def install_ps_from_env(server, env: Mapping[str, str] = os.environ) -> SaveSett
     return settings
 
 
+def fetch_ps_from_env(path: str, env: Mapping[str, str] = os.environ) -> int | None:
+    """Before the server starts: with ``PF_CKPT_RESUME=1`` and no save at ``path`` (a
+    new hub), download the newest complete revision in the run's bucket there, else the
+    one ``PF_CKPT_RESUME_FROM`` names (another run's ``ps/rev-R``), so the server resumes
+    from it as from its own. Returns the revision fetched, or None (a fresh start)."""
+    settings = SaveSettings.from_env(env)
+    if settings is None or settings.dest != "s3" or env.get("PF_CKPT_RESUME") != "1":
+        return None
+    if os.path.exists(path):
+        return None  # its own save wins
+    assert settings.remote is not None
+    own = Rclone(settings.remote, env=env)
+    if revisions := own.complete("ps", "rev", {MANIFEST}):
+        rclone, rel = own, f"ps/rev-{revisions[-1]}"
+    elif source := env.get("PF_CKPT_RESUME_FROM"):
+        root, _, rel = source.rstrip("/").rpartition("/")
+        rclone = Rclone(root, env=env)
+    else:
+        return None
+    manifest = rclone.read_json(f"{rel}/{MANIFEST}")
+    want = int(manifest["files"]["server.pt"]["size"])
+    tmp = Path(f"{path}.fetch-{os.getpid()}")
+    try:
+        rclone.get(rel, tmp)
+        got = tmp / "server.pt"
+        if not got.is_file() or got.stat().st_size < want:
+            raise RuntimeError(f"the download of {rel} is smaller than its manifest says")
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        os.replace(got, path)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    revision = int(manifest["revision"])
+    logger.info("resuming the parameter server from revision %d", revision)
+    return revision
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(
@@ -803,6 +840,8 @@ def main() -> None:
     )
     param_names, _, _ = param_metadata(model)
 
+    if args.checkpoint_path:
+        fetch_ps_from_env(args.checkpoint_path)
     server = build_server(
         model,
         outer_method=args.outer_method,

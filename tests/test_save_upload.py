@@ -65,6 +65,14 @@ class FakeCheckpointer:
         self.keep_latest_k = 2
         self.last_save_model_only = False
 
+    def _should_save(self, step, last_step=False):
+        return True  # interval 1
+
+    owner = True
+
+    def _is_checkpoint_owner(self):
+        return self.owner
+
 
 class FakeEngine:
     """Saves every step (interval 1), for real, into its checkpointer's folder."""
@@ -477,3 +485,39 @@ def test_two_ranks_each_upload_their_shard_and_rank_zero_completes_the_step(tmp_
     loaded = {"model.w": torch.zeros(8), "train_state": {"step": 0}}
     dcp.load(loaded, checkpoint_id=str(tmp_path / "bucket" / "step-2"))
     assert loaded["model.w"].tolist() == [2.0] * 4 + [3.0] * 4
+
+
+@needs_rclone
+def test_a_step_saved_again_replaces_what_a_crashed_attempt_left_in_the_bucket(tmp_path):
+    bucket = tmp_path / "bucket"
+    stale = bucket / "step-1"
+    stale.mkdir(parents=True)
+    (stale / "__1_0.distcp").write_bytes(b"left by the attempt that crashed")
+    keeper = _keeper(remote=str(bucket))
+    engine = FakeEngine(tmp_path / "ckpt")
+    keeper.install(engine)
+    engine.step()
+    keeper.drain(barrier=False)
+    assert _remote_tree(bucket) == {"step-1": [".metadata", "__0_0.distcp", "manifest.json"]}
+
+
+@needs_rclone
+def test_a_replica_that_does_not_own_a_step_never_touches_it_in_the_bucket(tmp_path):
+    bucket = tmp_path / "bucket"
+    owner = _keeper(remote=str(bucket))
+    first = FakeEngine(tmp_path / "a")
+    owner.install(first)
+    first.step()
+    owner.drain(barrier=False)
+    uploaded = _remote_tree(bucket)
+    other = _keeper(remote=str(bucket))
+    second = FakeEngine(tmp_path / "b")
+    second.checkpointer.owner = False
+    second.save_checkpoint = lambda *, last_step=False: False  # FT: a non-owner writes nothing
+    other.install(second)
+    second.num_completed_steps = 1
+    second.save_checkpoint()
+    other.drain(barrier=False)
+    assert _remote_tree(bucket) == uploaded == {
+        "step-1": [".metadata", "__0_0.distcp", "manifest.json"]
+    }

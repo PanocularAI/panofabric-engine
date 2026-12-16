@@ -152,6 +152,31 @@ def test_main_links_the_cache_and_says_what_it_did(s3, tmp_path, monkeypatch, ca
     assert "(cached)" in capsys.readouterr().out
 
 
+def test_the_cache_is_readable_by_other_accounts(s3, tmp_path, monkeypatch):
+    want, _ = _push(s3)
+    old = os.umask(0o022)
+    try:
+        fetch(_rclone(want), want, tmp_path / want)
+    finally:
+        os.umask(old)
+    assert (tmp_path / want).stat().st_mode & 0o777 == 0o755
+
+
+def test_a_link_another_node_made_is_kept_or_replaced_never_refused(tmp_path):
+    target, other = tmp_path / "cache" / "h", tmp_path / "cache" / "old"
+    target.mkdir(parents=True)
+    other.mkdir()
+    dest = tmp_path / "work" / "pf-datasets" / "h"
+    data_fetch._link(dest, target)
+    data_fetch._link(dest, target)  # a second node, same link: kept
+    assert dest.resolve() == target.resolve()
+    dest.unlink()
+    dest.symlink_to(other)  # a stale one: replaced in place
+    data_fetch._link(dest, target)
+    assert dest.resolve() == target.resolve()
+    assert [p.name for p in dest.parent.iterdir()] == ["h"]
+
+
 def test_main_fails_in_one_line(tmp_path, capsys):
     assert data_fetch.main([str(tmp_path / "d")], {"PF_DATA_HASH": "nope"}) == 1
     err = capsys.readouterr().err

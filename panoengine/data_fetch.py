@@ -112,6 +112,11 @@ def fetch(rclone: Rclone, want: str, target: Path) -> bool:
             if not f.is_file() or f.stat().st_size != size or _sha256(f) != sha:
                 raise DataError(f"{path} in the bucket is not the file the dataset was pushed with")
         (tmp / MANIFEST).write_text(json.dumps(manifest))
+        # mkdtemp makes the folder its owner's alone; a cache shared by several accounts
+        # (a Slurm cluster's) must be readable by the next run's, as any new folder is.
+        umask = os.umask(0)
+        os.umask(umask)
+        tmp.chmod(0o777 & ~umask)
         try:
             tmp.rename(target)
         except OSError:
@@ -123,12 +128,18 @@ def fetch(rclone: Rclone, want: str, target: Path) -> bool:
 
 
 def _link(dest: Path, target: Path) -> None:
-    if dest.is_symlink():
-        dest.unlink()
-    elif dest.exists():
+    """Point ``dest`` at ``target``. Every node of an island runs this, and on a shared
+    working directory they race: a new link is renamed over the old one, never deleted
+    first, so a node never sees no link or fails on another node's."""
+    if dest.exists() and not dest.is_symlink():
         raise DataError(f"{dest} exists and is not a link to the dataset cache")
+    if dest.is_symlink() and dest.resolve() == target.resolve():
+        return
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.symlink_to(target, target_is_directory=True)
+    tmp = dest.parent / f".link-{dest.name}-{os.getpid()}-{id(target)}"
+    tmp.unlink(missing_ok=True)
+    tmp.symlink_to(target, target_is_directory=True)
+    os.replace(tmp, dest)
 
 
 def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ) -> int:

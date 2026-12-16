@@ -19,7 +19,9 @@ yet (no shared disk) downloads its own copy, since any rank may read any shard.
 The data position in a save holds the ranks that wrote it. With fault tolerance a save
 is written by whichever replica owned saves then; another replica, or one with another
 data-parallel layout, loads it without the data position, which starts over (as it does
-when healing from a peer). Without fault tolerance the layout must match. This is checked
+when healing from a peer). Without fault tolerance the layout must match. Token files
+(``--token_dataset``) save no position, as they read where the step says: their saves
+load on any layout. This is checked
 against the manifest of whatever save torchtitan loads: a fetched step (it keeps its
 manifest, so a later start on the same disk is checked again) or a save in a folder
 destination (``initial_load_path``).

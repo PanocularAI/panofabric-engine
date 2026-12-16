@@ -14,7 +14,7 @@ TORCHTITAN_DIR ?= $(FORKS_DIR)/torchtitan
 TORCHFT_DIR    ?= $(FORKS_DIR)/torchft
 TORCHTITAN_URL ?= https://github.com/PanocularAI/torchtitan.git
 TORCHFT_URL    ?= https://github.com/PanocularAI/torchft.git
-TORCHTITAN_REF ?= 8c426bddc9d54fa601c7c22535906f5e0113e82d
+TORCHTITAN_REF ?= 2d3e50b1f932aae8a573d4a401de0d107324616d
 TORCHFT_REF    ?= 716bff9584a9e0613dd07f1837a63a9f2e3583b4
 
 # RL builds (PF_RL=1) pin torch to the nightly vLLM was built against (TORCH_VERSION,

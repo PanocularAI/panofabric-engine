@@ -148,13 +148,25 @@ def test_a_token_dataset_refuses_a_document_cap_below_a_microbatch_s_samples():
         apply_cli_knobs(cfg)
 
 
-def test_an_island_that_skipped_the_save_stops_unless_its_first_step_healed(monkeypatch):
-    """PF_CKPT_PEER: a peer must heal it at its first step (it takes the peer's step);
-    still at step 1 it would train from scratch, so it stops and its relaunch downloads
-    the save. Later steps are not checked."""
+def test_the_first_quorum_comes_one_fragment_interval_in():
     from types import SimpleNamespace
 
-    import pytest
+    from panoengine.train.config import first_quorum_step
+
+    assert first_quorum_step(SimpleNamespace(sync_steps=10, num_fragments=2)) == 5
+    assert first_quorum_step(SimpleNamespace(sync_steps=2, num_fragments=2)) == 1
+    assert first_quorum_step(SimpleNamespace(sync_steps=10, num_fragments=1)) == 10
+
+
+@pytest.mark.parametrize("heal_by", [1, 5])
+def test_an_island_that_skipped_the_save_stops_unless_its_first_quorum_healed(
+    monkeypatch, heal_by
+):
+    """PF_CKPT_PEER: by its first quorum (sync_steps / num_fragments steps in: 5 at the
+    defaults, 10 and 2) a peer must have healed it, so it took the peer's step. Still
+    counting only its own steps it would train from scratch: it stops, and its relaunch
+    downloads the save. Not checked before that step, nor after it."""
+    from types import SimpleNamespace
 
     from panoengine.train import config, resume
 
@@ -162,17 +174,31 @@ def test_an_island_that_skipped_the_save_stops_unless_its_first_step_healed(monk
         trainer.engine.num_completed_steps += 1
 
     monkeypatch.setattr(config.FaultTolerantTrainer, "train_step", one_step)
-    trainer = object.__new__(config.EngineTrainer)
-    trainer.dataloader = object()
-    trainer.engine = SimpleNamespace(num_completed_steps=0)
-    trainer._must_heal = True
-    with pytest.raises(resume.ResumeError, match="no peer healed it"):
-        config.EngineTrainer.train_step(trainer, iter(()))
 
-    trainer.engine.num_completed_steps, trainer._must_heal = 290, True  # healed to 290
-    config.EngineTrainer.train_step(trainer, iter(()))
-    trainer.engine.num_completed_steps = 0
-    config.EngineTrainer.train_step(trainer, iter(()))  # only the first step is checked
+    def island(start: int):
+        trainer = object.__new__(config.EngineTrainer)
+        trainer.dataloader = object()
+        trainer.engine = SimpleNamespace(num_completed_steps=start)
+        trainer._heal_by, trainer._steps_run = heal_by, 0
+        return trainer
+
+    alone = island(0)
+    for _ in range(heal_by - 1):
+        config.EngineTrainer.train_step(alone, iter(()))  # before its first quorum
+    with pytest.raises(resume.ResumeError, match="no peer healed it"):
+        config.EngineTrainer.train_step(alone, iter(()))
+
+    healed = island(0)
+    for _ in range(heal_by - 1):
+        config.EngineTrainer.train_step(healed, iter(()))
+    healed.engine.num_completed_steps = 289  # the quorum's heal loads the peer's step
+    config.EngineTrainer.train_step(healed, iter(()))
+    healed.engine.num_completed_steps = 0
+    config.EngineTrainer.train_step(healed, iter(()))  # checked once only
+
+    on_disk = island(40)  # its own disk held a save
+    for _ in range(heal_by):
+        config.EngineTrainer.train_step(on_disk, iter(()))
 
 
 def test_token_data_is_placed_at_the_step_with_the_islands_own_dp():

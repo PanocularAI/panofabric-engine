@@ -128,7 +128,13 @@ class EngineTrainer(FaultTolerantTrainer):
         # A save from the run's bucket to start from (PF_CKPT_RESUME), fetched before
         # train() loads the checkpoint folder; none when a live peer heals this island.
         resume.seed_from_env(self.engine)
-        self._must_heal = os.environ.get("PF_CKPT_PEER") == "1"
+        # A live peer must have healed this island by its first quorum (PF_CKPT_PEER).
+        self._heal_by = (
+            first_quorum_step(config.fault_tolerance)
+            if os.environ.get("PF_CKPT_PEER") == "1"
+            else None
+        )
+        self._steps_run = 0
         # Saves kept on the run's storage destination (PF_CKPT_*). Installed first, so
         # an export (wrapped around it) never delays a save's upload.
         self._save_upload = save_upload.install_from_env(self.engine)
@@ -150,9 +156,11 @@ class EngineTrainer(FaultTolerantTrainer):
     def train_step(self, data_iterator):
         _place_token_data(self)
         super().train_step(data_iterator)
-        if self._must_heal:
-            self._must_heal = False
-            _check_healed(self.engine)
+        if self._heal_by is not None:
+            self._steps_run += 1
+            if self._steps_run == self._heal_by:
+                self._heal_by = None
+                _check_healed(self.engine, self._steps_run)
 
     def _wait_for_uploads(self, ended: bool) -> None:
         """What was saved or exported still goes up, after a failure too, within one
@@ -189,15 +197,23 @@ class EngineTrainer(FaultTolerantTrainer):
             _destroy(group)
 
 
-def _check_healed(engine) -> None:
-    """After the first step of an island that skipped the run's save for a live peer
-    (PF_CKPT_PEER): it must hold the run's state, healed from the peer (whose step it
-    takes) or loaded from its own disk. Still at step 1, it would train from scratch and
-    save over the run's progress: it stops instead, and its relaunch downloads the save."""
-    if engine.num_completed_steps <= 1:
+def first_quorum_step(ft) -> int:
+    """The step of a fresh replica's first quorum, where a heal from a peer lands:
+    torchft's DiLoCo syncs one fragment every sync_steps / num_fragments steps."""
+    return max(1, ft.sync_steps // ft.num_fragments)
+
+
+def _check_healed(engine, steps_run: int) -> None:
+    """After the first quorum of an island that skipped the run's save for a live peer
+    (PF_CKPT_PEER), ``steps_run`` steps in: it must hold the run's state, healed from the
+    peer (whose step it then takes) or loaded from its own disk. Its step still counts
+    only the steps it ran, so it would train from scratch and save over the run's
+    progress: it stops instead, and its relaunch downloads the save. (Until then it
+    steps on its fresh weights; the heal replaces them.)"""
+    if engine.num_completed_steps <= steps_run:
         raise resume.ResumeError(
             "this island skipped the run's save for a live peer, but no peer healed it at "
-            "its first step: it stops, and its relaunch downloads the save"
+            "its first quorum: it stops, and its relaunch downloads the save"
         )
 
 

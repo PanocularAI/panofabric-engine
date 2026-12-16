@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -193,6 +194,15 @@ class Rclone:
     def get(self, rel: str, local: Path) -> None:
         """Download the folder ``rel`` into ``local``."""
         self._run(["copy", self.folder(rel), str(local), "--transfers", "8"])
+
+    def get_files(self, rel: str, names: list[str], local: Path) -> None:
+        """Download exactly ``names`` (paths under the folder ``rel``) into ``local``,
+        asking for no listing (rclone looks each one up)."""
+        with tempfile.NamedTemporaryFile("w", suffix=".files") as listing:
+            listing.write("".join(f"{n}\n" for n in names))
+            listing.flush()
+            self._run(["copy", self.folder(rel), str(local), "--files-from-raw", listing.name,
+                       "--no-traverse", "--transfers", "8"])  # fmt: skip
 
     def sizes(self, rel: str) -> dict[str, int]:
         """The files directly under ``rel`` with their sizes ({} when there is none)."""

@@ -91,3 +91,34 @@ def test_every_rank_leaves_only_once_rank_zero_s_uploads_are_done(tmp_path):
     done = [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1)]
     # Without the barrier rank 1 leaves the 3s of rank 0's upload before it.
     assert done[1] >= done[0] - 1.0
+
+
+def _agreeing_rank(rank: int, root) -> None:
+    from panoengine.train import config, resume
+
+    dist.init_process_group("gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2)
+    try:
+        seen = []
+        for steps in ((290, 290), (290, 1)):  # healed alike, then from two replicas
+            try:
+                config._check_ranks_agree(SimpleNamespace(num_completed_steps=steps[rank]))
+                seen.append("ok")
+            except resume.ResumeError as e:
+                seen.append(str(e))
+        (root / f"rank{rank}.json").write_text(json.dumps(seen))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_an_island_whose_ranks_hold_different_steps_stops_on_every_rank(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_agreeing_rank, args=(r, tmp_path)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(120)
+        assert p.exitcode == 0
+    for r in (0, 1):
+        ok, mixed = json.loads((tmp_path / f"rank{r}.json").read_text())
+        assert ok == "ok"
+        assert "hold different steps after its first sync (1, 290)" in mixed

@@ -169,7 +169,7 @@ def test_an_island_that_skipped_the_save_stops_unless_its_first_quorum_healed(
         trainer = object.__new__(config.EngineTrainer)
         trainer.dataloader = object()
         trainer.engine = SimpleNamespace(num_completed_steps=start)
-        trainer._heal_by, trainer._steps_run = heal_by, 0
+        trainer._first_sync, trainer._peer_heals, trainer._steps_run = heal_by, True, 0
         return trainer
 
     alone = island(0)

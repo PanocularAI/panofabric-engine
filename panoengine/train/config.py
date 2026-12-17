@@ -128,12 +128,13 @@ class EngineTrainer(FaultTolerantTrainer):
         # A save from the run's bucket to start from (PF_CKPT_RESUME), fetched before
         # train() loads the checkpoint folder; none when a live peer heals this island.
         resume.seed_from_env(self.engine)
-        # A live peer must have healed this island by its first quorum (PF_CKPT_PEER),
-        # which comes by sync_steps steps in: one fragment every sync_steps /
-        # num_fragments steps, and a model without fragment hooks syncs whole.
-        self._heal_by = (
-            config.fault_tolerance.sync_steps if os.environ.get("PF_CKPT_PEER") == "1" else None
-        )
+        # Past its first quorum, which comes by sync_steps steps in (one fragment every
+        # sync_steps / num_fragments steps; a model without fragment hooks syncs whole),
+        # a replica holds one state on all its ranks, healed from a live peer if it
+        # skipped the run's save for one (PF_CKPT_PEER).
+        ft = config.fault_tolerance
+        self._first_sync = ft.sync_steps if ft.enable else None
+        self._peer_heals = os.environ.get("PF_CKPT_PEER") == "1"
         self._steps_run = 0
         # Saves kept on the run's storage destination (PF_CKPT_*). Installed first, so
         # an export (wrapped around it) never delays a save's upload.
@@ -156,11 +157,13 @@ class EngineTrainer(FaultTolerantTrainer):
     def train_step(self, data_iterator):
         _place_token_data(self)
         super().train_step(data_iterator)
-        if self._heal_by is not None:
+        if self._first_sync is not None:
             self._steps_run += 1
-            if self._steps_run == self._heal_by:
-                self._heal_by = None
-                _check_healed(self.engine, self._steps_run)
+            if self._steps_run == self._first_sync:  # the same call on every rank
+                self._first_sync = None
+                _check_ranks_agree(self.engine)
+                if self._peer_heals:
+                    _check_healed(self.engine, self._steps_run)
 
     def _wait_for_uploads(self, ended: bool) -> None:
         """What was saved or exported still goes up, after a failure too, within one
@@ -195,6 +198,27 @@ class EngineTrainer(FaultTolerantTrainer):
             logger.exception("waiting for the uploads at the trainer's end failed")
         finally:
             _destroy(group)
+
+
+def _check_ranks_agree(engine) -> None:
+    """Past its first quorum, every rank of this replica at one step. Where every
+    replica is at torchft's step 0, torchft picks the replica each rank heals from by
+    the rank's place in its group: a replica can come out with ranks of two replicas,
+    at two steps. Training on would mix them; it stops instead."""
+    # ponytail: once, after the first quorum, the one place ranks are known to part. A
+    # check every step would catch any later one, at a sync every step.
+    import torch.distributed as dist
+
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return
+    steps: list[int | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(steps, engine.num_completed_steps)
+    if len(set(steps)) > 1:
+        raise resume.ResumeError(
+            "the ranks of this island hold different steps after its first sync "
+            f"({', '.join(map(str, sorted(set(steps))))}): their states came from "
+            "different replicas, so it stops rather than train on a mix of them"
+        )
 
 
 def _check_healed(engine, steps_run: int) -> None:

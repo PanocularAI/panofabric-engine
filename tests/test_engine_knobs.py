@@ -148,22 +148,12 @@ def test_a_token_dataset_refuses_a_document_cap_below_a_microbatch_s_samples():
         apply_cli_knobs(cfg)
 
 
-def test_the_first_quorum_comes_one_fragment_interval_in():
-    from types import SimpleNamespace
-
-    from panoengine.train.config import first_quorum_step
-
-    assert first_quorum_step(SimpleNamespace(sync_steps=10, num_fragments=2)) == 5
-    assert first_quorum_step(SimpleNamespace(sync_steps=2, num_fragments=2)) == 1
-    assert first_quorum_step(SimpleNamespace(sync_steps=10, num_fragments=1)) == 10
-
-
 @pytest.mark.parametrize("heal_by", [1, 5])
 def test_an_island_that_skipped_the_save_stops_unless_its_first_quorum_healed(
     monkeypatch, heal_by
 ):
-    """PF_CKPT_PEER: by its first quorum (sync_steps / num_fragments steps in: 5 at the
-    defaults, 10 and 2) a peer must have healed it, so it took the peer's step. Still
+    """PF_CKPT_PEER: by sync_steps steps in, past its first quorum, a peer must have
+    healed it, so it took the peer's step. Still
     counting only its own steps it would train from scratch: it stops, and its relaunch
     downloads the save. Not checked before that step, nor after it."""
     from types import SimpleNamespace

@@ -128,11 +128,11 @@ class EngineTrainer(FaultTolerantTrainer):
         # A save from the run's bucket to start from (PF_CKPT_RESUME), fetched before
         # train() loads the checkpoint folder; none when a live peer heals this island.
         resume.seed_from_env(self.engine)
-        # A live peer must have healed this island by its first quorum (PF_CKPT_PEER).
+        # A live peer must have healed this island by its first quorum (PF_CKPT_PEER),
+        # which comes by sync_steps steps in: one fragment every sync_steps /
+        # num_fragments steps, and a model without fragment hooks syncs whole.
         self._heal_by = (
-            first_quorum_step(config.fault_tolerance)
-            if os.environ.get("PF_CKPT_PEER") == "1"
-            else None
+            config.fault_tolerance.sync_steps if os.environ.get("PF_CKPT_PEER") == "1" else None
         )
         self._steps_run = 0
         # Saves kept on the run's storage destination (PF_CKPT_*). Installed first, so
@@ -197,14 +197,8 @@ class EngineTrainer(FaultTolerantTrainer):
             _destroy(group)
 
 
-def first_quorum_step(ft) -> int:
-    """The step of a fresh replica's first quorum, where a heal from a peer lands:
-    torchft's DiLoCo syncs one fragment every sync_steps / num_fragments steps."""
-    return max(1, ft.sync_steps // ft.num_fragments)
-
-
 def _check_healed(engine, steps_run: int) -> None:
-    """After the first quorum of an island that skipped the run's save for a live peer
+    """Past the first quorum of an island that skipped the run's save for a live peer
     (PF_CKPT_PEER), ``steps_run`` steps in: it must hold the run's state, healed from the
     peer (whose step it then takes) or loaded from its own disk. Its step still counts
     only the steps it ran, so it would train from scratch and save over the run's

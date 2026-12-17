@@ -250,6 +250,25 @@ def test_a_failed_server_upload_is_reported_and_the_server_goes_on(tmp_path):
     assert rows == [{"source": "ps", "step": 4, "status": "failed", "error": "the bucket said no"}]
 
 
+def test_an_upload_still_running_at_shutdown_is_stopped():
+    from types import SimpleNamespace
+
+    from panoengine.bucket import SaveSettings
+
+    class Rclone:
+        killed = False
+
+        def kill(self):
+            self.killed = True
+
+    rclone = Rclone()
+    server = SimpleNamespace(
+        on_checkpoint=server_mod.PsUpload(rclone), wait_for_checkpoint=lambda timeout: None
+    )
+    server_mod._drain(server, SaveSettings("s3", "r:b", 0.1))
+    assert rclone.killed
+
+
 def test_a_folder_destination_keeps_no_server_state():
     assert server_mod.install_ps_from_env(object(), {"PF_CKPT_DEST": "file"}) is None
     assert server_mod.install_ps_from_env(object(), {}) is None
@@ -273,7 +292,7 @@ try:
         time.sleep(3600)
 except KeyboardInterrupt:
     pass
-server.wait_for_checkpoint(saves.drain_s)  # as main() does
+ps._drain(server, saves)  # as main() does
 print("DONE", flush=True)
 """
 

@@ -299,10 +299,12 @@ def check_tokenizer(tokens: Path, assets: Path) -> None:
     if both and not differ:
         return
     what = f"differs in {', '.join(differ)}" if differ else "has none of its files"
+    made_with = made.get("repo") or "a local tokenizer"
+    if made.get("revision"):
+        made_with += f" at {made['revision'][:12]}"
     raise DataError(
-        f"the token files in {tokens} were made with {made['repo']} at "
-        f"{made['revision'][:12]}; the model's tokenizer in {assets} {what}. "
-        f"Tokenize the dataset again with this model's tokenizer"
+        f"the token files in {tokens} were made with {made_with}; the model's tokenizer "
+        f"in {assets} {what}. Tokenize the dataset again with this model's tokenizer"
     )
 
 

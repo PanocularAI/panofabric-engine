@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import time
 from dataclasses import dataclass
 from datetime import timedelta
@@ -125,8 +126,16 @@ class EngineTrainer(FaultTolerantTrainer):
             check_tokenizer(Path(config.token_dataset), Path(config.hf_assets_path))
         super().__init__(config)
         # A save from the run's bucket to start from (PF_CKPT_RESUME), fetched before
-        # train() loads the checkpoint folder.
+        # train() loads the checkpoint folder; none when a live peer heals this island.
         resume.seed_from_env(self.engine)
+        # Past its first quorum, which comes by sync_steps steps in (one fragment every
+        # sync_steps / num_fragments steps; a model without fragment hooks syncs whole),
+        # a replica holds one state on all its ranks, healed from a live peer if it
+        # skipped the run's save for one (PF_CKPT_PEER).
+        ft = config.fault_tolerance
+        self._first_sync = ft.sync_steps if ft.enable else None
+        self._peer_heals = os.environ.get("PF_CKPT_PEER") == "1"
+        self._steps_run = 0
         # Saves kept on the run's storage destination (PF_CKPT_*). Installed first, so
         # an export (wrapped around it) never delays a save's upload.
         self._save_upload = save_upload.install_from_env(self.engine)
@@ -148,6 +157,13 @@ class EngineTrainer(FaultTolerantTrainer):
     def train_step(self, data_iterator):
         _place_token_data(self)
         super().train_step(data_iterator)
+        if self._first_sync is not None:
+            self._steps_run += 1
+            if self._steps_run == self._first_sync:  # the same call on every rank
+                self._first_sync = None
+                _check_ranks_agree(self.engine)
+                if self._peer_heals:
+                    _check_healed(self.engine, self._steps_run)
 
     def _wait_for_uploads(self, ended: bool) -> None:
         """What was saved or exported still goes up, after a failure too, within one
@@ -182,6 +198,41 @@ class EngineTrainer(FaultTolerantTrainer):
             logger.exception("waiting for the uploads at the trainer's end failed")
         finally:
             _destroy(group)
+
+
+def _check_ranks_agree(engine) -> None:
+    """Past its first quorum, every rank of this replica at one step. Where every
+    replica is at torchft's step 0, torchft picks the replica each rank heals from by
+    the rank's place in its group: a replica can come out with ranks of two replicas,
+    at two steps. Training on would mix them; it stops instead."""
+    # ponytail: once, after the first quorum, the one place ranks are known to part. A
+    # check every step would catch any later one, at a sync every step.
+    import torch.distributed as dist
+
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return
+    steps: list[int | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(steps, engine.num_completed_steps)
+    if len(set(steps)) > 1:
+        raise resume.ResumeError(
+            "the ranks of this island hold different steps after its first sync "
+            f"({', '.join(map(str, sorted(set(steps))))}): their states came from "
+            "different replicas, so it stops rather than train on a mix of them"
+        )
+
+
+def _check_healed(engine, steps_run: int) -> None:
+    """Past the first quorum of an island that skipped the run's save for a live peer
+    (PF_CKPT_PEER), ``steps_run`` steps in: it must hold the run's state, healed from the
+    peer (whose step it then takes) or loaded from its own disk. Its step still counts
+    only the steps it ran, so it would train from scratch and save over the run's
+    progress: it stops instead, and its relaunch downloads the save. (Until then it
+    steps on its fresh weights; the heal replaces them.)"""
+    if engine.num_completed_steps <= steps_run:
+        raise resume.ResumeError(
+            "this island skipped the run's save for a live peer, but no peer healed it at "
+            "its first quorum: it stops, and its relaunch downloads the save"
+        )
 
 
 def _stop_fault_tolerance(engine) -> None:

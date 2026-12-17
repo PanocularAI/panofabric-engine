@@ -148,6 +148,49 @@ def test_a_token_dataset_refuses_a_document_cap_below_a_microbatch_s_samples():
         apply_cli_knobs(cfg)
 
 
+@pytest.mark.parametrize("heal_by", [1, 5])
+def test_an_island_that_skipped_the_save_stops_unless_its_first_quorum_healed(
+    monkeypatch, heal_by
+):
+    """PF_CKPT_PEER: by sync_steps steps in, past its first quorum, a peer must have
+    healed it, so it took the peer's step. Still
+    counting only its own steps it would train from scratch: it stops, and its relaunch
+    downloads the save. Not checked before that step, nor after it."""
+    from types import SimpleNamespace
+
+    from panoengine.train import config, resume
+
+    def one_step(trainer, _it):
+        trainer.engine.num_completed_steps += 1
+
+    monkeypatch.setattr(config.FaultTolerantTrainer, "train_step", one_step)
+
+    def island(start: int):
+        trainer = object.__new__(config.EngineTrainer)
+        trainer.dataloader = object()
+        trainer.engine = SimpleNamespace(num_completed_steps=start)
+        trainer._first_sync, trainer._peer_heals, trainer._steps_run = heal_by, True, 0
+        return trainer
+
+    alone = island(0)
+    for _ in range(heal_by - 1):
+        config.EngineTrainer.train_step(alone, iter(()))  # before its first quorum
+    with pytest.raises(resume.ResumeError, match="no peer healed it"):
+        config.EngineTrainer.train_step(alone, iter(()))
+
+    healed = island(0)
+    for _ in range(heal_by - 1):
+        config.EngineTrainer.train_step(healed, iter(()))
+    healed.engine.num_completed_steps = 289  # the quorum's heal loads the peer's step
+    config.EngineTrainer.train_step(healed, iter(()))
+    healed.engine.num_completed_steps = 0
+    config.EngineTrainer.train_step(healed, iter(()))  # checked once only
+
+    on_disk = island(40)  # its own disk held a save
+    for _ in range(heal_by):
+        config.EngineTrainer.train_step(on_disk, iter(()))
+
+
 def test_token_data_is_placed_at_the_step_with_the_islands_own_dp():
     from types import SimpleNamespace
 

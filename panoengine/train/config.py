@@ -8,6 +8,16 @@ engine owns those flags:
     --dataset=<DATASETS key>   --dataset_path=<dir | HF repo>
     --lr=<float>               --enable_checkpoint
 
+A pretokenized dataset (``panoengine.tokenize``'s token files) replaces the preset's
+dataset and is read at a position that follows the step, so a resumed run picks up
+its data where it was without a saved cursor:
+
+    --token_dataset=<dir>   [--token_data_step_samples=<samples> --token_data_offset=<samples>
+                             --token_data_island_samples=<samples>]
+
+The last three give this island its slice of each step's samples when several islands
+read the same files (torchtitan's ``TokenFileDataLoader``).
+
 It also keeps the control plane's batch shape, in samples, which upstream replaced
 with token counts:
 
@@ -33,11 +43,14 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 
-from torchtitan.components.data.text_datasets import DATASETS
+from torchtitan.components.data.text_datasets import DATASETS, TextProcessor
+from torchtitan.components.data.token_files import TokenFileDataLoader
 from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
 from torchtitan_recipes.data import c4_document_capacity
 
+from panoengine.tokenize import check_tokenizer
 from panoengine.train import resume, save_upload
 from panoengine.train.export import (
     UPLOAD_WAIT_S,
@@ -81,6 +94,20 @@ class EngineTrainer(FaultTolerantTrainer):
         """Tokens one sample counts as, for the batch knobs above. None means the
         model's context length (a text sequence); ResNet sets 1 (one image)."""
 
+        token_dataset: str | None = None
+        """A directory of token files (``index.json`` and its shards) read in place
+        of the preset's dataset, at a position that follows the step."""
+
+        token_data_step_samples: int | None = None
+        """Samples all islands read per step together. None: this island alone."""
+
+        token_data_offset: int = 0
+        """Where this island's samples start in each step's block."""
+
+        token_data_island_samples: int | None = None
+        """The samples this island's slice holds; the loader refuses to read another
+        number per step."""
+
         def __post_init__(self) -> None:
             # Accelerator graphs (on by default) need a fixed document capacity
             # per microbatch, and upstream's validation refuses a config without
@@ -94,6 +121,8 @@ class EngineTrainer(FaultTolerantTrainer):
 
     def __init__(self, config: Config):
         config = apply_cli_knobs(config)
+        if config.token_dataset is not None:
+            check_tokenizer(Path(config.token_dataset), Path(config.hf_assets_path))
         super().__init__(config)
         # A save from the run's bucket to start from (PF_CKPT_RESUME), fetched before
         # train() loads the checkpoint folder.
@@ -115,6 +144,10 @@ class EngineTrainer(FaultTolerantTrainer):
             ended = True
         finally:
             self._wait_for_uploads(ended)
+
+    def train_step(self, data_iterator):
+        _place_token_data(self)
+        super().train_step(data_iterator)
 
     def _wait_for_uploads(self, ended: bool) -> None:
         """What was saved or exported still goes up, after a failure too, within one
@@ -165,10 +198,34 @@ def _stop_fault_tolerance(engine) -> None:
         logger.exception("stopping the fault-tolerance manager failed")
 
 
+def _place_token_data(trainer) -> None:
+    """Token files are read where the step says: place them before every step, with
+    this island's own DP rank and size. A resume or a heal from a peer moves the step."""
+    loader = trainer.dataloader
+    if not isinstance(loader, TokenFileDataLoader):
+        return
+    context = trainer.engine.parallelism_context
+    mesh = context.get_mesh("dp") if context.dp_enabled else None
+    loader.seek(
+        trainer.engine.num_completed_steps,
+        microbatches_per_step=trainer.gradient_accumulation_steps
+        * trainer.num_pp_microbatches,
+        dp_rank=mesh.get_local_rank() if mesh is not None else 0,
+        dp_size=mesh.size() if mesh is not None else 1,
+    )
+
+
 def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:
     """``config`` with the engine-owned knobs folded into the upstream fields."""
     changes = {}
-    if config.dataset is not None or config.dataset_path is not None:
+    if config.token_dataset is not None:
+        if config.dataset is not None or config.dataset_path is not None:
+            raise ValueError(
+                "--token_dataset replaces the preset's dataset: drop --dataset and "
+                "--dataset_path"
+            )
+        changes["dataloader"] = _token_loader(config)
+    elif config.dataset is not None or config.dataset_path is not None:
         changes["dataloader"] = _with_dataset(
             config.dataloader, config.dataset, config.dataset_path
         )
@@ -198,7 +255,25 @@ def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:
             changes["dataloader"] = dataclasses.replace(
                 dataloader, max_num_documents=c4_document_capacity(new)
             )
-    return dataclasses.replace(config, **changes) if changes else config
+    config = dataclasses.replace(config, **changes) if changes else config
+    if config.token_dataset is not None:
+        _check_document_cap(config)
+    return config
+
+
+def _check_document_cap(config: EngineTrainer.Config) -> None:
+    """A token-file microbatch holds whole samples, each starting a document: a document
+    cap below their number cannot hold one microbatch."""
+    samples = (
+        config.training.num_tokens_per_microbatch_per_dp_rank
+        // config.model.max_context_length
+    )
+    cap = config.dataloader.max_num_documents
+    if cap is not None and cap < samples:
+        raise ValueError(
+            f"dataloader.max_num_documents={cap} is below the {samples} samples in one "
+            f"token-file microbatch: raise it to at least {samples}"
+        )
 
 
 def _with_batch_shape(config: EngineTrainer.Config):
@@ -215,6 +290,31 @@ def _with_batch_shape(config: EngineTrainer.Config):
     if config.global_batch_size is not None:
         changes["num_tokens_per_train_step"] = config.global_batch_size * per_sample
     return dataclasses.replace(training, **changes)
+
+
+def _token_loader(config: EngineTrainer.Config) -> TokenFileDataLoader.Config:
+    """The preset's dataloader as a token-file one: its document capacity, MTP depth,
+    seed and shuffle carry over."""
+    dataloader = config.dataloader
+    assert config.token_dataset is not None
+    single = getattr(dataloader, "dataset", None)
+    single = getattr(single, "dataset", single)  # inside a packing config
+    processor = getattr(single, "processor", None)
+    if processor is not None and not isinstance(processor, TextProcessor.Config):
+        raise ValueError(
+            f"--token_dataset trains on plain next-token prediction, and this preset "
+            f"reads its data with {type(processor).__qualname__}: use a pretraining preset"
+        )
+    return TokenFileDataLoader.Config(
+        path=config.token_dataset,
+        step_samples=config.token_data_step_samples,
+        offset=config.token_data_offset,
+        island_samples=config.token_data_island_samples,
+        max_num_documents=dataloader.max_num_documents,
+        num_mtp_layers=dataloader.num_mtp_layers,
+        seed=getattr(dataloader, "seed", 42),
+        shuffle=getattr(dataloader, "shuffle", True),
+    )
 
 
 def _with_dataset(dataloader, name: str | None, path: str | None):

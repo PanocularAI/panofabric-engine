@@ -102,3 +102,75 @@ def test_rl_lr_reaches_every_trainer_optimizer():
                                      "--config", "rl_heloco_qwen3_0_6b", "--lr=5e-6"])
     apply_lr(cfg)
     assert [o.lr for o in cfg.trainer.optim.optimizer.optimizers] == [5e-6]
+
+
+def test_a_token_dataset_replaces_the_presets_dataloader():
+    from torchtitan.components.data.token_files import TokenFileDataLoader
+
+    cfg = _parse("--token_dataset=pf-datasets/ab/files", "--token_data_step_samples=24",
+                 "--token_data_offset=8", "--token_data_island_samples=8")
+    dl = cfg.dataloader
+    assert isinstance(dl, TokenFileDataLoader.Config)
+    assert (dl.path, dl.step_samples, dl.offset, dl.island_samples) == (
+        "pf-datasets/ab/files", 24, 8, 8)
+    assert (dl.max_num_documents, dl.seed, dl.shuffle) == (32, 42, True)  # the preset's
+    cfg = apply_cli_knobs(_training("--token_dataset=d", "--local_batch_size=2",
+                                    "--seq_len=1024"))
+    assert cfg.dataloader.max_num_documents == 16  # follows the batch, as for raw text
+
+
+def test_a_token_dataset_with_another_dataset_is_refused():
+    with pytest.raises(ValueError, match="drop --dataset"):
+        _parse("--token_dataset=d", "--dataset_path=./assets/c4_test")
+
+
+def test_a_token_dataset_refuses_a_preset_that_masks_chat_turns():
+    import dataclasses
+
+    from torchtitan.components.data.text_datasets import ChatProcessor
+
+    cfg = _training("--token_dataset=d")
+    packing = cfg.dataloader.dataset
+    chat = dataclasses.replace(packing.dataset, processor=ChatProcessor.Config(messages_fn=list))
+    cfg = dataclasses.replace(cfg, dataloader=dataclasses.replace(
+        cfg.dataloader, dataset=dataclasses.replace(packing, dataset=chat)))
+    with pytest.raises(ValueError, match="reads its data with ChatProcessor.Config"):
+        apply_cli_knobs(cfg)
+
+
+def test_a_token_dataset_refuses_a_document_cap_below_a_microbatch_s_samples():
+    import dataclasses
+
+    cfg = _training("--token_dataset=d", "--local_batch_size=4")
+    cfg = dataclasses.replace(cfg, dataloader=dataclasses.replace(
+        cfg.dataloader, max_num_documents=3))
+    with pytest.raises(ValueError, match="max_num_documents=3 is below the 4 samples"):
+        apply_cli_knobs(cfg)
+
+
+def test_token_data_is_placed_at_the_step_with_the_islands_own_dp():
+    from types import SimpleNamespace
+
+    from torchtitan.components.data.token_files import TokenFileDataLoader
+
+    from panoengine.train.config import _place_token_data
+
+    class Loader(TokenFileDataLoader):
+        def __init__(self):
+            self.seeks = []
+
+        def seek(self, step, **kw):
+            self.seeks.append((step, kw))
+
+    mesh = SimpleNamespace(get_local_rank=lambda: 1, size=lambda: 4)
+    context = SimpleNamespace(dp_enabled=True, get_mesh=lambda name: mesh)
+    trainer = SimpleNamespace(
+        dataloader=Loader(), gradient_accumulation_steps=3, num_pp_microbatches=2,
+        engine=SimpleNamespace(parallelism_context=context, num_completed_steps=41),
+    )
+    _place_token_data(trainer)
+    assert trainer.dataloader.seeks == [
+        (41, {"microbatches_per_step": 6, "dp_rank": 1, "dp_size": 4})
+    ]
+    trainer.dataloader = object()  # a raw-text loader keeps its own cursor
+    _place_token_data(trainer)

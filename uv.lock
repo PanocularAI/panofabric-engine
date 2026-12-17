@@ -2968,7 +2968,7 @@ requires-dist = [
     { name = "panofabric-engine", extras = ["decentralized"], marker = "extra == 'train'" },
     { name = "safetensors", marker = "extra == 'serve'" },
     { name = "torchft", marker = "extra == 'decentralized'", git = "https://github.com/PanocularAI/torchft.git?rev=716bff9584a9e0613dd07f1837a63a9f2e3583b4" },
-    { name = "torchtitan", marker = "extra == 'train'", git = "https://github.com/PanocularAI/torchtitan.git?rev=e87f6e196be565b7ef4e18d3fb12e50891428437" },
+    { name = "torchtitan", marker = "extra == 'train'", git = "https://github.com/PanocularAI/torchtitan.git?rev=d4f6775c658dd1db5dc388f1b2780be3d1a95510" },
     { name = "transformers", marker = "extra == 'serve'" },
     { name = "transformers", marker = "extra == 'train'" },
     { name = "vllm", marker = "extra == 'serve-vllm'", specifier = ">=0.34" },
@@ -4509,7 +4509,7 @@ dependencies = [
 [[package]]
 name = "torchtitan"
 version = "0.2.2"
-source = { git = "https://github.com/PanocularAI/torchtitan.git?rev=e87f6e196be565b7ef4e18d3fb12e50891428437#e87f6e196be565b7ef4e18d3fb12e50891428437" }
+source = { git = "https://github.com/PanocularAI/torchtitan.git?rev=d4f6775c658dd1db5dc388f1b2780be3d1a95510#d4f6775c658dd1db5dc388f1b2780be3d1a95510" }
 dependencies = [
     { name = "attn-gym", extra = ["linear"] },
     { name = "datasets" },

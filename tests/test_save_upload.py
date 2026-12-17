@@ -403,6 +403,31 @@ def test_a_dropped_step_s_claim_is_removed_from_the_bucket(tmp_path):
     assert sorted(rclone.there) == ["step-1", "step-3", "step-4"]
 
 
+def test_the_other_ranks_drop_the_saves_rank_zero_dropped(tmp_path, monkeypatch):
+    """Not their own count: a rank that dropped a step rank 0 uploads would leave
+    rank 0 waiting for its shard. Rank 0 told them it dropped step 2."""
+    monkeypatch.setattr(su, "_from_rank0", lambda mine: [2])
+    gate = threading.Event()
+    rclone = FakeRclone(gate)
+    keeper = _keeper(rclone=rclone, rank=3, keep=0)
+
+    def shard(step):
+        d = tmp_path / f"step-{step}"
+        d.mkdir()
+        (d / "__3_0.distcp").write_bytes(b"x")
+        return d
+
+    keeper.saved(1, shard(1))
+    while not keeper._jobs[0].started:
+        time.sleep(0.01)
+    keeper.saved(2, shard(2))
+    keeper.saved(3, shard(3))
+    assert [j.step for j in keeper._jobs] == [1, 3]
+    gate.set()
+    keeper.drain()
+    assert [rel for _, rel in rclone.puts] == ["step-1/__3_0.distcp", "step-3/__3_0.distcp"]
+
+
 def test_the_trainer_s_end_waits_only_as_long_as_asked_and_stops_the_upload(tmp_path):
     lines = Lines()
     rclone = FakeRclone(threading.Event())  # never opens
@@ -581,6 +606,31 @@ def test_a_step_a_crashed_attempt_left_in_the_bucket_is_left_alone(tmp_path):
     }
     assert [(r["step"], r["status"]) for r in lines.rows] == [(2, "ready")]
     assert keeper.held(1) is False  # torchtitan's purge may drop it
+
+
+@needs_rclone
+@pytest.mark.parametrize(("claimant", "uploads"), [(1, True), (0, False)])
+def test_only_this_replica_s_unfinished_steps_from_a_dead_attempt_are_cleared(
+    tmp_path, claimant, uploads
+):
+    """The attempt resumed at step 1 below the step 3 its dead attempt (replica 1)
+    claimed and never finished: that step goes, and step 2 is uploaded. Replica 0's
+    step 3 may still be uploading: it stays, and step 2 stays on local disk."""
+    bucket = tmp_path / "bucket"
+    cut = bucket / "step-3"
+    cut.mkdir(parents=True)
+    (cut / ".claim").write_text(json.dumps({"replica": claimant}))
+    (cut / "__0_0.distcp").write_bytes(b"cut short")
+    lines = Lines()
+    keeper = _keeper(remote=str(bucket), lines=lines, replica=1)
+    engine = FakeEngine(tmp_path / "ckpt")
+    keeper.install(engine)
+    engine.num_completed_steps = 1
+    engine.step()
+    keeper.drain()
+    tree = _remote_tree(bucket)
+    assert ("step-2" in tree, "step-3" in tree) == (uploads, not uploads)
+    assert [(r["step"], r["status"]) for r in lines.rows] == ([(2, "ready")] if uploads else [])
 
 
 class GatedRclone(bucket.Rclone):

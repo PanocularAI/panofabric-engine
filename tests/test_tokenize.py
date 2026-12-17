@@ -229,3 +229,11 @@ def test_a_trainer_with_another_tokenizer_is_refused(tmp_path, tok_dir):
         tokenize.check_tokenizer(tokens, tok_dir)
     with pytest.raises(DataError, match="has none of its files"):
         tokenize.check_tokenizer(tokens, tmp_path / "no-model")
+
+
+def test_tokens_made_with_a_local_tokenizer_are_refused_by_name(tmp_path, tok_dir):
+    meta = {"repo": None, "revision": None, "files": tokenize.tokenizer_files(tok_dir)}
+    src, out = _fetched(tmp_path / "src"), tmp_path / "out"
+    tokenize.tokenize(src, out, tokenizer=str(tok_dir), tokenizer_meta=meta)
+    with pytest.raises(DataError, match="made with a local tokenizer; .* has none of its files"):
+        tokenize.check_tokenizer(out / "files", tmp_path / "no-model")

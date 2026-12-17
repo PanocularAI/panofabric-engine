@@ -695,18 +695,6 @@ def test_a_replica_that_does_not_own_a_step_never_touches_it_in_the_bucket(tmp_p
     }
 
 
-class GatedRclone(bucket.Rclone):
-    """A real rclone whose uploads of files wait for ``gate``."""
-
-    def __init__(self, remote, gate):
-        super().__init__(remote, binary=RCLONE)
-        self.gate = gate
-
-    def put(self, local, rel):
-        self.gate.wait(30)
-        super().put(local, rel)
-
-
 def _dropping_rank_main(rank: int, root: Path) -> None:
     """One rank of a two-rank gloo job whose first upload waits while steps 2 to 4
     are saved: rank 0 drops step 2, and rank 1 with it."""
@@ -730,7 +718,7 @@ def _dropping_rank_main(rank: int, root: Path) -> None:
             while not keeper._jobs[0].started:
                 time.sleep(0.01)
         gate.set()
-        keeper.drain(barrier=True)
+        keeper.drain()
         (root / f"rank{rank}.json").write_text(json.dumps(lines.rows))
     finally:
         dist.destroy_process_group()

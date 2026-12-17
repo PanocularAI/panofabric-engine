@@ -272,6 +272,7 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "trace-capture",
                                         "decisions",
                                         "key-models",
+                                        "upstream-key-switch",
                                         "prefix-routing"]
 
     _run(scenario)

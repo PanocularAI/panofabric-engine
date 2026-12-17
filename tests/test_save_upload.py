@@ -118,6 +118,14 @@ class FakeRclone:
 
     def put_bytes(self, data, rel):
         self.puts.append(("<bytes>", rel))
+        d, _, n = rel.partition("/")
+        self.there.setdefault(d, {})[n] = len(data)
+
+    def delete_dir(self, rel):
+        self.there.pop(rel, None)
+
+    def dirs(self, sub, kind):
+        return sorted(int(d.split("-")[1]) for d in self.there if d.startswith(f"{kind}-"))
 
     def sizes(self, rel):
         return dict(self.there.get(rel, {}))
@@ -131,13 +139,15 @@ class FakeRclone:
             self.gate.set()
 
 
-def _keeper(dest="s3", *, remote=None, rclone=None, rank=0, drain_s=60.0, keep=2, lines=None):
+def _keeper(
+    dest="s3", *, remote=None, rclone=None, rank=0, drain_s=60.0, keep=2, lines=None, replica=1
+):
     settings = bucket.SaveSettings(dest, remote, drain_s)
     if rclone is None and dest == "s3":
         rclone = bucket.Rclone(remote, binary=RCLONE)
     return su.SaveUpload(
         settings,
-        replica=1,
+        replica=replica,
         dp_world_size=8,
         group_size=2,
         keep=keep,
@@ -225,8 +235,10 @@ def test_a_save_lands_in_the_bucket_with_its_manifest_last(tmp_path):
     engine = FakeEngine(tmp_path / "ckpt")
     keeper.install(engine)
     engine.step()
-    keeper.drain(barrier=True)
-    assert _remote_tree(bucket) == {"step-1": [".metadata", "__0_0.distcp", "manifest.json"]}
+    keeper.drain()
+    tree = {"step-1": [".claim", ".metadata", "__0_0.distcp", "manifest.json"]}
+    assert _remote_tree(bucket) == tree
+    assert json.loads((bucket / "step-1" / ".claim").read_text()) == {"replica": 1}
     manifest = json.loads((bucket / "step-1" / "manifest.json").read_text())
     shard = (tmp_path / "ckpt" / "step-1" / "__0_0.distcp").stat().st_size
     assert manifest["files"] == {"__0_0.distcp": {"size": shard}}
@@ -244,7 +256,7 @@ def test_a_model_only_save_is_reported_not_resumable(tmp_path):
     lines = Lines()
     keeper = _keeper(remote=str(tmp_path / "bucket"), lines=lines)
     keeper.saved(3, _save(tmp_path / "ckpt", 3, resumable=False))
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert lines.rows[0]["resumable"] is False
 
 
@@ -259,7 +271,7 @@ def test_the_bucket_keeps_the_newest_three_complete_steps(tmp_path):
     for _ in range(5):
         engine.step()
         _uploaded(keeper)  # saves faster than uploads would be dropped
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert sorted(_remote_tree(bucket)) == ["step-3", "step-4", "step-5"]
 
 
@@ -270,14 +282,14 @@ def test_a_failed_upload_is_reported_and_the_next_save_tries_again(tmp_path):
     blocker.write_text("a file where the bucket should be")
     keeper = _keeper(remote=str(blocker), lines=lines)
     keeper.saved(1, _save(tmp_path / "ckpt", 1))
-    keeper.drain(barrier=False)
+    keeper.drain()
     [row] = lines.rows
     assert row["status"] == "failed" and row["error"]
 
     lines = Lines()
     keeper = _keeper(remote=str(tmp_path / "bucket2"), lines=lines)
     keeper.saved(2, _save(tmp_path / "ckpt", 2))
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert lines.statuses == [(2, "ready")]
 
 
@@ -308,7 +320,7 @@ def test_each_rank_uploads_only_the_shards_it_wrote(tmp_path):
     rclone = FakeRclone()
     keeper = _keeper(rclone=rclone, rank=1)
     keeper.saved(4, step)
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert rclone.puts == [("__1_0.distcp", "step-4/__1_0.distcp")]
 
 
@@ -333,7 +345,7 @@ def test_rank_zero_waits_for_every_shard_and_names_the_missing_rank(tmp_path):
     assert row["status"] == "failed"
     assert "rank(s) 1 did not reach the bucket" in row["error"]
     assert ("<bytes>", "step-2/manifest.json") not in rclone.puts  # never complete
-    keeper.drain(barrier=False)
+    keeper.drain()
 
 
 def test_a_step_stays_on_local_disk_until_it_is_in_the_bucket(tmp_path):
@@ -345,7 +357,7 @@ def test_a_step_stays_on_local_disk_until_it_is_in_the_bucket(tmp_path):
     exempt = engine.checkpointer.purge_exempt
     assert exempt(1) and not exempt(2)
     gate.set()
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert not exempt(1)
 
 
@@ -355,7 +367,7 @@ def test_a_preset_s_own_purge_exemption_still_holds(tmp_path):
     keeper = _keeper(rclone=FakeRclone())
     keeper.install(engine)
     assert engine.checkpointer.purge_exempt(7)
-    keeper.drain(barrier=False)
+    keeper.drain()
 
 
 def test_saves_queued_beyond_the_limit_are_dropped_oldest_first(tmp_path):
@@ -371,8 +383,24 @@ def test_saves_queued_beyond_the_limit_are_dropped_oldest_first(tmp_path):
     assert lines.statuses == [(2, "failed")]
     assert not keeper.held(2) and keeper.held(3)
     gate.set()
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert lines.statuses == [(2, "failed"), (1, "ready"), (3, "ready"), (4, "ready")]
+
+
+def test_a_dropped_step_s_claim_is_removed_from_the_bucket(tmp_path):
+    gate = threading.Event()
+    rclone = FakeRclone(gate)
+    keeper = _keeper(rclone=rclone)
+    engine = FakeEngine(tmp_path / "ckpt")
+    keeper.install(engine)
+    engine.step()
+    while not keeper._jobs[0].started:
+        time.sleep(0.01)
+    engine.step(3)  # step 2 is dropped: two saves wait at most
+    assert sorted(rclone.there) == ["step-1", "step-2", "step-3", "step-4"]
+    gate.set()
+    keeper.drain()
+    assert sorted(rclone.there) == ["step-1", "step-3", "step-4"]
 
 
 def test_the_other_ranks_drop_the_saves_rank_zero_dropped(tmp_path, monkeypatch):
@@ -396,7 +424,7 @@ def test_the_other_ranks_drop_the_saves_rank_zero_dropped(tmp_path, monkeypatch)
     keeper.saved(3, shard(3))
     assert [j.step for j in keeper._jobs] == [1, 3]
     gate.set()
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert [rel for _, rel in rclone.puts] == ["step-1/__3_0.distcp", "step-3/__3_0.distcp"]
 
 
@@ -408,7 +436,7 @@ def test_the_trainer_s_end_waits_only_as_long_as_asked_and_stops_the_upload(tmp_
     keeper.saved(1, _save(folder, 1))
     keeper.saved(2, _save(folder, 2))
     begin = time.monotonic()
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert time.monotonic() - begin < 10
     assert rclone.killed
     # Step 1 fails on the stopped upload, step 2 at the end; each is reported once.
@@ -422,7 +450,7 @@ def test_a_rank_on_its_own_node_removes_its_old_shards_after_upload(tmp_path):
         d.mkdir()
         (d / "__3_0.distcp").write_bytes(b"x")
         keeper.saved(step, d)
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert not (tmp_path / "step-1").exists()
     assert (tmp_path / "step-2" / "__3_0.distcp").exists()
 
@@ -435,7 +463,7 @@ def test_a_rank_beside_rank_zero_leaves_old_steps_to_torchtitan_s_purge(tmp_path
         (d / "__3_0.distcp").write_bytes(b"x")
         (d / ".metadata").write_bytes(b"x")  # rank 0's disk
         keeper.saved(step, d)
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert (tmp_path / "step-1" / "__3_0.distcp").exists()
 
 
@@ -448,7 +476,7 @@ def test_a_folder_destination_gets_a_manifest_in_place(tmp_path):
     engine = FakeEngine(tmp_path)
     keeper.install(engine)
     engine.step()
-    keeper.drain(barrier=False)
+    keeper.drain()
     manifest = json.loads((tmp_path / "step-1" / "manifest.json").read_text())
     assert manifest["step"] == 1 and manifest["resumable"] is True
     assert lines.statuses == [(1, "ready")]
@@ -460,7 +488,7 @@ def test_a_folder_destination_reports_from_rank_zero_only(tmp_path):
     lines = Lines()
     keeper = _keeper("file", rank=1, lines=lines)
     keeper.saved(1, tmp_path)
-    keeper.drain(barrier=False)
+    keeper.drain()
     assert lines.rows == [] and not (tmp_path / "manifest.json").exists()
 
 
@@ -487,7 +515,7 @@ def _rank_main(rank: int, root: Path, rclone: str) -> None:
             folder = root / "ckpt" / f"step-{step}"
             dcp.save({"model.w": w, "train_state": {"step": step}}, checkpoint_id=str(folder))
             keeper.saved(step, folder)
-        keeper.drain(barrier=True)
+        keeper.drain()
         (root / f"rank{rank}.json").write_text(json.dumps(lines.rows))
     finally:
         dist.destroy_process_group()
@@ -516,40 +544,93 @@ def test_two_ranks_each_upload_their_shard_and_rank_zero_completes_the_step(tmp_
     assert loaded["model.w"].tolist() == [2.0] * 4 + [3.0] * 4
 
 
+def _agree_main(rank: int, root: Path, rclone: str) -> None:
+    """One rank of a two-rank gloo job: rank 0 decides, from the bucket, which saves go
+    there, and rank 1 follows (it never lists the bucket itself)."""
+    dist.init_process_group("gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2)
+    try:
+        settings = bucket.SaveSettings("s3", str(root / "bucket"), 60.0)
+        keeper = su.SaveUpload(
+            settings, replica=0, dp_world_size=2, group_size=1, keep=1,
+            rclone=bucket.Rclone(settings.remote, binary=rclone), report=Lines(),
+        )  # fmt: skip
+        queued: list[int] = []
+        keeper.saved = lambda step, folder, future=None: queued.append(step)
+        engine = SimpleNamespace(
+            checkpointer=FakeCheckpointer(root / f"ckpt{rank}"), num_completed_steps=0
+        )
+        engine.save_checkpoint = lambda *, last_step=False: True
+        keeper.install(engine)
+        for step in (4, 10):
+            engine.num_completed_steps = step
+            engine.save_checkpoint()
+        (root / f"rank{rank}.json").write_text(json.dumps(queued))
+    finally:
+        dist.destroy_process_group()
+
+
 @needs_rclone
-def test_a_step_saved_again_replaces_what_a_crashed_attempt_left_in_the_bucket(tmp_path):
+def test_every_rank_follows_rank_zero_s_choice_of_what_goes_to_the_bucket(tmp_path):
+    (tmp_path / "bucket" / "step-9").mkdir(parents=True)
+    (tmp_path / "bucket" / "step-9" / "__0_0.distcp").write_bytes(b"a peer's")
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_agree_main, args=(r, tmp_path, RCLONE)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(120)
+        assert [p.exitcode for p in procs] == [0, 0]  # None: a rank hung
+    finally:
+        for p in procs:
+            p.kill()
+    assert [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1)] == [[10], [10]]
+    assert (tmp_path / "bucket" / "step-10" / ".claim").is_file()
+
+
+@needs_rclone
+def test_a_step_a_crashed_attempt_left_in_the_bucket_is_left_alone(tmp_path):
     bucket = tmp_path / "bucket"
     stale = bucket / "step-1"
     stale.mkdir(parents=True)
     (stale / "__1_0.distcp").write_bytes(b"left by the attempt that crashed")
-    keeper = _keeper(remote=str(bucket))
+    lines = Lines()
+    keeper = _keeper(remote=str(bucket), lines=lines)
     engine = FakeEngine(tmp_path / "ckpt")
     keeper.install(engine)
-    engine.step()
-    keeper.drain(barrier=False)
-    assert _remote_tree(bucket) == {"step-1": [".metadata", "__0_0.distcp", "manifest.json"]}
+    engine.step(2)
+    keeper.drain()
+    assert _remote_tree(bucket) == {
+        "step-1": ["__1_0.distcp"],  # resume skips it: it has no manifest
+        "step-2": [".claim", ".metadata", "__0_0.distcp", "manifest.json"],
+    }
+    assert [(r["step"], r["status"]) for r in lines.rows] == [(2, "ready")]
+    assert keeper.held(1) is False  # torchtitan's purge may drop it
 
 
 @needs_rclone
-def test_a_replica_that_does_not_own_a_step_never_touches_it_in_the_bucket(tmp_path):
+@pytest.mark.parametrize(("claimant", "uploads"), [(1, True), (0, False)])
+def test_only_this_replica_s_unfinished_steps_from_a_dead_attempt_are_cleared(
+    tmp_path, claimant, uploads
+):
+    """The attempt resumed at step 1 below the step 3 its dead attempt (replica 1)
+    claimed and never finished: that step goes, and step 2 is uploaded. Replica 0's
+    step 3 may still be uploading: it stays, and step 2 stays on local disk."""
     bucket = tmp_path / "bucket"
-    owner = _keeper(remote=str(bucket))
-    first = FakeEngine(tmp_path / "a")
-    owner.install(first)
-    first.step()
-    owner.drain(barrier=False)
-    uploaded = _remote_tree(bucket)
-    other = _keeper(remote=str(bucket))
-    second = FakeEngine(tmp_path / "b")
-    second.checkpointer.owner = False
-    second.save_checkpoint = lambda *, last_step=False: False  # FT: a non-owner writes nothing
-    other.install(second)
-    second.num_completed_steps = 1
-    second.save_checkpoint()
-    other.drain(barrier=False)
-    assert _remote_tree(bucket) == uploaded == {
-        "step-1": [".metadata", "__0_0.distcp", "manifest.json"]
-    }
+    cut = bucket / "step-3"
+    cut.mkdir(parents=True)
+    (cut / ".claim").write_text(json.dumps({"replica": claimant}))
+    (cut / "__0_0.distcp").write_bytes(b"cut short")
+    lines = Lines()
+    keeper = _keeper(remote=str(bucket), lines=lines, replica=1)
+    engine = FakeEngine(tmp_path / "ckpt")
+    keeper.install(engine)
+    engine.num_completed_steps = 1
+    engine.step()
+    keeper.drain()
+    tree = _remote_tree(bucket)
+    assert ("step-2" in tree, "step-3" in tree) == (uploads, not uploads)
+    assert [(r["step"], r["status"]) for r in lines.rows] == ([(2, "ready")] if uploads else [])
 
 
 class GatedRclone(bucket.Rclone):
@@ -562,6 +643,56 @@ class GatedRclone(bucket.Rclone):
     def put(self, local, rel):
         self.gate.wait(30)
         super().put(local, rel)
+
+
+@needs_rclone
+def test_a_lagging_replica_never_writes_into_a_step_its_peer_is_still_uploading(tmp_path):
+    bucket = tmp_path / "bucket"
+    gate = threading.Event()
+    first = _keeper(rclone=GatedRclone(str(bucket), gate), replica=0)
+    leader = FakeEngine(tmp_path / "a")
+    first.install(leader)
+    leader.num_completed_steps = 4
+    leader.step()  # step 5 claimed, its upload queued behind the gate
+    lines = Lines()
+    second = _keeper(remote=str(bucket), lines=lines, replica=1)
+    laggard = FakeEngine(tmp_path / "b")
+    second.install(laggard)
+    laggard.num_completed_steps = 2
+    laggard.step(4)  # steps 3 to 6: owns the saves now that the leader left
+    _uploaded(second)
+    gate.set()
+    first.drain()
+    second.drain()
+    tree = _remote_tree(bucket)
+    assert tree["step-5"] == [".claim", ".metadata", "__0_0.distcp", "manifest.json"]
+    assert json.loads((bucket / "step-5" / "manifest.json").read_text())["replica"] == 0
+    loaded = {"model.w": torch.zeros(64), "train_state": {"step": 0}}
+    dcp.load(loaded, checkpoint_id=str(bucket / "step-5"))
+    assert loaded["model.w"].tolist() == (torch.arange(64.0) + 5).tolist()
+    assert [(r["step"], r["status"]) for r in lines.rows] == [(6, "ready")]
+
+
+@needs_rclone
+def test_a_replica_that_does_not_own_a_step_never_touches_it_in_the_bucket(tmp_path):
+    bucket = tmp_path / "bucket"
+    owner = _keeper(remote=str(bucket))
+    first = FakeEngine(tmp_path / "a")
+    owner.install(first)
+    first.step()
+    owner.drain()
+    uploaded = _remote_tree(bucket)
+    other = _keeper(remote=str(bucket))
+    second = FakeEngine(tmp_path / "b")
+    second.checkpointer.owner = False
+    second.save_checkpoint = lambda *, last_step=False: False  # FT: a non-owner writes nothing
+    other.install(second)
+    second.num_completed_steps = 1
+    second.save_checkpoint()
+    other.drain()
+    assert _remote_tree(bucket) == uploaded == {
+        "step-1": [".claim", ".metadata", "__0_0.distcp", "manifest.json"]
+    }
 
 
 def _dropping_rank_main(rank: int, root: Path) -> None:
@@ -587,7 +718,7 @@ def _dropping_rank_main(rank: int, root: Path) -> None:
             while not keeper._jobs[0].started:
                 time.sleep(0.01)
         gate.set()
-        keeper.drain(barrier=True)
+        keeper.drain()
         (root / f"rank{rank}.json").write_text(json.dumps(lines.rows))
     finally:
         dist.destroy_process_group()

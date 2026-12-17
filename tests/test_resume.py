@@ -32,7 +32,7 @@ def _upload(bucket_dir: Path, ckpt: Path, steps: int, *, model_only_last=False) 
     for step in range(1, steps + 1):
         resumable = not (model_only_last and step == steps)
         keeper.saved(step, _save(ckpt, step, resumable=resumable))
-    keeper.drain(barrier=False)
+    keeper.drain()
 
 
 class Checkpointer:
@@ -151,7 +151,7 @@ def test_a_save_in_a_folder_destination_is_checked_the_same_way(tmp_path):
     source = tmp_path / "shared" / "replica-1"
     keeper = _keeper("file")  # writes the manifest next to the save
     keeper.saved(1, _save(source, 1))
-    keeper.drain(barrier=False)
+    keeper.drain()
     env = {"PF_CKPT_DEST": "file"}
     engine = _engine(tmp_path / "ckpt")
     engine.ft_manager.replica_id = 0

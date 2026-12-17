@@ -11,16 +11,21 @@ The control plane turns this on per run through the environment (``install_from_
 (``__<rank>_*.distcp``) with rclone, on a background thread, so training goes on. Global
 rank 0 then waits until every shard the save's ``.metadata`` lists is in the bucket,
 uploads ``.metadata`` and writes ``manifest.json`` last: a step is complete once its
-manifest is there. Every replica uploads into the same ``<run>/step-N``: only the replica
-that owns the checkpoint saves a step. The bucket keeps the run's newest ``KEEP_REMOTE``
+manifest is there. Every replica uploads into the same ``<run>/step-N``, so a step has one
+writer: rank 0 of the replica that owns the save claims ``step-N`` (``.claim``) as it saves,
+only when the bucket holds no step that high yet, and tells its other ranks. A step a
+peer or an earlier attempt already wrote, or one older than the newest there, stays on
+local disk only: a replica that lags its peers (relaunched, it resumed an older step)
+uploads again once it passes them. The bucket keeps the run's newest ``KEEP_REMOTE``
 complete steps. A step not uploaded yet stays on local disk past ``keep_latest_k``
 (torchtitan's ``purge_exempt``), at most ``MAX_WAITING`` of them queued; past that the
 oldest queued one is dropped and reported failed, so a slow bucket never fills the disk.
 
 **file.** Rank 0 writes ``manifest.json`` into the step's folder; nothing is copied.
 
-At its end the trainer waits up to ``PF_CKPT_DRAIN_S`` for the uploads (``drain``), so
-the job ending means they are done. Each save's outcome is ONE stdout line from rank 0::
+At its end the trainer waits for the uploads (``drain``) within ``PF_CKPT_DRAIN_S`` of
+training's end, a deadline it shares with an export's upload, so the job ending means
+they are done. Each save's outcome is ONE stdout line from rank 0::
 
     PFSAVE {"replica": 0, "step": 100, "status": "ready", "size_bytes": 123, "resumable": true}
     PFSAVE {"replica": 0, "step": 100, "status": "failed", "error": "..."}
@@ -37,7 +42,7 @@ import time
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 
 from panoengine.bucket import (
@@ -48,7 +53,7 @@ from panoengine.bucket import (
     UploadError,
     report_save,
 )
-from panoengine.train.export import _cause, export_group
+from panoengine.train.export import _cause
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +63,8 @@ POLL_S = 10.0
 # Uploads queued behind the running one. Past it rank 0 drops the oldest queued, on
 # every rank.
 MAX_WAITING = 2
+# Rank 0's mark on a step it is about to save, so no other replica writes into it.
+CLAIM = ".claim"
 SHARD = re.compile(r"__(\d+)_\d+\.distcp")
 @dataclass
 class _Job:
@@ -118,6 +125,7 @@ class SaveUpload:
         self.rclone = rclone
         self._jobs: deque[_Job] = deque()
         self._held: set[int] = set()  # rank 0: steps whose local copy must stay
+        self._unclaim: list[int] = []  # rank 0: dropped steps whose claim to remove
         self._done: list[_Job] = []  # saves this rank finished, oldest first
         self._cv = threading.Condition()
         self._closing = False
@@ -136,12 +144,16 @@ class SaveUpload:
         checkpointer = engine.checkpointer
 
         def save_then_keep(*, last_step: bool = False) -> bool:
-            if self.uploads and self.rank == 0 and _owns_saves(checkpointer):
-                step = engine.num_completed_steps
-                if checkpointer._should_save(step, last_step):
-                    self._clear_remote(step)
+            step = engine.num_completed_steps
+            to_bucket = True
+            if (
+                self.uploads
+                and _owns_saves(checkpointer)
+                and checkpointer._should_save(step, last_step)
+            ):
+                to_bucket = _from_rank0(self._claim(step) if self.rank == 0 else True)
             saved = save(last_step=last_step)
-            if saved:
+            if saved and to_bucket:
                 step = engine.num_completed_steps
                 folder = Path(checkpointer.folder) / f"step-{step}"
                 # Taken now: the next save would replace it.
@@ -153,21 +165,56 @@ class SaveUpload:
             prior = checkpointer.purge_exempt
             checkpointer.purge_exempt = lambda s: self.held(s) or bool(prior and prior(s))
 
-    def _clear_remote(self, step: int) -> None:
-        """Before saving ``step`` again (a resumed run re-saves the steps its crashed
-        attempt had begun), remove what that attempt left of it in the bucket: its
-        stale shards have the same names and sizes as the new ones, so the wait for the
-        other ranks' shards would pass on them. Only one replica saves a step, and the
-        other ranks upload theirs only after this rank has joined the save. Called on
-        the replica that owns this save only: another replica reaching the same step
-        must never touch the step the owner uploaded."""
+    def _claim(self, step: int) -> bool:
+        """Rank 0: whether this replica's save of ``step`` goes to the bucket. Only into a
+        step no one has written, newer than every step there; claimed at once, so a
+        replica that later reaches the same step (it lags, and owns the saves now that
+        this one left) never writes into it while this one's upload is still queued."""
         assert self.rclone is not None
         try:
-            if step in self.rclone.dirs("", "step"):
-                logger.info("removing the bucket's earlier copy of step %d before saving it", step)
-                self.rclone.delete_dir(f"step-{step}")
-        except Exception:  # boundary: the save goes ahead; its manifest may then be early
-            logger.exception("removing the bucket's earlier copy of step %d failed", step)
+            there = self._drop_stale(step, self.rclone.dirs("", "step"))
+            if there and there[-1] >= step:
+                logger.info(
+                    "step %d stays on local disk: the bucket already has step %d, from "
+                    "another replica or an earlier attempt",
+                    step,
+                    there[-1],
+                )
+                return False
+            claim = json.dumps({"replica": self.replica}).encode()
+            self.rclone.put_bytes(claim, f"step-{step}/{CLAIM}")
+            return True
+        except Exception as e:  # boundary: training goes on; this save stays local only
+            logger.exception("claiming step %d in the bucket failed", step)
+            self._fail(step, _cause(e))
+            return False
+
+    def _drop_stale(self, step: int, there: list[int]) -> list[int]:
+        """``there`` without the steps from ``step`` up that an earlier attempt of this
+        replica claimed and never completed, removed from the bucket: this attempt
+        resumed below them, and would otherwise upload none of its saves until it
+        passed them. Steps go only forward within an attempt, so a claim of this
+        replica's that high is a dead attempt's. Another replica's unfinished step may
+        still be uploading, and a folder with no claim is no one's to remove: kept."""
+        assert self.rclone is not None
+        above = [n for n in there if n >= step]
+        if not above:
+            return there
+        complete = set(self.rclone.complete("", "step", {MANIFEST}))
+        stale = [n for n in above if n not in complete and self._claimant(n) == self.replica]
+        for n in stale:
+            logger.info(
+                "removing step %d from the bucket: an earlier attempt left it unfinished", n
+            )
+            self.rclone.delete_dir(f"step-{n}")
+        return [n for n in there if n not in stale]
+
+    def _claimant(self, step: int) -> int | None:
+        assert self.rclone is not None
+        try:
+            return self.rclone.read_json(f"step-{step}/{CLAIM}").get("replica")
+        except UploadError:  # no claim there
+            return None
 
     def held(self, step: int) -> bool:
         with self._cv:
@@ -190,6 +237,7 @@ class SaveUpload:
                     self._jobs.remove(job)
                     self._held.discard(job.step)
                     dropped.append(job.step)
+                self._unclaim.extend(dropped)
             self._cv.notify_all()
         if self.uploads:
             dropped = _from_rank0(dropped)
@@ -201,21 +249,17 @@ class SaveUpload:
         for gone in dropped:
             self._fail(gone, "a newer save replaced it before its upload started")
 
-    def drain(self, *, barrier: bool) -> None:
-        """At the trainer's end: wait up to ``drain_s`` for the queued saves, then stop
-        the rest and report them failed. ``barrier`` (training ended normally) then
-        waits for every rank, so no node's exit takes the job down while rank 0 still
-        writes a manifest. Never raises."""
-        group = None
+    def drain(self, timeout: float | None = None) -> None:
+        """At the trainer's end: wait up to ``timeout`` (default ``drain_s``) for the
+        queued saves, then stop the rest and report them failed. Never raises."""
+        wait_s = self.settings.drain_s if timeout is None else timeout
+        start = time.monotonic()
         try:
-            if barrier:
-                # Every rank makes it here together; the timeout outlasts rank 0's wait.
-                group = export_group(timeout=timedelta(seconds=self.settings.drain_s + 120))
             with self._cv:
-                self._deadline = time.monotonic() + self.settings.drain_s
+                self._deadline = start + wait_s
                 self._closing = True
                 self._cv.notify_all()
-            self._thread.join(self.settings.drain_s)
+            self._thread.join(wait_s)
             if self._thread.is_alive():
                 if self.rclone is not None:
                     self.rclone.kill()
@@ -229,17 +273,10 @@ class SaveUpload:
                         f"the upload did not finish within {self.settings.drain_s:.0f}s "
                         "of training's end",
                     )
-            if group is not None:
-                import torch.distributed as dist
-
-                dist.barrier(group=group)
+            if (waited := time.monotonic() - start) >= 1:
+                logger.info("waited %.0fs for the save uploads at the trainer's end", waited)
         except Exception:  # boundary: the trainer's exit must not fail on this
             logger.exception("waiting for the save uploads at the trainer's end failed")
-        finally:
-            if group is not None:
-                from panoengine.train.export import _destroy
-
-                _destroy(group)
 
     # ------------------------------------------------------------ the upload thread
 
@@ -270,6 +307,7 @@ class SaveUpload:
         if job.future is not None:
             job.future.result()  # an async save: its files are written when it is done
         name = f"step-{job.step}"
+        self._release_dropped()
         if self.uploads:
             assert self.rclone is not None
             for f in sorted(job.folder.glob(f"__{self.rank}_*.distcp")):
@@ -307,6 +345,19 @@ class SaveUpload:
         )
         if self.uploads:
             self._prune_remote()
+
+    def _release_dropped(self) -> None:
+        """Rank 0: remove the claimed steps it dropped (a newer save came first), with
+        any shards the other ranks uploaded for them, so no folder of a claim alone
+        stays behind. No one else writes there: newer steps are claimed."""
+        with self._cv:
+            steps, self._unclaim = self._unclaim, []
+        for step in steps:
+            try:
+                assert self.rclone is not None
+                self.rclone.delete_dir(f"step-{step}")
+            except Exception:  # boundary: pruning removes it later
+                logger.exception("removing the dropped step %d from the bucket failed", step)
 
     def _await_shards(self, name: str, files: dict[str, int]) -> None:
         """Wait until each of ``files`` is in the bucket at its full size: the other

@@ -363,6 +363,31 @@ def test_saves_queued_beyond_the_limit_are_dropped_oldest_first(tmp_path):
     assert lines.statuses == [(2, "failed"), (1, "ready"), (3, "ready"), (4, "ready")]
 
 
+def test_the_other_ranks_drop_the_saves_rank_zero_dropped(tmp_path, monkeypatch):
+    """Not their own count: a rank that dropped a step rank 0 uploads would leave
+    rank 0 waiting for its shard. Rank 0 told them it dropped step 2."""
+    monkeypatch.setattr(su, "_from_rank0", lambda mine: [2])
+    gate = threading.Event()
+    rclone = FakeRclone(gate)
+    keeper = _keeper(rclone=rclone, rank=3, keep=0)
+
+    def shard(step):
+        d = tmp_path / f"step-{step}"
+        d.mkdir()
+        (d / "__3_0.distcp").write_bytes(b"x")
+        return d
+
+    keeper.saved(1, shard(1))
+    while not keeper._jobs[0].started:
+        time.sleep(0.01)
+    keeper.saved(2, shard(2))
+    keeper.saved(3, shard(3))
+    assert [j.step for j in keeper._jobs] == [1, 3]
+    gate.set()
+    keeper.drain(barrier=False)
+    assert [rel for _, rel in rclone.puts] == ["step-1/__3_0.distcp", "step-3/__3_0.distcp"]
+
+
 def test_the_trainer_s_end_waits_only_as_long_as_asked_and_stops_the_upload(tmp_path):
     lines = Lines()
     rclone = FakeRclone(threading.Event())  # never opens

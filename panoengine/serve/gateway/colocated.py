@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 # polled before the gateway binds, and how long it gets between SIGTERM and SIGKILL.
 _GATEWAY_SECRETS = (
     "PANOFABRIC_GATEWAY_ADMIN_TOKEN", "PANOFABRIC_GATEWAY_KEY_SET", TLS_KEY_ENV,
-    TETHER_TOKEN_ENV,
+    TETHER_TOKEN_ENV, "PANOFABRIC_GATEWAY_UPSTREAM_KEYS_PREVIOUS",
 )
 _BACKEND_POLL_S = 0.5
 _BACKEND_STOP_S = 10.0

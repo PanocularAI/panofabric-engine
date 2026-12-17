@@ -47,7 +47,7 @@ decentralized = [
 
 train = [
   "panofabric-engine[decentralized]",
-  "torchtitan @ git+https://github.com/PanocularAI/torchtitan.git@d4f6775c658dd1db5dc388f1b2780be3d1a95510",
+  "torchtitan @ git+https://github.com/PanocularAI/torchtitan.git@2f7cade04886dad5d8ed17b01ede00e2d4023a6b",
   # models.hf_transformers needs it, and torchtitan's
   # transformers_modeling_backend imports it without declaring it in either its
   # pyproject or requirements.txt — so without this line that recipe fails to

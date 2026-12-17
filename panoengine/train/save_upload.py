@@ -60,7 +60,8 @@ logger = logging.getLogger(__name__)
 KEEP_REMOTE = 3
 # How often rank 0 lists the bucket while it waits for the other ranks' shards.
 POLL_S = 10.0
-# Uploads queued behind the running one on rank 0. Past it the oldest queued is dropped.
+# Uploads queued behind the running one. Past it rank 0 drops the oldest queued, on
+# every rank.
 MAX_WAITING = 2
 # Rank 0's mark on a step it is about to save, so no other replica writes into it.
 CLAIM = ".claim"
@@ -150,7 +151,7 @@ class SaveUpload:
                 and _owns_saves(checkpointer)
                 and checkpointer._should_save(step, last_step)
             ):
-                to_bucket = _agree(self._claim(step) if self.rank == 0 else True)
+                to_bucket = _from_rank0(self._claim(step) if self.rank == 0 else True)
             saved = save(last_step=last_step)
             if saved and to_bucket:
                 step = engine.num_completed_steps
@@ -220,7 +221,10 @@ class SaveUpload:
             return step in self._held
 
     def saved(self, step: int, folder: Path, future=None) -> None:
-        """Queue the save of ``step`` in ``folder`` (a pending async write's ``future``)."""
+        """Queue the save of ``step`` in ``folder`` (a pending async write's ``future``).
+        Every rank calls it for the same save. Rank 0 drops the saves queued past
+        ``MAX_WAITING`` and the other ranks drop the same ones, so no rank keeps
+        uploading (or keeping on its disk) saves rank 0 no longer waits for."""
         if not self.uploads and self.rank != 0:
             return  # a folder destination: only rank 0 has anything to write
         dropped: list[int] = []
@@ -235,6 +239,13 @@ class SaveUpload:
                     dropped.append(job.step)
                 self._unclaim.extend(dropped)
             self._cv.notify_all()
+        if self.uploads:
+            dropped = _from_rank0(dropped)
+        if self.rank != 0:
+            with self._cv:
+                for job in [j for j in self._jobs if j.step in dropped and not j.started]:
+                    self._jobs.remove(job)
+                    self._done.append(job)  # its shards go as an uploaded save's do
         for gone in dropped:
             self._fail(gone, "a newer save replaced it before its upload started")
 
@@ -402,13 +413,13 @@ class SaveUpload:
             self.report(replica=self.replica, step=step, status="failed", error=error)
 
 
-def _agree(mine: bool) -> bool:
-    """Rank 0's ``mine`` on every rank of this replica (its own process group)."""
+def _from_rank0(value):
+    """Rank 0's ``value`` on every rank of this replica (its own process group)."""
     import torch.distributed as dist
 
     if not dist.is_initialized() or dist.get_world_size() == 1:
-        return mine
-    box = [mine]
+        return value
+    box = [value]
     dist.broadcast_object_list(box, src=0)
     return box[0]
 

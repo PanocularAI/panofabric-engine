@@ -897,7 +897,15 @@ def main() -> None:
         except KeyboardInterrupt:
             logger.info("server shutting down")
     if saves is not None:
-        server.wait_for_checkpoint(saves.drain_s)
+        _drain(server, saves)
+
+
+def _drain(server, settings: SaveSettings) -> None:
+    """At shutdown: wait up to ``drain_s`` for the save being uploaded, then stop an
+    upload still running, so no rclone outlives the server."""
+    server.wait_for_checkpoint(settings.drain_s)
+    if isinstance(server.on_checkpoint, PsUpload):
+        server.on_checkpoint.rclone.kill()
 
 
 def _interrupt(signum, frame) -> None:

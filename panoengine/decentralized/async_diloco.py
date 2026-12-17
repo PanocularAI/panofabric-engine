@@ -582,6 +582,7 @@ class AsyncDiLoCoServer:
         self._checkpoint_path: Optional[str] = checkpoint_path
         self._checkpoint_every: int = checkpoint_every
         self._last_checkpoint_revision: int = 0
+        self._checkpoint_thread: Optional[threading.Thread] = None
         if checkpoint_path is not None and os.path.exists(checkpoint_path):
             self._load_checkpoint(checkpoint_path)
 
@@ -999,6 +1000,7 @@ class AsyncDiLoCoServer:
             # Optimizer state tensors are references — clone before leaving the lock
             state["outer_optimizer"] = _clone_tensors(state["outer_optimizer"])
         tmp = f"{path}.tmp"
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         torch.save(state, tmp)
         os.replace(tmp, path)
         logger.info(f"Checkpointed server state at revision {state['revision']} to {path}")
@@ -1013,21 +1015,44 @@ class AsyncDiLoCoServer:
         logger.info(f"Restored server state at revision {self._revision} from {path}")
 
     def _maybe_checkpoint(self) -> None:
+        """Start a periodic save when one is due. It runs on its own thread, so the
+        worker whose push made it due gets its response without waiting for the
+        disk; while a save is still writing, the next one waits for a later
+        revision."""
         if self._checkpoint_path is None:
             return
         with self._lock:
-            due = (
+            writing = (
+                self._checkpoint_thread is not None
+                and self._checkpoint_thread.is_alive()
+            )
+            due = not writing and (
                 self._revision - self._last_checkpoint_revision
                 >= self._checkpoint_every
             )
-            if due:
-                # Claim before saving so concurrent sessions don't double-save
-                self._last_checkpoint_revision = self._revision
-        if due:
-            try:
-                self.save_checkpoint(self._checkpoint_path)
-            except Exception:
-                logger.exception("periodic checkpoint failed; training continues")
+            if not due:
+                return
+            # Claim before saving so concurrent sessions don't double-save
+            self._last_checkpoint_revision = self._revision
+            self._checkpoint_thread = threading.Thread(
+                target=self._periodic_checkpoint,
+                args=(self._checkpoint_path,),
+                name="ps-checkpoint",
+                daemon=True,
+            )
+            self._checkpoint_thread.start()
+
+    def _periodic_checkpoint(self, path: str) -> None:
+        try:
+            self.save_checkpoint(path)
+        except Exception:
+            logger.exception("periodic checkpoint failed; training continues")
+
+    def wait_for_checkpoint(self, timeout: Optional[float] = None) -> None:
+        """Block until the periodic save in flight, if any, has finished."""
+        thread = self._checkpoint_thread
+        if thread is not None:
+            thread.join(timeout)
 
     # ------------------------------------------------------------------ #
     # Flat-buffer helpers (R1: one coalesced transfer per direction)      #

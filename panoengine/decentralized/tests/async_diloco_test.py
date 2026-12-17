@@ -940,6 +940,7 @@ class TestCheckpoint(TestCase):
                 checkpoint_path=path, checkpoint_every=1,
             )
             push_pull(server.address(), model, grad_value=1.0)
+            server.wait_for_checkpoint()
             self.assertTrue(os.path.exists(path))
             expected = {n: p.detach().clone() for n, p in model.named_parameters()}
 

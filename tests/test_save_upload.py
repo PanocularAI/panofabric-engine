@@ -583,6 +583,31 @@ def test_a_step_a_crashed_attempt_left_in_the_bucket_is_left_alone(tmp_path):
     assert keeper.held(1) is False  # torchtitan's purge may drop it
 
 
+@needs_rclone
+@pytest.mark.parametrize(("claimant", "uploads"), [(1, True), (0, False)])
+def test_only_this_replica_s_unfinished_steps_from_a_dead_attempt_are_cleared(
+    tmp_path, claimant, uploads
+):
+    """The attempt resumed at step 1 below the step 3 its dead attempt (replica 1)
+    claimed and never finished: that step goes, and step 2 is uploaded. Replica 0's
+    step 3 may still be uploading: it stays, and step 2 stays on local disk."""
+    bucket = tmp_path / "bucket"
+    cut = bucket / "step-3"
+    cut.mkdir(parents=True)
+    (cut / ".claim").write_text(json.dumps({"replica": claimant}))
+    (cut / "__0_0.distcp").write_bytes(b"cut short")
+    lines = Lines()
+    keeper = _keeper(remote=str(bucket), lines=lines, replica=1)
+    engine = FakeEngine(tmp_path / "ckpt")
+    keeper.install(engine)
+    engine.num_completed_steps = 1
+    engine.step()
+    keeper.drain()
+    tree = _remote_tree(bucket)
+    assert ("step-2" in tree, "step-3" in tree) == (uploads, not uploads)
+    assert [(r["step"], r["status"]) for r in lines.rows] == ([(2, "ready")] if uploads else [])
+
+
 class GatedRclone(bucket.Rclone):
     """A real rclone whose uploads of files wait for ``gate``."""
 

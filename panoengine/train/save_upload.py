@@ -171,7 +171,7 @@ class SaveUpload:
         this one left) never writes into it while this one's upload is still queued."""
         assert self.rclone is not None
         try:
-            there = self.rclone.dirs("", "step")
+            there = self._drop_stale(step, self.rclone.dirs("", "step"))
             if there and there[-1] >= step:
                 logger.info(
                     "step %d stays on local disk: the bucket already has step %d, from "
@@ -187,6 +187,33 @@ class SaveUpload:
             logger.exception("claiming step %d in the bucket failed", step)
             self._fail(step, _cause(e))
             return False
+
+    def _drop_stale(self, step: int, there: list[int]) -> list[int]:
+        """``there`` without the steps from ``step`` up that an earlier attempt of this
+        replica claimed and never completed, removed from the bucket: this attempt
+        resumed below them, and would otherwise upload none of its saves until it
+        passed them. Steps go only forward within an attempt, so a claim of this
+        replica's that high is a dead attempt's. Another replica's unfinished step may
+        still be uploading, and a folder with no claim is no one's to remove: kept."""
+        assert self.rclone is not None
+        above = [n for n in there if n >= step]
+        if not above:
+            return there
+        complete = set(self.rclone.complete("", "step", {MANIFEST}))
+        stale = [n for n in above if n not in complete and self._claimant(n) == self.replica]
+        for n in stale:
+            logger.info(
+                "removing step %d from the bucket: an earlier attempt left it unfinished", n
+            )
+            self.rclone.delete_dir(f"step-{n}")
+        return [n for n in there if n not in stale]
+
+    def _claimant(self, step: int) -> int | None:
+        assert self.rclone is not None
+        try:
+            return self.rclone.read_json(f"step-{step}/{CLAIM}").get("replica")
+        except UploadError:  # no claim there
+            return None
 
     def held(self, step: int) -> bool:
         with self._cv:

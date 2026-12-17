@@ -66,15 +66,15 @@ def _rclone_binary() -> str:
 
 
 class Rclone:
-    """The rclone calls a save makes, under ``remote`` (the run's root). One call runs at
-    a time; ``kill`` stops it, so an upload cut off at shutdown does not outlive the
-    process."""
+    """The rclone calls a save makes, under ``remote`` (the run's root). Calls may come
+    from several threads; ``kill`` stops every one running and refuses later ones, so
+    an upload cut off at shutdown does not outlive the process."""
 
     def __init__(self, remote: str, *, binary: str | None = None, env=os.environ) -> None:
         self.remote = remote.rstrip("/")
         self.binary = binary or _rclone_binary()
         self._secrets = [v for k, v in env.items() if _KEY_ENV.fullmatch(k) and v]
-        self._proc: subprocess.Popen | None = None
+        self._procs: set[subprocess.Popen] = set()
         self._lock = threading.Lock()
         self._killed = False
 
@@ -86,6 +86,14 @@ class Rclone:
 
     def put_bytes(self, data: bytes, rel: str) -> None:
         self._run(["rcat", self.path(rel)], data=data)
+
+    def read_json(self, rel: str) -> dict:
+        """The JSON object in the file ``rel`` (a manifest)."""
+        return json.loads(self._run(["cat", self.path(rel)]))
+
+    def get(self, rel: str, local: Path) -> None:
+        """Download the folder ``rel`` into ``local``."""
+        self._run(["copy", self.path(rel), str(local), "--transfers", "8"])
 
     def sizes(self, rel: str) -> dict[str, int]:
         """The files directly under ``rel`` with their sizes ({} when there is none)."""
@@ -131,25 +139,27 @@ class Rclone:
     def kill(self) -> None:
         with self._lock:
             self._killed = True
-            if self._proc is not None:
-                self._proc.kill()
+            for proc in self._procs:
+                proc.kill()
 
     def _run(self, args: list[str], *, data: bytes | None = None, missing_ok=False) -> str:
         cmd = [self.binary, *args, "--config", "", "--s3-no-check-bucket", "--log-level", "ERROR"]
         with self._lock:
             if self._killed:
                 raise UploadError("the upload was stopped at shutdown")
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
+            self._procs.add(proc)
         try:
-            out, err = self._proc.communicate(data)
+            out, err = proc.communicate(data)
         finally:
             with self._lock:
-                code, self._proc = self._proc.returncode, None
+                self._procs.discard(proc)
+        code = proc.returncode
         if code == 0:
             return out.decode()
         # rclone exits 3 for a directory that is not there; a bucket just lists nothing.

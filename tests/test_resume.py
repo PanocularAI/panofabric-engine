@@ -1,0 +1,255 @@
+"""A trainer, or a HeLoCo parameter server, starting from a save in the run's bucket
+(panoengine.train.resume, panoengine.decentralized.parameter_server.fetch_ps_from_env).
+
+Real rclone against a local folder standing in for the bucket, and real DCP saves on CPU:
+a save the uploader put there is fetched into an empty checkpoint folder and loaded back.
+"""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed.checkpoint as dcp
+from test_save_upload import RCLONE, FakeEngine, _keeper, _save, needs_rclone
+
+from panoengine import bucket
+from panoengine.decentralized.parameter_server import fetch_ps_from_env
+from panoengine.train import resume
+
+pytestmark = needs_rclone
+
+
+@pytest.fixture(autouse=True)
+def _rclone_binary(monkeypatch):
+    monkeypatch.setattr(bucket, "_rclone_binary", lambda: RCLONE)
+
+
+def _upload(bucket_dir: Path, ckpt: Path, steps: int, *, model_only_last=False) -> None:
+    """``steps`` saves of a run, uploaded the way a trainer does it."""
+    keeper = _keeper(remote=str(bucket_dir))
+    for step in range(1, steps + 1):
+        resumable = not (model_only_last and step == steps)
+        keeper.saved(step, _save(ckpt, step, resumable=resumable))
+    keeper.drain(barrier=False)
+
+
+class Checkpointer:
+    def __init__(self, folder: Path, exclude=()):
+        self.folder = str(folder)
+        self.exclude_from_loading = list(exclude)
+        self.states = {"model": None, "dataloader": None}
+        self.initial_load_path = None
+        self.initial_load_model_only = False
+        self.initial_load_in_hf = False
+
+    def _find_load_step(self):
+        steps = [int(p.name[5:]) for p in Path(self.folder).glob("step-*") if (p / ".metadata").is_file()]
+        return max(steps, default=-1)
+
+
+def _engine(folder: Path, *, dp=8, group=2, ft=True, exclude=()):
+    mesh = SimpleNamespace(size=lambda: dp // group if ft else dp)
+    context = SimpleNamespace(dp_enabled=True, get_mesh=lambda _: mesh)
+    return SimpleNamespace(
+        checkpointer=Checkpointer(folder, exclude),
+        parallelism_context=context,
+        ft_manager=SimpleNamespace(enabled=ft, replica_id=1, group_size=group),
+    )
+
+
+def _env(remote: Path, **more) -> dict:
+    return {"PF_CKPT_DEST": "s3", "PF_CKPT_REMOTE": str(remote), "PF_CKPT_RESUME": "1", **more}
+
+
+def test_a_relaunched_trainer_fetches_the_run_s_newest_resumable_save(tmp_path):
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 3, model_only_last=True)  # step 3: weights only
+    engine = _engine(tmp_path / "ckpt")
+    assert resume.seed_from_env(engine, _env(run)) == 2
+    state = {"model.w": torch.zeros(64), "train_state": {"step": 0}}
+    dcp.load(state, checkpoint_id=str(tmp_path / "ckpt" / "step-2"))
+    assert state["train_state"]["step"] == 2
+    assert torch.equal(state["model.w"], torch.arange(64.0) + 2)
+    assert not list((tmp_path / "ckpt").glob(".fetch-*"))
+
+
+def test_its_own_saves_win_over_the_run_it_was_resumed_from(tmp_path):
+    source, run = tmp_path / "bucket" / "source", tmp_path / "bucket" / "run"
+    _upload(source, tmp_path / "a", 4)
+    env = _env(run, PF_CKPT_RESUME_FROM=f"{source}/step-4")
+    assert resume.seed_from_env(_engine(tmp_path / "first"), env) == 4
+    _upload(run, tmp_path / "b", 2)  # the resumed run has saved since
+    assert resume.seed_from_env(_engine(tmp_path / "second"), env) == 2
+
+
+def test_nothing_to_resume_is_a_fresh_start_and_a_save_on_disk_is_left_to_torchtitan(tmp_path):
+    run = tmp_path / "bucket" / "run"
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run)) is None
+    _upload(run, tmp_path / "old", 1)
+    (tmp_path / "ckpt" / "step-7").mkdir(parents=True)
+    (tmp_path / "ckpt" / "step-7" / ".metadata").touch()
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run)) is None
+    assert resume.seed_from_env(_engine(tmp_path / "x"), _env(run, PF_CKPT_RESUME="")) is None
+
+
+@pytest.mark.parametrize(
+    ("leaf", "match"), [("step-9", "no manifest"), ("step-2", "weights only")]
+)
+def test_a_source_that_cannot_be_resumed_says_why(tmp_path, leaf, match):
+    source = tmp_path / "bucket" / "source"
+    _upload(source, tmp_path / "a", 2, model_only_last=True)
+    env = _env(tmp_path / "bucket" / "run", PF_CKPT_RESUME_FROM=f"{source}/{leaf}")
+    with pytest.raises(resume.ResumeError, match=match):
+        resume.seed_from_env(_engine(tmp_path / "ckpt"), env)
+
+
+def test_a_download_missing_a_listed_file_never_becomes_a_step(tmp_path):
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 1)
+    manifest = json.loads((run / "step-1" / "manifest.json").read_text())
+    manifest["files"]["__1_0.distcp"] = {"size": 5}  # a shard the bucket lost
+    (run / "step-1" / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(resume.ResumeError, match="missing files"):
+        resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run))
+    assert list((tmp_path / "ckpt").iterdir()) == []
+
+
+def test_without_fault_tolerance_the_data_position_needs_the_same_layout(tmp_path):
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 1)  # 8 data-parallel ranks, groups of 2
+    with pytest.raises(resume.ResumeError, match="8 data-parallel ranks in groups of 2, and this run has 4 in groups of 1"):
+        resume.seed_from_env(_engine(tmp_path / "a", dp=4, group=1, ft=False), _env(run))
+    assert not (tmp_path / "a").exists()  # refused before the download
+    excluded = _engine(tmp_path / "b", dp=4, group=1, ft=False, exclude=["dataloader"])
+    assert resume.seed_from_env(excluded, _env(run)) == 1
+    assert excluded.checkpointer.exclude_from_loading == ["dataloader"]
+
+
+def test_with_fault_tolerance_another_replica_s_save_loads_without_its_data_position(tmp_path):
+    # Its data position holds only the writer's ranks; healing from a peer restarts it too.
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 1)  # written by replica 1: 8 ranks in groups of 2
+    same = _engine(tmp_path / "a")
+    assert resume.seed_from_env(same, _env(run)) == 1
+    assert same.checkpointer.exclude_from_loading == []
+    other = _engine(tmp_path / "b")
+    other.ft_manager.replica_id = 0
+    smaller = _engine(tmp_path / "c", dp=4)
+    for engine in (other, smaller):
+        assert resume.seed_from_env(engine, _env(run)) == 1
+        assert engine.checkpointer.exclude_from_loading == ["dataloader"]
+    # It never saves a newer step of its own: its next start loads the fetched one again.
+    again = _engine(tmp_path / "b")
+    again.ft_manager.replica_id = 0
+    assert resume.seed_from_env(again, _env(run)) is None
+    assert again.checkpointer.exclude_from_loading == ["dataloader"]
+
+
+def test_a_save_in_a_folder_destination_is_checked_the_same_way(tmp_path):
+    source = tmp_path / "shared" / "replica-1"
+    keeper = _keeper("file")  # writes the manifest next to the save
+    keeper.saved(1, _save(source, 1))
+    keeper.drain(barrier=False)
+    env = {"PF_CKPT_DEST": "file"}
+    engine = _engine(tmp_path / "ckpt")
+    engine.ft_manager.replica_id = 0
+    engine.checkpointer.initial_load_path = str(source / "step-1")
+    assert resume.seed_from_env(engine, env) is None
+    assert engine.checkpointer.exclude_from_loading == ["dataloader"]
+    weights_only = _engine(tmp_path / "ckpt")
+    weights_only.ft_manager.replica_id = 0
+    weights_only.checkpointer.initial_load_path = str(source / "step-1")
+    weights_only.checkpointer.initial_load_model_only = True
+    assert resume.seed_from_env(weights_only, env) is None
+    assert weights_only.checkpointer.exclude_from_loading == []
+
+
+def test_a_trainer_s_wrapped_save_still_saves_after_the_fetch(tmp_path):
+    # The fetched step is torchtitan's to load; the uploader then keeps the next saves.
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 2)
+    engine = FakeEngine(tmp_path / "ckpt")
+    engine.checkpointer.exclude_from_loading = []
+    engine.checkpointer._find_load_step = lambda: -1
+    engine.parallelism_context = _engine(tmp_path).parallelism_context
+    engine.ft_manager = SimpleNamespace(enabled=True, replica_id=1, group_size=2)
+    assert resume.seed_from_env(engine, _env(run)) == 2
+    assert (tmp_path / "ckpt" / "step-2" / ".metadata").is_file()
+
+
+# ------------------------------------------------------------------ the server
+
+
+def _ps_revision(root: Path, rev: int, body: bytes) -> None:
+    d = root / "ps" / f"rev-{rev}"
+    d.mkdir(parents=True)
+    (d / "server.pt").write_bytes(body)
+    manifest = {"format": 1, "revision": rev, "files": {"server.pt": {"size": len(body)}}}
+    (d / "manifest.json").write_text(json.dumps(manifest))
+
+
+def test_a_new_hub_resumes_its_server_from_the_newest_revision(tmp_path):
+    run, source = tmp_path / "bucket" / "run", tmp_path / "bucket" / "source"
+    _ps_revision(source, 4, b"source")
+    path = str(tmp_path / "hub" / "server.pt")
+    env = _env(run, PF_CKPT_RESUME_FROM=f"{source}/ps/rev-4")
+    assert fetch_ps_from_env(path, env) == 4
+    assert Path(path).read_bytes() == b"source"
+    _ps_revision(run, 6, b"six")
+    _ps_revision(run, 8, b"eight")
+    Path(path).unlink()
+    assert fetch_ps_from_env(path, env) == 8
+    assert Path(path).read_bytes() == b"eight"
+    assert fetch_ps_from_env(path, env) is None  # its own save is there now
+    assert fetch_ps_from_env(str(tmp_path / "x.pt"), _env(tmp_path / "empty")) is None
+
+
+# ------------------------------------------------------------- two ranks, two nodes
+
+
+def _seed_rank(rank: int, root: Path, rclone: str, shared: bool) -> None:
+    """One rank of a two-rank gloo job: each its own node (``shared``: one disk)."""
+    import torch.distributed as dist
+
+    bucket._rclone_binary = lambda: rclone
+    dist.init_process_group("gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2)
+    try:
+        folder = root / ("ckpt" if shared else f"node{rank}")
+        env = _env(root / "bucket" / "run", LOCAL_RANK="0")
+        step = resume.seed_from_env(_engine(folder), env)
+        (root / f"rank{rank}.json").write_text(json.dumps(step))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_every_node_ends_up_with_the_step_its_ranks_load(tmp_path, shared):
+    import multiprocessing
+
+    _upload(tmp_path / "bucket" / "run", tmp_path / "old", 2)
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_seed_rank, args=(r, tmp_path, RCLONE, shared)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(120)
+        assert [p.exitcode for p in procs] == [0, 0]  # None: a rank hung
+    finally:
+        for p in procs:
+            p.kill()
+    assert [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1)] == [2, 2]
+    for node in ["ckpt"] if shared else ["node0", "node1"]:
+        assert sorted(p.name for p in (tmp_path / node).iterdir()) == ["step-2"]
+
+
+def test_half_a_step_a_crashed_attempt_left_on_disk_is_replaced(tmp_path):
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 1)
+    half = tmp_path / "ckpt" / "step-1"
+    half.mkdir(parents=True)
+    (half / "__0_0.distcp").write_bytes(b"cut off")  # no .metadata: torchtitan skips it
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run)) == 1
+    assert (half / ".metadata").is_file()

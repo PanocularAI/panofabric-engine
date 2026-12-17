@@ -136,6 +136,10 @@ class SaveUpload:
         checkpointer = engine.checkpointer
 
         def save_then_keep(*, last_step: bool = False) -> bool:
+            if self.uploads and self.rank == 0 and _owns_saves(checkpointer):
+                step = engine.num_completed_steps
+                if checkpointer._should_save(step, last_step):
+                    self._clear_remote(step)
             saved = save(last_step=last_step)
             if saved:
                 step = engine.num_completed_steps
@@ -148,6 +152,22 @@ class SaveUpload:
         if self.uploads and self.rank == 0:
             prior = checkpointer.purge_exempt
             checkpointer.purge_exempt = lambda s: self.held(s) or bool(prior and prior(s))
+
+    def _clear_remote(self, step: int) -> None:
+        """Before saving ``step`` again (a resumed run re-saves the steps its crashed
+        attempt had begun), remove what that attempt left of it in the bucket: its
+        stale shards have the same names and sizes as the new ones, so the wait for the
+        other ranks' shards would pass on them. Only one replica saves a step, and the
+        other ranks upload theirs only after this rank has joined the save. Called on
+        the replica that owns this save only: another replica reaching the same step
+        must never touch the step the owner uploaded."""
+        assert self.rclone is not None
+        try:
+            if step in self.rclone.dirs("", "step"):
+                logger.info("removing the bucket's earlier copy of step %d before saving it", step)
+                self.rclone.delete_dir(f"step-{step}")
+        except Exception:  # boundary: the save goes ahead; its manifest may then be early
+            logger.exception("removing the bucket's earlier copy of step %d failed", step)
 
     def held(self, step: int) -> bool:
         with self._cv:
@@ -351,6 +371,13 @@ def _from_rank0(value):
     box = [value]
     dist.broadcast_object_list(box, src=0)
     return box[0]
+
+
+def _owns_saves(checkpointer) -> bool:
+    """Whether this replica writes the full saves now: with fault tolerance only the one
+    whose participating rank is 0 does (TorchFTCheckpointManager); without it, always."""
+    owner = getattr(checkpointer, "_is_checkpoint_owner", None)
+    return owner is None or bool(owner())
 
 
 def _dp_shape(engine) -> tuple[int, int, int]:

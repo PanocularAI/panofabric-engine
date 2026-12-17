@@ -83,11 +83,11 @@ def test_every_rank_leaves_only_once_rank_zero_s_uploads_are_done(tmp_path):
     # cannot time out the other ranks' joining it.
     ctx = multiprocessing.get_context("spawn")
     procs = [ctx.Process(target=_rank, args=(r, tmp_path, 3.0)) for r in (0, 1)]
-    start = time.monotonic()
     for p in procs:
         p.start()
     for p in procs:
         p.join(120)
         assert p.exitcode == 0
     done = [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1)]
-    assert done[1] - start >= 3.0
+    # Without the barrier rank 1 leaves the 3s of rank 0's upload before it.
+    assert done[1] >= done[0] - 1.0

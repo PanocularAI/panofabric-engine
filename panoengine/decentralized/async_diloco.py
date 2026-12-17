@@ -28,7 +28,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler
 from types import TracebackType
-from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Type, Union
+from typing import Any, BinaryIO, Callable, Dict, List, Optional, Tuple, Type, Union
 from urllib.parse import parse_qs, urlparse, urlunparse
 
 import torch
@@ -583,6 +583,9 @@ class AsyncDiLoCoServer:
         self._checkpoint_every: int = checkpoint_every
         self._last_checkpoint_revision: int = 0
         self._checkpoint_thread: Optional[threading.Thread] = None
+        # Called with (path, revision) after each periodic save, on its thread
+        # (panoengine.train.save_upload.PsUpload keeps it in the run's bucket).
+        self.on_checkpoint: Optional[Callable[[str, int], None]] = None
         if checkpoint_path is not None and os.path.exists(checkpoint_path):
             self._load_checkpoint(checkpoint_path)
 
@@ -981,11 +984,12 @@ class AsyncDiLoCoServer:
     # Checkpointing (R3)                                                  #
     # ------------------------------------------------------------------ #
 
-    def save_checkpoint(self, path: str) -> None:
+    def save_checkpoint(self, path: str) -> int:
         """
         Atomically persist the server's authoritative state: global model,
         outer optimizer state, and revision. Tensors are cloned under the
-        lock; the (slow) disk write happens outside it.
+        lock; the (slow) disk write happens outside it. Returns the revision
+        saved.
         """
         with self._lock:
             state = {
@@ -1004,6 +1008,7 @@ class AsyncDiLoCoServer:
         torch.save(state, tmp)
         os.replace(tmp, path)
         logger.info(f"Checkpointed server state at revision {state['revision']} to {path}")
+        return state["revision"]
 
     def _load_checkpoint(self, path: str) -> None:
         state = torch.load(path, weights_only=True)
@@ -1044,7 +1049,9 @@ class AsyncDiLoCoServer:
 
     def _periodic_checkpoint(self, path: str) -> None:
         try:
-            self.save_checkpoint(path)
+            revision = self.save_checkpoint(path)
+            if self.on_checkpoint is not None:
+                self.on_checkpoint(path, revision)
         except Exception:
             logger.exception("periodic checkpoint failed; training continues")
 

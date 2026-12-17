@@ -35,6 +35,7 @@ from torchtitan.components.data.text_datasets import DATASETS
 from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
 from torchtitan_recipes.data import c4_document_capacity
 
+from panoengine.train import save_upload
 from panoengine.train.export import install_from_env
 
 __all__ = ["EngineTrainer", "apply_cli_knobs", "fault_tolerant"]
@@ -84,16 +85,27 @@ class EngineTrainer(FaultTolerantTrainer):
     def __init__(self, config: Config):
         config = apply_cli_knobs(config)
         super().__init__(config)
+        # Saves kept on the run's storage destination (PF_CKPT_*). Installed first, so
+        # an export (wrapped around it) never delays a save's upload.
+        self._save_upload = save_upload.install_from_env(self.engine)
         # Serving-format exports, when the control plane asked for them (PF_EXPORT_*).
         self._serving_export = install_from_env(self.engine, config.hf_assets_path)
 
     def train(self):
-        super().train()
-        # Data that runs out before the last step skips the last-step save, and with
-        # it the export a `final` run exists for: export the state it ended on.
-        if self._serving_export is not None:
-            self._serving_export.finish(self.engine)
-            self._serving_export.publisher.wait()
+        ended = False
+        try:
+            super().train()
+            # Data that runs out before the last step skips the last-step save, and
+            # with it the export a `final` run exists for: export the state it ended on.
+            if self._serving_export is not None:
+                self._serving_export.finish(self.engine)
+                self._serving_export.publisher.wait()
+            ended = True
+        finally:
+            # Also after a failure: what was saved still goes up. Only a normal end
+            # waits for the other ranks, which a failed one may never reach.
+            if self._save_upload is not None:
+                self._save_upload.drain(barrier=ended)
 
 
 def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:

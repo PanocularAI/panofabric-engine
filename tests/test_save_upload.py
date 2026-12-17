@@ -693,3 +693,52 @@ def test_a_replica_that_does_not_own_a_step_never_touches_it_in_the_bucket(tmp_p
     assert _remote_tree(bucket) == uploaded == {
         "step-1": [".claim", ".metadata", "__0_0.distcp", "manifest.json"]
     }
+
+
+def _dropping_rank_main(rank: int, root: Path) -> None:
+    """One rank of a two-rank gloo job whose first upload waits while steps 2 to 4
+    are saved: rank 0 drops step 2, and rank 1 with it."""
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    dist.init_process_group("gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        lines, gate = Lines(), threading.Event()
+        settings = bucket.SaveSettings("s3", str(root / "bucket"), 60.0)
+        keeper = su.SaveUpload(
+            settings, replica=0, dp_world_size=2, group_size=1, keep=1,
+            rclone=GatedRclone(settings.remote, gate), report=lines, poll_s=0.05,
+        )  # fmt: skip
+        for step in (1, 2, 3, 4):
+            w = DTensor.from_local(torch.full((4,), float(rank + step)), mesh, [Shard(0)])
+            folder = root / "ckpt" / f"step-{step}"
+            dcp.save({"model.w": w, "train_state": {"step": step}}, checkpoint_id=str(folder))
+            keeper.saved(step, folder)
+            while not keeper._jobs[0].started:
+                time.sleep(0.01)
+        gate.set()
+        keeper.drain()
+        (root / f"rank{rank}.json").write_text(json.dumps(lines.rows))
+    finally:
+        dist.destroy_process_group()
+
+
+@needs_rclone
+def test_two_ranks_drop_the_same_queued_save(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_dropping_rank_main, args=(r, tmp_path)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(120)
+        assert [p.exitcode for p in procs] == [0, 0]  # None: a rank hung
+    finally:
+        for p in procs:
+            p.kill()
+    rows0 = json.loads((tmp_path / "rank0.json").read_text())
+    assert [(r["step"], r["status"]) for r in rows0] == [
+        (2, "failed"), (1, "ready"), (3, "ready"), (4, "ready"),
+    ]  # fmt: skip
+    assert sorted(_remote_tree(tmp_path / "bucket")) == ["step-1", "step-3", "step-4"]

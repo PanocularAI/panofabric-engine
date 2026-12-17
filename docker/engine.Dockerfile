@@ -154,6 +154,19 @@ RUN ldconfig -p | grep -q 'libibverbs.so.1' \
     && ls /usr/lib/*/libibverbs/libmlx5-rdmav*.so >/dev/null \
     && echo 'InfiniBand verbs + mlx5 provider present'
 
+# rclone uploads and fetches training saves (checkpoint storage). Pinned and checked
+# against the release's SHA256SUMS; unzipped with python, so the image needs no unzip.
+# Keep in step with the Makefile's PF_RCLONE_VERSION / PF_RCLONE_SHA256. PF_-prefixed: an
+# ARG is in RUN's environment, and rclone reads RCLONE_* variables as flags.
+ARG PF_RCLONE_VERSION=1.76.1
+ARG PF_RCLONE_SHA256=76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
+ADD --checksum=sha256:${PF_RCLONE_SHA256} \
+    https://github.com/rclone/rclone/releases/download/v${PF_RCLONE_VERSION}/rclone-v${PF_RCLONE_VERSION}-linux-amd64.zip \
+    /tmp/rclone.zip
+RUN python -c "import shutil, sys, zipfile; shutil.copyfileobj(zipfile.ZipFile(sys.argv[1]).open(sys.argv[2]), open(sys.argv[3], 'wb'))" \
+        /tmp/rclone.zip rclone-v${PF_RCLONE_VERSION}-linux-amd64/rclone /usr/local/bin/rclone \
+    && chmod 0755 /usr/local/bin/rclone && rm /tmp/rclone.zip && rclone version
+
 # ---------------------------------------------------------------------------
 # train — runtime + this repo's code, the only thing that changes on an engine-only edit.
 # uv is bind-mounted, not installed: the training image ships no installer.

@@ -29,6 +29,13 @@ PYTORCH_BASE_URL ?= https://download.pytorch.org/whl/nightly
 PROTOC_VERSION ?= 32.0
 PROTOC_ZIP ?= protoc-$(PROTOC_VERSION)-linux-x86_64.zip
 PROTOC_URL ?= https://github.com/protocolbuffers/protobuf/releases/download/v$(PROTOC_VERSION)/$(PROTOC_ZIP)
+# rclone uploads and fetches training saves (checkpoint storage): a pinned static binary,
+# checked against the release's SHA256SUMS, installed into the venv's bin/ so every node
+# running this env has it on PATH. Keep in step with docker/engine.Dockerfile. PF_-prefixed:
+# rclone reads any RCLONE_* environment variable as a flag (RCLONE_VERSION is --version).
+PF_RCLONE_VERSION ?= 1.76.1
+PF_RCLONE_SHA256 ?= 76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31
+PF_RCLONE_URL ?= https://github.com/rclone/rclone/releases/download/v$(PF_RCLONE_VERSION)/rclone-v$(PF_RCLONE_VERSION)-linux-amd64.zip
 LOCAL_BIN ?= $(HOME)/.local/bin
 EXPORT_LINE ?= export PATH=$$PATH:$(LOCAL_BIN)
 
@@ -41,9 +48,9 @@ PYTHON_VERSION ?= 3.13
 # unchanged); `build-into` overrides it with an out-of-tree staging venv for the env cache.
 VENV ?= .venv
 
-.PHONY: all setup-env sync-project install-torch install-torchtt-ft forks dev-forks build-into ensure gc-env-cache show-backend clean-protoc-zip
+.PHONY: all setup-env sync-project install-torch install-torchtt-ft install-rclone forks dev-forks build-into ensure gc-env-cache show-backend clean-protoc-zip
 
-all: setup-env sync-project install-torch install-torchtt-ft
+all: setup-env sync-project install-torch install-torchtt-ft install-rclone
 	@if [ "$${PF_RL:-0}" = "1" ]; then $(MAKE) install-rl; \
 	else echo "[all] PF_RL!=1; skipping the RL runtime"; fi
 
@@ -88,6 +95,16 @@ setup-env:
 	@rustup default stable
 	# uv (user-local) for installs.
 	@[ -x $(LOCAL_BIN)/uv ] || command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Unzipped with the venv's own python, so HPC nodes without `unzip` work.
+install-rclone:
+	curl -fsSL -o $(VENV)/rclone.zip "$(PF_RCLONE_URL)"
+	echo "$(PF_RCLONE_SHA256)  $(VENV)/rclone.zip" | sha256sum -c -
+	$(VENV)/bin/python -c "import shutil, sys, zipfile; shutil.copyfileobj(zipfile.ZipFile(sys.argv[1]).open(sys.argv[2]), open(sys.argv[3], 'wb'))" \
+	  $(VENV)/rclone.zip rclone-v$(PF_RCLONE_VERSION)-linux-amd64/rclone $(VENV)/bin/rclone
+	chmod 0755 $(VENV)/bin/rclone
+	rm -f $(VENV)/rclone.zip
+	$(VENV)/bin/rclone version | head -1
 
 # Resolve + install the project (panofabric-engine; its engine deps are the [train]
 # extra's sha-pinned forks) into the in-tree .venv. Split out of setup-env so
@@ -282,6 +299,7 @@ build-into: setup-env
 	$(UV_PIP_CMD) --no-deps .
 	$(MAKE) install-torch VENV=$(VENV)
 	$(MAKE) install-torchtt-ft VENV=$(VENV)
+	$(MAKE) install-rclone VENV=$(VENV)
 	@# if/else, NOT `[ ... ] && install-rl || echo skipping`: that form ran the echo when
 	@# install-rl FAILED, so a half-built env passed as "PF_RL!=1" and was PUBLISHED --
 	@# and won the publish race over three complete builds (run 8911e6f16bb2).

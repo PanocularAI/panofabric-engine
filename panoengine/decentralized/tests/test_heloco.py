@@ -263,7 +263,9 @@ def test_an_upload_still_running_at_shutdown_is_stopped():
 
     rclone = Rclone()
     server = SimpleNamespace(
-        on_checkpoint=server_mod.PsUpload(rclone), wait_for_checkpoint=lambda timeout: None
+        on_checkpoint=server_mod.PsUpload(rclone),
+        wait_for_checkpoint=lambda timeout: None,
+        checkpoint_final=lambda: None,
     )
     server_mod._drain(server, SaveSettings("s3", "r:b", 0.1))
     assert rclone.killed
@@ -295,6 +297,28 @@ except KeyboardInterrupt:
 ps._drain(server, saves)  # as main() does
 print("DONE", flush=True)
 """
+
+
+def test_shutdown_saves_the_revisions_since_the_last_save(tmp_path):
+    """Saves every 3 revisions, 4 committed: the drain at shutdown saves revision 4,
+    the run's last state, and a server restarted on the path comes back there."""
+    from panoengine.bucket import SaveSettings
+    from panoengine.decentralized.tests.async_diloco_test import _make_model, push_pull
+
+    path = str(tmp_path / "server.pt")
+    model = _make_model()
+    server = build_server(model, checkpoint_path=path, checkpoint_every=3)
+    saved = []
+    server.on_checkpoint = lambda p, revision: saved.append(revision)
+    for _ in range(4):
+        push_pull(server.address(), model, grad_value=1.0)
+        server.wait_for_checkpoint()
+    assert saved == [3]
+    server_mod._drain(server, SaveSettings("s3", "r:b", 30.0))
+    assert saved == [3, 4]
+    server_mod._drain(server, SaveSettings("s3", "r:b", 30.0))  # nothing new: no save
+    assert saved == [3, 4]
+    assert build_server(_make_model(), checkpoint_path=path)._revision == 4
 
 
 @pytest.mark.skipif(_rclone() is None, reason="rclone is not installed")

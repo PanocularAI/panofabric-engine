@@ -901,9 +901,14 @@ def main() -> None:
 
 
 def _drain(server, settings: SaveSettings) -> None:
-    """At shutdown: wait up to ``drain_s`` for the save being uploaded, then stop an
-    upload still running, so no rclone outlives the server."""
+    """At shutdown, within ``drain_s`` in all: wait for the save being uploaded, then
+    save and upload the revisions since it (the run's last state: trainers keep no
+    full save under HeLoCo), then stop an upload still running, so no rclone outlives
+    the server."""
+    until = time.monotonic() + settings.drain_s
     server.wait_for_checkpoint(settings.drain_s)
+    server.checkpoint_final()
+    server.wait_for_checkpoint(max(0.0, until - time.monotonic()))
     if isinstance(server.on_checkpoint, PsUpload):
         server.on_checkpoint.rclone.kill()
 

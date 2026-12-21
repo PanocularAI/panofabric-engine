@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 
 import pytest
 from test_bucket_keys import _s3_server
@@ -136,6 +137,25 @@ def test_a_disk_too_small_is_refused_before_copying(tmp_path, monkeypatch):
     monkeypatch.setattr(data_fetch.shutil, "disk_usage", lambda p: type("U", (), {"free": 10})())
     with pytest.raises(DataError, match="GiB free"):
         fetch(_Bucket(), want, tmp_path / want)
+
+
+def test_a_copy_cut_off_long_ago_is_removed_and_one_under_way_is_kept(tmp_path, monkeypatch):
+    rows = sorted([p, len(b), hashlib.sha256(b).hexdigest()] for p, b in FILES.items())
+    want = dataset_hash(rows)
+    old, recent = tmp_path / ".fetch-dead-x1", tmp_path / ".fetch-live-x2"
+    for d in (old, recent):
+        (d / "files").mkdir(parents=True)
+    stale = time.time() - data_fetch.STALE_S - 60
+    os.utime(old, (stale, stale))
+
+    class _Bucket:
+        def read_json(self, rel):
+            return {"files": rows}
+
+    monkeypatch.setattr(data_fetch.shutil, "disk_usage", lambda p: type("U", (), {"free": 10})())
+    with pytest.raises(DataError):
+        fetch(_Bucket(), want, tmp_path / want)
+    assert not old.exists() and recent.is_dir()
 
 
 @needs_rclone

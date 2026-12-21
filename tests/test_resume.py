@@ -275,3 +275,21 @@ def test_half_a_step_a_crashed_attempt_left_on_disk_is_replaced(tmp_path):
     (half / "__0_0.distcp").write_bytes(b"cut off")  # no .metadata: torchtitan skips it
     assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run)) == 1
     assert (half / ".metadata").is_file()
+
+
+def test_downloads_a_killed_attempt_left_are_removed_and_live_ones_kept(tmp_path, monkeypatch):
+    import os
+    import socket
+    import time
+
+    host = socket.gethostname()
+    dead = tmp_path / f".fetch-step-5-{host}-999999999"  # no such process
+    live = tmp_path / f".fetch-step-5-{host}-{os.getpid()}"
+    other = tmp_path / ".fetch-step-5-othernode-123"  # another node's, under way
+    stale = tmp_path / ".fetch-step-3-othernode-456"
+    for d in (dead, live, other, stale):
+        d.mkdir()
+    old = time.time() - resume.STALE_S - 60
+    os.utime(stale, (old, old))
+    resume._sweep(tmp_path)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted([live.name, other.name])

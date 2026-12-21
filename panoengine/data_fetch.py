@@ -28,8 +28,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import tempfile
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 
@@ -39,6 +41,9 @@ from panoengine.bucket import MANIFEST, Rclone
 # (bucket.Rclone), so no call may outlast them.
 BATCH_BYTES = 4 << 30
 BATCH_FILES = 2000
+# A temporary copy older than this was cut off (its node lost, or killed): removed. One
+# still under way on another node is younger.
+STALE_S = 2 * 86400.0
 _SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
 
 Row = tuple[str, int, str]  # path under files/, size, sha256
@@ -96,6 +101,7 @@ def fetch(rclone: Rclone, want: str, target: Path) -> bool:
     manifest = rclone.read_json(MANIFEST)
     rows = _rows(manifest, want)
     target.parent.mkdir(parents=True, exist_ok=True)
+    _sweep(target.parent)
     need = sum(size for _, size, _ in rows)
     free = shutil.disk_usage(target.parent).free
     if need > free:
@@ -105,8 +111,11 @@ def fetch(rclone: Rclone, want: str, target: Path) -> bool:
         )
     tmp = Path(tempfile.mkdtemp(prefix=f".fetch-{want[:16]}-", dir=target.parent))
     try:
+        done = 0
         for batch in _batches(rows):
             rclone.get_files("files", [path for path, _, _ in batch], tmp / "files")
+            done += sum(size for _, size, _ in batch)
+            print(f"[data_fetch] copied {done / 2**30:.1f} of {need / 2**30:.1f} GiB", flush=True)
         for path, size, sha in rows:
             f = tmp / "files" / path
             if not f.is_file() or f.stat().st_size != size or _sha256(f) != sha:
@@ -125,6 +134,15 @@ def fetch(rclone: Rclone, want: str, target: Path) -> bool:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return True
+
+
+def _sweep(cache: Path) -> None:
+    for old in cache.glob(".fetch-*"):
+        try:
+            if time.time() - old.stat().st_mtime > STALE_S:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass  # another node removed it first
 
 
 def _link(dest: Path, target: Path) -> None:
@@ -164,4 +182,6 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] = os.environ)
 
 
 if __name__ == "__main__":
+    # A cancel sends SIGTERM: end through fetch's cleanup, so no partial copy is left.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     sys.exit(main())

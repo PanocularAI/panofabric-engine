@@ -41,6 +41,7 @@ import logging
 import os
 import shutil
 import socket
+import time
 from collections.abc import Mapping
 from datetime import timedelta
 from pathlib import Path
@@ -108,6 +109,7 @@ def fetch(rclone: Rclone, rel: str, step: int, manifest: dict, folder: Path) -> 
     if final.exists():
         shutil.rmtree(final)  # half a save a crashed attempt wrote: it has no .metadata
     folder.mkdir(parents=True, exist_ok=True)
+    _sweep(folder)
     tmp = folder / f".fetch-step-{step}-{socket.gethostname()}-{os.getpid()}"
     shutil.rmtree(tmp, ignore_errors=True)
     try:
@@ -121,6 +123,34 @@ def fetch(rclone: Rclone, rel: str, step: int, manifest: dict, folder: Path) -> 
                 raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+# A download older than this was cut off, wherever it ran.
+STALE_S = 2 * 86400.0
+
+
+def _sweep(folder: Path) -> None:
+    """Remove downloads a killed attempt left (each a whole save): this host's whose
+    process is gone, any host's past STALE_S. One under way on another node is kept."""
+    host = socket.gethostname()
+    for old in folder.glob(".fetch-step-*"):
+        rest, _, pid = old.name.rpartition("-")
+        try:
+            dead = rest.endswith(f"-{host}") and pid.isdigit() and not _alive(int(pid))
+            if dead or time.time() - old.stat().st_mtime > STALE_S:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass  # another node removed it first
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def _skips_data_position(engine, manifest: dict) -> bool:

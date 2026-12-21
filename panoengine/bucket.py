@@ -25,7 +25,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -169,6 +170,18 @@ class Rclone:
         self._procs: set[subprocess.Popen] = set()
         self._lock = threading.Lock()
         self._killed = False
+        self._local = threading.local()
+
+    @contextmanager
+    def deadline(self, seconds: float) -> Iterator[None]:
+        """Calls made in this block, on this thread, end within ``seconds`` of its start:
+        one still running then is killed and raises UploadError. Calls on other threads
+        (the uploads) keep rclone's own, much longer, timeouts."""
+        self._local.until = time.monotonic() + seconds
+        try:
+            yield
+        finally:
+            self._local.until = None
 
     def path(self, rel: str) -> str:
         return f"{self.remote}/{rel}" if rel else self.remote
@@ -265,8 +278,16 @@ class Rclone:
                 env=env,
             )
             self._procs.add(proc)
+        until = getattr(self._local, "until", None)
         try:
-            out, err = proc.communicate(data)
+            try:
+                out, err = proc.communicate(
+                    data, timeout=None if until is None else max(0.0, until - time.monotonic())
+                )
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                raise UploadError(f"the bucket did not answer in time ({args[0]})") from None
         finally:
             with self._lock:
                 self._procs.discard(proc)

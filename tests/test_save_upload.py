@@ -4,6 +4,7 @@ The uploads run real rclone against a local folder standing in for the bucket (r
 treats a path as a remote), and real DCP saves on CPU.
 """
 
+import contextlib
 import json
 import multiprocessing
 import os
@@ -137,6 +138,9 @@ class FakeRclone:
         self.killed = True
         if self.gate is not None:
             self.gate.set()
+
+    def deadline(self, seconds):
+        return contextlib.nullcontext()
 
 
 def _keeper(
@@ -742,3 +746,38 @@ def test_two_ranks_drop_the_same_queued_save(tmp_path):
         (2, "failed"), (1, "ready"), (3, "ready"), (4, "ready"),
     ]  # fmt: skip
     assert sorted(_remote_tree(tmp_path / "bucket")) == ["step-1", "step-3", "step-4"]
+
+
+def _hanging_rclone(tmp_path, seconds=30):
+    """A stand-in rclone that answers nothing for ``seconds`` (a bucket that hangs)."""
+    fake = tmp_path / "rclone"
+    fake.write_text(f"#!/bin/sh\nsleep {seconds}\n")
+    fake.chmod(0o755)
+    return str(fake)
+
+
+def test_a_call_inside_a_deadline_is_stopped_and_one_on_another_thread_is_not(tmp_path):
+    rclone = bucket.Rclone("pfstore:b/w/r", binary=_hanging_rclone(tmp_path, 1), env={})
+    other: list[object] = []
+    with rclone.deadline(0.2):
+        t = threading.Thread(target=lambda: other.append(rclone.dirs("", "step")))
+        t.start()
+        start = time.monotonic()
+        with pytest.raises(bucket.UploadError, match="did not answer in time"):
+            rclone.dirs("", "step")
+        assert time.monotonic() - start < 0.9
+    t.join(10)
+    assert other == [[]]  # the other thread's call ran to its end
+
+
+def test_a_bucket_that_hangs_keeps_the_save_local_within_the_claim_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(su, "CLAIM_S", 0.3)
+    lines = Lines()
+    rclone = bucket.Rclone("pfstore:b/w/r", binary=_hanging_rclone(tmp_path), env={})
+    keeper = _keeper(remote="pfstore:b/w/r", rclone=rclone, lines=lines)
+    start = time.monotonic()
+    assert keeper._claim(10) is False
+    assert time.monotonic() - start < 5
+    (row,) = lines.rows
+    assert row["step"] == 10 and row["status"] == "failed"
+    assert "did not answer in time" in row["error"]

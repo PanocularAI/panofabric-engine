@@ -65,6 +65,9 @@ POLL_S = 10.0
 MAX_WAITING = 2
 # Rank 0's mark on a step it is about to save, so no other replica writes into it.
 CLAIM = ".claim"
+# The claim's time limit. Well under torchtitan's comm.train_timeout_seconds (100 s by
+# default), the timeout of the collective the replica's other ranks wait in meanwhile.
+CLAIM_S = 40.0
 SHARD = re.compile(r"__(\d+)_\d+\.distcp")
 @dataclass
 class _Job:
@@ -169,21 +172,26 @@ class SaveUpload:
         """Rank 0: whether this replica's save of ``step`` goes to the bucket. Only into a
         step no one has written, newer than every step there; claimed at once, so a
         replica that later reaches the same step (it lags, and owns the saves now that
-        this one left) never writes into it while this one's upload is still queued."""
+        this one left) never writes into it while this one's upload is still queued.
+
+        It runs on the training thread while the replica's other ranks wait for its answer
+        in a collective, so it gets CLAIM_S: a bucket that hangs keeps the save local, and
+        never outlasts that collective's timeout (which would end the job)."""
         assert self.rclone is not None
         try:
-            there = self._drop_stale(step, self.rclone.dirs("", "step"))
-            if there and there[-1] >= step:
-                logger.info(
-                    "step %d stays on local disk: the bucket already has step %d, from "
-                    "another replica or an earlier attempt",
-                    step,
-                    there[-1],
-                )
-                return False
-            claim = json.dumps({"replica": self.replica}).encode()
-            self.rclone.put_bytes(claim, f"step-{step}/{CLAIM}")
-            return True
+            with self.rclone.deadline(CLAIM_S):
+                there = self._drop_stale(step, self.rclone.dirs("", "step"))
+                if there and there[-1] >= step:
+                    logger.info(
+                        "step %d stays on local disk: the bucket already has step %d, from "
+                        "another replica or an earlier attempt",
+                        step,
+                        there[-1],
+                    )
+                    return False
+                claim = json.dumps({"replica": self.replica}).encode()
+                self.rclone.put_bytes(claim, f"step-{step}/{CLAIM}")
+                return True
         except Exception as e:  # boundary: training goes on; this save stays local only
             logger.exception("claiming step %d in the bucket failed", step)
             self._fail(step, _cause(e))

@@ -1019,11 +1019,11 @@ class AsyncDiLoCoServer:
         self._last_checkpoint_revision = self._revision
         logger.info(f"Restored server state at revision {self._revision} from {path}")
 
-    def _maybe_checkpoint(self) -> None:
+    def _maybe_checkpoint(self, *, final: bool = False) -> None:
         """Start a periodic save when one is due. It runs on its own thread, so the
         worker whose push made it due gets its response without waiting for the
         disk; while a save is still writing, the next one waits for a later
-        revision."""
+        revision. ``final``: at shutdown, save any revision not saved yet."""
         if self._checkpoint_path is None:
             return
         with self._lock:
@@ -1031,9 +1031,9 @@ class AsyncDiLoCoServer:
                 self._checkpoint_thread is not None
                 and self._checkpoint_thread.is_alive()
             )
+            behind = self._revision - self._last_checkpoint_revision
             due = not writing and (
-                self._revision - self._last_checkpoint_revision
-                >= self._checkpoint_every
+                behind > 0 if final else behind >= self._checkpoint_every
             )
             if not due:
                 return
@@ -1054,6 +1054,11 @@ class AsyncDiLoCoServer:
                 self.on_checkpoint(path, revision)
         except Exception:
             logger.exception("periodic checkpoint failed; training continues")
+
+    def checkpoint_final(self) -> None:
+        """Start a save of the revisions since the last one (shutdown), unless a save
+        is still writing; wait_for_checkpoint waits for it."""
+        self._maybe_checkpoint(final=True)
 
     def wait_for_checkpoint(self, timeout: Optional[float] = None) -> None:
         """Block until the periodic save in flight, if any, has finished."""

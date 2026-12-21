@@ -286,7 +286,7 @@ class Rclone:
                 )
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.communicate()
+                proc.wait()  # not its pipes: a child of a wrapper may still hold them
                 raise UploadError(f"the bucket did not answer in time ({args[0]})") from None
         finally:
             with self._lock:

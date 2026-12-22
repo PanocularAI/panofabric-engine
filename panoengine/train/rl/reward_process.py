@@ -11,9 +11,9 @@
 # calls go on. A call that only waits for too long is cancelled. One that blocks the
 # process, or leaves something running, takes it down with everything it started, and
 # the other calls run again in a new one. So do several cancelled calls in a row: they
-# may have left something broken that the later ones need, such as a lock. What the process gets of the job's environment
-# is an allow list, and it cannot read the rest from the job's other processes. It
-# answers in JSON, so the job loads no object it made.
+# may have left something broken that the later ones need, such as a lock. What the
+# process gets of the job's environment is an allow list, and it cannot read the rest
+# from the job's other processes. It answers in JSON, so the job loads no object it made.
 
 from __future__ import annotations
 

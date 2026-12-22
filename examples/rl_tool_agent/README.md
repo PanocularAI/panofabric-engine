@@ -100,7 +100,8 @@ Set them as flags (`--rewards.timeout_s=30`) or in your preset (`cfg.rewards.tim
   is Docker or another sandbox (the log says so once). Rewards run as the same user: they
   can use the network and read that user's files, so keep credentials files off the machine
   if a reward runs code the model wrote. `sudo`, and a sandbox that mounts file systems
-  (bubblewrap), need `rewards.in_process`.
+  (bubblewrap), need `rewards.in_process`. If the rollout worker itself is killed, programs
+  that a reward had started can go on running.
 
 ## Strategies
 

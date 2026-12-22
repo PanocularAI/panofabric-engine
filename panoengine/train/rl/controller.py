@@ -518,6 +518,7 @@ class RLControllerMixin:
                     self._sync_every, global_step
                 )
                 if diverged:
+                    # A supervisor greps for this line, as for "step: N" above.
                     logger.error("[replica %d] loss diverged; stopping", rid)
                     break
 
@@ -619,7 +620,10 @@ class RLControllerMixin:
                 # so, unless that step's export already ran (a no-op unless the
                 # control plane asked for exports). Producers are idle by now.
                 await self.trainer.all_ranks.stop_export.call(STOPPED_ON_DIVERGENCE)
-                return
+                # Raised, so the process exits non-zero: the run did not complete.
+                raise RuntimeError(
+                    f"replica {rid}: training diverged (loss {float(last['loss'])})"
+                )
             await self._train_teardown()
             # The serving export of the state training ended on (a no-op unless the
             # control plane asked for one): every strategy's trainer actor has it.

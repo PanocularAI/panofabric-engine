@@ -825,23 +825,31 @@ class Gateway:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
                                      status=401)
-        key_id = entry.key_id
-        admin = key_id == ADMIN_KEY_ID
-        metered = not (admin and request.method == "GET")
-        # The control plane's own chats are the playground's: counted, but apart.
-        meter_id = PLAYGROUND_KEY_ID if admin else key_id
-
-        def counts_for(model: str) -> Counts | None:
-            return self.meter.counts(meter_id, model) if metered else None
-
-        # Counted like a capacity 429 below: in requests_total and the meter (under
+        # Counted like a capacity 429 in _serve: in requests_total and the meter (under
         # the base model: its body, which may name an adapter, is not read).
         if (refused := self._refusal(entry)) is not None:
-            return self._refused(counts_for(self.served_name), refused)
-        # Read the body first: from the pick below until _forward counts the
-        # request in flight there must be no await, or a burst of requests would
-        # all pass the in-flight cap before any of them took its slot.
-        body = await request.read()
+            return self._refused(self._counts(request, entry, self.served_name), refused)
+        return await self._serve(request, entry, await request.read(), backend_id)
+
+    def _meter_id(self, request: web.Request, entry: KeyEntry) -> str | None:
+        """The key id `request` is metered under. The control plane's own chats are the
+        playground's: counted, but apart; its reads are not metered (None)."""
+        if entry.key_id != ADMIN_KEY_ID:
+            return entry.key_id
+        return None if request.method == "GET" else PLAYGROUND_KEY_ID
+
+    def _counts(self, request: web.Request, entry: KeyEntry, model: str) -> Counts | None:
+        meter_id = self._meter_id(request, entry)
+        return None if meter_id is None else self.meter.counts(meter_id, model)
+
+    async def _serve(self, request: web.Request, entry: KeyEntry, body: bytes,
+                     backend_id: str) -> web.StreamResponse:
+        """The answer to a request whose key may send it and whose `body` is in. From the
+        pick below until _forward counts the request in flight there must be no await, or
+        a burst of requests would all pass the in-flight cap before any of them took its
+        slot."""
+        meter_id, counts_for = self._meter_id(request, entry), partial(
+            self._counts, request, entry)
         if request.path in DECISION_ROUTES and len(body) > _DECISION_BODY_LIMIT:
             return self._refused(counts_for(self.served_name), self._decision_too_large())
         # Every POST body must parse, for its inline images to be checked (images.py;
@@ -897,7 +905,7 @@ class Gateway:
         prefix = None if session else self._prefix_key(request.path, req)   # a session wins
         # The control plane's reads skip admission: the dashboard must still see
         # a saturated fleet answering. Its playground chats are real load: capped.
-        cap = 0 if admin and request.method == "GET" else self.max_inflight
+        cap = 0 if meter_id is None else self.max_inflight
         self.num_requests += 1
         if counts is not None:
             counts.requests += 1

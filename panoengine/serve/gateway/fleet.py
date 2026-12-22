@@ -86,7 +86,7 @@ import logging
 import math
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Literal
 
@@ -130,6 +130,19 @@ def _rendezvous(session: str, target: str, weight: float = 1.0) -> float:
     digest = hashlib.sha256(f"{session}\0{target}".encode()).digest()
     u = (int.from_bytes(digest[:8], "big") + 1) / (2**64 + 1)   # in (0, 1)
     return weight / -math.log(u)
+
+
+@contextmanager
+def counted(counter: Counter[str], key: str) -> Iterator[None]:
+    """`key` counts one more in `counter` inside this block; one that counts none is not
+    in it."""
+    counter[key] += 1
+    try:
+        yield
+    finally:
+        counter[key] -= 1
+        if not counter[key]:
+            del counter[key]
 
 
 @dataclass(frozen=True)
@@ -373,19 +386,10 @@ class Fleet:
                     self._moved.popitem(last=False)
         return pick
 
-    @contextmanager
-    def keyed(self, prefix: str | None) -> Iterator[None]:
+    def keyed(self, prefix: str | None) -> AbstractContextManager[None]:
         """A request routed with key `prefix` is in flight inside this block (for
         the next pick of the same key, see the module comment)."""
-        if prefix:
-            self._keyed[prefix] += 1
-        try:
-            yield
-        finally:
-            if prefix:
-                self._keyed[prefix] -= 1
-                if not self._keyed[prefix]:
-                    del self._keyed[prefix]
+        return counted(self._keyed, prefix) if prefix else nullcontext()
 
     def _least_loaded(self, room: list[str]) -> str:
         """The least-loaded target in `room` (per unit of weight), taking turns among

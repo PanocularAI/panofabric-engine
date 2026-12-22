@@ -17,7 +17,7 @@
 #
 # A connection whose request is being answered is never closed to make room, and no limit
 # of time runs on it, however long its answer streams. One that is closed gets _CLOSE_S to
-# take what it was sent.
+# take what it was sent. A request's body has limits of its own (bodies.py).
 
 from __future__ import annotations
 

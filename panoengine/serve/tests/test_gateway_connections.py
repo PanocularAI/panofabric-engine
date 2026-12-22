@@ -190,6 +190,7 @@ def test_no_limit_ends_a_request_being_answered(tls):
     """A stream that lasts, and pauses, longer than every limit of time gets through
     whole."""
     async def scenario(connect, gw, backend):
+        gw.bodies.window_s = 0.1
         backend.tick.clear()
         reader, writer = await connect()
         writer.write(STREAM)

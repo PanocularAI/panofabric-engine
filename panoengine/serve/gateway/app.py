@@ -103,8 +103,10 @@
 # the answer as relayed. DELETE /gateway/capture deletes the file; GET /gateway/usage
 # reports its state as `capture`.
 #
-# Open connections are bounded (connections.py): how many there are, and how long a
-# request's headers may take to arrive. Nothing there ends a request being answered.
+# Open connections and request bodies are bounded (connections.py, bodies.py): how many
+# connections are open, how long a request's headers and body may take to arrive, and how
+# many bytes of bodies are held in memory at once. Nothing there ends a request that is
+# being answered.
 #
 # Model lists (keys.py): a key held to models may use those of them this endpoint serves
 # (its served name and its adapters, rewrite.py). On every POST it forwards, a request
@@ -134,6 +136,7 @@ import ssl
 import time
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 
@@ -142,10 +145,18 @@ from aiohttp import web
 from yarl import URL
 
 from panoengine.serve.gateway.answers import AnswerCheck, offered_tools, tally
+from panoengine.serve.gateway.bodies import (
+    BODY_MEMORY,
+    MAX_BODY,
+    READ_BUFFER,
+    Body,
+    BodyMemory,
+    BodyRefused,
+)
 from panoengine.serve.gateway.capture import Capture, Record, capture_push
 from panoengine.serve.gateway.connections import Connections, Runner
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
-from panoengine.serve.gateway.disagg import SPLIT_PATHS, Prefill
+from panoengine.serve.gateway.disagg import SPLIT_PATHS, TRANSFER, Prefill, prefill_request
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
 from panoengine.serve.gateway.images import refused_part
@@ -387,7 +398,8 @@ _THREAD_BODY = 1024 * 1024
 # The one thread big bodies are checked in, one after another: not asyncio's default
 # pool, which DNS lookups (aiohttp's resolver) use too, and several checks at once would
 # only fight over the GIL and stall the loop longer. Its thread starts on first use. A
-# check that started runs to its end even if its client hangs up.
+# check that started runs to its end even if its client hangs up. Big bodies are parsed
+# one at a time too (Gateway._one_big), so that one parsed copy is held at a time.
 _CHECKS = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-image-check")
 
 
@@ -449,7 +461,7 @@ class _Upstream:
     """What one client request sends to whichever target serves it."""
 
     headers: dict[str, str]
-    body: bytes
+    body: Body
     counts: Counts | None   # None when the request is not metered
     strip: Strip   # the stream usage asked for on the client's behalf
     path: str   # the route: whether its answer is timed (see latency.py)
@@ -459,8 +471,9 @@ class _Upstream:
     # the large model, as does a whole answer that fails `check` (see _held).
     to_small: bool = False
     check: Callable[[bytes], bool] | None = None
-    # The request as sent, when it is prefilled elsewhere first (disagg.py).
-    split: dict | None = None
+    # Whether it is prefilled elsewhere first (disagg.py); its body is a JSON object as
+    # compact_json writes it, then.
+    split: bool = False
     # Its trace capture, when its answer may be captured (capture.py).
     record: Record | None = None
     # The models a model list answer is cut to: a GET /v1/models from a key held to models,
@@ -646,7 +659,7 @@ class Gateway:
                  small_targets: list[str] | None = None, small_max_bytes: int = 0,
                  prefill_targets: list[str] | None = None,
                  capture_dir: str | None = None,
-                 max_connections: int = 0,
+                 max_connections: int = 0, body_memory: int = BODY_MEMORY,
                  clock: Callable[[], float] = time.monotonic):
         if not targets:
             raise ValueError("gateway needs at least one target")
@@ -718,9 +731,11 @@ class Gateway:
             self.capabilities = (*self.capabilities, "pd-split")
         # Trace capture (capture.py): unavailable without a directory, off until pushed.
         self.capture = Capture(capture_dir)
-        # What clients may hold open (connections.py).
+        # What clients may hold open (connections.py) and in memory (bodies.py).
         self.max_connections = max(0, max_connections)   # 0: see connection_cap
         self.connections = Connections(self.connection_cap)
+        self.bodies = BodyMemory(body_memory)
+        self._one_big = asyncio.Lock()   # see _CHECKS
 
     # The fleet's state and routing, as callers of the gateway reach them.
 
@@ -853,7 +868,18 @@ class Gateway:
         # the base model: its body, which may name an adapter, is not read).
         if (refused := self._refusal(entry)) is not None:
             return self._refused(self._counts(request, entry, self.served_name), refused)
-        return await self._serve(request, entry, await request.read(), backend_id)
+        # Shared by key, or by address where there are no keys.
+        held = Body(self.bodies, entry.key_id or f"address {request.remote}")
+        try:
+            await self.bodies.read(request, held)
+            return await self._serve(request, entry, held, backend_id)
+        except BodyRefused as refusal:
+            if entry.rpm_limit is not None and refusal.status == 503:
+                self.rate.refund(entry.key_id)   # refused before any work: no request spent
+            return self._refused(self._counts(request, entry, self.served_name),
+                                 self._body_refused(refusal))
+        finally:
+            held.drop()
 
     def _meter_id(self, request: web.Request, entry: KeyEntry) -> str | None:
         """The key id `request` is metered under. The control plane's own chats are the
@@ -866,12 +892,13 @@ class Gateway:
         meter_id = self._meter_id(request, entry)
         return None if meter_id is None else self.meter.counts(meter_id, model)
 
-    async def _serve(self, request: web.Request, entry: KeyEntry, body: bytes,
+    async def _serve(self, request: web.Request, entry: KeyEntry, held: Body,
                      backend_id: str) -> web.StreamResponse:
-        """The answer to a request whose key may send it and whose `body` is in. From the
-        pick below until _forward counts the request in flight there must be no await, or
-        a burst of requests would all pass the in-flight cap before any of them took its
-        slot."""
+        """The answer to a request whose key may send it and whose body, `held`, is in.
+        From the pick below until _forward counts the request in flight there must be no
+        await, or a burst of requests would all pass the in-flight cap before any of them
+        took its slot."""
+        body = held.data
         meter_id, counts_for = self._meter_id(request, entry), partial(
             self._counts, request, entry)
         if request.path in DECISION_ROUTES and len(body) > _DECISION_BODY_LIMIT:
@@ -882,24 +909,26 @@ class Gateway:
         # (_THREAD_BODY): still before the pick.
         parsed, part = None, None
         if request.method == "POST":
-            try:
-                if entry.models is None:
-                    parsed, repeated = parse_json(body), False
-                elif len(body) > _THREAD_BODY:   # see _THREAD_BODY
-                    parsed, repeated = await asyncio.get_running_loop().run_in_executor(
-                        _CHECKS, _parse_naming_model, body)
-                else:
-                    parsed, repeated = _parse_naming_model(body)
-            except ValueError:
-                return self._refused(counts_for(self.served_name), self._unreadable())
-            # Never metered: no usage row for a model the key may not use.
-            if entry.models is not None and (refused := self._model_refusal(
-                    entry.models, request.path, parsed, repeated)) is not None:
-                return self._refused(None, refused)
-            media = request.path not in POOLING_ROUTES
-            check = partial(refused_part, parsed, media=media)
-            part = (await asyncio.get_running_loop().run_in_executor(_CHECKS, check)
-                    if len(body) > _THREAD_BODY else check())
+            big = len(body) > _THREAD_BODY   # see _THREAD_BODY
+            async with self._one_big if big else nullcontext():
+                try:
+                    if entry.models is None:
+                        parsed, repeated = parse_json(body), False
+                    elif big:
+                        parsed, repeated = await asyncio.get_running_loop().run_in_executor(
+                            _CHECKS, _parse_naming_model, body)
+                    else:
+                        parsed, repeated = _parse_naming_model(body)
+                except ValueError:
+                    return self._refused(counts_for(self.served_name), self._unreadable())
+                # Never metered: no usage row for a model the key may not use.
+                if entry.models is not None and (refused := self._model_refusal(
+                        entry.models, request.path, parsed, repeated)) is not None:
+                    return self._refused(None, refused)
+                media = request.path not in POOLING_ROUTES
+                check = partial(refused_part, parsed, media=media)
+                part = (await asyncio.get_running_loop().run_in_executor(_CHECKS, check)
+                        if big else check())
         req = parsed if scheduled(request.method, request.path) else None
         model = self.rewrites.metered_model(req, self.served_name)
         counts = counts_for(model)
@@ -938,24 +967,33 @@ class Gateway:
                 self.meter.saw_session(meter_id, model, seen)
         prices = (self.prices.for_tier(entry.tier)
                   if self.prices is not None and counts is not None else None)
-        split = None
+        split = False
         if self.prefill is not None and request.method == "POST" \
                 and request.path in SPLIT_PATHS:
             sent = parse_json(body)   # what goes out, rewrites and usage asked for included
-            split = sent if isinstance(sent, dict) else None
-        upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), body,
+            if split := isinstance(sent, dict) and bool(sent):
+                # The transfer parameters are the gateway's to set (see _forward).
+                body = compact_json({k: v for k, v in sent.items() if k != TRANSFER})
+        held.set(body)
+        upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), held,
                              counts, strip, request.path, prices,
                              offered_tools(request.path, req), split=split, record=record,
                              models=self._served_of(entry.models)
                              if entry.models is not None and request.path == _MODELS
                              else None)
+        route = self._model_route(request, req, held.size)
+        # Freed before the next big body is parsed (see _CHECKS), as nothing awaited since
+        # this one was. A "checked" answer still needs the tools the request offered.
+        req = ({k: req.get(k) for k in ("tools", "tool_choice")} if route == "checked"
+               else None)
+        body = parsed = check = edited = sent = None
         try:
-            if (route := self._model_route(request, req, len(body))) is not None:
+            if route is not None:
                 answered = await self._on_small(request, upstream, route, req,
                                                 session=session, cap=cap)
                 if answered is not None:
                     return answered
-            target = self.fleet.pick(session, prefix=prefix, cap=cap, size=len(body))
+            target = self.fleet.pick(session, prefix=prefix, cap=cap, size=held.size)
             if target is None:
                 return self._overloaded(entry, counts)
             with self.fleet.keyed(prefix):   # entered with no await since the pick
@@ -987,7 +1025,7 @@ class Gateway:
         in its X-Model-Route header."""
         small = self.small
         target = None if small is None or route == "large" else small.pick(
-            session, cap=cap, size=len(up.body))
+            session, cap=cap, size=up.body.size)
         if small is None or target is None:
             self.routes.large += 1
             request["model_route"] = "large"
@@ -996,7 +1034,9 @@ class Gateway:
         up = replace(up, to_small=True)
         if route == "checked" and isinstance(req, dict):
             up = replace(up, check=lambda body: calls_a_tool(req, body))
+        up.body.keep = True   # the large model may need it after the small one had it
         answer = await self._forward(request, target, up, retries_left=1, fleet=small)
+        up.body.keep = False
         if isinstance(answer, _Failed):
             self.routes.escalated += 1
             request["model_route"] = "escalated"
@@ -1080,6 +1120,15 @@ class Gateway:
             {"error": {"message": "The request body is not valid JSON, or is nested "
                                   "too deeply to read.",
                        "type": "invalid_request_error"}}, status=400)
+
+    def _body_refused(self, refusal: BodyRefused) -> web.Response:
+        """The answer for a request whose body was not read whole (bodies.py)."""
+        busy = refusal.status == 503
+        return web.json_response(
+            {"error": {"message": refusal.message,
+                       "type": "server_error" if busy else "invalid_request_error"}},
+            status=refusal.status,
+            headers={"Retry-After": str(_RETRY_AFTER_S)} if busy else None)
 
     def _keeps_no_responses(self) -> web.Response:
         """The 400 for a Responses request naming an earlier response: the replicas keep
@@ -1189,8 +1238,10 @@ class Gateway:
                                        retries_left=_MAX_RETRIES + 1 - len(tried))
             if not isinstance(resp, _Failed):
                 return resp
-            # Picked only now: the fleet may have filled up while that attempt ran.
-            nxt = self.fleet.pick(session, exclude=frozenset(tried), cap=cap)
+            # Picked only now: the fleet may have filled up while that attempt ran. A
+            # body dropped meanwhile (bodies.py) can't be sent again.
+            nxt = (None if upstream.body.dropped
+                   else self.fleet.pick(session, exclude=frozenset(tried), cap=cap))
             if nxt is None:   # nothing left to try: relay that failure as it came
                 if counts is not None:
                     counts.errors += 1
@@ -1212,21 +1263,22 @@ class Gateway:
         query = request.rel_url.raw_query_string
         url = URL(f"{target}{request.path}{'?' if query else ''}{query}", encoded=True)
         counts = up.counts
-        flight = fleet.begin(target, len(up.body))
+        flight = fleet.begin(target, up.body.size)
+        up.body.hold()
         resp: web.StreamResponse | None = None
         try:
             async with flight.deadline:
                 # Listed only while its deadline is live: Fleet._end_requests moves it.
                 fleet.track(target, flight)
-                body = up.body
+                end = b""
                 # A split prefills on the large model's prefill servers: never the small's.
-                if up.split is not None and self.prefill is not None and fleet is self.fleet:
-                    params = await self.prefill.handoff(self._http(), up.path, up.headers,
-                                                        up.split, self.read_timeout_s)
-                    if params is not None:
-                        body = compact_json({**up.split, "kv_transfer_params": params})
+                if up.split and self.prefill is not None and fleet is self.fleet:
+                    params = await self._prefilled(up, self.prefill)
+                    if params is not None:   # one more member of the body's object
+                        end = b"," + compact_json({TRANSFER: params})[1:]
+                more, body = up.body.outgoing(end)
                 async with self._http().request(
-                    request.method, url, headers=up.headers, data=body,
+                    request.method, url, headers={**up.headers, **more}, data=body,
                     allow_redirects=False,
                     # sock_read: between two bytes, so only a backend that sends
                     # nothing at all for that long times out. connect: DNS and TCP
@@ -1310,6 +1362,17 @@ class Gateway:
             return web.json_response({"error": self._unavailable(target)}, status=502)
         finally:
             fleet.end(target, flight)
+
+    async def _prefilled(self, up: _Upstream, prefill: Prefill) -> dict | None:
+        """The transfer parameters a prefill server answers `up`'s request with, None when
+        it is to be served whole. The prefill server's copy of the body is counted too."""
+        copy = Body(self.bodies, up.body.owner)
+        copy.set(compact_json(prefill_request(parse_json(up.body.data))))
+        try:
+            return await prefill.handoff(self._http(), up.path, up.headers, copy,
+                                         self.read_timeout_s)
+        finally:
+            copy.drop()
 
     def _unavailable(self, target: str) -> str:
         return f"replica {self.replica_label(target)} unavailable"
@@ -1399,6 +1462,8 @@ class Gateway:
             "max_inflight_per_target": self.max_inflight,
             "connections": {"open": len(self.connections), "max": self.connection_cap(),
                             "closed": dict(self.connections.closed)},
+            "bodies": {"held_bytes": self.bodies.held, "max_bytes": self.bodies.limit,
+                       "refused": dict(self.bodies.refused)},
             "model_routing": self._routing_report(),
             **({"prefill": self.prefill.report()} if self.prefill is not None else {}),
         })
@@ -1505,7 +1570,9 @@ class Gateway:
                     f'panofabric_gateway_rejected_total{{reason="bad_request"}} '
                     f"{self.num_bad_request}",
                     f'panofabric_gateway_rejected_total{{reason="model"}} '
-                    f"{self.num_model_refused}"),
+                    f"{self.num_model_refused}",
+                    *(f'panofabric_gateway_rejected_total{{reason="{r}"}} {n}'
+                      for r, n in self.bodies.refused.items())),
             *single("panofabric_gateway_connections", "gauge", "Client connections open.",
                     f"panofabric_gateway_connections {len(self.connections)}"),
             *single("panofabric_gateway_connections_closed_total", "counter",
@@ -1514,6 +1581,9 @@ class Gateway:
                     "header_timeout, header_size.",
                     *(f'panofabric_gateway_connections_closed_total{{reason="{r}"}} {n}'
                       for r, n in self.connections.closed.items())),
+            *single("panofabric_gateway_body_bytes", "gauge",
+                    "Bytes of request bodies counted against the gateway's memory for them.",
+                    f"panofabric_gateway_body_bytes {self.bodies.held}"),
             *single("panofabric_gateway_draining", "gauge",
                     "Replicas taking no new requests while their last ones finish.",
                     "panofabric_gateway_draining "
@@ -1648,7 +1718,7 @@ class Gateway:
         return web.json_response({"ok": True})
 
     def app(self) -> web.Application:
-        app = web.Application(client_max_size=64 * 1024 * 1024,
+        app = web.Application(client_max_size=MAX_BODY,
                               middlewares=[self.connections.middleware])
         app.add_routes([
             web.get("/health", self.handle_public_health),
@@ -1703,7 +1773,7 @@ def app_runner(gw: Gateway) -> web.AppRunner:
     leaves the handler running by default, and a non-streaming request would keep its
     backend generating (and its in-flight slot) for an answer no one reads."""
     return Runner(gw.app(), gw.connections, gw.tls.listening if gw.tls else None,
-                  handler_cancellation=True)
+                  handler_cancellation=True, read_bufsize=READ_BUFFER)
 
 
 async def bind(host: str, port: int, gw: Gateway) -> web.AppRunner:

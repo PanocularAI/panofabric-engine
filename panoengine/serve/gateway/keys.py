@@ -32,7 +32,8 @@
 #
 # At once: a key pushed with `inflight_limit` N may have N requests in progress here, a
 # request being one from its headers to its answer's end; one more gets 429. Like the
-# rate limit, both count in THIS gateway only.
+# rate limit, both count in THIS gateway only. What a key without limits may take of a
+# full endpoint is in app.py (fair shares).
 #
 # Blocked keys: a key pushed with `"blocked": "<reason>"` gets 402 on every
 # request, before its rate limit is consulted, and never reaches a backend. The

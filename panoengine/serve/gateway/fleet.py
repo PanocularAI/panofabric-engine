@@ -406,6 +406,12 @@ class Fleet:
                 or [t for t in pool if self.healthy[t]] or pool)
         return [t for t in pool if not cap or self.inflight[t] < cap]
 
+    def slots(self, cap: int) -> tuple[int, int]:
+        """(free, in all): the requests the targets pick() would choose from may take now,
+        at most `cap` in flight each."""
+        pool = self._room(frozenset(), 0)
+        return sum(max(0, cap - self.inflight[t]) for t in pool), cap * len(pool)
+
     # ------------------------ requests in flight ------------------------ #
 
     def begin(self, target: str, size: int = 0) -> InFlight:

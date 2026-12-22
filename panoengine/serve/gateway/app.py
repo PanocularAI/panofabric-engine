@@ -61,6 +61,15 @@
 # queueing without bound (admin READS are exempt, so the dashboard still sees a
 # saturated fleet; playground chats are not).
 #
+# Fair shares: with an in-flight cap, the keys that asked for an answer in the last
+# SHARING_S share the fleet's slots (see _over_share). While the others ask for little, a
+# key may use all but the last eighth; those go to the keys that hold less than their even
+# share, and so do the slots that free up then, so a busy key shrinks to its share as
+# others ask. A key past its share gets 429 + Retry-After. A key that is alone in asking
+# has every slot, and so have an open endpoint's callers together, who can't be told
+# apart (nor can plaintext keys). This orders who gets IN: a replica then runs what it has
+# in its own order.
+#
 # Latency: each successful answer is timed per replica, streamed and non-streamed
 # apart (latency.py), for /gateway/health and /metrics. Goodput: each timed answer
 # that reports its tokens is judged against a first-token and a per-token target
@@ -134,7 +143,7 @@ import resource
 import secrets
 import ssl
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -371,6 +380,10 @@ _RETRY_STATUSES = frozenset({502, 503})
 # timeout or a dropped connection could run a completion twice.
 _CONNECT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 _RETRY_AFTER_S = 1
+# The part of the fleet's slots kept for keys below their share, and how long after its
+# last request a key counts among those that share them (see _over_share).
+_KEPT_SLOTS = 8
+SHARING_S = 600.0
 _SCRAPE_TIMEOUT_S = 2.0
 # The cap on open connections when none is set: room for every request admission lets in
 # flight, plus some for connections between requests, and at least MIN_CONNECTIONS.
@@ -692,8 +705,12 @@ class Gateway:
         self.meter = UsageMeter()
         self.rate = KeyRateLimiter(clock)
         self.tokens = KeyTokenLimiter(clock)
-        # Requests in progress per key id, from their headers to their answer's end.
+        # Per key id: requests in progress, from their headers to their answer's end, and
+        # those of them that hold one of the fleet's slots.
         self.key_inflight: Counter[str] = Counter()
+        self.key_slots: Counter[str] = Counter()
+        # When each key last asked for an answer, the longest ago first.
+        self.key_asked: OrderedDict[str, float] = OrderedDict()
         self.num_requests = 0
         self.num_rejected = 0
         self.num_retries = 0
@@ -704,6 +721,7 @@ class Gateway:
         self.num_model_refused = 0
         self.num_key_inflight = 0
         self.num_key_tokens = 0
+        self.num_over_share = 0
         # Admission: requests in flight per target before the gateway answers
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
@@ -896,6 +914,28 @@ class Gateway:
             {"error": {"message": message, "type": "rate_limit_error"}}, status=429,
             headers={"Retry-After": str(retry_after_s)})
 
+    def _asks(self, key_id: str) -> None:
+        """`key_id` asked for an answer now: it shares the slots for SHARING_S."""
+        now = self._clock()
+        self.key_asked[key_id] = now
+        self.key_asked.move_to_end(key_id)
+        while next(iter(self.key_asked.values())) < now - SHARING_S:
+            self.key_asked.popitem(last=False)
+
+    def _over_share(self, key_id: str, cap: int) -> bool:
+        """Whether a request of `key_id` must leave the fleet's last free slots, at `cap`
+        per target, to other keys: when no more than an eighth are free and the key holds
+        its even share of them all. They are shared between the keys that hold some and
+        one more, at most as many as asked lately (see the module comment)."""
+        if not cap or len(self.key_asked) < 2:
+            return False
+        free, slots = self.fleet.slots(cap)
+        if free > max(1, slots // _KEPT_SLOTS):
+            return False
+        mine = self.key_slots[key_id]
+        keys = min(len(self.key_slots) + (not mine) + 1, len(self.key_asked))
+        return mine >= max(1, slots // keys)
+
     # ---------------------------- proxying ---------------------------- #
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
@@ -918,10 +958,12 @@ class Gateway:
         # Counted like a capacity 429 in _serve: in requests_total and the meter (under
         # the base model: its body, which may name an adapter, is not read).
         limits = [self._inflight_limited]
-        if scheduled(request.method, request.path):
+        if runs := scheduled(request.method, request.path):
             limits.append(self._tokens_limited)
         if (refused := self._refusal(entry, *limits)) is not None:
             return self._refused(self._counts(request, entry, self.served_name), refused)
+        if runs:
+            self._asks(entry.key_id)
         # Shared by key, or by address where there are no keys.
         held = Body(self.bodies, entry.key_id or f"address {request.remote}")
         try:
@@ -1052,10 +1094,16 @@ class Gateway:
                                                 session=session, cap=cap)
                 if answered is not None:
                     return answered
+            if self._over_share(entry.key_id, cap):
+                self.num_over_share += 1
+                return self._no_slot(entry, counts, self._limited(
+                    "This endpoint is full, and this key has its share of it in use; "
+                    "retry shortly."))
             target = self.fleet.pick(session, prefix=prefix, cap=cap, size=held.size)
             if target is None:
                 return self._overloaded(entry, counts)
-            with self.fleet.keyed(prefix):   # entered with no await since the pick
+            # Entered with no await since the pick.
+            with counted(self.key_slots, entry.key_id), self.fleet.keyed(prefix):
                 return await self._with_retries(request, target, upstream,
                                                 session=session, cap=cap)
         finally:
@@ -1258,16 +1306,21 @@ class Gateway:
                        "type": "invalid_request_error"}}, status=413)
 
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
-        """The 429 for a request every replica is too full to take (it is already
-        counted as a request)."""
+        """The 429 for a request every replica is too full to take."""
         self.num_overloaded += 1
+        return self._no_slot(entry, counts, web.json_response(
+            {"error": "every replica is at capacity; retry shortly"},
+            status=429, headers={"Retry-After": str(_RETRY_AFTER_S)}))
+
+    def _no_slot(self, entry: KeyEntry, counts: Counts | None,
+                 response: web.Response) -> web.Response:
+        """`response`, for a request that got no slot (it is already counted as a
+        request)."""
         if entry.rpm_limit is not None:
             self.rate.refund(entry.key_id)   # refused before any work: no request spent
         if counts is not None:
             counts.errors += 1
-        return web.json_response(
-            {"error": "every replica is at capacity; retry shortly"},
-            status=429, headers={"Retry-After": str(_RETRY_AFTER_S)})
+        return response
 
     def _upstream_headers(self, request: web.Request, backend_id: str,
                           tier: str | None) -> dict[str, str]:
@@ -1525,6 +1578,7 @@ class Gateway:
             "rate_limited": self.num_rate_limited,
             "key_inflight_limited": self.num_key_inflight,
             "key_tokens_limited": self.num_key_tokens,
+            "over_share": self.num_over_share,
             "max_inflight_per_target": self.max_inflight,
             "connections": {"open": len(self.connections), "max": self.connection_cap(),
                             "closed": dict(self.connections.closed)},
@@ -1641,6 +1695,8 @@ class Gateway:
                     f"{self.num_key_inflight}",
                     f'panofabric_gateway_rejected_total{{reason="key_tokens"}} '
                     f"{self.num_key_tokens}",
+                    f'panofabric_gateway_rejected_total{{reason="over_share"}} '
+                    f"{self.num_over_share}",
                     *(f'panofabric_gateway_rejected_total{{reason="{r}"}} {n}'
                       for r, n in self.bodies.refused.items())),
             *single("panofabric_gateway_connections", "gauge", "Client connections open.",

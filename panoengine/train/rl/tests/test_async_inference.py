@@ -12,7 +12,6 @@
 import asyncio
 import itertools
 import os
-import pickle
 import socket
 import subprocess
 import tempfile
@@ -27,7 +26,6 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 import panoengine.decentralized.relay as relay_mod
-import panoengine.decentralized.rollout_queue as rollout_queue_mod
 import panoengine.train.rl.worker as worker_mod
 from panoengine.decentralized.relay import (
     BackgroundPublisher,
@@ -46,7 +44,9 @@ from panoengine.decentralized.rollout_queue import (
     RolloutQueuePushClient,
     RolloutQueueServer,
 )
+from panoengine.decentralized.wire_format import WireFormatError
 from panoengine.train.rl.replicas import AsyncInferenceReplica
+from panoengine.train.rl.rollout_format import encode
 from panoengine.train.rl.worker import AsyncInferenceWorker
 
 
@@ -451,7 +451,7 @@ def test_rollout_queue_wire_protocol_and_client_robustness():
     """push/pop round trip over the wire; a push to a full queue WAITS until a
     pop makes room (backpressure: the worker slows to the trainer's pace
     instead of piling up rollouts that go stale); malformed metadata gets 400
-    without crashing the server, and an unreadable payload is dropped by pop()
+    without crashing the server, and a truncated payload is dropped by pop()
     rather than raised; and send() reports failure as False rather than
     raising -- a dead queue endpoint must not take the worker down."""
 
@@ -483,9 +483,9 @@ def test_rollout_queue_wire_protocol_and_client_robustness():
             ok_headers = {WORKER_ID_HEADER: "1", VERSION_HEADER: "9"}
             async with aiohttp.ClientSession() as session:
                 for headers, payload in (
-                    ({}, pickle.dumps(["g"])),  # no metadata
-                    ({WORKER_ID_HEADER: "1"}, pickle.dumps(["g"])),  # no version
-                    ({WORKER_ID_HEADER: "x", VERSION_HEADER: "9"}, pickle.dumps(["g"])),
+                    ({}, encode(["g"])),  # no metadata
+                    ({WORKER_ID_HEADER: "1"}, encode(["g"])),  # no version
+                    ({WORKER_ID_HEADER: "x", VERSION_HEADER: "9"}, encode(["g"])),
                     (ok_headers, b""),  # empty payload
                 ):
                     async with session.post(
@@ -494,10 +494,10 @@ def test_rollout_queue_wire_protocol_and_client_robustness():
                         assert resp.status == 400
                 assert server.num_received == 2  # nothing malformed was enqueued
 
-                # The server stores payloads unread, so a garbage one is
-                # accepted -- and pop() drops it instead of raising.
+                # The server reads only a payload's format, so one that ends
+                # early is accepted -- and pop() drops it instead of raising.
                 async with session.post(
-                    f"{base_url}/rollouts", data=b"not a pickle", headers=ok_headers
+                    f"{base_url}/rollouts", data=encode(["g"])[:-3], headers=ok_headers
                 ) as resp:
                     assert resp.status == 204
             assert await popper.pop() is None
@@ -508,34 +508,37 @@ def test_rollout_queue_wire_protocol_and_client_robustness():
     asyncio.run(scenario())
 
 
-def test_rollout_queue_server_never_unpickles(monkeypatch):
-    """Regression: the server unpickled every push to read worker_id/version,
-    which imports the payload's classes -- torchtitan.rl, hence vLLM -- so a
-    queue on a CPU-only box 500'd every push. Payloads must pass through the
-    server as opaque bytes; only the pop client unpickles."""
-
-    def no_unpickling(*args, **kwargs):
-        raise AssertionError("the rollout queue server must not unpickle payloads")
+def test_a_worker_of_another_version_is_named_on_both_ends(monkeypatch):
+    """Two engine versions can meet in one run. The queue refuses a batch in another
+    format: that worker stops with an error naming both formats, and so does the
+    trainer once it happens three times in a row -- it must not wait for its stall
+    timeout and then blame dead workers."""
 
     async def scenario():
         server, test_server, base_url = await _start_rollout_queue()
         try:
-            await RolloutQueuePushClient(base_url).send(4, 11, [{"tokens": [1, 2]}])
-            monkeypatch.setattr(rollout_queue_mod.pickle, "loads", no_unpickling)
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    f"{base_url}/rollouts",
-                    data=pickle.dumps([{"tokens": [3]}]),
-                    headers={WORKER_ID_HEADER: "5", VERSION_HEADER: "12"},
-                ) as resp:
-                    assert resp.status == 204
-            queued = list(server.queue._queue)
-            assert [(w, v) for w, v, _ in queued] == [(4, 11), (5, 12)]
-            assert all(isinstance(p, bytes) for _, _, p in queued)
-            monkeypatch.undo()
+            pusher = RolloutQueuePushClient(base_url)
             popper = RolloutQueuePopClient(base_url)
-            assert await popper.pop() == (4, 11, [{"tokens": [1, 2]}])
-            assert await popper.pop() == (5, 12, [{"tokens": [3]}])
+            other = encode(["g"]).replace(b"rollouts/1", b"rollouts/2", 1)
+            monkeypatch.setattr("panoengine.train.rl.rollout_format.encode", lambda g: other)
+            both = r"'panoengine-rollouts/1'.*'panoengine-rollouts/2'"
+            for _ in range(2):
+                with pytest.raises(WireFormatError, match=both):
+                    await pusher.send(4, 11, ["g"])
+            monkeypatch.undo()
+            assert await pusher.send(5, 11, ["g"]) is True
+            assert await popper.pop() is None
+            assert await popper.pop() is None
+            assert await popper.pop() == (5, 11, ["g"])  # a good batch ends the run of bad ones
+            assert server.num_received == server.num_popped == 1
+
+            server.queue.put_nowait((4, 11, other))  # as from a queue that does not check
+            assert await popper.pop() is None
+            for _ in range(2):
+                server.queue.put_nowait((4, 11, "the rollout queue refused ..."))
+            assert await popper.pop() is None
+            with pytest.raises(RuntimeError, match="in a row .* the rollout queue refused"):
+                await popper.pop()
         finally:
             await test_server.close()
 
@@ -560,14 +563,15 @@ def test_pop_raises_once_batches_stay_unreadable():
                         assert resp.status == 204
 
                 popper = RolloutQueuePopClient(base_url, max_unreadable_in_a_row=3)
-                for payload in (b"junk", b"junk", pickle.dumps(["g"])):
+                junk = encode(["g"])[:-3]
+                for payload in (junk, junk, encode(["g"])):
                     await push(payload)
                 assert await popper.pop() is None
                 assert await popper.pop() is None
                 assert await popper.pop() == (2, 7, ["g"])  # resets the run
 
                 for _ in range(3):
-                    await push(b"junk")
+                    await push(junk)
                 assert await popper.pop() is None
                 assert await popper.pop() is None
                 with pytest.raises(RuntimeError, match="3 rollout batches in a row"):

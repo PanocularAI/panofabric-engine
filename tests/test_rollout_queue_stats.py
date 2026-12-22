@@ -9,6 +9,7 @@ import aiohttp
 from aiohttp.test_utils import TestServer
 
 from panoengine.decentralized.rollout_queue import (
+    ROLLOUT_FORMAT,
     VERSION_HEADER,
     WORKER_ID_HEADER,
     RolloutQueueServer,
@@ -22,6 +23,7 @@ def test_stats_counts_pushes_rejections_and_pops():
         await test_server.start_server()
         base = f"http://{test_server.host}:{test_server.port}"
         headers = {WORKER_ID_HEADER: "0", VERSION_HEADER: "1"}
+        payload = f'{{"format": "{ROLLOUT_FORMAT}"}}'.encode()
         try:
             async with aiohttp.ClientSession() as session:
                 async def stats():
@@ -33,7 +35,7 @@ def test_stats_counts_pushes_rejections_and_pops():
                                          "rejected": 0, "popped": 0}
                 codes = []
                 for _ in range(3):   # the third push finds the queue full
-                    async with session.post(f"{base}/rollouts", data=b"x",
+                    async with session.post(f"{base}/rollouts", data=payload,
                                             headers=headers) as resp:
                         codes.append(resp.status)
                 assert codes == [204, 204, 503]

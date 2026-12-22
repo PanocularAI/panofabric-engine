@@ -84,17 +84,17 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # whatever stable torch the engine install pulled in (cf. Makefile `install-torch`).
 # TORCH_VERSION (e.g. 2.14.0.dev20260804) pins the exact nightly for reproducible
 # rebuilds — and for derived images that must layer wheels matched to this exact
-# torch build on top without reinstalling it. Unset = newest nightly (old behavior).
-# A pinned nightly is installed by its wheel URL: the index stops listing a build a few
-# weeks after publishing it, though the file stays (scripts/pf_nightly_wheel.sh).
-ARG TORCH_VERSION=
+# torch build on top without reinstalling it. It has no default: the pin lives in the
+# Makefile, and docker/build-engine-image.sh passes it. Installed by its wheel URL: the
+# index stops listing a build a few weeks after publishing it, though the file stays
+# (scripts/pf_nightly_wheel.sh).
+ARG TORCH_VERSION
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=scripts/pf_nightly_wheel.sh,target=/tmp/pf_nightly_wheel.sh \
-    set -eu; index="${PYTORCH_BASE_URL}/${CUDA_TAG}"; torch_spec=torch; \
-    if [ -n "${TORCH_VERSION}" ]; then \
-      torch_spec="torch @ $(sh /tmp/pf_nightly_wheel.sh "$index" torch "${TORCH_VERSION}" \
-        "${VIRTUAL_ENV}/bin/python")"; \
-    fi; \
+    set -eu; : "${TORCH_VERSION:?no TORCH_VERSION: build with docker/build-engine-image.sh, which passes the pin}"; \
+    index="${PYTORCH_BASE_URL}/${CUDA_TAG}"; \
+    torch_spec="torch @ $(sh /tmp/pf_nightly_wheel.sh "$index" torch "${TORCH_VERSION}" \
+      "${VIRTUAL_ENV}/bin/python")"; \
     uv pip install --pre "$torch_spec" --index-url "$index" --force-reinstall
 
 # ---------------------------------------------------------------------------
@@ -226,17 +226,15 @@ COPY --from=uv /uv /usr/local/bin/uv
 # >=1.45.1, so it is a constraint here and on the RL layer, not an override. vLLM also
 # brings tilelang, removed as torchtitan's RL CI does (attn-gym provides the
 # linear-attention kernels).
-ARG TORCH_VERSION=
+ARG TORCH_VERSION
 ARG TORCHVISION_VERSION
 ARG VLLM_VERSION
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=scripts/pf_nightly_wheel.sh,target=/tmp/pf_nightly_wheel.sh \
     --mount=type=bind,source=scripts/pf_patch_vllm.py,target=/tmp/pf_patch_vllm.py \
-    set -eu; py="${VIRTUAL_ENV}/bin/python"; index="${PYTORCH_BASE_URL}/${CUDA_TAG}"; \
-    torch_spec=torch; \
-    if [ -n "${TORCH_VERSION}" ]; then \
-      torch_spec="torch @ $(sh /tmp/pf_nightly_wheel.sh "$index" torch "${TORCH_VERSION}" "$py")"; \
-    fi; \
+    set -eu; : "${TORCH_VERSION:?no TORCH_VERSION: build with docker/build-engine-image.sh, which passes the pin}"; \
+    py="${VIRTUAL_ENV}/bin/python"; index="${PYTORCH_BASE_URL}/${CUDA_TAG}"; \
+    torch_spec="torch @ $(sh /tmp/pf_nightly_wheel.sh "$index" torch "${TORCH_VERSION}" "$py")"; \
     torchvision_spec="torchvision @ $(sh /tmp/pf_nightly_wheel.sh "$index" torchvision "${TORCHVISION_VERSION}" "$py" py3-none)"; \
     printf '%s\n' "$torch_spec" "$torchvision_spec" \
       'torchaudio; sys_platform == "never"' 'torchcodec; sys_platform == "never"' \

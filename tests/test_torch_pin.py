@@ -166,6 +166,24 @@ def test_an_env_whose_torch_was_replaced_is_neither_saved_nor_reused(node, tmp_p
 
 
 # ------------------------------------------------------------------ the image
+def test_the_image_build_refuses_to_pick_a_torch_itself(tmp_path):
+    """Both stages that install torch, run without a TORCH_VERSION."""
+    dockerfile = (REPO / "docker/engine.Dockerfile").read_text()
+    steps = [s for s in re.findall(r"^RUN ((?:.*\\\n)*.*)$", dockerfile, re.M)
+             if "TORCH_VERSION" in s]
+    assert len(steps) == 2
+    calls = tmp_path / "installs"
+    _script(tmp_path / "uv", f'echo "$*" >> {calls}')
+    for step in steps:
+        body = re.sub(r"--mount=\S+ \\\n", "", step)
+        proc = subprocess.run(["sh", "-c", body], capture_output=True, text=True, cwd=tmp_path,
+                              env={"PATH": f"{tmp_path}:/usr/bin:/bin", "VIRTUAL_ENV": "/none",
+                                   "PYTORCH_BASE_URL": "https://index", "CUDA_TAG": "cu132"})
+        assert proc.returncode != 0
+        assert "no TORCH_VERSION" in proc.stderr
+    assert not calls.exists()
+
+
 @pytest.mark.parametrize(("cuda_tag", "pin"), [
     ("cu132", "TORCH_VERSION"), ("rocm7.2", "ROCM_TORCH_VERSION")])
 def test_the_image_is_built_with_the_makefiles_pin(tmp_path, cuda_tag, pin):

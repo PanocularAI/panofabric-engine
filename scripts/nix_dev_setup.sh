@@ -53,14 +53,15 @@ torchft_url=${torchft_pin#git+}
 torchft_url=${torchft_url%@*}
 torchft_ref=${torchft_pin##*@}
 
-# RL runtime pins: these exist ONLY in the Makefile (pyproject.toml deliberately leaves
+# Torch and RL runtime pins: these exist ONLY in the Makefile (pyproject.toml deliberately leaves
 # torch/vllm undeclared there -- see its "serve" extra comment), so there is nowhere else
-# to read them from. Parsed out of the Makefile's own `RL_* ?= ...`/`TORCH_VERSION ?= ...`
+# to read them from. Parsed out of the Makefile's own `RL_* ?= ...`/`TORCH_VERSION := ...`
 # lines as plain text -- `make` itself is never invoked.
 mk_var() { # $1 = variable name
-	sed -n "s/^$1[[:space:]]*?=[[:space:]]*//p" "$repo/Makefile" | head -1
+	sed -n "s/^$1[[:space:]]*[?:]=[[:space:]]*//p" "$repo/Makefile" | head -1
 }
 TORCH_VERSION=$(mk_var TORCH_VERSION)
+ROCM_TORCH_VERSION=$(mk_var ROCM_TORCH_VERSION)
 RL_TORCHMONARCH_VERSION=$(mk_var RL_TORCHMONARCH_VERSION)
 RL_TORCHSTORE_SHA=$(mk_var RL_TORCHSTORE_SHA)
 RL_NIXL_VERSION=$(mk_var RL_NIXL_VERSION)
@@ -88,8 +89,16 @@ backend=$(sh "$repo/scripts/pf_backend.sh")
 src_fp=$(sh "$repo/scripts/pf_env_fp.sh" --source)
 fp=$(printf '%s:%s:rl%s:devforks%s' "$src_fp" "$backend" "$pf_rl" "$pf_dev_forks" | sha256sum | cut -c1-16)
 stamp="$venv/.nix-dev-setup-stamp"
-verify='import torch,torchtitan,torchft'
+case "$backend" in
+cu132 | cpu) torch=$TORCH_VERSION ;;
+rocm7.2) torch=$ROCM_TORCH_VERSION ;;
+*) die "unknown backend $backend" ;;
+esac
+verify='import sys,torch,torchtitan,torchft'
 [ "$pf_rl" = "1" ] && verify="$verify,vllm"
+# The Makefile's CHECK_TORCH, which says why.
+verify="$verify; torch.__version__.split('+')[0] == '$torch' or sys.exit('torch ' +
+torch.__version__ + ' is installed, not the pinned $torch: a package installed after it replaced it')"
 
 if [ "${PF_NIX_SETUP_FORCE:-0}" != "1" ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$fp" ] &&
 	[ -x "$venv/bin/python" ] && "$venv/bin/python" -c "$verify" 2>/dev/null; then
@@ -116,21 +125,11 @@ uv_pip() {
 
 # --- torch (LAST relative to the project's own deps, matching install-torch's own
 # comment: an unconstrained resolve can pull a stable torch over this backend-matched
-# nightly). When PF_RL=1 on cu132, pin to the exact nightly date the RL pins below were
-# resolved against (cf. docker/engine.Dockerfile's TORCH_VERSION handling) instead of
-# whatever the day's unpinned nightly happens to be. --------------------------
-case "$backend" in
-cu132 | rocm7.2 | cpu) index_url="https://download.pytorch.org/whl/nightly/$backend" ;;
-*) die "unknown backend $backend" ;;
-esac
-if [ "$pf_rl" = "1" ] && [ "$backend" = "cu132" ]; then
-	# By wheel URL: the nightly index no longer lists a pin this old.
-	torch_spec="torch @ $(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" torch \
-		"$TORCH_VERSION" "$venv/bin/python")"
-else
-	torch_spec="torch"
-fi
-log "installing $torch_spec from $index_url"
+# nightly). By wheel URL: the nightly index no longer lists an older pin. ------
+index_url="https://download.pytorch.org/whl/nightly/$backend"
+torch_spec="torch @ $(sh "$repo/scripts/pf_nightly_wheel.sh" "$index_url" torch \
+	"$torch" "$venv/bin/python")"
+log "installing $torch_spec"
 uv_pip --pre "$torch_spec" --index-url "$index_url" --force-reinstall
 
 # --- forks: clone as siblings if absent, same "never touch an existing clone" rule as

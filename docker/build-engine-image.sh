@@ -26,7 +26,7 @@
 #   ./docker/build-engine-image.sh                 # both tags; <cuda>-<shas>[-dirty]-<image id>[-train]
 #   TARGETS=train ./docker/build-engine-image.sh   # just the training-only tag
 #   PUSH=1 ./docker/build-engine-image.sh          # also push (run `docker login` first)
-#   CUDA_TAG=rocm7.0 CUDA_VERSION=13.0.3 ./docker/build-engine-image.sh
+#   TARGETS=train CUDA_TAG=rocm7.2 ./docker/build-engine-image.sh   # AMD: training only
 #   ./docker/build-engine-image.sh --no-cache      # extra args pass through to `docker build`
 #
 # Override via env: REGISTRY, IMAGE_NAME, TARGETS, CUDA_TAG, CUDA_VERSION,
@@ -49,7 +49,7 @@ CUDA_VERSION="${CUDA_VERSION:-13.0.3}"        # nvidia/cuda base: the oldest CUD
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
 PROTOC_VERSION="${PROTOC_VERSION:-32.0}"
 PYTORCH_BASE_URL="${PYTORCH_BASE_URL:-https://download.pytorch.org/whl/nightly}"
-TORCH_VERSION="${TORCH_VERSION:-}"            # exact nightly pin; default: the Makefile's TORCH_VERSION
+TORCH_VERSION="${TORCH_VERSION:-}"            # exact nightly; default: the Makefile's pin for CUDA_TAG
 
 PUSH="${PUSH:-0}"
 EXTRA_BUILD_ARGS=("$@")   # e.g. --no-cache, --progress=plain
@@ -115,14 +115,16 @@ trap 'rm -f "$IID_FILE"' EXIT
 # `make install-rl` (the imageless path) and this image MUST agree, and they used to be
 # two hand-synced copies in two repos. Parsed rather than duplicated so a bump lands in
 # one place.
-mk_var() {  # <NAME> -> the Makefile's `NAME ?= value`
+mk_var() {  # <NAME> -> the Makefile's `NAME ?= value` or `NAME := value`
   local v
-  v="$(sed -nE "s/^$1[[:space:]]*\\?=[[:space:]]*(.*)\$/\\1/p" Makefile | head -1)"
+  v="$(sed -nE "s/^$1[[:space:]]*[?:]=[[:space:]]*(.*)\$/\\1/p" Makefile | head -1)"
   [[ -n "$v" ]] || { echo "ERROR: $1 not found in Makefile" >&2; exit 1; }
   echo "$v"
 }
 # The torch nightly the RL pins were resolved with (the Makefile's install-rl).
-TORCH_VERSION="${TORCH_VERSION:-$(mk_var TORCH_VERSION)}"
+torch_pin=TORCH_VERSION
+[[ "$CUDA_TAG" != rocm* ]] || torch_pin=ROCM_TORCH_VERSION
+TORCH_VERSION="${TORCH_VERSION:-$(mk_var "$torch_pin")}"
 RL_ARGS=(
   --build-arg TORCHVISION_VERSION="$(mk_var RL_TORCHVISION_VERSION)"
   --build-arg VLLM_VERSION="$(mk_var RL_VLLM_VERSION)"

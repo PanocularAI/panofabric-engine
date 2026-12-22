@@ -49,10 +49,11 @@ Make sure that you pull all submodules using `--recursive` flag.
 ```
 
 3. Installing PyTorch:
-You need to install the correct version of PyTorch nightly according to your hardware. On Nvidia GPUs the engine requires the **CUDA 13** wheels:
+The engine needs a PyTorch nightly. This installs the one that the Makefile pins for the hardware it finds (Nvidia, AMD or CPU), so machines set up at different times get the same version:
 ```bash
-    uv pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/cu132 --force-reinstall
+    make install-torch
 ```
+On Nvidia GPUs these are the **CUDA 13** wheels.
 
 The older `cu128`/`cu129` indexes will NOT work: torchtitan calls
 `create_block_mask(separate_full_blocks=...)`, added in torch 2.13, and PyTorch stopped
@@ -60,11 +61,7 @@ publishing CUDA 12 wheels before that (cu128 caps at 2.11 stable / 2.12.0.dev202
 CUDA 13 wheels need an r580+ driver. On an older driver (datacenter GPUs only), install
 NVIDIA's forward-compat package (`conda install -c nvidia cuda-compat`) and put its lib
 dir on `LD_LIBRARY_PATH` before starting training — on PanoFabric, set it once per cluster
-under compute page → Slurm settings → Worker environment. For AMD GPUs use the rocm
-backend instead:
-```bash
-    uv pip install --pre torch --index-url https://download.pytorch.org/whl/nightly/rocm7.0 --force-reinstall
-```
+under compute page → Slurm settings → Worker environment.
 
 4. Installing torchtitan and torchft dependencies:
 ```bash

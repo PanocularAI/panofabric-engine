@@ -17,14 +17,25 @@ TORCHFT_URL    ?= https://github.com/PanocularAI/torchft.git
 TORCHTITAN_REF ?= b8927b0d2145714d529bcf418d9969bce570d218
 TORCHFT_REF    ?= 716bff9584a9e0613dd07f1837a63a9f2e3583b4
 
-# RL builds (PF_RL=1) pin torch to the nightly vLLM was built against (TORCH_VERSION,
-# below), installed by its wheel URL: the nightly index stops listing a build a few weeks
-# after publishing it, though the file stays (scripts/pf_nightly_wheel.sh). Unpinned,
-# install-torch would pull the NEWEST nightly and install-rl then downgrade it to vLLM's
-# pin: a wasted ~2.5 GB download and thousands of deleted/re-created files on the shared
-# FS, every env build. TORCH_SPEC is the unpinned (PF_RL!=1) spec.
-TORCH_SPEC ?= torch
+# The torch nightly of every env, so that two nodes set up weeks apart run the same one.
+# docker/build-engine-image.sh and scripts/nix_dev_setup.sh read it from here too. The RL
+# pins below were resolved with it: bump them together. Installed by its wheel URL: the
+# nightly index stops listing a build a few weeks after publishing it, though the file
+# stays (scripts/pf_nightly_wheel.sh). `:=`, not `?=`: a TORCH_VERSION that happens to be set
+# on one machine must not change it. `make <target> TORCH_VERSION=...` does.
+TORCH_VERSION := 2.17.0.dev20261207
+# The last nightly PyTorch published for ROCm 7.2.
+ROCM_TORCH_VERSION := 2.15.0.dev20260827
 PYTORCH_BASE_URL ?= https://download.pytorch.org/whl/nightly
+# Shell, for a recipe that has $$backend (scripts/pf_backend.sh): its pin, as $$torch.
+SET_TORCH = case "$$backend" in \
+	cu132|cpu) torch="$(TORCH_VERSION)" ;; \
+	rocm7.2) torch="$(ROCM_TORCH_VERSION)" ;; \
+	*) echo "[make] unknown backend $$backend" >&2; exit 1 ;; esac
+# Python, for the finished env: stops unless torch is still $$torch. A package installed after
+# it that needs a release (torch>=2.17) makes uv replace the nightly, without an error.
+CHECK_TORCH = import sys, torch; torch.__version__.split('+')[0] == '$$torch' or \
+	sys.exit('torch ' + torch.__version__ + ' is installed, not the pinned $$torch: a package installed after it replaced it')
 
 PROTOC_VERSION ?= 32.0
 PROTOC_ZIP ?= protoc-$(PROTOC_VERSION)-linux-x86_64.zip
@@ -53,6 +64,7 @@ VENV ?= .venv
 all: setup-env sync-project install-torch install-torchtt-ft install-rclone
 	@if [ "$${PF_RL:-0}" = "1" ]; then $(MAKE) install-rl; \
 	else echo "[all] PF_RL!=1; skipping the RL runtime"; fi
+	@backend=$$(sh scripts/pf_backend.sh); $(SET_TORCH); $(VENV)/bin/python -c "$(CHECK_TORCH)"
 
 # $HOME/.cargo/bin is on PATH so the torchft maturin build finds cargo/rustc after a
 # user-local rustup install (this was missing before — a latent no-root bug).
@@ -119,26 +131,17 @@ sync-project:
 # via the command-line VENV) targets `make all`'s ./.venv or build-into's staging venv.
 install-torch: export VIRTUAL_ENV := $(abspath $(VENV))
 install-torch:
-	@backend=$$(sh scripts/pf_backend.sh); \
-	case "$$backend" in \
-		cu132|rocm7.2|cpu) \
-			index_url="$(PYTORCH_BASE_URL)/$$backend"; \
-			;; \
-		*) \
-			echo "[make install-torch] Unknown backend $$backend" >&2; \
-			exit 1; \
-			;; \
-	esac; \
-	spec='$(TORCH_SPEC)'; \
-	if [ "$${PF_RL:-0}" = "1" ]; then \
-		spec="torch @ $$(sh scripts/pf_nightly_wheel.sh "$$index_url" torch $(TORCH_VERSION) \
-			"$$VIRTUAL_ENV/bin/python")" || exit 1; \
-	fi; \
-	echo "[make install-torch] Backend: $$backend"; \
-	echo "[make install-torch] Index URL: $$index_url"; \
-	set -x; \
-	$(UV_PIP_CMD) --pre "$$spec" --index-url "$$index_url" --force-reinstall
-# NO trailing `set +x`: it was the recipe's LAST command, so its 0 exit status MASKED a
+	@backend=$$(sh scripts/pf_backend.sh); $(SET_TORCH); \
+	index_url="$(PYTORCH_BASE_URL)/$$backend"; \
+	wheel=$$(sh scripts/pf_nightly_wheel.sh "$$index_url" torch "$$torch" \
+		"$$VIRTUAL_ENV/bin/python") || exit 1; \
+	echo "[make install-torch] torch $$torch for $$backend: $$wheel"; \
+	$(UV_PIP_CMD) --pre "torch @ $$wheel" --index-url "$$index_url" --force-reinstall || { rc=$$?; \
+		[ $$rc -eq 127 ] || echo "[make install-torch] could not install torch $$torch for" \
+			"$$backend, and no other version in its place. The error is above: HTTP 403 usually means" \
+			"that PyTorch no longer serves this build, so update panofabric-engine." >&2; \
+		exit $$rc; }
+# A failed install must fail the recipe. Its last command used to be `set +x`, which MASKED a
 # failed torch install and the build marched on. The next target then resolved
 # torchdata's `torch` dep off PyPI and installed a STABLE CUDA torch over the backend-
 # matched one — a silently wrong env, published under a valid-looking cache fingerprint.
@@ -216,8 +219,7 @@ install-torchtt-ft: forks
 #     torchtitan's verifiers bridge, which targets 0.4.1).
 #   - opentelemetry-sdk stays below 1.46 for torchft (install-torchtt-ft says why); vLLM
 #     needs >=1.45.1, so the cap is a constraint on every RL install, not an override.
-# Resolved together 2026-12-08 from the pytorch cu132 nightly index.
-TORCH_VERSION ?= 2.17.0.dev20261207
+# Resolved together with TORCH_VERSION (above) 2026-12-08 from the pytorch cu132 nightly index.
 RL_TORCHVISION_VERSION ?= 0.30.0.dev20261207
 RL_VLLM_VERSION ?= 0.34.0
 RL_TORCHMONARCH_VERSION ?= 0.8.1
@@ -321,21 +323,22 @@ ensure:
 	     esac;; esac; \
 	export UV_PYTHON_INSTALL_DIR="$$root/uv-python"; \
 	export UV_CACHE_DIR="$$root/uv-cache/$$(hostname)"; \
-	backend=$$(sh scripts/pf_backend.sh); \
+	backend=$$(sh scripts/pf_backend.sh); $(SET_TORCH); \
 	verify='import torch,torchtitan,torchft'; \
 	case "$${PF_RL:-0}" in 1) verify="$$verify,vllm,torchstore";; esac; \
+	verify="$$verify; $(CHECK_TORCH)"; \
 	src=$$(PF_FORK_PINS="torchtitan=$(TORCHTITAN_REF) torchft=$(TORCHFT_REF)" \
 	  sh scripts/pf_env_fp.sh --source); \
 	[ -n "$$src" ] || { echo "[ensure] no fingerprint; per-run make all"; exec $(MAKE) all; }; \
 	fp=$$(printf '%s:%s:rl%s' "$$src" "$$backend" "$${PF_RL:-0}" | sha256sum | cut -c1-16); \
-	env="$$root/env-$$fp"; \
+	env="$$root/env-torch$$torch-$$fp"; \
 	restore() { rm -rf .venv; ln -s "$$env/.venv" .venv; \
 	            mkdir -p "$(LOCAL_BIN)"; [ -x "$$env/uv" ] && ln -sf "$$env/uv" "$(LOCAL_BIN)/uv" || true; }; \
 	if [ -f "$$env/.stamp" ] && "$$env/.venv/bin/python" -c "$$verify" 2>/dev/null; then \
-	  echo "[ensure] HIT $$fp backend=$$backend"; restore; exit 0; fi; \
+	  echo "[ensure] HIT $$fp backend=$$backend torch=$$torch"; restore; exit 0; fi; \
 	stale=""; [ -e "$$env" ] && { stale=1; echo "[ensure] existing $$fp is unusable; rebuilding"; }; \
 	tmp="$$root/.build.$$fp.$$$$.$$(hostname)"; rm -rf "$$tmp"; mkdir -p "$$tmp"; \
-	echo "[ensure] MISS $$fp backend=$$backend; building"; \
+	echo "[ensure] MISS $$fp backend=$$backend torch=$$torch; building"; \
 	$(MAKE) build-into VENV="$$tmp/.venv"; \
 	cp -f "$(UV)" "$$tmp/uv" 2>/dev/null || true; \
 	"$(UV)" pip freeze --python "$$tmp/.venv/bin/python" > "$$tmp/freeze.txt" 2>/dev/null || true; \
@@ -379,7 +382,7 @@ gc-env-cache:
 	exit 0
 
 show-backend:
-	@make --no-print-directory -s install-torch UV_PIP_CMD="echo Would run: uv pip install" TORCH_SPEC="$(TORCH_SPEC)"
+	@backend=$$(sh scripts/pf_backend.sh); $(SET_TORCH); echo "$$backend: torch $$torch"
 
 clean-protoc-zip:
 	rm -f $(PROTOC_ZIP)

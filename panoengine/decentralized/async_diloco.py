@@ -45,6 +45,19 @@ logger: logging.Logger = logging.getLogger(__name__)
 _MAX_HEADER_BYTES: int = 1 << 16
 
 
+class _BoundHTTPServer(_IPv6HTTPServer):
+    """_IPv6HTTPServer on a given host too: that class opens an IPv6 socket wherever
+    the machine has one, and an IPv4 address (127.0.0.1) can't be bound to it."""
+
+    def __init__(self, address: Tuple[str, int], handler: Any) -> None:
+        host, port = address
+        if host:
+            self.address_family = socket.getaddrinfo(
+                host, port, type=socket.SOCK_STREAM
+            )[0][0]
+        super().__init__(address, handler)
+
+
 def _full_value(p: torch.Tensor) -> torch.Tensor:
     """The parameter's value as ONE whole tensor.
 
@@ -869,7 +882,7 @@ class AsyncDiLoCoServer:
             def log_message(self, fmt: str, *args: Any) -> None:
                 pass  # suppress default access-log noise
 
-        self._server = _IPv6HTTPServer((bind_host, port), _Handler)
+        self._server = _BoundHTTPServer((bind_host, port), _Handler)
         self._server.daemon_threads = True
         threading.Thread(
             target=self._server.serve_forever, daemon=True

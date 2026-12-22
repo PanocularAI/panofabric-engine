@@ -94,6 +94,7 @@ def build_server(
     lr: float = 0.7,
     momentum: float = 0.9,
     nesterov_period: int = 2,
+    host: str = "",
     port: int = 0,
     rho: float | None = None,
     dylu_H: int = 0,
@@ -169,6 +170,7 @@ def build_server(
     return server_cls(
         model,
         outer,
+        bind_host=host,
         port=port,
         dylu_H=dylu_H,
         grace_period=grace_period,
@@ -746,6 +748,14 @@ def main() -> None:
         default=2,
         help="diloco only: pushes between momentum corrections (>= #workers)",
     )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default="",
+        help="address to listen on, e.g. 127.0.0.1 (default: every interface). "
+        "Workers are told $TORCHFT_PS_ADVERTISE_HOST or this machine's hostname, "
+        "not this address",
+    )
     parser.add_argument("--port", type=int, default=29520, help="HeLoCo /sync port")
     parser.add_argument(
         "--rho",
@@ -848,6 +858,7 @@ def main() -> None:
         lr=args.lr,
         momentum=args.momentum,
         nesterov_period=args.nesterov_period,
+        host=args.host,
         port=args.port,
         rho=args.rho,
         dylu_H=args.dylu_H,

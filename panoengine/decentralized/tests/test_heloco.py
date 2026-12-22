@@ -5,6 +5,9 @@
 # and build_server's outer-method dispatch.
 
 import os
+import urllib.error
+import urllib.request
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -157,6 +160,37 @@ def test_build_server_selects_outer_method(monkeypatch):
 
     with pytest.raises(ValueError, match="unknown outer_method"):
         build_server(nn.Linear(2, 2), outer_method="bogus")
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0", ""])
+def test_the_parameter_server_listens_on_the_host_it_is_given(monkeypatch, host):
+    """--host 127.0.0.1 is reachable on that address alone (127.0.0.2 stands for the
+    machine's other addresses); without --host it listens on all of them."""
+    started = {}
+
+    def build(model, **kwargs):
+        started["server"] = build_server(model, **kwargs)
+        raise KeyboardInterrupt  # up: leave main() here
+
+    replica = SimpleNamespace(model=None, hf_assets_path="")
+    monkeypatch.setattr("panoengine.train.cli.EngineConfigLoader.load", lambda self, a: replica)
+    monkeypatch.setattr(server_mod, "build_global_model", lambda *a: nn.Linear(2, 2))
+    monkeypatch.setattr(server_mod, "build_server", build)
+    argv = ["ps", "--config", "x", "--port", "0", *(["--host", host] if host else [])]
+    monkeypatch.setattr("sys.argv", argv)
+    with pytest.raises(KeyboardInterrupt):
+        server_mod.main()
+    server = started["server"]
+    try:
+        for address in ("127.0.0.1", "127.0.0.2"):
+            url = f"http://{address}:{server._port()}/status"
+            if host == "127.0.0.1" and address != host:
+                with pytest.raises(urllib.error.URLError, match="refused"):
+                    urllib.request.urlopen(url, timeout=5)
+            else:
+                assert urllib.request.urlopen(url, timeout=5).status == 200
+    finally:
+        server.shutdown()
 
 
 def test_a_restarted_server_resumes_from_its_checkpoint(tmp_path):

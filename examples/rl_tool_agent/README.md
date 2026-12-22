@@ -57,6 +57,51 @@ Budget: `SEQ_LEN` bounds the whole conversation (prompt, tool schemas, every tur
 and tool result). Raise it with the turn count, and the generator's
 `sampling.max_tokens` with the length of one reply.
 
+## How your rewards run
+
+Reward code (`@vf.reward` and `@vf.metric` methods, or the `RewardFn`s of a `Rubric`)
+runs in a process of its own beside each rollout worker. A reward that raises, never
+returns, eats memory or crashes costs its rollout the reward; the run goes on. Each
+window's log line says how many rollouts had no computed reward. If no reward can be
+computed for 10 minutes, the run ends and says why.
+
+What such a rollout gets instead, when the rubric sets no `error_reward`:
+
+- **The reward raised, or its process crashed:** the mean of its group. Its advantage is 0,
+  so it teaches nothing. (A Verifiers reward that raises scores 0.)
+- **The reward took too long or too much memory:** 0. The answer may well be the cause.
+
+| Setting | Default | |
+|---|---|---|
+| `rewards.timeout_s` | 120 | Longest one reward may take. The log shows where a stopped one was. A Verifiers task that sets a scoring limit is held to that one. |
+| `rewards.memory_gb` | 16 | Most memory for all rewards of one rollout worker and the programs they start. |
+| `rewards.env` | none | Environment variables your rewards need. |
+| `rewards.in_process` | off | Run rewards inside the rollout worker, without limits, as earlier versions did. |
+
+Set them as flags (`--rewards.timeout_s=30`) or in your preset (`cfg.rewards.timeout_s = 30`).
+
+- **Secrets.** Rewards do not get the run's environment variables, only ordinary ones such
+  as `PATH`. Name what a judge needs: `cfg.rewards.env = ["JUDGE_API_KEY"]`. Code that
+  reads a variable with a default (`os.environ.get("X", "...")`) gets the default, without
+  an error.
+- **Waiting.** Time a reward waits in a queue of its own counts against its limit: for a
+  semaphore, or for a free thread of `asyncio.to_thread`.
+- **GPU.** Rewards see none. For a reward model, name one that neither the trainer nor a
+  generator uses: `cfg.rewards.env = ["CUDA_VISIBLE_DEVICES=7"]`.
+- **State.** What a reward keeps between calls stays, until the process is replaced: after a
+  crash, a limit that it cannot be freed from, or three rewards in a row that took too long.
+  A reward must be able to start again, and may run twice for one rollout.
+- **Changes to the rollout.** A reward can add log entries and metrics (`Mean`, `Max`,
+  `Min`, `Sum`, `Std`, `SummaryStats`, `NoReduce`); a Verifiers reward `trace.info`,
+  metrics and `trace.drop`. Other changes, and objects shared with your agent
+  loop through a module, stay on their side.
+- **What is not contained.** Your agent loop, tools, environments and datasets run in the
+  run's own processes. So do Verifiers rewards that take the episode's `runtime` when that
+  is Docker or another sandbox (the log says so once). Rewards run as the same user: they
+  can use the network and read that user's files, so keep credentials files off the machine
+  if a reward runs code the model wrote. `sudo`, and a sandbox that mounts file systems
+  (bubblewrap), need `rewards.in_process`.
+
 ## Strategies
 
 `config_registry.py` defines the single-island (`rl_solo_*`), colocated multi-island

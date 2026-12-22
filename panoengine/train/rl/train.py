@@ -35,6 +35,7 @@ import sys
 from torchtitan.observability.logging import init_logger
 
 from panoengine.train.cli import EngineConfigLoader
+from panoengine.train.rl.rewards import contain_rewards
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,8 @@ _ENV_OVERRIDES = {
 
 def load_config(env_overrides: dict) -> object:
     """The run's config: the preset plus its flags (EngineConfigLoader), then
-    the launch plumbing from ``env_overrides``' environment variables."""
+    the launch plumbing from ``env_overrides``' environment variables. Its own
+    reward code is set up to run in a reward process (rewards.py)."""
     config = EngineConfigLoader().load()
     for field, (env_names, cast) in env_overrides.items():
         if not hasattr(config, field):
@@ -63,6 +65,7 @@ def load_config(env_overrides: dict) -> object:
             if os.environ.get(env_name):
                 setattr(config, field, cast(os.environ[env_name]))
                 break
+    contain_rewards(config)
     return config
 
 

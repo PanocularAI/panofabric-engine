@@ -259,7 +259,7 @@ class _Connection(asyncio.Protocol):
             self._chunks, rest = request.content, bytearray()
         else:
             self._left = max(0, (size or 0) - len(rest))
-            rest = rest[size or 0:]
+            rest = rest[size or 0:].lstrip(b"\r\n")  # a blank line is no request
         self._next, self._ahead = rest, len(rest)
 
     def ended(self) -> None:

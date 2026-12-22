@@ -159,12 +159,14 @@ def test_headers_begun_right_behind_a_request_are_due_once_it_is_answered(whole)
     _gateway(scenario)
 
 
-def test_a_blank_line_after_an_answer_is_no_request():
+@pytest.mark.parametrize("together", [True, False], ids=["one-write", "after"])
+def test_a_blank_line_behind_a_request_is_no_request(together):
     async def scenario(connect, gw, backend):
         reader, writer = await connect()
-        writer.write(PING)
+        writer.write(PING + b"\r\n" if together else PING)
         assert await _answered(reader) == 200
-        writer.write(b"\r\n")
+        if not together:
+            writer.write(b"\r\n")
         await asyncio.sleep(2 * HEAD_S)
         writer.write(PING)
         assert await _answered(reader) == 200

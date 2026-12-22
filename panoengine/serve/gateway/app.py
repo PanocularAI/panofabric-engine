@@ -134,6 +134,7 @@ import resource
 import secrets
 import ssl
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -157,7 +158,7 @@ from panoengine.serve.gateway.capture import Capture, Record, capture_push
 from panoengine.serve.gateway.connections import Connections, Runner
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
 from panoengine.serve.gateway.disagg import SPLIT_PATHS, TRANSFER, Prefill, prefill_request
-from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy
+from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy, counted
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
 from panoengine.serve.gateway.images import refused_part
 from panoengine.serve.gateway.keys import (
@@ -166,6 +167,9 @@ from panoengine.serve.gateway.keys import (
     KeyEntry,
     KeyRateLimiter,
     KeyRing,
+    KeyTokenLimiter,
+    answer_text,
+    prompt_text,
 )
 from panoengine.serve.gateway.latency import Kind, Slo, answer_kind
 from panoengine.serve.gateway.model_routing import (
@@ -270,7 +274,9 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "key-models",
                 # replicas whose guard can switch keys are `switchable`, and with
                 # earlier gateways' keys are keyed before they are routed to (fleet.py)
-                "upstream-key-switch")
+                "upstream-key-switch",
+                # a pushed key may have an `inflight_limit` and a `tpm_limit` (keys.py)
+                "key-limits")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.
@@ -474,6 +480,9 @@ class _Upstream:
     # Whether it is prefilled elsewhere first (disagg.py); its body is a JSON object as
     # compact_json writes it, then.
     split: bool = False
+    # Told the bytes of text sent when the answer ends without the usage it would have
+    # reported: for a key held to tokens a minute (keys.py).
+    unreported: Callable[[int], None] | None = None
     # Its trace capture, when its answer may be captured (capture.py).
     record: Record | None = None
     # The models a model list answer is cut to: a GET /v1/models from a key held to models,
@@ -497,21 +506,24 @@ class _Failed:
 async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                         counts: Counts, *, strip: Strip, prices: Prices | None,
                         check: AnswerCheck | None,
-                        record: Record | None = None) -> dict | None:
+                        record: Record | None = None,
+                        unreported: Callable[[int], None] | None = None) -> dict | None:
     """An event stream to the client, its usage record picked up on the way (and
     priced, with `prices`), and its events shown to `check` (and `record`, which needs
-    `check`): that record, once the stream ended."""
+    `check`): that record, once the stream ended. `unreported`: see _Upstream."""
     def watch(event: bytes) -> None:
         check.event(event)
         record.event(event)
 
     sse = SseUsageFilter(strip=strip, price=prices.cost if prices else None,
                          watch=watch if record else check.event if check else None)
-    ended = False
+    ended, sent = False, 0
     try:
         async for chunk in chunks:
             if out := sse.feed(chunk):
                 await resp.write(out)
+            if unreported is not None:
+                sent += answer_text(chunk)
         if rest := sse.flush():
             await resp.write(rest)
         ended = True
@@ -530,16 +542,19 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
             counts.incomplete += 1
             if (seen := sse.running) is not None:
                 counts.add_usage(seen)
+            elif unreported is not None:
+                unreported(sent)
 
 
 async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                       counts: Counts, *, content_type: str, usage: dict | None,
                       check: AnswerCheck | None,
-                      record: Record | None = None) -> dict | None:
+                      record: Record | None = None,
+                      unreported: Callable[[int], None] | None = None) -> dict | None:
     """A whole body to the client, its usage record read from it at the end (`usage`
     when the gateway read it already, pricing the answer), and shown to `check` (and
-    `record`, which needs `check`): that record, if any."""
-    ended = False
+    `record`, which needs `check`): that record, if any. `unreported`: see _Upstream."""
+    ended, sent = False, 0
     try:
         # Only a JSON body can hold a usage record; a body over the limit is
         # dropped from the tee for good, but for its two ends (usage_from_ends).
@@ -548,6 +563,7 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
         head = tail = None
         async for chunk in chunks:
             await resp.write(chunk)
+            sent += len(chunk)
             if tail is not None:
                 tail = (tail + chunk)[-ENDS:]
             elif kept is not None:
@@ -572,6 +588,8 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
     finally:
         if not ended:   # cut off: its usage record never got through
             counts.incomplete += 1
+            if unreported is not None:   # `check`: only a generated answer is text
+                unreported(sent if check is not None else 0)
 
 
 async def _read_whole(chunks: AsyncIterator[bytes]) -> tuple[bytes, bool]:
@@ -673,6 +691,9 @@ class Gateway:
         self.served_name = served_name or "default"
         self.meter = UsageMeter()
         self.rate = KeyRateLimiter(clock)
+        self.tokens = KeyTokenLimiter(clock)
+        # Requests in progress per key id, from their headers to their answer's end.
+        self.key_inflight: Counter[str] = Counter()
         self.num_requests = 0
         self.num_rejected = 0
         self.num_retries = 0
@@ -681,6 +702,8 @@ class Gateway:
         self.num_blocked = 0
         self.num_bad_request = 0
         self.num_model_refused = 0
+        self.num_key_inflight = 0
+        self.num_key_tokens = 0
         # Admission: requests in flight per target before the gateway answers
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
@@ -808,13 +831,16 @@ class Gateway:
 
     # ----------------------- budget and rate limits ----------------------- #
 
-    def _refusal(self, entry: KeyEntry) -> web.Response | None:
-        """The answer for a key that may not send a request now, else None: blocked
-        (checked first, so a blocked key spends none of its rate limit), or over
-        its rate limit. Compared with None, never by truth value: where aiohttp's
-        StreamResponse has no __bool__, a fresh response is falsy."""
-        blocked = self._blocked(entry)
-        return blocked if blocked is not None else self._rate_limited(entry)
+    def _refusal(self, entry: KeyEntry,
+                 *limits: Callable[[KeyEntry], web.Response | None]) -> web.Response | None:
+        """The answer for a key that may not send a request now, else None: blocked, over
+        one of `limits`, or over its rate limit (checked last, so a request refused for
+        another reason spends none of it). Compared with None, never by truth value:
+        where aiohttp's StreamResponse has no __bool__, a fresh response is falsy."""
+        for check in (self._blocked, *limits, self._rate_limited):
+            if (refused := check(entry)) is not None:
+                return refused
+        return None
 
     def _blocked(self, entry: KeyEntry) -> web.Response | None:
         """A 402 when `entry`'s key is blocked; else None."""
@@ -845,6 +871,31 @@ class Gateway:
                       "a minute here; retry shortly"},
             status=429, headers={"Retry-After": str(max(1, math.ceil(wait)))})
 
+    def _inflight_limited(self, entry: KeyEntry) -> web.Response | None:
+        """A 429 when `entry`'s key has as many requests in progress here as it may."""
+        limit = entry.inflight_limit
+        if limit is None or self.key_inflight[entry.key_id] < limit:
+            return None
+        self.num_key_inflight += 1
+        return self._limited(f"This key may have at most {limit} of its requests in "
+                             "progress here at once; retry when one is answered.")
+
+    def _tokens_limited(self, entry: KeyEntry) -> web.Response | None:
+        """A 429 when `entry`'s key has used up its tokens/min here."""
+        wait = self.tokens.wait(entry.key_id, entry.tpm_limit,
+                                self.meter.tokens(entry.key_id))
+        if not wait:
+            return None
+        self.num_key_tokens += 1
+        wait = math.ceil(wait)
+        return self._limited(f"This key may use {entry.tpm_limit} tokens a minute here and "
+                             f"has none left; retry in {wait} s.", retry_after_s=wait)
+
+    def _limited(self, message: str, *, retry_after_s: int = _RETRY_AFTER_S) -> web.Response:
+        return web.json_response(
+            {"error": {"message": message, "type": "rate_limit_error"}}, status=429,
+            headers={"Retry-After": str(retry_after_s)})
+
     # ---------------------------- proxying ---------------------------- #
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
@@ -866,13 +917,17 @@ class Gateway:
                                      status=401)
         # Counted like a capacity 429 in _serve: in requests_total and the meter (under
         # the base model: its body, which may name an adapter, is not read).
-        if (refused := self._refusal(entry)) is not None:
+        limits = [self._inflight_limited]
+        if scheduled(request.method, request.path):
+            limits.append(self._tokens_limited)
+        if (refused := self._refusal(entry, *limits)) is not None:
             return self._refused(self._counts(request, entry, self.served_name), refused)
         # Shared by key, or by address where there are no keys.
         held = Body(self.bodies, entry.key_id or f"address {request.remote}")
         try:
-            await self.bodies.read(request, held)
-            return await self._serve(request, entry, held, backend_id)
+            with counted(self.key_inflight, entry.key_id):
+                await self.bodies.read(request, held)
+                return await self._serve(request, entry, held, backend_id)
         except BodyRefused as refusal:
             if entry.rpm_limit is not None and refusal.status == 503:
                 self.rate.refund(entry.key_id)   # refused before any work: no request spent
@@ -975,9 +1030,13 @@ class Gateway:
                 # The transfer parameters are the gateway's to set (see _forward).
                 body = compact_json({k: v for k, v in sent.items() if k != TRANSFER})
         held.set(body)
+        unreported = None
+        if entry.tpm_limit is not None and req is not None:
+            unreported = partial(self.tokens.estimate, entry.key_id, prompt_text(req))
         upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), held,
                              counts, strip, request.path, prices,
-                             offered_tools(request.path, req), split=split, record=record,
+                             offered_tools(request.path, req), split=split,
+                             unreported=unreported, record=record,
                              models=self._served_of(entry.models)
                              if entry.models is not None and request.path == _MODELS
                              else None)
@@ -1330,6 +1389,8 @@ class Gateway:
             # one that began counts itself (_relay_stream, _relay_body).
             if counts is not None and resp is None:
                 counts.incomplete += 1
+                if up.unreported is not None:
+                    up.unreported(0)
             raise
         except (aiohttp.ClientError, TimeoutError) as exc:
             if resp is not None and (request.transport is None
@@ -1415,11 +1476,14 @@ class Gateway:
         check = (AnswerCheck(up.path, up.tools)
                  if 200 <= upstream.status < 300 and up.path in GENERATION_ROUTES else None)
         record = up.record if check is not None else None
+        unreported = up.unreported if 200 <= upstream.status < 300 else None
         if upstream.content_type == "text/event-stream":
             return await _relay_stream(chunks, resp, counts, strip=up.strip,
-                                       prices=up.prices, check=check, record=record)
+                                       prices=up.prices, check=check, record=record,
+                                       unreported=unreported)
         return await _relay_body(chunks, resp, counts, content_type=upstream.content_type,
-                                 usage=usage, check=check, record=record)
+                                 usage=usage, check=check, record=record,
+                                 unreported=unreported)
 
     # ---------------------------- admin ------------------------------ #
 
@@ -1459,6 +1523,8 @@ class Gateway:
             "retries": self.num_retries,
             "overloaded": self.num_overloaded,
             "rate_limited": self.num_rate_limited,
+            "key_inflight_limited": self.num_key_inflight,
+            "key_tokens_limited": self.num_key_tokens,
             "max_inflight_per_target": self.max_inflight,
             "connections": {"open": len(self.connections), "max": self.connection_cap(),
                             "closed": dict(self.connections.closed)},
@@ -1571,6 +1637,10 @@ class Gateway:
                     f"{self.num_bad_request}",
                     f'panofabric_gateway_rejected_total{{reason="model"}} '
                     f"{self.num_model_refused}",
+                    f'panofabric_gateway_rejected_total{{reason="key_inflight"}} '
+                    f"{self.num_key_inflight}",
+                    f'panofabric_gateway_rejected_total{{reason="key_tokens"}} '
+                    f"{self.num_key_tokens}",
                     *(f'panofabric_gateway_rejected_total{{reason="{r}"}} {n}'
                       for r, n in self.bodies.refused.items())),
             *single("panofabric_gateway_connections", "gauge", "Client connections open.",

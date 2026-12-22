@@ -81,7 +81,7 @@ def test_shard_reassemble_round_trip_and_integrity():
     # should not dump everything into one shard.
     sizes = [len(s) for s in shards]
     assert max(sizes) < sum(sizes)  # no single shard holds everything
-    assert all(size > 0 for size in sizes)  # torch.save({}) still writes bytes
+    assert all(size > 0 for size in sizes)  # an empty shard is still a file
 
     manifest = build_manifest(version=3, shard_bytes=shards)
     assert manifest.version == 3 and manifest.num_shards == 3
@@ -95,6 +95,31 @@ def test_shard_reassemble_round_trip_and_integrity():
     pieces = list(shards)
     restored = reassemble_state_dict(pieces, manifest, consume=True)
     assert pieces == [None] * 3 and all(torch.equal(restored[n], sd[n]) for n in sd)
+
+    # Every dtype and shape a published model can hold.
+    odd = {str(dt): torch.zeros(3, 2, dtype=dt) for dt in (
+        torch.bfloat16, torch.float16, torch.float64, torch.int64, torch.bool, torch.complex64)}
+    odd |= {"scalar": torch.tensor(7), "none": torch.empty(0, 4),
+            "transposed": torch.arange(6.0).view(2, 3).T}
+    shards_odd = shard_state_dict(odd, 2)
+    restored = reassemble_state_dict(shards_odd, build_manifest(1, shards_odd))
+    for name, t in odd.items():
+        assert restored[name].dtype == t.dtype and torch.equal(restored[name], t), name
+
+    # A shard that holds less or more than its first line says.
+    whole = bytes(shards[0])
+    head = whole.split(b"\n")[0]
+    for wrong in (whole[:-1], whole + b"\0", head,
+                  whole.replace(b'"float32"', b'"load"', 1),  # not a dtype
+                  whole.replace(b'"float32"', b'"qint8"', 1),  # not one a shard holds
+                  whole.replace(b'"float32"', b"32", 1),
+                  whole.replace(b'"tensors"', b'"others"', 1),
+                  whole.replace(b'"float32", [', b'"float32", [-', 1),
+                  whole.replace(b'"float32", [', b'"float32", [0, 1%s, ' % (b"0" * 30), 1),
+                  head[:-1] + b", 1]}\n",
+                  head[: head.index(b"[")] + b"[" * 100_000 + b"\n"):
+        with pytest.raises(ValueError, match="shard"):
+            reassemble_state_dict([wrong], build_manifest(1, [wrong]))
 
     # A corrupted shard is rejected by checksum, both when verified alone and
     # at reassembly.

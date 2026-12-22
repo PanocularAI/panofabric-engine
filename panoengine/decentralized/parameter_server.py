@@ -353,7 +353,7 @@ async def _watch_and_publish(
                 model, param_names, lambda: server.status()["revision"]
             )
             checkpoint_version = snap_revision + 1
-            # Shard in a thread: torch.save of ~GB blobs would otherwise
+            # Shard in a thread: copying ~GB blobs would otherwise
             # block this loop's revision polling.
             shards = await asyncio.to_thread(shard_state_dict, state_dict, num_shards)
             manifest = build_manifest(checkpoint_version, shards)

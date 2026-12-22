@@ -12,8 +12,9 @@
 # Everything else is plain JSON. Reading a batch can only build those types.
 #
 # Each turn of a rollout holds the whole conversation up to it, so a message is written
-# once and named wherever it occurs. An array is named once: a batch takes no more
-# memory than its bytes account for.
+# once and named wherever it occurs (told by its identity: an environment that copies its
+# messages for every turn has each copy written). An array is named once: a batch takes no
+# more memory than its bytes account for.
 
 import json
 import math
@@ -136,7 +137,8 @@ class _Writer:
 
 def decode(payload: bytes) -> list:
     """The groups in ``payload``. Raises WireFormatError when it names another
-    format, and ValueError, TypeError or KeyError when its content is not valid."""
+    format, and ValueError, TypeError, KeyError or IndexError when its content is not
+    valid."""
     check_format(payload, ROLLOUT_FORMAT)
     head_end = payload.index(b"\n")
     messages_end = payload.index(b"\n", head_end + 1)

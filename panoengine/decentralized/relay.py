@@ -104,7 +104,7 @@ class CheckpointManifest:
                 shard_checksums=[str(c) for c in data["shard_checksums"]],
                 shard_sizes=[int(n) for n in data["shard_sizes"]],
             )
-        except (KeyError, TypeError) as exc:
+        except (KeyError, TypeError, OverflowError) as exc:
             raise ValueError(f"not a checkpoint manifest: {exc!r}") from exc
         if not (manifest.num_shards == len(manifest.shard_checksums)
                 == len(manifest.shard_sizes)):

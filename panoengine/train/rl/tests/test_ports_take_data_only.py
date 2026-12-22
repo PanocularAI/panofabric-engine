@@ -91,6 +91,8 @@ def test_the_relay_refuses_an_object(mark):
                 with pytest.raises(WireFormatError, match="panoengine-checkpoint"):
                     reassemble_state_dict([shard], manifest)
             assert await _post(f"{base}/publish/3/manifest", saved.getvalue()) == 400
+            endless = b'{"version": 1e999, "num_shards": 0, "shard_checksums": [], "shard_sizes": []}'
+            assert await _post(f"{base}/publish/3/manifest", endless) == 400
             assert await _post(f"{base}/publish/1/shard/0", b"short") == 415
             assert await RelayClient([base]).fetch_latest() is None
             assert not mark.exists()

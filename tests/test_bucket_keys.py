@@ -263,3 +263,20 @@ def test_saving_never_needs_a_missing_object_to_read_404(plane, tmp_path, monkey
         assert (tmp_path / "fetched" / "manifest.json").read_bytes() == b"{}"
         rclone.prune("", "step", {"manifest.json"}, keep=2)
         assert rclone.dirs("", "step") == [4, 5, 6]
+
+
+def test_a_long_call_gets_new_keys_and_the_time_they_last(plane):
+    keys = plane()
+    rclone = bucket.Rclone("pfstore:b/r", env=keys.env())
+    rclone._env()
+    assert 3290 < rclone.renew_keys() < 3300  # an hour, less five minutes
+    assert keys.calls == 2  # although the first ones were as good as new
+    keys.refuse = "restarting"
+    assert 3290 < rclone.renew_keys() < 3300  # the current ones will do
+    rclone._keys._expires = time.time() + 60
+    with pytest.raises(bucket.UploadError, match="restarting"):
+        rclone.renew_keys()
+
+
+def test_keys_that_last_set_a_call_no_limit():
+    assert bucket.Rclone("pfstore:b/r", env={}).renew_keys() == float("inf")

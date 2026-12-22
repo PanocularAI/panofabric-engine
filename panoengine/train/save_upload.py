@@ -6,6 +6,7 @@ The control plane turns this on per run through the environment (``install_from_
                         RCLONE_CONFIG_<REMOTE>_* (the bucket's endpoint and keys)
     PF_CKPT_DEST=file   the checkpoint folder is already on the destination's shared disk
     [PF_CKPT_DRAIN_S=<seconds the trainer waits for its uploads at its end, default 1800>]
+    [PF_CKPT_OPTIONAL=1]  the run can do without its saves (see below)
 
 **s3.** After each save, every rank uploads the shards it wrote itself
 (``__<rank>_*.distcp``) with rclone, on a background thread, so training goes on. Global
@@ -29,6 +30,15 @@ they are done. Each save's outcome is ONE stdout line from rank 0::
 
     PFSAVE {"replica": 0, "step": 100, "status": "ready", "size_bytes": 123, "resumable": true}
     PFSAVE {"replica": 0, "step": 100, "status": "failed", "error": "..."}
+
+**Optional saves** (``PF_CKPT_OPTIONAL=1``, for trainers only) never end the run they are
+for. A save that can't be written (a full disk, a quota) is reported failed, its files are
+removed, and training goes on. After ``MAX_FAILURES`` in a row that could not be written the
+trainer saves no more. After as many that the bucket refused it saves on local disk only, so
+an export goes on, reports each such save failed, and asks the bucket again every
+``ASK_EVERY``-th save. Saves are written while training stops (``async_mode`` is switched
+off): a failed background write would only be found by the next save, or the trainer's end.
+Without the variable a save that can't be written ends the run, as torchtitan has it.
 """
 
 from __future__ import annotations
@@ -37,6 +47,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 from collections import deque
@@ -44,8 +55,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from panoengine.bucket import (
+    DRAIN_S,
     MANIFEST,
     Rclone,
     Report,
@@ -69,6 +82,16 @@ CLAIM = ".claim"
 # default), the timeout of the collective the replica's other ranks wait in meanwhile.
 CLAIM_S = 40.0
 SHARD = re.compile(r"__(\d+)_\d+\.distcp")
+# Optional saves in a row that could not be written, or claimed, before the trainer stops
+# trying: each stops training for as long as it takes to fail.
+MAX_FAILURES = 3
+ASK_EVERY = 10
+
+# Rank 0's answer about a step: this replica's to upload, one that is or will be another's
+# (or this one's from before), or unknown, as the bucket did not say.
+Claim = Literal["ours", "taken", "failed"]
+
+
 @dataclass
 class _Job:
     step: int
@@ -133,6 +156,10 @@ class SaveUpload:
         self._cv = threading.Condition()
         self._closing = False
         self._deadline: float | None = None
+        # Optional saves in a row not written, and not claimed; the same on every rank.
+        self._unwritten = 0
+        self._unclaimed = 0
+        self._unasked = 0  # saves since the bucket that refused was last asked
         self._thread = threading.Thread(target=self._work, daemon=True, name="pf-save-upload")
         self._thread.start()
 
@@ -148,17 +175,26 @@ class SaveUpload:
 
         def save_then_keep(*, last_step: bool = False) -> bool:
             step = engine.num_completed_steps
-            to_bucket = True
+            folder = Path(checkpointer.folder) / f"step-{step}"
+            if self._unwritten >= MAX_FAILURES:
+                return False
+            claim: Claim = "ours"
             if (
                 self.uploads
                 and _owns_saves(checkpointer)
                 and checkpointer._should_save(step, last_step)
             ):
-                to_bucket = _from_rank0(self._claim(step) if self.rank == 0 else True)
-            saved = save(last_step=last_step)
-            if saved and to_bucket:
-                step = engine.num_completed_steps
-                folder = Path(checkpointer.folder) / f"step-{step}"
+                claim = self._claim_on_all_ranks(step, last_step=last_step)
+            try:
+                saved = save(last_step=last_step)
+            except _save_errors() as e:
+                if not self.settings.optional:
+                    raise
+                self._drop_unwritten(step, folder, e, claimed=claim == "ours")
+                return False
+            if saved:
+                self._unwritten = 0
+            if saved and claim == "ours":
                 # Taken now: the next save would replace it.
                 self.saved(step, folder, getattr(checkpointer, "save_future", None))
             return saved
@@ -168,7 +204,39 @@ class SaveUpload:
             prior = checkpointer.purge_exempt
             checkpointer.purge_exempt = lambda s: self.held(s) or bool(prior and prior(s))
 
-    def _claim(self, step: int) -> bool:
+    def _claim_on_all_ranks(self, step: int, *, last_step: bool) -> Claim:
+        """Rank 0's ``_claim`` of ``step``, known to every rank. For optional saves a bucket
+        that refused the last ``MAX_FAILURES`` is asked only now and then, and for the last."""
+        given_up = self._unclaimed >= MAX_FAILURES and self._unasked < ASK_EVERY - 1
+        if given_up and not last_step:
+            self._unasked += 1
+            self._fail(step, "kept on local disk only: the bucket refused the saves before it")
+            return "failed"
+        claim: Claim = _from_rank0(self._claim(step) if self.rank == 0 else "ours")
+        if self.settings.optional:
+            self._unclaimed, self._unasked = self._unclaimed + 1 if claim == "failed" else 0, 0
+            self._say_once(self._unclaimed, "claimed in the bucket", "saves locally for now")
+        return claim
+
+    def _say_once(self, failures: int, what: str, then: str) -> None:
+        if failures == MAX_FAILURES and self.rank == 0:
+            logger.error("%d saves in a row could not be %s: this run %s", failures, what, then)
+
+    def _drop_unwritten(self, step: int, folder: Path, error: BaseException, *, claimed: bool):
+        """An optional save of ``step`` that could not be written: report it, remove what
+        there is of it, and give up its claim. Every rank gets here together: DCP tells
+        all of them when one could not write."""
+        logger.error("saving step %d failed; training goes on: %s", step, error)
+        if self.rank == 0 or os.environ.get("LOCAL_RANK", "0") == "0":  # once per node
+            shutil.rmtree(folder, ignore_errors=True)
+        self._fail(step, f"the save could not be written: {_cause(error)}")
+        if claimed and self.uploads and self.rank == 0:
+            with self._cv:
+                self._unclaim.append(step)
+        self._unwritten += 1
+        self._say_once(self._unwritten, "written", "saves no more, and trains on")
+
+    def _claim(self, step: int) -> Claim:
         """Rank 0: whether this replica's save of ``step`` goes to the bucket. Only into a
         step no one has written, newer than every step there; claimed at once, so a
         replica that later reaches the same step (it lags, and owns the saves now that
@@ -188,14 +256,14 @@ class SaveUpload:
                         step,
                         there[-1],
                     )
-                    return False
+                    return "taken"
                 claim = json.dumps({"replica": self.replica}).encode()
                 self.rclone.put_bytes(claim, f"step-{step}/{CLAIM}")
-                return True
+                return "ours"
         except Exception as e:  # boundary: training goes on; this save stays local only
             logger.exception("claiming step %d in the bucket failed", step)
             self._fail(step, _cause(e))
-            return False
+            return "failed"
 
     def _drop_stale(self, step: int, there: list[int]) -> list[int]:
         """``there`` without the steps from ``step`` up that an earlier attempt of this
@@ -293,10 +361,12 @@ class SaveUpload:
             with self._cv:
                 while not self._jobs and not self._closing:
                     self._cv.wait()
-                if not self._jobs:
-                    return
-                job = self._jobs[0]
-                job.started = True
+                job = self._jobs[0] if self._jobs else None
+                if job is not None:
+                    job.started = True
+            if job is None:
+                self._release_dropped()
+                return
             try:
                 self._keep(job)
             except Exception as e:  # thread boundary: reported on the step
@@ -370,9 +440,13 @@ class SaveUpload:
     def _await_shards(self, name: str, files: dict[str, int]) -> None:
         """Wait until each of ``files`` is in the bucket at its full size: the other
         ranks upload theirs on their own. Bounded by ``drain_s`` (and by the trainer's
-        end); past it, the error names the ranks whose shards are missing."""
+        end); past it, the error names the ranks whose shards are missing. The short
+        ``drain_s`` of optional saves is for the end alone: training waits for none of this."""
         assert self.rclone is not None
-        limit = time.monotonic() + self.settings.drain_s
+        wait_s = self.settings.drain_s
+        if self.settings.optional:
+            wait_s = max(wait_s, DRAIN_S)
+        limit = time.monotonic() + wait_s
         while True:
             there = self.rclone.sizes(name)
             missing = sorted(n for n, size in files.items() if there.get(n, -1) < size)
@@ -384,7 +458,7 @@ class SaveUpload:
                 ranks = sorted({int(m.group(1)) for n in missing if (m := SHARD.fullmatch(n))})
                 raise UploadError(
                     f"the shards of rank(s) {', '.join(map(str, ranks)) or '?'} did not reach "
-                    f"the bucket within {self.settings.drain_s:.0f}s ({len(missing)} missing, "
+                    f"the bucket within {wait_s:.0f}s ({len(missing)} missing, "
                     f"e.g. {missing[0]})"
                 )
             time.sleep(self.poll_s)
@@ -432,6 +506,17 @@ def _from_rank0(value):
     return box[0]
 
 
+def _save_errors() -> tuple[type[BaseException], ...]:
+    """What a save that can't be written raises on every rank: DCP's own error, which is no
+    Exception. Any other one came up on this rank alone when there are more: they are still
+    in the save, and would wait for this one if it trained on."""
+    import torch.distributed as dist
+    from torch.distributed.checkpoint.api import CheckpointException
+
+    alone = not dist.is_initialized() or dist.get_world_size() == 1
+    return (Exception, CheckpointException) if alone else (CheckpointException,)
+
+
 def _owns_saves(checkpointer) -> bool:
     """Whether this replica writes the full saves now: with fault tolerance only the one
     whose participating rank is 0 does (TorchFTCheckpointManager); without it, always."""
@@ -456,6 +541,9 @@ def install_from_env(engine, env: Mapping[str, str] = os.environ) -> SaveUpload 
     if settings is None:
         return None
     checkpointer = getattr(engine, "checkpointer", None)
+    if settings.optional and (checkpointer is None or checkpointer.last_save_model_only):
+        logger.warning("this trainer's checkpointer can't keep the run's optional saves")
+        return None
     if checkpointer is None:
         raise ValueError("PF_CKPT_DEST needs checkpointing on (--enable_checkpoint)")
     if checkpointer.last_save_model_only:
@@ -463,6 +551,10 @@ def install_from_env(engine, env: Mapping[str, str] = os.environ) -> SaveUpload 
             "PF_CKPT_DEST needs --checkpointer.last_save_model_only=false: "
             "a model-only last save cannot be resumed"
         )
+    mode = getattr(checkpointer, "async_mode", None)
+    if settings.optional and mode is not None and mode != type(mode).DISABLED:
+        logger.info("optional saves are written while training stops, not %s", mode.value)
+        checkpointer.async_mode = type(mode).DISABLED
     replica, dp_world_size, group_size = _dp_shape(engine)
     keeper = SaveUpload(
         settings,

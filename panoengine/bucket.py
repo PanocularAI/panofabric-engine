@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -90,6 +91,19 @@ class _Keys:
                     )
             return dict(self._keys)
 
+    def renew(self) -> float:
+        """Fetch new keys for a call that may take long, whatever is left of the current
+        ones; returns how many seconds it may (KEEP_S less than they last). Refused, the
+        current ones do while they last."""
+        with self._lock:
+            try:
+                self._keys, self._expires = self._fetch()
+            except UploadError as e:
+                if self._expires - time.time() < KEEP_S:
+                    raise
+                logger.warning("%s; going on with the current bucket keys", e)
+            return self._expires - time.time() - KEEP_S
+
     def _fetch(self) -> tuple[dict[str, str], float]:
         req = urllib.request.Request(self.url, headers={"Authorization": f"Bearer {self._token}"})
         try:
@@ -129,6 +143,9 @@ class SaveSettings:
     dest: Literal["s3", "file"]
     remote: str | None = None
     drain_s: float = DRAIN_S
+    optional: bool = False
+    """The run can do without its saves: no failure of one may end it. For trainers only; a
+    parameter server's saves never end its run, and one it starts from is never optional."""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> SaveSettings | None:
@@ -146,7 +163,7 @@ class SaveSettings:
             raise ValueError("PF_CKPT_DRAIN_S must be a number of seconds") from None
         if not drain_s > 0:
             raise ValueError("PF_CKPT_DRAIN_S must be more than 0")
-        return cls(dest, remote, drain_s)
+        return cls(dest, remote, drain_s, env.get("PF_CKPT_OPTIONAL") == "1")
 
 
 def _rclone_binary() -> str:
@@ -182,6 +199,11 @@ class Rclone:
             yield
         finally:
             self._local.until = None
+
+    def renew_keys(self) -> float:
+        """Before a long call: new keys if they are short-lived. How many seconds the call
+        may take with them (keys that last: any)."""
+        return math.inf if self._keys is None else self._keys.renew()
 
     def path(self, rel: str) -> str:
         return f"{self.remote}/{rel}" if rel else self.remote

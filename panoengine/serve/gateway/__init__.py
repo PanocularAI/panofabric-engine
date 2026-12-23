@@ -6,6 +6,8 @@
 # (see cli.py). Modules, by concern:
 #   app.py            the aiohttp app: request handling, forwarding, admin routes
 #   keys.py           who may call: key set by digest, pseudo-keys, rate limits
+#   connections.py    client connections: how many are open, how long without a request
+#   bodies.py         request bodies: how slowly one may arrive, how many are in memory
 #   fleet.py          where requests go: targets, health, draining, picking
 #   fleet_metrics.py  the fleet's merged Prometheus metrics
 #   latency.py        how long each replica takes to answer, streamed and whole apart

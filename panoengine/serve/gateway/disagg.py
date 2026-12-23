@@ -28,11 +28,13 @@ from collections.abc import Callable, Mapping
 
 import aiohttp
 
+from panoengine.serve.gateway.bodies import Body
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet
 
 logger = logging.getLogger(__name__)
 
 SPLIT_PATHS = frozenset({"/v1/chat/completions", "/v1/completions"})
+TRANSFER = "kv_transfer_params"
 
 # What a prefill request asks of the prefill server (vLLM's NixlConnector fields).
 _HANDOFF = {"do_remote_decode": True, "do_remote_prefill": False,
@@ -47,7 +49,7 @@ def prefill_request(req: dict) -> dict:
     """The prefill server's copy of `req`: one token, whole (not streamed), with the
     hand-off asked for."""
     out = {k: v for k, v in req.items() if k not in _DECODE_ONLY}
-    out["kv_transfer_params"] = dict(_HANDOFF)
+    out[TRANSFER] = dict(_HANDOFF)
     out["stream"] = False
     out["max_tokens"] = 1
     if "max_completion_tokens" in out:
@@ -82,26 +84,27 @@ class Prefill:
         self.whole = 0   # served without a hand-off: the prefill failed
 
     async def handoff(self, http: aiohttp.ClientSession, path: str,
-                      headers: Mapping[str, str], req: dict,
+                      headers: Mapping[str, str], body: Body,
                       read_timeout_s: float) -> dict | None:
-        """The KV transfer parameters for `req` from a prefill server, or None when
-        it must be served whole (see the module comment)."""
+        """The KV transfer parameters a prefill server answers `body` (a prefill_request)
+        with, or None when the request must be served whole (see the module comment)."""
         target = self.fleet.pick()
         if target is None:
             self.whole += 1
             return None
-        body = json.dumps(prefill_request(req)).encode()
-        flight = self.fleet.begin(target, len(body))
+        more, data = body.outgoing()
+        flight = self.fleet.begin(target, body.size)
         try:
             async with http.post(
-                f"{target}{path}", headers={**headers, "Content-Type": "application/json"},
-                data=body, timeout=aiohttp.ClientTimeout(total=None, connect=10,
+                f"{target}{path}",
+                headers={**headers, "Content-Type": "application/json", **more},
+                data=data, timeout=aiohttp.ClientTimeout(total=None, connect=10,
                                                          sock_read=read_timeout_s),
             ) as resp:
                 answer = await resp.read()
                 if resp.status != 200:
                     raise ValueError(f"answered {resp.status}: {answer[:200]!r}")
-                params = json.loads(answer).get("kv_transfer_params")
+                params = json.loads(answer).get(TRANSFER)
                 if not isinstance(params, dict):
                     raise ValueError("answered without kv_transfer_params")
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:

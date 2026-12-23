@@ -34,7 +34,8 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from panoengine.serve.gateway.app import READ_TIMEOUT_S, Gateway, bind
+from panoengine.serve.gateway.app import MIN_CONNECTIONS, READ_TIMEOUT_S, Gateway, bind
+from panoengine.serve.gateway.bodies import BODY_MEMORY, MAX_BODY
 from panoengine.serve.gateway.capture import CAPTURE_DIR_ENV
 from panoengine.serve.gateway.colocated import (
     serve_with_backend,
@@ -76,12 +77,28 @@ _SMALL_BYTES = 16384
 _FIRST_TOKEN_ENV = "PANOFABRIC_GATEWAY_GOODPUT_FIRST_TOKEN_MS"
 _TOKEN_ENV = "PANOFABRIC_GATEWAY_GOODPUT_TOKEN_MS"
 _PREVIOUS_KEYS_ENV = "PANOFABRIC_GATEWAY_UPSTREAM_KEYS_PREVIOUS"
+_CONNECTIONS_ENV = "PANOFABRIC_GATEWAY_MAX_CONNECTIONS"
+_BODY_MEMORY_ENV = "PANOFABRIC_GATEWAY_BODY_MEMORY_MB"
 
 
 def _setting(env: Mapping[str, str], name: str, flag_value: str, flag: str) -> tuple[str, str]:
     """(a setting's value, where it came from): the environment's when set, else the
     flag's."""
     return (env[name], name) if env.get(name) else (flag_value, flag)
+
+
+def _at_least(p: argparse.ArgumentParser, env: Mapping[str, str], name: str,
+              flag_value: int, flag: str, least: int) -> int:
+    """A whole-number setting of `least` or more; exits naming where a bad one came
+    from."""
+    raw, where = _setting(env, name, str(flag_value), flag)
+    try:
+        value = int(raw)
+    except ValueError:
+        value = least - 1
+    if value < least:
+        p.error(f"{where} must be a whole number, {least} or more, not {raw!r}")
+    return value
 
 
 def _agent_headers(p: argparse.ArgumentParser, args: argparse.Namespace,
@@ -241,6 +258,15 @@ def _parser() -> argparse.ArgumentParser:
                    help="answer 429 + Retry-After when every replica already has "
                         "this many requests in flight (0 = no cap; env "
                         "PANOFABRIC_GATEWAY_MAX_INFLIGHT)")
+    p.add_argument("--max-connections", type=int, default=0,
+                   help="client connections open at once: one more closes the one that "
+                        "is idle the longest, or gets 503 when none is (0 = room for "
+                        "every request --max-inflight-per-target lets in, at least "
+                        f"{MIN_CONNECTIONS}; env {_CONNECTIONS_ENV})")
+    p.add_argument("--body-memory-mb", type=int, default=BODY_MEMORY // 1024**2,
+                   help="request bodies held in memory at once, in MB: a large request "
+                        "past it waits briefly, then gets 503 + Retry-After (env "
+                        f"{_BODY_MEMORY_ENV})")
     p.add_argument("--read-timeout-s", type=float, default=READ_TIMEOUT_S,
                    help="give up on a backend that sends nothing for this long, "
                         "answering 504 (env PANOFABRIC_GATEWAY_READ_TIMEOUT_S); a "
@@ -357,6 +383,10 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         tether_targets=_tether_targets(p, env),
         prefill_targets=[t for t in args.prefill_targets.split(",") if t.strip()],
         capture_dir=env.get(CAPTURE_DIR_ENV) or None,
+        max_connections=_at_least(p, env, _CONNECTIONS_ENV, args.max_connections,
+                                  "--max-connections", 0),
+        body_memory=_at_least(p, env, _BODY_MEMORY_ENV, args.body_memory_mb,
+                              "--body-memory-mb", MAX_BODY // 1024**2) * 1024**2,
     )
     tether = _tether(p, env, gw)
     return Launch("127.0.0.1" if tether else args.host, args.port, gw, backend,

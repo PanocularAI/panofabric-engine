@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
 
 from panoengine.serve.gateway import (
     PLAYGROUND_KEY_ID,
@@ -18,6 +20,7 @@ from panoengine.serve.gateway import (
     key_digest,
     parse_key_set,
 )
+from panoengine.serve.gateway.app import FailedRequestLog
 from panoengine.serve.tests.test_gateway import ADMIN, _chat, _run, _usage
 from panoengine.serve.tests.test_gateway_routing import Backend, _until
 from panoengine.serve.tests.test_gateway_routing import _chat as _fleet_chat
@@ -319,6 +322,48 @@ def test_a_refused_request_carries_a_request_id_too(key, status):
             assert r.headers["X-Request-Id"]
 
     _run(scenario, auth_required=True, key_set=_with_blocked(1))
+
+
+# ------------------------------------------------------- the gateway's log -- #
+
+
+def test_only_a_failed_request_is_logged_by_the_id_its_client_got(caplog):
+    caplog.set_level("INFO")
+    replies = []
+
+    async def scenario(s, base, gw, fleet):
+        (b,) = fleet
+        for status in (200, 400, 500):
+            b.status = status
+            replies.append(await _fleet_chat(s, base))
+
+    _run_fleet(scenario, lambda: [Backend("b")])
+    assert [status for status, _, _ in replies] == [200, 400, 500]
+    lines = [(r.name, r.getMessage()) for r in caplog.records
+             if "/v1/chat/completions" in r.getMessage()]
+    (failed,) = [said for name, said in lines if name == "panoengine.serve.gateway.app"]
+    assert failed.startswith(f"request {_rid(replies[2][2])}: POST /v1/chat/completions "
+                             "answered 500 after ")
+    assert len(lines) == 1 + 3   # and the fake replica's own, one per request
+
+
+def test_a_logged_path_is_one_line_without_its_query(caplog):
+    request = make_mocked_request("GET", "/v1/a%0Ab?token=mine")
+    FailedRequestLog(logging.getLogger("gw"), "").log(request, web.Response(status=502), 0.5)
+    assert "request -: GET /v1/a%0Ab answered 502 after 0.5 s" in caplog.messages
+
+
+def test_a_key_set_is_logged_once_however_often_it_is_pushed(caplog):
+    caplog.set_level("INFO")
+
+    async def scenario(s, base, gw, seen):
+        for _ in range(3):   # the control plane pushes it every few seconds
+            async with s.put(f"{base}/gateway/keys", json=_limited(5),
+                             headers=ADMIN) as r:
+                assert r.status == 200
+
+    _run(scenario, auth_required=True)
+    assert len([m for m in caplog.messages if m.startswith("key set ")]) == 1
 
 
 # ------------------------------------------------------------ playground -- #

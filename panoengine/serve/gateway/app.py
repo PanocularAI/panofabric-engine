@@ -117,6 +117,13 @@
 # many bytes of bodies are held in memory at once. Nothing there ends a request that is
 # being answered.
 #
+# Sleeping (sleep.py; PANOFABRIC_GATEWAY_SLEEP=on): the control plane may take the last
+# replica away; a request for an answer then gets 503 "starting", and one is started.
+#
+# Names (names.py; pushed with PUT /gateway/names): a `model` that is a name leads to one
+# of several endpoints, this one or another's gateway, by weight, and past them to an
+# outside provider when none can answer and both the name and the key allow it.
+#
 # Model lists (keys.py): a key held to models may use those of them this endpoint serves
 # (its served name and its adapters, rewrite.py). On every POST it forwards, a request
 # naming another model is refused with 403; a missing or null `model` names the served
@@ -144,7 +151,7 @@ import secrets
 import ssl
 import time
 from collections import Counter, OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -164,7 +171,7 @@ from panoengine.serve.gateway.bodies import (
     BodyMemory,
     BodyRefused,
 )
-from panoengine.serve.gateway.capture import Capture, Record, capture_push
+from panoengine.serve.gateway.capture import OPT_OUT_HEADER, Capture, Record, capture_push
 from panoengine.serve.gateway.connections import Connections, Runner
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
 from panoengine.serve.gateway.disagg import SPLIT_PATHS, TRANSFER, Prefill, prefill_request
@@ -173,12 +180,14 @@ from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
 from panoengine.serve.gateway.images import refused_part
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,
+    OPEN_KEY_ID,
     PLAYGROUND_KEY_ID,
     KeyEntry,
     KeyRateLimiter,
     KeyRing,
     KeyTokenLimiter,
     answer_text,
+    client_key,
     prompt_text,
 )
 from panoengine.serve.gateway.latency import Kind, Slo, answer_kind
@@ -189,6 +198,17 @@ from panoengine.serve.gateway.model_routing import (
     Route,
     RouteCounts,
     calls_a_tool,
+)
+from panoengine.serve.gateway.names import (
+    ENDPOINT_HEADER,
+    KEY_REFUSED,
+    ROUTED_HEADER,
+    SERVED_BY_HEADER,
+    Names,
+    Outside,
+    elsewhere,
+    outside_headers,
+    outside_request,
 )
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
 from panoengine.serve.gateway.probe import probe_body, probe_targets
@@ -202,7 +222,14 @@ from panoengine.serve.gateway.routes import (
     forwarded,
     scheduled,
 )
-from panoengine.serve.gateway.sessions import AGENT_HEADERS, session_of
+from panoengine.serve.gateway.sessions import AGENT_HEADERS, SESSION_HEADER, session_of
+from panoengine.serve.gateway.sleep import (
+    UNAVAILABLE_HEADER,
+    Sleep,
+    model_entry,
+    models_answer,
+    not_now,
+)
 from panoengine.serve.gateway.tls import (
     MAX_CHAIN_BYTES,
     TetherResolver,
@@ -227,6 +254,11 @@ logger = logging.getLogger(__name__)
 
 # A backend's headers the client never gets: hop-by-hop ones, its body is relayed
 # decoded, and the cost header is the gateway's alone to send.
+# Where a request for a name keeps its parsed body, for the next target.
+ASKED = "asked"
+_KEY_NOT_THERE = ("The endpoint behind {name} doesn't take this key. A new key, or a changed name, "
+                  "takes up to half a minute to get there; a key made for one endpoint only can't "
+                  "use a name that leads to another.")
 _DROPPED_HEADERS = {"content-length", "transfer-encoding", "connection", "keep-alive",
                     "te", "upgrade", "content-encoding", COST_HEADER.lower()}
 
@@ -286,7 +318,13 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # earlier gateways' keys are keyed before they are routed to (fleet.py)
                 "upstream-key-switch",
                 # a pushed key may have an `inflight_limit` and a `tpm_limit` (keys.py)
-                "key-limits")
+                "key-limits",
+                # told to at launch, it serves on with no replica: /gateway/health says who
+                # waits and for how long nobody asked, as `sleep` (sleep.py)
+                "sleep",
+                # PUT /gateway/names: names that lead to other endpoints, and a key's
+                # `outside` (names.py)
+                "names")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.
@@ -430,6 +468,12 @@ _SERVED = ", ".join(f"{m} {p}" for m, p in sorted(FORWARDED, key=lambda r: r[1])
 _SEGMENT = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@-]+")
 
 
+def _full(response: web.Response) -> web.Response:
+    """`response`, for a request the endpoint has no slot for (UNAVAILABLE_HEADER)."""
+    response.headers[UNAVAILABLE_HEADER] = "full"
+    return response
+
+
 def _canonical(path: str) -> bool:
     """Whether `path` (decoded) is the only spelling of itself: no trailing slash, no
     empty, "." or ".." segment, nothing left to decode. A backend that normalises paths
@@ -476,6 +520,12 @@ async def _read_up_to(content: aiohttp.StreamReader, limit: int,
     return bytes(kept)
 
 
+async def _forget_asked(request: web.Request, _response: web.StreamResponse) -> None:
+    """An answer begins, so no other target gets the request: its parsed body, which can be
+    many times the bytes the body memory counts, is not kept until the answer ends."""
+    request.pop(ASKED, None)
+
+
 @dataclass(frozen=True)
 class _Upstream:
     """What one client request sends to whichever target serves it."""
@@ -499,9 +549,9 @@ class _Upstream:
     unreported: Callable[[int], None] | None = None
     # Its trace capture, when its answer may be captured (capture.py).
     record: Record | None = None
-    # The models a model list answer is cut to: a GET /v1/models from a key held to models,
-    # those of them this endpoint serves.
-    models: tuple[str, ...] | None = None
+    # What a model list answer lists, on GET /v1/models from a key held to models or with
+    # names pushed: those of the key's models this endpoint serves, and its names.
+    models: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -636,10 +686,10 @@ async def _then(head: bytes, rest: AsyncIterator[bytes]) -> AsyncIterator[bytes]
         yield chunk
 
 
-async def _listed(chunks: AsyncIterator[bytes],
-                  models: tuple[str, ...]) -> AsyncIterator[bytes]:
+async def _listed(chunks: AsyncIterator[bytes], models: list[str],
+                  names: Collection[str]) -> AsyncIterator[bytes]:
     """A model list answer (GET /v1/models) read whole, with only `models` in its
-    `data`. Each entry's `root` (an adapter's may be where it was loaded from) becomes its
+    `data`, those of `names` (names.py) added, which no replica knows. Each entry's `root` (an adapter's may be where it was loaded from) becomes its
     own id, and its `parent` null unless that is one of `models`. One that does not read
     as a list, or is past the tee's limit, lists none: the rest of it is never relayed."""
     body, whole = await _read_whole(chunks)
@@ -652,6 +702,8 @@ async def _listed(chunks: AsyncIterator[bytes],
               else None}
              for m in data if isinstance(m, dict) and m.get("id") in models]
             if isinstance(data, list) else [])
+    there = {m["id"] for m in kept}
+    kept += [model_entry(m) for m in models if m in names and m not in there]
     yield compact_json({"object": "list", "data": kept})
 
 
@@ -692,9 +744,10 @@ class Gateway:
                  prefill_targets: list[str] | None = None,
                  capture_dir: str | None = None,
                  max_connections: int = 0, body_memory: int = BODY_MEMORY,
+                 may_sleep: bool = False,
                  clock: Callable[[], float] = time.monotonic):
-        if not targets:
-            raise ValueError("gateway needs at least one target")
+        if may_sleep and (small_targets or prefill_targets):
+            raise ValueError("an endpoint with a small model or a prefill server can't sleep")
         if read_timeout_s <= 0:
             raise ValueError("read timeout must be positive")
         self.auth = KeyRing(api_keys=api_keys or [], key_set=key_set,
@@ -748,13 +801,16 @@ class Gateway:
         # Proxying, and probes + scrapes: separate pools (see _http).
         self._session: aiohttp.ClientSession | None = None
         self._probe_session: aiohttp.ClientSession | None = None
+        self.sleep = Sleep(clock) if may_sleep else None   # None: never without a replica
+        self.names = Names(_DROPPED_HEADERS, read_timeout_s)
         # Each replica's last good /metrics text (see handle_metrics).
         self._last_metrics: dict[str, str] = {}
         self.fleet = Fleet(targets, drain_s=drain_s, health_interval_s=health_interval_s,
                            clock=clock, probe_http=self.probe_http, load_by=load_by,
                            slo=slo, probe_headers=self._upstream_auth(), check_keys=True,
                            key_with=((upstream_key, *previous_upstream_keys)
-                                     if previous_upstream_keys else ()))
+                                     if previous_upstream_keys else ()),
+                           may_empty=may_sleep)
         # Model routing (model_routing.py): the small model's fleet, or None.
         self.small = (Fleet(small_targets, drain_s=drain_s,
                             health_interval_s=health_interval_s, clock=clock,
@@ -844,6 +900,7 @@ class Gateway:
 
     async def close(self) -> None:
         await self.capture.close()
+        await self.names.close()
         for s in (self._session, self._probe_session):
             if s is not None and not s.closed:
                 await s.close()
@@ -869,6 +926,11 @@ class Gateway:
         if entry.blocked == "budget":
             error = {"message": "This key's workspace is over its budget; it is accepted "
                                 "again once the budget is raised or renewed.",
+                     "type": "budget_exceeded"}
+        elif entry.blocked == "member-limit":
+            error = {"message": "The person who made this key reached their monthly limit; the "
+                                "key is accepted again once a workspace owner raises it, or "
+                                "next month.",
                      "type": "budget_exceeded"}
         else:   # a reason this gateway does not know: the key stays blocked
             error = {"message": "This key is blocked for its workspace; a workspace "
@@ -970,7 +1032,9 @@ class Gateway:
         try:
             with counted(self.key_inflight, entry.key_id):
                 await self.bodies.read(request, held)
-                return await self._serve(request, entry, held, backend_id)
+                if (name := await self._named(request, entry, held)) is not None:
+                    return await self._serve_name(request, entry, held, backend_id, name)
+                return await self._serve_here(request, entry, held, backend_id)
         except BodyRefused as refusal:
             if entry.rpm_limit is not None and refusal.status == 503:
                 self.rate.refund(entry.key_id)   # refused before any work: no request spent
@@ -978,6 +1042,119 @@ class Gateway:
                                  self._body_refused(refusal))
         finally:
             held.drop()
+
+    async def _serve_here(self, request: web.Request, entry: KeyEntry, held: Body,
+                          backend_id: str) -> web.StreamResponse:
+        """_serve, which keeps an endpoint that may sleep awake while it answers. What another
+        endpoint answers through a name does not: this one may sleep meanwhile."""
+        asked = self.sleep.asked if self.sleep is not None \
+            and scheduled(request.method, request.path) else lambda: None
+        asked()
+        try:
+            return await self._serve(request, entry, held, backend_id)
+        finally:
+            asked()   # a long answer that just ended: nobody was idle
+
+    async def _named(self, request: web.Request, entry: KeyEntry, held: Body) -> str | None:
+        """The name `request` asks for as its `model`; its parsed body is then in
+        request[ASKED] until an answer begins (_forget_asked). None when it asks for this
+        endpoint's own model, came through a name already, is the control plane's or has a
+        key that may not use the name (which _serve then refuses)."""
+        if not self.names.names or request.method != "POST" \
+                or entry.key_id in (ADMIN_KEY_ID, OPEN_KEY_ID) or ROUTED_HEADER in request.headers:
+            return None
+        big = held.size > _THREAD_BODY   # see _THREAD_BODY
+        async with self._one_big if big else nullcontext():
+            try:
+                req = parse_json(held.data)
+            except ValueError:
+                return None   # _serve says what is wrong with it
+        name = req.get("model") if isinstance(req, dict) else None
+        if not isinstance(name, str) or name not in self.names.names \
+                or (entry.models is not None and name not in entry.models):
+            return None
+        request[ASKED] = req
+        return name
+
+    async def _serve_name(self, request: web.Request, entry: KeyEntry, held: Body,
+                          backend_id: str, name: str) -> web.StreamResponse:
+        """The answer to a request for `name` (names.py): of the target its conversation
+        belongs to, else of the next that can take it, else of the outside provider."""
+        lead = self.names.names[name]
+        targets = self.names.order(lead, session_of(request.headers, AGENT_HEADERS)
+                                   or prefix_key(request.path, request[ASKED],
+                                                 chars=PREFIX_CHARS))
+        pinned = request.headers.get(ENDPOINT_HEADER)
+        if pinned is not None:
+            targets = [t for t in lead.targets if t.endpoint == pinned]
+            if not targets:
+                return web.json_response(
+                    {"error": {"message": f"{name} does not lead to the endpoint "
+                                          f"{ENDPOINT_HEADER} asks for.",
+                               "type": "invalid_request_error"}}, status=400)
+        failed: web.StreamResponse | None = None
+        for target in targets:
+            request.pop("served_by", None)
+            held.set(compact_json({**request[ASKED], "model": target.model}))
+            if not target.url:
+                # the key may use the name, so what it leads to here too
+                here = entry if entry.models is None else replace(
+                    entry, models=(*entry.models, target.model))
+                answer = await self._serve_here(request, here, held, backend_id)
+            else:
+                request["served_by"] = target.endpoint
+                answer = await self.names.send(
+                    request, f"{target.url}{request.path}",
+                    self._onward_headers(request, backend_id), held)
+                if answer is not None and answer.status in KEY_REFUSED and not answer.prepared:
+                    answer = not_now(request.path, _KEY_NOT_THERE.format(name=name),
+                                     "key_not_ready")
+            if answer is not None and (answer.prepared
+                                       or not elsewhere(answer.status, answer.headers)):
+                self.names.answered[name, target.endpoint] += 1
+                return answer
+            failed = answer or failed
+        if pinned is None and entry.outside and lead.outside is not None \
+                and request.path in lead.outside.paths:
+            answer = await self._ask_outside(request, entry, held, lead.outside)
+            if answer is not None and answer.prepared:
+                self.names.answered[name, f"outside/{lead.outside.name}"] += 1
+                return answer
+        request.pop("served_by", None)
+        return failed or not_now(
+            request.path, f"No endpoint behind {name} can answer now: each is starting, full "
+                          "or down. Try again in a few minutes.", "endpoint_unavailable")
+
+    def _onward_headers(self, request: web.Request, backend_id: str) -> dict[str, str]:
+        """What another endpoint's gateway gets with a request (names.py): the caller's own
+        key, session and capture choice, and that it came through a name."""
+        sessions = {SESSION_HEADER, *(h for pair in AGENT_HEADERS for h in pair if h)}
+        keep = CLIENT_HEADERS | {h.lower() for h in (*sessions, OPT_OUT_HEADER)}
+        return {**{k: v for k, v in request.headers.items() if k.lower() in keep},
+                "Authorization": f"Bearer {client_key(request)}",
+                REQUEST_ID_HEADER: backend_id, ROUTED_HEADER: "1"}
+
+    async def _ask_outside(self, request: web.Request, entry: KeyEntry, held: Body,
+                           outside: Outside) -> web.StreamResponse | None:
+        """The outside provider's answer (names.py), metered under its name; None, or an
+        answer that was not sent, when it won't."""
+        path, label = request.path, f"outside/{outside.name}"
+        sent, asked = outside_request(path, request[ASKED], outside.model)
+        held.set(compact_json(sent))
+        tools = offered_tools(path, sent)
+        del sent   # not kept for as long as the answer takes
+        request["served_by"] = label
+        counts = self.meter.counts(entry.key_id, label)
+        up = _Upstream({}, held, counts, Strip.NONE if asked else Strip.FINAL, path, None,
+                       tools)
+
+        async def relay(upstream, resp, chunks) -> None:
+            counts.requests += 1
+            await self._relay(upstream, resp, up, chunks, None)
+
+        return await self.names.send(
+            request, f"{outside.url}{path.removeprefix('/v1')}",
+            outside_headers(outside, request.headers), held, relay=relay)
 
     def _meter_id(self, request: web.Request, entry: KeyEntry) -> str | None:
         """The key id `request` is metered under. The control plane's own chats are the
@@ -996,6 +1173,8 @@ class Gateway:
         From the pick below until _forward counts the request in flight there must be no
         await, or a burst of requests would all pass the in-flight cap before any of them
         took its slot."""
+        if request.path == _MODELS and self._asleep():
+            return models_answer(self._names_for(entry))
         body = held.data
         meter_id, counts_for = self._meter_id(request, entry), partial(
             self._counts, request, entry)
@@ -1080,9 +1259,8 @@ class Gateway:
                              counts, strip, request.path, prices,
                              offered_tools(request.path, req), split=split,
                              unreported=unreported, record=record,
-                             models=self._served_of(entry.models)
-                             if entry.models is not None and request.path == _MODELS
-                             else None)
+                             models=self._names_for(entry) if request.path == _MODELS
+                             and (entry.models is not None or self.names.names) else None)
         route = self._model_route(request, req, held.size)
         # Freed before the next big body is parsed (see _CHECKS), as nothing awaited since
         # this one was. A "checked" answer still needs the tools the request offered.
@@ -1090,6 +1268,8 @@ class Gateway:
                else None)
         body = parsed = check = edited = sent = None
         try:
+            if self.sleep is not None and self._asleep():
+                return self._no_slot(entry, counts, self.sleep.turn_away(request.path))
             if route is not None:
                 answered = await self._on_small(request, upstream, route, req,
                                                 session=session, cap=cap)
@@ -1097,9 +1277,9 @@ class Gateway:
                     return answered
             if self._over_share(entry.key_id, cap):
                 self.num_over_share += 1
-                return self._no_slot(entry, counts, self._limited(
+                return self._no_slot(entry, counts, _full(self._limited(
                     "This endpoint is full, and this key has its share of it in use; "
-                    "retry shortly."))
+                    "retry shortly.")))
             target = self.fleet.pick(session, prefix=prefix, cap=cap, size=held.size)
             if target is None:
                 return self._overloaded(entry, counts)
@@ -1111,6 +1291,19 @@ class Gateway:
             # Every way the request ends: answered whole, refused, failed, hung up.
             if record is not None:
                 self.capture.settle(record, request.get("model_route"))
+
+    def _asleep(self) -> bool:
+        """Whether this endpoint sleeps, or is waking up (sleep.py)."""
+        if self.sleep is None or not self.fleet.awake:
+            return self.sleep is not None
+        self.sleep.awake()
+        return False
+
+    def _names_for(self, entry: KeyEntry) -> list[str]:
+        """The models `entry`'s key may name here."""
+        if entry.models is not None:
+            return list(self._served_of(entry.models))
+        return [self.served_name, *sorted(self.rewrites.adapters | self.names.names.keys())]
 
     def _model_route(self, request: web.Request, req: object, size: int) -> Route | None:
         """Where model routing sends a chat completion (model_routing.py): the large
@@ -1171,8 +1364,8 @@ class Gateway:
     def _served_of(self, models: tuple[str, ...]) -> tuple[str, ...]:
         """Those of a key's `models` this endpoint serves: its served name and adapters.
         A name it does not serve would reach vLLM, whose 404 names the served ones."""
-        return tuple(m for m in models
-                     if m == self.served_name or m in self.rewrites.adapters)
+        return tuple(m for m in models if m == self.served_name
+                     or m in self.rewrites.adapters or m in self.names.names)
 
     def _model_refusal(self, models: tuple[str, ...], path: str, req: object,
                        repeated: bool) -> web.Response | None:
@@ -1309,9 +1502,9 @@ class Gateway:
     def _overloaded(self, entry: KeyEntry, counts: Counts | None) -> web.Response:
         """The 429 for a request every replica is too full to take."""
         self.num_overloaded += 1
-        return self._no_slot(entry, counts, web.json_response(
+        return self._no_slot(entry, counts, _full(web.json_response(
             {"error": "every replica is at capacity; retry shortly"},
-            status=429, headers={"Retry-After": str(_RETRY_AFTER_S)}))
+            status=429, headers={"Retry-After": str(_RETRY_AFTER_S)})))
 
     def _no_slot(self, entry: KeyEntry, counts: Counts | None,
                  response: web.Response) -> web.Response:
@@ -1424,7 +1617,7 @@ class Gateway:
                             return _Failed(upstream.status, out_headers, b"")
                         chunks = _then(held, chunks)
                     if up.models is not None and 200 <= upstream.status < 300:
-                        chunks = _listed(chunks, up.models)
+                        chunks = _listed(chunks, up.models, self.names.names)
                     if (up.prices is not None and upstream.status < 400
                             and upstream.content_type == "application/json"):
                         chunks, usage = await _priced(chunks, out_headers, up.prices)
@@ -1586,8 +1779,16 @@ class Gateway:
             "bodies": {"held_bytes": self.bodies.held, "max_bytes": self.bodies.limit,
                        "refused": dict(self.bodies.refused)},
             "model_routing": self._routing_report(),
+            "sleep": self._sleep_report(),
+            "names": self.names.report(),
             **({"prefill": self.prefill.report()} if self.prefill is not None else {}),
         })
+
+    def _sleep_report(self) -> dict | None:
+        """`sleep` in /gateway/health (sleep.py); None when this endpoint never sleeps."""
+        if self.sleep is None:
+            return None
+        return {"asleep": self._asleep(), **self.sleep.report()}
 
     def _routing_report(self) -> dict | None:
         """Model routing in /gateway/health: the small model's replicas, the rule and
@@ -1607,7 +1808,9 @@ class Gateway:
         del request
         up = sum(self.fleet.healthy[t] and t not in self.fleet.held
                  and self.fleet.holds_key(t) for t in self.fleet.targets)
-        return web.json_response({"healthy_targets": up}, status=200 if up else 503)
+        asleep = self._asleep()   # as meant: nothing is wrong with the endpoint
+        return web.json_response({"healthy_targets": up, **({"asleep": True} if asleep else {})},
+                                 status=200 if up or asleep else 503)
 
     async def handle_metrics(self, request: web.Request) -> web.Response:
         """The fleet's Prometheus metrics: every replica's own (draining ones
@@ -1759,6 +1962,8 @@ class Gateway:
             body = await request.json()
             self.fleet.retarget(list(body["targets"]), list(body.get("draining") or []),
                                 dict(body.get("weights") or {}))
+            if self.sleep is not None:
+                self.sleep.note = str(body.get("note") or "")
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
         logger.info("retargeted -> %s (draining: %s)", ", ".join(self.fleet.targets),
@@ -1779,6 +1984,21 @@ class Gateway:
         if self.auth.set_hash != before:   # the same set is pushed every few seconds
             logger.info("key set %s: %d keys", self.auth.set_hash or "-", len(self.auth.keys))
         return web.json_response({"set_hash": self.auth.set_hash})
+
+    async def handle_names(self, request: web.Request) -> web.Response:
+        """Control-plane push of the names this gateway answers for, replacing the
+        previous ones (names.py)."""
+        if (denied := self._require_admin(request)) is not None:
+            return denied
+        before = self.names.set_hash
+        try:
+            self.names.replace(await request.json())
+        except (ValueError, RecursionError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        if self.names.set_hash != before:   # the same ones come again every few seconds
+            logger.info("names %s: %s", self.names.set_hash or "-",
+                        ", ".join(self.names.names) or "none")
+        return web.json_response({"set_hash": self.names.set_hash})
 
     async def handle_usage(self, request: web.Request) -> web.Response:
         if (denied := self._require_admin(request)) is not None:
@@ -1854,6 +2074,7 @@ class Gateway:
             web.get("/gateway/health", self.handle_health),
             web.post("/gateway/targets", self.handle_retarget),
             web.put("/gateway/keys", self.handle_keys),
+            web.put("/gateway/names", self.handle_names),
             web.get("/gateway/usage", self.handle_usage),
             web.put("/gateway/capture", self.handle_capture),
             web.delete("/gateway/capture", self.handle_capture_delete),
@@ -1889,11 +2110,14 @@ class Gateway:
                 response.headers[REQUEST_ID_HEADER] = request["request_id"]
             if "model_route" in request:   # which model answered (model_routing.py)
                 response.headers[ROUTE_HEADER] = request["model_route"]
+            if "served_by" in request:   # which endpoint did (names.py)
+                response.headers[SERVED_BY_HEADER] = request["served_by"]
 
         app.on_startup.append(_start_prober)
         app.on_shutdown.append(_drop_connections)
         app.on_cleanup.append(_stop_prober)
         app.on_response_prepare.append(_stamp_request_id)
+        app.on_response_prepare.append(_forget_asked)
         return app
 
 

@@ -2,8 +2,9 @@
 #
 # Who may call the gateway.
 #
-# Auth: every request must carry `Authorization: Bearer <key>` for a key the
-# gateway knows. Keys are known by sha256 DIGEST only: the control plane seeds
+# Auth: every request must carry a key the gateway knows, as `Authorization: Bearer
+# <key>` or, as clients of the Anthropic API send it, as `x-api-key: <key>`. The admin
+# token is a bearer only. Keys are known by sha256 DIGEST only: the control plane seeds
 # the set at launch (PANOFABRIC_GATEWAY_KEY_SET) and replaces it with
 # PUT /gateway/keys whenever a key is created, revoked or expires, so revoking a
 # key needs no restart and the raw key never reaches the serving host. The
@@ -37,10 +38,10 @@
 #
 # Blocked keys: a key pushed with `"blocked": "<reason>"` gets 402 on every
 # request, before its rate limit is consulted, and never reaches a backend. The
-# reason "budget" (its workspace is over its budget) answers `budget_exceeded`; a
-# reason this gateway does not know still blocks the key (`key_blocked`), so a
-# newer control plane's reasons fail closed instead of refusing the whole set. It
-# stays a known key: the next push without the mark lifts the block.
+# reasons "budget" (its workspace is over its budget) and "member-limit" (whoever made
+# it is over theirs) answer `budget_exceeded`; a reason this gateway does not know
+# still blocks the key (`key_blocked`), so a newer control plane's reasons fail
+# closed instead of refusing the whole set. It stays a known key: the next push without the mark lifts the block.
 #
 # Tiers: a key pushed with `"tier": "fast"` or `"flex"` (absent: standard) is
 # scheduled ahead of or behind standard keys where the gateway sets priorities, and
@@ -87,6 +88,7 @@ class KeyEntry:
     models: tuple[str, ...] | None = None  # the served names it may use; None: any
     inflight_limit: int | None = None  # requests in progress here at once; None: no limit
     tpm_limit: int | None = None     # tokens a minute here; None: no limit
+    outside: bool = False            # an outside provider may answer it (names.py)
 
 
 # A key's model list: how many served names, and how long each may be.
@@ -106,7 +108,7 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
     """(set_hash, digest -> entry) from the control plane's key-set document:
     {"set_hash": str,
      "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?, "blocked"?, "tier"?,
-               "models"?, "inflight_limit"?, "tpm_limit"?}]}.
+               "models"?, "inflight_limit"?, "tpm_limit"?, "outside"?}]}.
     Raises ValueError on anything else, so a malformed push never clears the keys."""
     if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
         raise ValueError('key set must be {"set_hash": ..., "keys": [...]}')
@@ -138,7 +140,8 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
                              f"names of 1 to {_MAX_MODEL_NAME} characters")
         keys[digest.lower()] = KeyEntry(key_id, expires, k.get("rpm_limit"), blocked, tier,
                                         tuple(models) if "models" in k else None,
-                                        k.get("inflight_limit"), k.get("tpm_limit"))
+                                        k.get("inflight_limit"), k.get("tpm_limit"),
+                                        k.get("outside") is True)
     return str(body.get("set_hash") or ""), keys
 
 
@@ -273,16 +276,24 @@ class KeyRing:
             return KeyEntry(ADMIN_KEY_ID)
         if not self.auth_required:
             return KeyEntry(OPEN_KEY_ID)
-        auth = request.headers.get("Authorization", "")
-        if not auth.startswith("Bearer ") or len(auth) == len("Bearer "):
+        key = client_key(request)
+        if not key:
             return None
-        digest = key_digest(auth[len("Bearer "):])
+        digest = key_digest(key)
         entry = self.keys.get(digest) or self.legacy_keys.get(digest)
         if entry is None:
             return None
         if entry.expires_at is not None and entry.expires_at <= time.time():
             return None
         return entry
+
+
+def client_key(request: web.Request) -> str:
+    """The key a client sent: its bearer, else its `x-api-key` header (what clients of the
+    Anthropic API send by default); empty for none. With both, the bearer counts. Neither
+    header reaches a backend that has an upstream key (routes.CLIENT_HEADERS)."""
+    scheme, _, bearer = request.headers.get("Authorization", "").partition(" ")
+    return bearer if scheme == "Bearer" and bearer else request.headers.get("X-Api-Key", "")
 
 
 def upstream_key_middleware(api_key: str):

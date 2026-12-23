@@ -194,8 +194,11 @@ class Fleet:
                  probe_http: Callable[[], aiohttp.ClientSession],
                  probe_headers: dict[str, str] | None = None,
                  load_by: LoadBy = "requests", slo: Slo = Slo(),
-                 check_keys: bool = False, key_with: tuple[str, ...] = ()) -> None:
+                 check_keys: bool = False, key_with: tuple[str, ...] = (),
+                 may_empty: bool = False) -> None:
         self.drain_s = drain_s
+        self._may_empty = may_empty   # an endpoint that may sleep (sleep.py)
+        self._proven: set[str] = set()   # targets that were healthy since they joined
         # Upstream keys (see the module comment): whether probes read the switch route,
         # and the keys a target is keyed with, the first its own (empty: none).
         self.check_keys = check_keys
@@ -258,7 +261,7 @@ class Fleet:
         `weights` gives targets theirs (see the module comment); a target it does not
         name, and every target of a push without it, weighs 1."""
         clean = [t.rstrip("/") for t in targets]
-        if not clean:
+        if not clean and not self._may_empty:
             raise ValueError("gateway needs at least one target")
         given = {t.rstrip("/"): float(w) for t, w in (weights or {}).items()}
         bad = [t for t, w in given.items() if not (math.isfinite(w) and w > 0)]
@@ -304,6 +307,7 @@ class Fleet:
     def _forget(self, target: str) -> None:
         """What is left of a dropped target: its requests can only hang now."""
         self._misses.pop(target, None)
+        self._proven.discard(target)
         self.held.pop(target, None)
         self._can_switch.pop(target, None)
         self._settled.discard(target)
@@ -316,6 +320,12 @@ class Fleet:
         self.latency.forget(target)
         self.goodput.forget(target)
         self._end_requests(target, silent_s=0.0)
+
+    @property
+    def awake(self) -> bool:
+        """Whether a routable target answered a health check since it joined: an endpoint
+        that may sleep turns requests away until one did (sleep.py)."""
+        return not self._proven.isdisjoint(self.targets)
 
     # ---------------------------- routing ---------------------------- #
 
@@ -474,6 +484,8 @@ class Fleet:
             if up != self.healthy[t]:
                 logger.info("target %s -> %s", t, "up" if up else "down")
             self.healthy[t] = up
+            if up:
+                self._proven.add(t)
             self._misses[t] = 0 if up else self._misses.get(t, 0) + 1
             # Every failed probe from the third on: a request sent to a target
             # that stays dead must not hang either.

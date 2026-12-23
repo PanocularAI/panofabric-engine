@@ -48,6 +48,7 @@ from panoengine.serve.gateway.latency import Slo
 from panoengine.serve.gateway.prefix import PREFIX_CHARS
 from panoengine.serve.gateway.rewrite import Rewrites, rewrites_from
 from panoengine.serve.gateway.sessions import AGENT_HEADERS
+from panoengine.serve.gateway.sleep import SLEEP_ENV
 from panoengine.serve.gateway.tls import (
     TETHER_SUFFIX_ENV,
     TLS_CHAIN_ENV,
@@ -383,6 +384,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         tether_targets=_tether_targets(p, env),
         prefill_targets=[t for t in args.prefill_targets.split(",") if t.strip()],
         capture_dir=env.get(CAPTURE_DIR_ENV) or None,
+        may_sleep=_on(p, env, SLEEP_ENV),
         max_connections=_at_least(p, env, _CONNECTIONS_ENV, args.max_connections,
                                   "--max-connections", 0),
         body_memory=_at_least(p, env, _BODY_MEMORY_ENV, args.body_memory_mb,
@@ -408,6 +410,14 @@ def _tether(p: argparse.ArgumentParser, env: Mapping[str, str],
         p.error(f"tether mode needs the gateway's TLS ({TLS_KEY_ENV} and {TLS_CHAIN_ENV})")
     gw.capabilities = (*gw.capabilities, "tether")
     return tether
+
+
+def _on(p: argparse.ArgumentParser, env: Mapping[str, str], name: str) -> bool:
+    """The on/off setting `name`; off when it is unset."""
+    value = env.get(name) or "off"
+    if value not in ("on", "off"):
+        p.error(f"{name} must be on or off, not {value!r}")
+    return value == "on"
 
 
 def _tether_targets(p: argparse.ArgumentParser, env: Mapping[str, str]) -> TetherTargets | None:

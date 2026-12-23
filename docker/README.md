@@ -64,6 +64,7 @@ Each build produces two tags:
 | `CUDA_VERSION` | `13.0.3` | `nvidia/cuda` base tag: the oldest CUDA 13, so r580 hosts pass the container runtime's driver check (torch's wheels bring the 13.2 runtime) |
 | `PYTHON_VERSION` | `3.12` | matches the ubuntu 24.04 base |
 | `PUSH` | `0` | `1` to push after building |
+| `PUBLIC` | `0` | `1` when anybody can pull what you push: refuses uncommitted changes and leftovers in the forks' `build/` |
 
 Extra args pass straight through to `docker build`, e.g. `--no-cache`.
 

@@ -195,3 +195,29 @@ while [ $# -gt 0 ]; do [ "$1" != --iidfile ] || echo sha256:0123456789abcdef > "
     subprocess.run([REPO / "docker/build-engine-image.sh"], env=env, check=True,
                    capture_output=True, timeout=60)
     assert f"--build-arg TORCH_VERSION={_pin(pin)} " in (tmp_path / "calls").read_text()
+
+
+@pytest.mark.parametrize("left, public, code", [
+    ("notes.txt", "1", 1), ("notes.txt", "0", 0), ("build/lib/old.py", "1", 1), (None, "1", 0)])
+def test_only_committed_files_go_into_a_public_image(tmp_path, left, public, code):
+    checkout = tmp_path / "engine"
+    subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{REPO}", checkout], check=True)
+    shutil.copy(REPO / "docker/build-engine-image.sh", checkout / "docker")
+    git = ["git", "-C", checkout, "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "commit", "-qam", "script", "--allow-empty"], check=True)
+    if left:
+        (checkout / left).parent.mkdir(parents=True, exist_ok=True)
+        (checkout / left).write_text("mine")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _script(bin_dir / "docker", f'''echo "$*" >> {tmp_path}/calls
+while [ $# -gt 0 ]; do [ "$1" != --iidfile ] || echo sha256:0 > "$2"; shift; done''')
+
+    env = os.environ | {"PATH": f"{bin_dir}:{os.environ['PATH']}", "PUBLIC": public,
+                        "TARGETS": "train", "TORCHTITAN_DIR": str(checkout),
+                        "TORCHFT_DIR": str(checkout)}
+    proc = subprocess.run([checkout / "docker/build-engine-image.sh"], env=env,
+                          capture_output=True, text=True, timeout=60)
+
+    assert proc.returncode == code, proc.stderr
+    assert (tmp_path / "calls").exists() == (code == 0)

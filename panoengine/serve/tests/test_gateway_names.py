@@ -14,6 +14,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from panoengine.serve.gateway import app as app_module
 from panoengine.serve.gateway import key_digest
 from panoengine.serve.gateway.app import Gateway, app_runner
 from panoengine.serve.gateway.names import (
@@ -25,6 +26,7 @@ from panoengine.serve.gateway.names import (
     outside_request,
     parse_names,
 )
+from panoengine.serve.gateway.sleep import UNAVAILABLE_HEADER
 from panoengine.serve.tests.test_gateway_routing import ADMIN
 
 CHAT = "/v1/chat/completions"
@@ -75,8 +77,9 @@ class Endpoint:
         self.gw.fleet.healthy[self.target] = True
         self.gw.fleet._proven.add(self.target)
 
-    def sleep(self) -> None:
+    def sleep(self, note: str = "") -> None:
         self.gw.fleet.retarget([])
+        self.gw.sleep.note = note
 
     def usage(self) -> dict[tuple[str, str], int]:
         return {(c["key_id"], c["model"]): c["requests"]
@@ -267,6 +270,69 @@ def test_the_outside_provider_answers_when_none_of_ours_can():
     _world(scenario)
 
 
+def test_a_reason_reaches_the_client_in_the_shape_of_its_api():
+    async def scenario(w):
+        await w.point((w.old, 1))
+        w.old.sleep(note="no GPU is free.")
+        status, body, got = await w.ask(path="/v1/messages", max_tokens=5)
+        assert (status, body["type"]) == (503, "error")
+        assert "no GPU is free" in body["error"]["message"]
+        assert got[UNAVAILABLE_HEADER] == "starting"
+        await w.point()
+        assert (await w.ask(path="/v1/messages", max_tokens=5))[1]["type"] == "error"
+
+    _world(scenario)
+
+
+def test_an_endpoint_that_lacks_the_key_leaves_it_to_the_next_and_never_to_the_outside():
+    async def scenario(w):
+        await w.point((w.old, 1), (w.new, 1), outside=True)
+        w.old.gw.auth.replace({"set_hash": "none", "keys": []})
+        for i in range(8):   # some belong to each of the two
+            assert (await w.ask({**ANN, "X-Session-ID": f"s{i}"}))[1]["from"] == "new"
+        await w.point((w.old, 1))
+        status, body, got = await w.ask(ANN)
+        assert (status, body["error"]["type"]) == (503, "key_not_ready")
+        assert "coder" in body["error"]["message"] and int(got["Retry-After"]) > 0
+
+    _world(scenario)
+
+
+def test_answers_of_other_endpoints_do_not_keep_the_one_at_the_address_awake():
+    async def scenario(w):
+        w.front.sleep()
+        w.front.gw.sleep._asked_at -= 1000
+        await w.point((w.old, 1))
+        assert (await w.ask())[0] == 200
+        assert w.front.gw.sleep.report()["idle_s"] >= 1000
+        await w.point((w.front, 1))
+        assert (await w.ask())[0] == 503
+        assert w.front.gw.sleep.report() == {"waiting": True, "idle_s": 0.0}
+
+    _world(scenario)
+
+
+def test_a_parsed_request_is_not_kept_while_its_answer_runs(monkeypatch):
+    kept = []
+    real = app_module.Names.send
+
+    async def send(self, request, url, headers, body, *, relay=None):
+        answer = await real(self, request, url, headers, body, relay=relay)
+        kept.append(app_module.ASKED in request)
+        return answer
+
+    monkeypatch.setattr(app_module.Names, "send", send)
+
+    async def scenario(w):
+        await w.point((w.old, 1), outside=True)
+        await w.ask(ANN)
+        w.old.sleep()
+        await w.ask(ANN)
+        assert kept == [False, True, False]   # answered; refused; answered outside
+
+    _world(scenario)
+
+
 def test_a_name_whose_endpoints_are_all_gone_still_answers():
     async def scenario(w):
         await w.point(outside=True)
@@ -291,7 +357,8 @@ def test_else_the_client_hears_that_ours_can_not_answer(headers, path, status_of
         w.old.sleep()
         w.outside.status = status_of_provider
         status, body, got = await w.ask(headers, path=path)
-        assert status == 503 and "coder" in body["error"]["message"]
+        # the endpoint's own answer: it says why
+        assert status == 503 and "asleep" in body["error"]["message"]
         assert int(got["Retry-After"]) > 0 and SERVED_BY_HEADER not in got
         assert not w.front.usage().get(("ann", "outside/acme"))
 
@@ -396,4 +463,6 @@ def test_an_outside_request_keeps_the_clients_settings():
     req = {"model": "coder", "stream": True, "temperature": 0}
     assert outside_request(CHAT, req, "m") == (
         {**req, "model": "m", "stream_options": {"include_usage": True}}, False)
-    assert outside_request("/v1/messages", req, "m") == ({**req, "model": "m"}, True)
+    who = {"metadata": {"user_id": "u_1"}, "user": "ann", "safety_identifier": "a",
+           "prompt_cache_key": "s1"}
+    assert outside_request("/v1/messages", {**req, **who}, "m") == ({**req, "model": "m"}, True)

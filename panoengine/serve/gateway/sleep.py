@@ -23,7 +23,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 from typing import Literal
 
 from aiohttp import web
@@ -64,13 +65,18 @@ class Sleep:
         """The answer to a request to `path` while no replica is up, which wakes one."""
         self._waiting = True
         message = _CANNOT_START.format(note=self.note) if self.note else _STARTING
-        headers: dict[str, str] = {"Retry-After": str(_RETRY_AFTER_S),
-                                   UNAVAILABLE_HEADER: "starting"}
-        if path.startswith("/v1/messages"):   # the Messages API's error shape
-            body = {"type": "error", "error": {"type": "overloaded_error", "message": message}}
-        else:
-            body = {"error": {"message": message, "type": "endpoint_starting"}}
-        return web.json_response(body, status=503, headers=headers)
+        return not_now(path, message, "endpoint_starting", {UNAVAILABLE_HEADER: "starting"})
+
+
+def not_now(path: str, message: str, kind: str,
+            headers: Mapping[str, str] = MappingProxyType({})) -> web.Response:
+    """A 503 that says when to ask again, in the error shape of the API `path` belongs to."""
+    if path.startswith("/v1/messages"):
+        body = {"type": "error", "error": {"type": "overloaded_error", "message": message}}
+    else:
+        body = {"error": {"message": message, "type": kind}}
+    return web.json_response(body, status=503,
+                             headers={"Retry-After": str(_RETRY_AFTER_S), **headers})
 
 
 def models_answer(names: list[str]) -> web.Response:

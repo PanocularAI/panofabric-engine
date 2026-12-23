@@ -73,6 +73,23 @@ def test_the_middleware_counts_the_posts_in_flight(monkeypatch):
     assert watch._waiting == 0
 
 
+def test_a_client_that_does_not_read_is_not_waited_for(monkeypatch):
+    """The engine is done; only the client holds the answer up."""
+    monkeypatch.setattr(hang_watch.HangWatch, "_run", lambda self: None)
+    during: list[int] = []
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.body"})
+        during.append(watch._waiting)
+
+    async def send(message):
+        during.append(watch._waiting)
+
+    watch = HangWatch(app)
+    asyncio.run(watch({"type": "http", "method": "POST"}, None, send))
+    assert (during, watch._waiting) == ([0, 1], 0)
+
+
 def test_a_hung_server_says_so_and_goes_with_its_children():
     code = (
         "import subprocess, sys, time\n"

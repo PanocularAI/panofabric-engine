@@ -71,9 +71,18 @@ class HangWatch:
     async def __call__(self, scope: Scope, receive: Callable, send: Callable) -> None:
         if scope["type"] != "http" or scope.get("method") != "POST":
             return await self._app(scope, receive, send)
+
+        async def sending(message: Any) -> None:
+            # A client that does not read holds its answer up, not the engine.
+            self._waiting -= 1
+            try:
+                await send(message)
+            finally:
+                self._waiting += 1
+
         self._waiting += 1
         try:
-            await self._app(scope, receive, send)
+            await self._app(scope, receive, sending)
         finally:
             self._waiting -= 1
 

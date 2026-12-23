@@ -201,6 +201,7 @@ from panoengine.serve.gateway.model_routing import (
 )
 from panoengine.serve.gateway.names import (
     ENDPOINT_HEADER,
+    KEY_REFUSED,
     ROUTED_HEADER,
     SERVED_BY_HEADER,
     Names,
@@ -227,6 +228,7 @@ from panoengine.serve.gateway.sleep import (
     Sleep,
     model_entry,
     models_answer,
+    not_now,
 )
 from panoengine.serve.gateway.tls import (
     MAX_CHAIN_BYTES,
@@ -252,7 +254,11 @@ logger = logging.getLogger(__name__)
 
 # A backend's headers the client never gets: hop-by-hop ones, its body is relayed
 # decoded, and the cost header is the gateway's alone to send.
-NAME_RETRY_AFTER_S = 20   # no endpoint behind a name can answer: as sleep.py says it
+# Where a request for a name keeps its parsed body, for the next target.
+ASKED = "asked"
+_KEY_NOT_THERE = ("The endpoint behind {name} doesn't take this key. A new key, or a changed name, "
+                  "takes up to half a minute to get there; a key made for one endpoint only can't "
+                  "use a name that leads to another.")
 _DROPPED_HEADERS = {"content-length", "transfer-encoding", "connection", "keep-alive",
                     "te", "upgrade", "content-encoding", COST_HEADER.lower()}
 
@@ -512,6 +518,12 @@ async def _read_up_to(content: aiohttp.StreamReader, limit: int,
     except TimeoutError:
         pass
     return bytes(kept)
+
+
+async def _forget_asked(request: web.Request, _response: web.StreamResponse) -> None:
+    """An answer begins, so no other target gets the request: its parsed body, which can be
+    many times the bytes the body memory counts, is not kept until the answer ends."""
+    request.pop(ASKED, None)
 
 
 @dataclass(frozen=True)
@@ -1015,16 +1027,14 @@ class Gateway:
             return self._refused(self._counts(request, entry, self.served_name), refused)
         if runs:
             self._asks(entry.key_id)
-            if self.sleep is not None:
-                self.sleep.asked()
         # Shared by key, or by address where there are no keys.
         held = Body(self.bodies, entry.key_id or f"address {request.remote}")
         try:
             with counted(self.key_inflight, entry.key_id):
                 await self.bodies.read(request, held)
-                if (named := await self._named(request, entry, held)) is not None:
-                    return await self._serve_name(request, entry, held, backend_id, *named)
-                return await self._serve(request, entry, held, backend_id)
+                if (name := await self._named(request, entry, held)) is not None:
+                    return await self._serve_name(request, entry, held, backend_id, name)
+                return await self._serve_here(request, entry, held, backend_id)
         except BodyRefused as refusal:
             if entry.rpm_limit is not None and refusal.status == 503:
                 self.rate.refund(entry.key_id)   # refused before any work: no request spent
@@ -1032,14 +1042,24 @@ class Gateway:
                                  self._body_refused(refusal))
         finally:
             held.drop()
-            if runs and self.sleep is not None:
-                self.sleep.asked()   # a long answer that just ended: nobody was idle
 
-    async def _named(self, request: web.Request, entry: KeyEntry,
-                     held: Body) -> tuple[str, dict] | None:
-        """The name `request` asks for as its `model`, and its body: None when it asks for
-        this endpoint's own model, came through a name already, is the control plane's or
-        has a key that may not use the name (which _serve then refuses)."""
+    async def _serve_here(self, request: web.Request, entry: KeyEntry, held: Body,
+                          backend_id: str) -> web.StreamResponse:
+        """_serve, which keeps an endpoint that may sleep awake while it answers. What another
+        endpoint answers through a name does not: this one may sleep meanwhile."""
+        asked = self.sleep.asked if self.sleep is not None \
+            and scheduled(request.method, request.path) else lambda: None
+        asked()
+        try:
+            return await self._serve(request, entry, held, backend_id)
+        finally:
+            asked()   # a long answer that just ended: nobody was idle
+
+    async def _named(self, request: web.Request, entry: KeyEntry, held: Body) -> str | None:
+        """The name `request` asks for as its `model`; its parsed body is then in
+        request[ASKED] until an answer begins (_forget_asked). None when it asks for this
+        endpoint's own model, came through a name already, is the control plane's or has a
+        key that may not use the name (which _serve then refuses)."""
         if not self.names.names or request.method != "POST" \
                 or entry.key_id in (ADMIN_KEY_ID, OPEN_KEY_ID) or ROUTED_HEADER in request.headers:
             return None
@@ -1053,15 +1073,17 @@ class Gateway:
         if not isinstance(name, str) or name not in self.names.names \
                 or (entry.models is not None and name not in entry.models):
             return None
-        return name, req
+        request[ASKED] = req
+        return name
 
     async def _serve_name(self, request: web.Request, entry: KeyEntry, held: Body,
-                          backend_id: str, name: str, req: dict) -> web.StreamResponse:
+                          backend_id: str, name: str) -> web.StreamResponse:
         """The answer to a request for `name` (names.py): of the target its conversation
         belongs to, else of the next that can take it, else of the outside provider."""
         lead = self.names.names[name]
         targets = self.names.order(lead, session_of(request.headers, AGENT_HEADERS)
-                                   or prefix_key(request.path, req, chars=PREFIX_CHARS))
+                                   or prefix_key(request.path, request[ASKED],
+                                                 chars=PREFIX_CHARS))
         pinned = request.headers.get(ENDPOINT_HEADER)
         if pinned is not None:
             targets = [t for t in lead.targets if t.endpoint == pinned]
@@ -1073,34 +1095,35 @@ class Gateway:
         failed: web.StreamResponse | None = None
         for target in targets:
             request.pop("served_by", None)
-            held.set(compact_json({**req, "model": target.model}))
+            held.set(compact_json({**request[ASKED], "model": target.model}))
             if not target.url:
                 # the key may use the name, so what it leads to here too
                 here = entry if entry.models is None else replace(
                     entry, models=(*entry.models, target.model))
-                answer = await self._serve(request, here, held, backend_id)
-                if not answer.prepared and elsewhere(answer.status, answer.headers):
-                    failed, answer = answer, None
+                answer = await self._serve_here(request, here, held, backend_id)
             else:
                 request["served_by"] = target.endpoint
                 answer = await self.names.send(
                     request, f"{target.url}{request.path}",
                     self._onward_headers(request, backend_id), held)
-            if answer is not None:
+                if answer is not None and answer.status in KEY_REFUSED and not answer.prepared:
+                    answer = not_now(request.path, _KEY_NOT_THERE.format(name=name),
+                                     "key_not_ready")
+            if answer is not None and (answer.prepared
+                                       or not elsewhere(answer.status, answer.headers)):
                 self.names.answered[name, target.endpoint] += 1
                 return answer
+            failed = answer or failed
         if pinned is None and entry.outside and lead.outside is not None \
                 and request.path in lead.outside.paths:
-            answer = await self._ask_outside(request, entry, held, lead.outside, req)
-            if answer is not None:
+            answer = await self._ask_outside(request, entry, held, lead.outside)
+            if answer is not None and answer.prepared:
                 self.names.answered[name, f"outside/{lead.outside.name}"] += 1
                 return answer
         request.pop("served_by", None)
-        return failed or web.json_response(
-            {"error": {"message": f"No endpoint behind {name} can answer now: each is "
-                                  "starting, full or down. Try again in a few minutes.",
-                       "type": "endpoint_unavailable"}}, status=503,
-            headers={"Retry-After": str(NAME_RETRY_AFTER_S)})
+        return failed or not_now(
+            request.path, f"No endpoint behind {name} can answer now: each is starting, full "
+                          "or down. Try again in a few minutes.", "endpoint_unavailable")
 
     def _onward_headers(self, request: web.Request, backend_id: str) -> dict[str, str]:
         """What another endpoint's gateway gets with a request (names.py): the caller's own
@@ -1112,16 +1135,18 @@ class Gateway:
                 REQUEST_ID_HEADER: backend_id, ROUTED_HEADER: "1"}
 
     async def _ask_outside(self, request: web.Request, entry: KeyEntry, held: Body,
-                           outside: Outside, req: dict) -> web.StreamResponse | None:
-        """The outside provider's answer (names.py), metered under its name; None when it
-        gave none, or one that says it won't."""
+                           outside: Outside) -> web.StreamResponse | None:
+        """The outside provider's answer (names.py), metered under its name; None, or an
+        answer that was not sent, when it won't."""
         path, label = request.path, f"outside/{outside.name}"
-        sent, asked = outside_request(path, req, outside.model)
+        sent, asked = outside_request(path, request[ASKED], outside.model)
         held.set(compact_json(sent))
+        tools = offered_tools(path, sent)
+        del sent   # not kept for as long as the answer takes
         request["served_by"] = label
         counts = self.meter.counts(entry.key_id, label)
         up = _Upstream({}, held, counts, Strip.NONE if asked else Strip.FINAL, path, None,
-                       offered_tools(path, req))
+                       tools)
 
         async def relay(upstream, resp, chunks) -> None:
             counts.requests += 1
@@ -1129,8 +1154,7 @@ class Gateway:
 
         return await self.names.send(
             request, f"{outside.url}{path.removeprefix('/v1')}",
-            outside_headers(outside, request.headers), held, relay=relay,
-            keep=lambda status, _headers: 200 <= status < 300)
+            outside_headers(outside, request.headers), held, relay=relay)
 
     def _meter_id(self, request: web.Request, entry: KeyEntry) -> str | None:
         """The key id `request` is metered under. The control plane's own chats are the
@@ -2093,6 +2117,7 @@ class Gateway:
         app.on_shutdown.append(_drop_connections)
         app.on_cleanup.append(_stop_prober)
         app.on_response_prepare.append(_stamp_request_id)
+        app.on_response_prepare.append(_forget_asked)
         return app
 
 

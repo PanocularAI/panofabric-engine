@@ -16,13 +16,17 @@
 #     (weighted rendezvous hashing, fleet.py). A target of weight 0 takes no traffic but
 #     the requests that name it in ENDPOINT_HEADER, to try it before it gets any;
 #   - when that target can't take it, because it is down (no connection, 502, 503, 504),
-#     starting or full (UNAVAILABLE_HEADER, sleep.py), to the next one. Any other answer
-#     is the client's: a request at fault, or a key over its own limits, is so everywhere.
+#     starting or full (UNAVAILABLE_HEADER, sleep.py), to the next one, and so when it does
+#     not take the key: each endpoint gets its keys by itself, and a new one's may be some
+#     seconds behind. Any other answer is the client's: a request at fault, or a key over
+#     its own limits, is so everywhere. When none can, the client gets the last one's
+#     answer, which says why.
 #
 # The outside provider: a name may have one, an API somewhere else that answers when none
 # of the targets can. It means the request leaves the workspace's own machines, so it takes
 # two yeses: the name's and the key's (`outside` in the key set). It never gets a request
-# an endpoint answered, whatever the answer, and never the caller's key. Its answers are
+# an endpoint answered, whatever the answer, and never the caller's key or a field that
+# says who asks (_WHO). Its answers are
 # metered here, as model `outside/<its name>`. If it fails too, the client gets the
 # endpoint's own answer: that is what went wrong.
 #
@@ -52,10 +56,17 @@ ROUTED_HEADER = "X-PanoFabric-Routed"
 # Says who answered: another endpoint's id, or `outside/<provider>`.
 SERVED_BY_HEADER = "X-PanoFabric-Served-By"
 _DOWN = frozenset({502, 503, 504})
+# What an endpoint says to a key it does not have (yet), or not for this model.
+KEY_REFUSED = frozenset({401, 403})
 _CONNECT_S = 10
 # The routes an outside provider may offer, by the name of the API (as pushed).
 APIS = {"chat": "/v1/chat/completions", "completions": "/v1/completions",
         "messages": "/v1/messages", "responses": "/v1/responses"}
+# The fields of a request that say who asks: an outside provider doesn't get them. Claude
+# Code, for one, sends its user's, account's and session's ids in `metadata`.
+_WHO = frozenset({"metadata", "user", "safety_identifier", "prompt_cache_key"})
+# How much of an answer that is not passed on is read: it is an error's.
+_MAX_REFUSAL = 64 * 1024
 _MAX_NAMES = 64
 _MAX_TARGETS = 8
 
@@ -137,24 +148,27 @@ class Names:
 
     async def send(self, request: web.Request, url: str, headers: Mapping[str, str],
                    body: Body, *, relay: Relay | None = None,
-                   keep: Callable[[int, Mapping[str, str]], bool] | None = None,
                    ) -> web.StreamResponse | None:
-        """The answer of `url` to `body`, relayed to the client; None when nothing was sent
-        to it and somebody else may answer: no connection, or an answer `keep` says no to
-        (by default: `elsewhere`)."""
+        """The answer of `url` to `body`, relayed to the client. One that somebody else may
+        give instead is returned unsent: an endpoint's that can't take the request now
+        (elsewhere) or not with this key, and with `relay` any but a success. None when
+        there was no connection."""
+        body.hold()
         more, data = body.outgoing()
         resp: web.StreamResponse | None = None
         try:
             async with self._http().post(url, headers={**headers, **more}, data=data,
                                          allow_redirects=False) as upstream:
-                kept = (keep(upstream.status, upstream.headers) if keep
-                        else not elsewhere(upstream.status, upstream.headers))
+                shown = {k: v for k, v in upstream.headers.items()
+                         if k.lower() not in self._dropped}
+                kept = (200 <= upstream.status < 300 if relay is not None
+                        else upstream.status not in KEY_REFUSED
+                        and not elsewhere(upstream.status, upstream.headers))
                 if not kept:
                     logger.warning("%s answered %d", _host(url), upstream.status)
-                    return None
-                resp = web.StreamResponse(status=upstream.status, headers={
-                    k: v for k, v in upstream.headers.items()
-                    if k.lower() not in self._dropped})
+                    return web.Response(status=upstream.status, headers=shown,
+                                        body=await upstream.content.read(_MAX_REFUSAL))
+                resp = web.StreamResponse(status=upstream.status, headers=shown)
                 await resp.prepare(request)
                 chunks = upstream.content.iter_any()
                 if relay is not None:
@@ -195,9 +209,10 @@ def outside_headers(outside: Outside, headers: Mapping[str, str]) -> dict[str, s
 
 
 def outside_request(path: str, req: Mapping[str, object], model: str) -> tuple[dict, bool]:
-    """`req` as an outside provider gets it, and whether the client asked for a stream's
-    final usage itself: it is asked for either way, to meter the answer."""
-    out = {**req, "model": model}
+    """`req` as an outside provider gets it, without what says who asks, and whether the
+    client asked for a stream's final usage itself: it is asked for either way, to meter
+    the answer."""
+    out = {**{k: v for k, v in req.items() if k not in _WHO}, "model": model}
     if path not in (APIS["chat"], APIS["completions"]) or not req.get("stream"):
         return out, True
     options = req.get("stream_options")

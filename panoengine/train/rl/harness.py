@@ -23,7 +23,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
+import inspect
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import verifiers.v1 as vf
@@ -38,6 +43,15 @@ from torchtitan.rl.rollout.data import IterableRolloutDataLoader
 from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.rollout.rubric import Rubric
 from verifiers.v1.dialects.chat import message_to_wire
+from verifiers.v1.errors import TaskError
+from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
+from verifiers.v1.runtimes.runtime import Runtime
+from verifiers.v1.trace import Reward, Usage
+
+from panoengine.train.rl.reward_process import RewardFailure, RewardLimits, RewardProcess
+from panoengine.train.rl.rewards import changed, entries, note_failure
+
+logger = logging.getLogger(__name__)
 
 
 class AgentHarness(vf.Harness[vf.HarnessConfig]):
@@ -79,6 +93,121 @@ class AgentHarness(vf.Harness[vf.HarnessConfig]):
         async with AsyncOpenAI(base_url=endpoint, api_key=secret) as client:
             await self.run_agent(client, ctx.model, messages, data, trace)
         return vf.ProgramResult(exit_code=0, stdout="", stderr="")
+
+
+class ContainedVerifiersWorker(VerifiersRolloutWorker):
+    """A Verifiers rollout worker that scores each finished trace in a reward process:
+    the task's ``@vf.reward`` and ``@vf.metric`` methods, its judges, and the programs
+    they start through ``runtime``. The agent loop, its tools and the task's other hooks
+    run in this process. So do the rewards of a task when one of them takes a ``runtime``
+    that is not a local folder, or the ``deployment``: only this process has those.
+
+    A reward can change the trace's rewards, metrics and ``info``, record judge usage and
+    drop the trace; other changes stay in its process."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(VerifiersRolloutWorker.Config):
+        limits: RewardLimits = field(default_factory=RewardLimits)
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        task_type = self._verifiers_env.taskset.task_type()
+        self._process = RewardProcess(config.limits, _TaskScorer, task_type)
+        self._failures: dict[str, RewardFailure] = {}
+        self._warned = False
+        score_here = task_type.score
+
+        async def score(task, trace, runtime=None, deployment=None) -> None:
+            if self._needs_this_process(task, runtime):
+                await score_here(task, trace, runtime, deployment)
+            else:
+                await self._score_trace(task, trace, runtime)
+
+        # Verifiers calls the task's own score() deep inside an episode. Only this
+        # process's class changes: the reward process scores with the original.
+        task_type.score = score
+
+    def _needs_this_process(self, task: vf.Task, runtime: Runtime | None) -> bool:
+        local = runtime is None or isinstance(runtime.backend, SubprocessBackend)
+        only_here = {"deployment"} if local else {"deployment", "runtime"}
+        judges = (judge.score for judge in task.plugged_judges())
+        for fn in (*task.hooks("metric"), *task.hooks("reward"), *judges):
+            if only_here & inspect.signature(fn).parameters.keys():
+                if not self._warned:
+                    self._warned = True
+                    logger.warning(
+                        "%s.%s takes the episode's runtime or deployment, which only the "
+                        "rollout worker has: this task's rewards run there, without limits",
+                        type(task).__name__, fn.__name__,
+                    )
+                return True
+        return False
+
+    async def _score_trace(self, task: vf.Task, trace: vf.Trace, runtime: Runtime | None) -> None:
+        if task.scoring_deferred or trace.is_format_violation:
+            return
+        limit = trace.agent.config.timeout.scoring or task.data.timeout.scoring
+        # What watches the live trace belongs to this process.
+        sent = trace.model_copy()
+        sent._on_change = sent._replay_view = None
+        sent._pending, sent._head_index = {}, {}
+        place = None
+        if runtime is not None and isinstance(runtime.backend, SubprocessBackend):
+            backend = runtime.backend
+            place = (backend.config, backend.name, str(backend.workdir), dict(runtime.env))
+        try:
+            scored = await self._process.call(task, sent, place, limit_s=limit)
+        except RewardFailure as failure:
+            self._failures[trace.id] = failure
+            raise TaskError(f"scoring: {self._process.failure(failure)}") from None
+        except asyncio.CancelledError:  # Verifiers' own clock for the same limit was first
+            self._failures[trace.id] = RewardFailure("timeout", "the scoring limit was reached")
+            raise
+        trace.rewards = {
+            name: reward and Reward(**reward) for name, reward in scored["rewards"].items()
+        }
+        trace.metrics = scored["metrics"]
+        trace.info.update(scored["info"])
+        trace.extra_usage += [Usage(**usage) for usage in scored["usage"]]
+        if scored["dropped"] is not None:
+            trace.drop(scored["dropped"])
+
+    async def make_scored_group(self, *, rollouts, sample, group_id):
+        for rollout in rollouts:
+            failure = self._failures.pop(rollout.logs.get("verifiers_trace_id"), None)
+            if failure is not None:
+                note_failure(rollout, failure, self._process.failure(failure))
+        return await super().make_scored_group(
+            rollouts=rollouts, sample=sample, group_id=group_id
+        )
+
+    async def close(self) -> None:
+        await super().close()
+        self._process.close()
+
+
+class _TaskScorer:
+    """Scores traces with their task, in the reward process."""
+
+    def __init__(self, task_type: type[vf.Task]) -> None:
+        del task_type  # sent so that its module loads, or fails to, at the start
+
+    async def __call__(self, task: vf.Task, trace: vf.Trace, place: tuple | None) -> dict:
+        runtime = None
+        if place is not None:
+            config, name, workdir, env = place
+            backend = SubprocessBackend(config, name)
+            backend.workdir = Path(workdir)
+            runtime = Runtime(backend, env=env)
+        info, usage = entries(trace.info), len(trace.extra_usage)
+        await task.score(trace, runtime)
+        return {
+            "rewards": {k: r and r.model_dump() for k, r in trace.rewards.items()},
+            "metrics": trace.metrics,
+            "info": changed(info, trace.info),
+            "usage": [u.model_dump(mode="json") for u in trace.extra_usage[usage:]],
+            "dropped": trace.dropped,
+        }
 
 
 def local_taskset_id(module_name: str) -> str:

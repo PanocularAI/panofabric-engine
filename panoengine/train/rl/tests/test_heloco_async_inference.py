@@ -284,7 +284,7 @@ def _e2e_group(num_tokens=5, reward=0.5):
     turn = SimpleNamespace(
         prompt_token_ids=[0, 0], completion_token_ids=[0] * (num_tokens - 1)
     )
-    return SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn], reward=reward)])
+    return SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn], reward=reward, logs={})])
 
 
 class _InfiniteQueueClient:

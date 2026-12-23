@@ -704,6 +704,19 @@ def test_train_emits_one_pfmetrics_line_per_window(caplog):
     assert second["step"] == 4
 
 
+def test_train_counts_the_rollouts_without_a_reward_of_each_window(caplog):
+    host = _LoopHost(num_outer_steps=2, sync_every=2)
+    host._without_reward = 3  # as the first window's groups left it
+    with caplog.at_level(logging.INFO):
+        asyncio.run(host.train())
+    lines = [r.getMessage() for r in caplog.records]
+    metrics = [json.loads(line.removeprefix("PFMETRICS "))
+               for line in lines if line.startswith("PFMETRICS ")]
+    assert [window["rollouts_without_reward"] for window in metrics] == [3, 0]
+    first, second = [line for line in lines if "| rollouts " in line]
+    assert first.endswith("| 3 without a reward") and "without" not in second
+
+
 def test_train_survives_transient_outer_sync_failures():
     """A dropped push must not end the run -- the hub still holds good weights
     and the next window boundary retries. Regression for run 947642665102,

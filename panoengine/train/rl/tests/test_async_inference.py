@@ -865,7 +865,7 @@ def _group(num_tokens=4, reward=0.5):
     turn = SimpleNamespace(
         prompt_token_ids=[0] * 2, completion_token_ids=[0] * (num_tokens - 1)
     )
-    return SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn], reward=reward)])
+    return SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn], reward=reward, logs={})])
 
 
 def _packed(min_policy_versions):

@@ -48,8 +48,15 @@ from torchtitan.rl.controller.controller import Controller
 from torchtitan.rl.trainer.losses import GRPOLoss  # noqa: F401
 
 from panoengine.train.rl.actors import ServingExportTrainer
+from panoengine.train.rl.reward_process import RewardLimits
+from panoengine.train.rl.rewards import REWARD_FAILURE
 
 logger = logging.getLogger(__name__)
+
+
+#: So many rollouts in a row, over so many seconds, without a computed reward end the run.
+_MAX_UNREWARDED = 10
+_MAX_UNREWARDED_S = 600.0
 
 
 def apply_lr(config) -> None:
@@ -104,6 +111,8 @@ class RLTrainer(Controller):
         lr: float | None = None
         """Learning rate for every trainer optimizer: the control plane's knob,
         since a preset's optimizer list is no flag-settable field."""
+        rewards: RewardLimits = dataclasses.field(default_factory=RewardLimits)
+        """Time and memory limits, and the environment, of the run's own reward code."""
 
     def __init__(self, config: "RLTrainer.Config"):
         apply_lr(config)
@@ -135,6 +144,39 @@ class RLTrainer(Controller):
             await self._settle_weight_sync()
             await self._stop_rollout_producers()
 
+    # Rollouts, the groups they came in and the time of the first one, since a reward was
+    # last computed.
+    _unrewarded = (0, 0, 0.0)
+    # Rollouts whose reward was not computed, in this window's log line.
+    _without_reward = 0
+
+    def _check_rewards(self, group) -> None:
+        """Count the rollouts without a computed reward, and end the run when its reward
+        code never gives one. A reward that raises or breaks a limit costs one rollout its
+        reward; one that always does trains on nothing.
+
+        Two groups at least: all answers to one odd prompt can break the same limit. And
+        some minutes: a service that rewards ask can be away for a while."""
+        scored = [rollout for rollout in group.rollouts if rollout.reward is not None]
+        if not scored:
+            return  # generation failed: that says nothing about the reward
+        failures = [r.logs[REWARD_FAILURE] for r in scored if REWARD_FAILURE in r.logs]
+        self._without_reward += len(failures)
+        if len(failures) < len(scored):
+            self._unrewarded = (0, 0, 0.0)
+            return
+        now = time.monotonic()
+        rollouts, groups, since = self._unrewarded
+        rollouts, groups, since = rollouts + len(failures), groups + 1, since or now
+        self._unrewarded = rollouts, groups, since
+        if groups > 1 and rollouts >= _MAX_UNREWARDED and now - since >= _MAX_UNREWARDED_S:
+            raise RuntimeError(
+                f"no reward could be computed for the last {rollouts} rollouts, over "
+                f"{(now - since) / 60:.0f} minutes. The last one: {failures[-1]}. Fix the "
+                "reward code (the log shows where it failed), or raise its limits with "
+                "rewards.timeout_s and rewards.memory_gb"
+            )
+
     async def _collect_training_batch(self, step: int):
         """Take finished rollout groups off the shared buffer and pack exactly
         one ``TrainingBatch``. Returns ``(packed_batch, rollout_groups)``; the
@@ -157,6 +199,7 @@ class RLTrainer(Controller):
                     "rollout group buffer closed while a training batch "
                     "was still being collected"
                 )
+            self._check_rewards(group)
             rollout_groups.append(group)
             packed, trainable = await self.training_batch_builder.add_group.call_one(
                 rollout_group=group
@@ -566,9 +609,12 @@ class RLControllerMixin:
                 await self._after_validation()
 
                 reward_mean = sum(window_rewards) / len(window_rewards)
+                # getattr: tests drive train() on bare fakes.
+                without_reward = getattr(self, "_without_reward", 0)
+                self._without_reward = 0
                 logger.info(
                     "[replica %d] window %2d | loss %+.4f | reward %+.3f | "
-                    "val %+.3f | rollouts %d | sync_every=%d | staleness=%d | %.1fs",
+                    "val %+.3f | rollouts %d | sync_every=%d | staleness=%d | %.1fs%s",
                     rid,
                     outer,
                     last["loss"],
@@ -578,6 +624,7 @@ class RLControllerMixin:
                     self._sync_every,
                     last.get("staleness", 0),
                     time.perf_counter() - t0,
+                    f" | {without_reward} without a reward" if without_reward else "",
                 )
                 if extra:
                     logger.info("[replica %d] %s", rid, extra)
@@ -591,6 +638,7 @@ class RLControllerMixin:
                     "loss": float(last["loss"]),
                     "reward_mean": reward_mean,
                     "rollouts": last["num_rollouts"],
+                    "rollouts_without_reward": without_reward,
                     "sync_every": self._sync_every,
                     "staleness": last.get("staleness", 0),
                     "window_s": round(time.perf_counter() - t0, 3),
@@ -871,6 +919,7 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
                 stale += 1
                 self._warn_if_starved(step, seen, stale, untrainable)
                 continue
+            self._check_rewards(group)
             rollout_groups.append(group)
             packed, trainable = await self.training_batch_builder.add_group.call_one(
                 rollout_group=group

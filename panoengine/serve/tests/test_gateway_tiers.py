@@ -1,7 +1,7 @@
 # Copyright (c) Panocular AI.
 #
 # What the gateway changes in a request (gateway/rewrite.py): the priority a key's
-# tier sets, and the adapter a request is metered under; and the prices a key's tier
+# tier sets, the effort levels a model lacks, and the adapter a request is metered under; and the prices a key's tier
 # pays (cost.py).
 # A fake backend over real sockets records the bodies it gets.
 
@@ -23,6 +23,7 @@ from panoengine.serve.gateway.cli import launch_from
 from panoengine.serve.gateway.cost import COST_HEADER, MAX_PRICE, Prices, parse_prices
 from panoengine.serve.gateway.rewrite import (
     ADAPTERS_ENV,
+    EFFORTS_ENV,
     PRIORITY_ENV,
     Rewrites,
     rewrites_from,
@@ -456,13 +457,87 @@ def test_a_keys_tier_is_read_from_the_key_set():
         "fast": "fast", "flex": "flex", "standard": None}
 
 
+# ------------------------------------------------------------ effort levels -- #
+
+EFFORTS = Rewrites(efforts=("low", "medium", "xhigh"))
+
+
+@pytest.mark.parametrize(("sent", "forwarded"), [
+    ("high", "xhigh"),       # as near to medium: the higher one
+    ("max", "xhigh"),
+    ("minimal", "low"),
+    ("medium", "medium"),    # the model has it
+    ("none", "none"),        # no reasoning: never turned into some
+    ("extreme", "extreme"),  # no level: the model says so
+    (7, 7),
+])
+@pytest.mark.parametrize(("path", "body"), [
+    (CHAT, lambda e: {"reasoning_effort": e}),
+    ("/v1/responses", lambda e: {"reasoning": {"effort": e, "summary": "auto"}}),
+    (MESSAGES, lambda e: {"output_config": {"effort": e, "format": None}}),
+])
+def test_an_effort_the_model_lacks_becomes_the_nearest_it_has(path, body, sent, forwarded):
+    async def scenario(s, base, gw, seen):
+        assert await _post(s, base, path, {"model": "m", **body(sent)}, STANDARD) == 200
+        assert seen[0].body == {"model": "m", **body(forwarded)}
+
+    _with(scenario, rewrites=EFFORTS)
+
+
+@pytest.mark.parametrize(("path", "body", "rewrites"), [
+    (CHAT, {"reasoning_effort": "high"}, Rewrites()),            # levels not known
+    (CHAT, {"messages": []}, EFFORTS),                           # none asked for
+    (MESSAGES, {"output_config": "high"}, EFFORTS),              # not an object
+    ("/v1/completions", {"reasoning_effort": "high"}, EFFORTS),  # takes no effort
+])
+def test_a_request_with_no_effort_to_change_goes_as_it_came(path, body, rewrites):
+    async def scenario(s, base, gw, seen):
+        assert await _post(s, base, path, body, STANDARD) == 200
+        assert seen[0].raw == json.dumps(body).encode()
+
+    _with(scenario, rewrites=rewrites)
+
+
+# --------------------------------------------------------- the key's header -- #
+
+
+@pytest.mark.parametrize(("headers", "tier"), [
+    ({"x-api-key": "kf"}, -1),
+    ({"X-Api-Key": "kx", "Authorization": "Bearer kf"}, -1),   # the bearer counts
+    ({"X-Api-Key": "kf", "Authorization": "Basic a2Y6"}, -1),  # no bearer in there
+])
+def test_a_key_may_come_in_the_x_api_key_header(headers, tier):
+    async def scenario(s, base, gw, seen):
+        assert await _post(s, base, MESSAGES, {}, headers) == 200
+        assert seen[0].priority == tier
+        assert "X-Api-Key" not in seen[0].headers
+
+    _with(scenario, rewrites=PRIORITY)
+
+
+@pytest.mark.parametrize("headers", [
+    {"X-Api-Key": "nope"},
+    {"X-Api-Key": ""},
+    {"X-Api-Key": "kf", "Authorization": "Bearer nope"},
+    {"X-Api-Key": ADMIN["Authorization"].removeprefix("Bearer ")},   # a bearer only
+])
+def test_a_wrong_key_in_either_header_is_refused(headers):
+    async def scenario(s, base, gw, seen):
+        assert await _post(s, base, MESSAGES, {}, headers) == 401
+        assert not seen
+
+    _with(scenario)
+
+
 # ---------------------------------------------------------- the settings -- #
 
 
 def test_the_command_line_reads_the_rewrites_from_the_environment():
-    env = {PRIORITY_ENV: "on", ADAPTERS_ENV: '["support-bot", "legal-bot"]'}
+    env = {PRIORITY_ENV: "on", ADAPTERS_ENV: '["support-bot", "legal-bot"]',
+           EFFORTS_ENV: '["low", "high"]'}
     assert launch_from(TARGETS, env).gateway.rewrites == Rewrites(
-        priority=True, adapters=frozenset({"support-bot", "legal-bot"}))
+        priority=True, adapters=frozenset({"support-bot", "legal-bot"}),
+        efforts=("low", "high"))
     assert launch_from(TARGETS, {}).gateway.rewrites == Rewrites()
 
 
@@ -472,6 +547,8 @@ def test_the_command_line_reads_the_rewrites_from_the_environment():
     (ADAPTERS_ENV, '{"support-bot": 1}'),
     (ADAPTERS_ENV, '["support-bot", ""]'),
     (ADAPTERS_ENV, '["support-bot", 2]'),
+    (EFFORTS_ENV, "high"),
+    (EFFORTS_ENV, '["low", "extreme"]'),
 ])
 def test_a_setting_that_does_not_read_exits_2_naming_it(name, value, capsys):
     with pytest.raises(SystemExit) as exit_:
@@ -481,4 +558,4 @@ def test_a_setting_that_does_not_read_exits_2_naming_it(name, value, capsys):
 
 
 def test_an_empty_setting_means_off():
-    assert rewrites_from({PRIORITY_ENV: "", ADAPTERS_ENV: ""}) == Rewrites()
+    assert rewrites_from({PRIORITY_ENV: "", ADAPTERS_ENV: "", EFFORTS_ENV: ""}) == Rewrites()

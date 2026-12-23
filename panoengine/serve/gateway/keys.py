@@ -88,6 +88,7 @@ class KeyEntry:
     models: tuple[str, ...] | None = None  # the served names it may use; None: any
     inflight_limit: int | None = None  # requests in progress here at once; None: no limit
     tpm_limit: int | None = None     # tokens a minute here; None: no limit
+    outside: bool = False            # an outside provider may answer it (names.py)
 
 
 # A key's model list: how many served names, and how long each may be.
@@ -107,7 +108,7 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
     """(set_hash, digest -> entry) from the control plane's key-set document:
     {"set_hash": str,
      "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?, "blocked"?, "tier"?,
-               "models"?, "inflight_limit"?, "tpm_limit"?}]}.
+               "models"?, "inflight_limit"?, "tpm_limit"?, "outside"?}]}.
     Raises ValueError on anything else, so a malformed push never clears the keys."""
     if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
         raise ValueError('key set must be {"set_hash": ..., "keys": [...]}')
@@ -139,7 +140,8 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
                              f"names of 1 to {_MAX_MODEL_NAME} characters")
         keys[digest.lower()] = KeyEntry(key_id, expires, k.get("rpm_limit"), blocked, tier,
                                         tuple(models) if "models" in k else None,
-                                        k.get("inflight_limit"), k.get("tpm_limit"))
+                                        k.get("inflight_limit"), k.get("tpm_limit"),
+                                        k.get("outside") is True)
     return str(body.get("set_hash") or ""), keys
 
 
@@ -274,7 +276,7 @@ class KeyRing:
             return KeyEntry(ADMIN_KEY_ID)
         if not self.auth_required:
             return KeyEntry(OPEN_KEY_ID)
-        key = _client_key(request)
+        key = client_key(request)
         if not key:
             return None
         digest = key_digest(key)
@@ -286,7 +288,7 @@ class KeyRing:
         return entry
 
 
-def _client_key(request: web.Request) -> str:
+def client_key(request: web.Request) -> str:
     """The key a client sent: its bearer, else its `x-api-key` header (what clients of the
     Anthropic API send by default); empty for none. With both, the bearer counts. Neither
     header reaches a backend that has an upstream key (routes.CLIENT_HEADERS)."""

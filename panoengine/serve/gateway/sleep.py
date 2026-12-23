@@ -75,6 +75,9 @@ class Sleep:
 
 def models_answer(names: list[str]) -> web.Response:
     """GET /v1/models, answered by the gateway: the names it serves."""
-    return web.json_response({"object": "list", "data": [
-        {"id": name, "object": "model", "created": 0, "owned_by": "panofabric"}
-        for name in names]})
+    return web.json_response({"object": "list", "data": [model_entry(n) for n in names]})
+
+
+def model_entry(name: str) -> dict[str, object]:
+    """A model list's entry for a model no replica was asked about."""
+    return {"id": name, "object": "model", "created": 0, "owned_by": "panofabric"}

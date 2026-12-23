@@ -5,6 +5,7 @@ treats a path as a remote), and real DCP saves on CPU.
 """
 
 import contextlib
+import functools
 import json
 import multiprocessing
 import os
@@ -19,6 +20,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint.api import CheckpointException
 
 from panoengine import bucket
 from panoengine.train import save_upload as su
@@ -144,9 +146,10 @@ class FakeRclone:
 
 
 def _keeper(
-    dest="s3", *, remote=None, rclone=None, rank=0, drain_s=60.0, keep=2, lines=None, replica=1
+    dest="s3", *, remote=None, rclone=None, rank=0, drain_s=60.0, keep=2, lines=None, replica=1,
+    optional=False,
 ):
-    settings = bucket.SaveSettings(dest, remote, drain_s)
+    settings = bucket.SaveSettings(dest, remote, drain_s, optional)
     if rclone is None and dest == "s3":
         rclone = bucket.Rclone(remote, binary=RCLONE)
     return su.SaveUpload(
@@ -189,6 +192,14 @@ def _remote_tree(root: Path) -> dict[str, list[str]]:
             {"PF_CKPT_DEST": "s3", "PF_CKPT_REMOTE": "pfstore:b/p/w/r", "PF_CKPT_DRAIN_S": "90"},
             bucket.SaveSettings("s3", "pfstore:b/p/w/r", 90.0),
         ),
+        (
+            {"PF_CKPT_DEST": "file", "PF_CKPT_OPTIONAL": "1"},
+            bucket.SaveSettings("file", optional=True),
+        ),
+        (
+            {"PF_CKPT_DEST": "file", "PF_CKPT_OPTIONAL": "1", "PF_CKPT_DRAIN_S": "90"},
+            bucket.SaveSettings("file", drain_s=90.0, optional=True),
+        ),
     ],
 )
 def test_settings_read_from_the_environment(env, expected):
@@ -217,6 +228,8 @@ def test_install_needs_checkpointing_and_a_resumable_last_save(tmp_path):
     engine.checkpointer.last_save_model_only = True
     with pytest.raises(ValueError, match="last_save_model_only=false"):
         su.install_from_env(engine, env)
+    for trainer in (SimpleNamespace(), engine):  # a run that can do without them goes on
+        assert su.install_from_env(trainer, {**env, "PF_CKPT_OPTIONAL": "1"}) is None
 
 
 def test_dp_shape_without_fault_tolerance_reads_no_replica_fields():
@@ -776,8 +789,216 @@ def test_a_bucket_that_hangs_keeps_the_save_local_within_the_claim_limit(tmp_pat
     rclone = bucket.Rclone("pfstore:b/w/r", binary=_hanging_rclone(tmp_path), env={})
     keeper = _keeper(remote="pfstore:b/w/r", rclone=rclone, lines=lines)
     start = time.monotonic()
-    assert keeper._claim(10) is False
+    assert keeper._claim(10) == "failed"
     assert time.monotonic() - start < 5
     (row,) = lines.rows
     assert row["step"] == 10 and row["status"] == "failed"
     assert "did not answer in time" in row["error"]
+
+
+# -------------------------------------------------- saves the run can do without
+
+
+class FullDisk(FakeEngine):
+    """An engine whose saves fail, half written, while ``full``."""
+
+    full = True
+    tries = 0
+
+    def save_checkpoint(self, *, last_step=False):
+        self.tries += 1
+        if not self.full:
+            return super().save_checkpoint(last_step=last_step)
+        half = Path(self.checkpointer.folder) / f"step-{self.num_completed_steps}"
+        half.mkdir(parents=True)
+        (half / "__0_0.distcp").write_bytes(b"cut off")
+        raise CheckpointException("write", {0: (OSError(28, "No space left on device"), None)})
+
+
+def _installed(engine, **kw) -> tuple[su.SaveUpload, FakeRclone, Lines]:
+    rclone, lines = FakeRclone(), Lines()
+    keeper = _keeper(rclone=rclone, lines=lines, **kw)
+    keeper.install(engine)
+    return keeper, rclone, lines
+
+
+def test_an_optional_save_that_can_t_be_written_is_dropped_and_training_goes_on(tmp_path):
+    engine = FullDisk(tmp_path)
+    keeper, rclone, lines = _installed(engine, optional=True)
+    engine.step()
+    assert list(tmp_path.iterdir()) == []  # nothing half written stays on the full disk
+    engine.full = False
+    engine.step()
+    keeper.drain()
+    assert lines.statuses == [(1, "failed"), (2, "ready")]
+    assert "No space left on device" in lines.rows[0]["error"]
+    assert sorted(rclone.there) == ["step-2"]  # step 1's claim is given up
+
+
+def test_after_three_optional_saves_in_a_row_failed_the_trainer_saves_no_more(tmp_path):
+    engine = FullDisk(tmp_path)
+    keeper, rclone, lines = _installed(engine, optional=True)
+    engine.step(2)
+    engine.full = False
+    engine.step()  # one that is written: the count starts over
+    engine.full = True
+    engine.step(5)
+    keeper.drain()
+    assert (engine.num_completed_steps, engine.tries) == (8, 6)
+    # by step: the upload of step 3 is reported when it is done
+    assert [s for _, s in sorted(lines.statuses)] == ["failed", "failed", "ready", *["failed"] * 3]
+    assert sorted(rclone.there) == ["step-3"]
+
+
+def test_a_bucket_that_refuses_three_optional_saves_in_a_row_is_asked_now_and_then(tmp_path):
+    """The trainer goes on saving on local disk: the run's owner may have asked for exports,
+    which are written after a save. The last save is always asked for."""
+    engine = FakeEngine(tmp_path)
+    keeper, rclone, lines = _installed(engine, optional=True)
+    answer, asked, saved = rclone.dirs, [], []
+
+    def refuse(sub, kind):
+        asked.append(engine.num_completed_steps)
+        if engine.num_completed_steps in (2, 25):
+            return answer(sub, kind)
+        raise bucket.UploadError("AccessDenied")
+
+    rclone.dirs = refuse
+    for step in range(1, 27):
+        engine.num_completed_steps = step
+        saved.append(engine.save_checkpoint(last_step=step == 26))
+    keeper.drain()
+    assert asked == [1, 2, 3, 4, 5, 15, 25, 26]
+    assert saved == [True] * 26
+    assert (tmp_path / "step-26" / ".metadata").is_file()
+    assert [s for s, status in sorted(lines.statuses) if status == "ready"] == [2, 25]
+    assert len(lines.rows) == 26  # one report each: a save that stays local is not kept
+    assert "the bucket refused" in next(r["error"] for r in lines.rows if r["step"] == 7)
+
+
+def test_the_last_optional_save_is_offered_to_a_bucket_that_refused(tmp_path):
+    engine = FakeEngine(tmp_path)
+    keeper, rclone, lines = _installed(engine, optional=True)
+    answer = rclone.dirs
+
+    def refuse(sub, kind):
+        raise bucket.UploadError("AccessDenied")
+
+    rclone.dirs = refuse
+    engine.step(4)
+    rclone.dirs = answer
+    engine.num_completed_steps += 1
+    engine.save_checkpoint(last_step=True)
+    keeper.drain()
+    assert (5, "ready") in lines.statuses
+
+
+def test_the_short_wait_of_optional_saves_is_for_the_end_alone(tmp_path):
+    """While the trainer trains on, a slow node's shards have time to arrive."""
+    rclone, lines = FakeRclone(), Lines()
+    keeper = _keeper(rclone=rclone, lines=lines, optional=True, drain_s=0.05)
+    folder = _save(tmp_path, 1)
+    shard = next(folder.glob("*.distcp"))
+    shard.rename(folder / "__1_0.distcp")  # another rank's, which uploads it itself
+    size = (folder / "__1_0.distcp").stat().st_size
+    keeper._await_shards = functools.partial(keeper._await_shards, files={"__1_0.distcp": size})
+    waiting = threading.Thread(target=keeper._await_shards, args=("step-1",))
+    waiting.start()
+    time.sleep(0.3)
+    assert waiting.is_alive()
+    rclone.there["step-1"] = {"__1_0.distcp": size}
+    waiting.join(10)
+    assert not waiting.is_alive()
+    keeper.drain()
+
+
+def test_optional_saves_are_written_while_training_stops(tmp_path, caplog):
+    """The trainer would find a failed background write only at its next save, or its end."""
+    from torchtitan.components.checkpointer.dcp import AsyncMode
+
+    for optional, mode in (("1", AsyncMode.DISABLED), ("", AsyncMode.ASYNC)):
+        engine = FakeEngine(tmp_path)
+        engine.checkpointer.async_mode = AsyncMode.ASYNC
+        engine.parallelism_context = SimpleNamespace(dp_enabled=False)
+        env = {"PF_CKPT_DEST": "file", "PF_CKPT_OPTIONAL": optional}
+        with caplog.at_level("INFO"):
+            keeper = su.install_from_env(engine, env)
+        assert keeper is not None
+        keeper.drain()
+        assert engine.checkpointer.async_mode == mode
+    assert caplog.text.count("while training stops, not async") == 1
+
+
+def test_an_error_on_one_of_several_ranks_goes_through_at_once(monkeypatch):
+    """The others are still in the save: training on would leave them there."""
+    assert Exception in su._save_errors()
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 2)
+    assert su._save_errors() == (CheckpointException,)
+
+
+def test_a_save_the_run_was_told_to_keep_still_ends_it_when_it_can_t_be_written(tmp_path):
+    engine = FullDisk(tmp_path)
+    keeper, _, _ = _installed(engine)
+    with pytest.raises(CheckpointException):
+        engine.step()
+    keeper.drain()
+
+
+def _full_disk_rank_main(rank: int, root: Path) -> None:
+    """One rank of a two-rank gloo job whose second rank can't write its shard of step 1
+    (a file size limit stands in for a full disk): each reports what it went through."""
+    import resource
+    import signal
+
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)  # the write raises OSError instead
+    dist.init_process_group("gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2)
+    try:
+        mesh, lines = init_device_mesh("cpu", (2,)), Lines()
+        engine = SimpleNamespace(checkpointer=FakeCheckpointer(root / "ckpt"), num_completed_steps=0)
+
+        def save(*, last_step=False):
+            step = engine.num_completed_steps
+            w = DTensor.from_local(torch.full((4096,), float(rank + step)), mesh, [Shard(0)])
+            folder = root / "ckpt" / f"step-{step}"
+            dcp.save({"model.w": w, "train_state": {"step": step}}, checkpoint_id=str(folder))
+            return True
+
+        engine.save_checkpoint = save
+        settings = bucket.SaveSettings("file", optional=True)
+        su.SaveUpload(
+            settings, replica=0, dp_world_size=2, group_size=1, keep=2, report=lines
+        ).install(engine)
+        for step in (1, 2):
+            _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+            limit = 1024 if rank == 1 and step == 1 else resource.RLIM_INFINITY
+            resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
+            engine.num_completed_steps = step
+            engine.save_checkpoint()
+        dist.barrier()
+        time.sleep(0.5)  # step 2's report, from rank 0's thread
+        (root / f"rank{rank}.json").write_text(json.dumps(lines.rows))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_both_ranks_train_on_when_one_can_t_write_an_optional_save(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_full_disk_rank_main, args=(r, tmp_path)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(120)
+        assert [p.exitcode for p in procs] == [0, 0]  # None: a rank hung
+    finally:
+        for p in procs:
+            p.kill()
+    rows0, rows1 = (json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1))
+    assert rows1 == []
+    assert [(r["step"], r["status"]) for r in rows0] == [(1, "failed"), (2, "ready")]
+    assert "File too large" in rows0[0]["error"]
+    assert sorted(p.name for p in (tmp_path / "ckpt").iterdir()) == ["step-2"]

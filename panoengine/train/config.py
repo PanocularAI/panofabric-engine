@@ -154,9 +154,14 @@ class EngineTrainer(FaultTolerantTrainer):
         finally:
             self._wait_for_uploads(ended)
 
+    _trains = False
+
     def train_step(self, data_iterator):
         _place_token_data(self)
         super().train_step(data_iterator)
+        if not self._trains:
+            self._trains = True
+            resume.remove_unused(self.engine)
         if self._first_sync is not None:
             self._steps_run += 1
             if self._steps_run == self._first_sync:  # the same call on every rank

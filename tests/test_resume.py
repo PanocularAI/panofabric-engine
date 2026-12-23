@@ -6,12 +6,14 @@ a save the uploader put there is fetched into an empty checkpoint folder and loa
 """
 
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
+from test_bucket_keys import plane  # noqa: F401  a fixture
 from test_save_upload import RCLONE, FakeEngine, _keeper, _save, needs_rclone
 
 from panoengine import bucket
@@ -44,15 +46,16 @@ class Checkpointer:
         self.initial_load_model_only = False
         self.initial_load_in_hf = False
 
-    def _find_load_step(self):
+    def _find_load_step(self, max_step=None):
         steps = [int(p.name[5:]) for p in Path(self.folder).glob("step-*") if (p / ".metadata").is_file()]
-        return max(steps, default=-1)
+        return max((s for s in steps if max_step is None or s <= max_step), default=-1)
 
 
 def _engine(folder: Path, *, dp=8, group=2, ft=True, exclude=()):
     mesh = SimpleNamespace(size=lambda: dp // group if ft else dp)
     context = SimpleNamespace(dp_enabled=True, get_mesh=lambda _: mesh)
     return SimpleNamespace(
+        config=SimpleNamespace(checkpointer=SimpleNamespace(load_step=-1)),
         checkpointer=Checkpointer(folder, exclude),
         parallelism_context=context,
         ft_manager=SimpleNamespace(enabled=ft, replica_id=1, group_size=group),
@@ -231,7 +234,7 @@ def test_a_new_hub_resumes_its_server_from_the_newest_revision(tmp_path):
 # ------------------------------------------------------------- two ranks, two nodes
 
 
-def _seed_rank(rank: int, root: Path, rclone: str, shared: bool) -> None:
+def _seed_rank(rank: int, root: Path, rclone: str, shared: bool, **more: str) -> None:
     """One rank of a two-rank gloo job: each its own node (``shared``: one disk)."""
     import torch.distributed as dist
 
@@ -239,7 +242,7 @@ def _seed_rank(rank: int, root: Path, rclone: str, shared: bool) -> None:
     dist.init_process_group("gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2)
     try:
         folder = root / ("ckpt" if shared else f"node{rank}")
-        env = _env(root / "bucket" / "run", LOCAL_RANK="0")
+        env = _env(root / "bucket" / "run", LOCAL_RANK="0", **more)
         step = resume.seed_from_env(_engine(folder), env)
         (root / f"rank{rank}.json").write_text(json.dumps(step))
     finally:
@@ -293,3 +296,361 @@ def test_downloads_a_killed_attempt_left_are_removed_and_live_ones_kept(tmp_path
     os.utime(stale, (old, old))
     resume._sweep(tmp_path)
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted([live.name, other.name])
+
+
+# -------------------------------------------------- saves the run can do without
+
+
+def _stand_in(tmp_path: Path, script: str) -> str:
+    """A stand-in for rclone; ``$@`` is what it was asked."""
+    fake = tmp_path / "rclone"
+    fake.write_text(f"#!/bin/sh\n{script}\n")
+    fake.chmod(0o755)
+    return str(fake)
+
+
+REFUSES = "echo 'AccessDenied: no access to this bucket' >&2; exit 1"
+HANGS = "exec sleep 60"
+OPTIONAL = {"PF_CKPT_OPTIONAL": "1"}
+
+
+@pytest.fixture
+def impatient(monkeypatch):
+    """Optional saves are waited for a moment, not for minutes."""
+    for name, seconds in _MOMENTS.items():
+        monkeypatch.setattr(resume, name, seconds)
+
+
+_MOMENTS = {"LOOK_S": 1.0, "PEERS_S": 1.0, "GET_S": 1.0, "RETRY_S": 0.1}
+
+
+def _use(monkeypatch, tmp_path: Path, script: str) -> None:
+    monkeypatch.setattr(bucket, "_rclone_binary", lambda: _stand_in(tmp_path, script))
+
+
+def _local_steps(node: Path, *steps: int) -> None:
+    for step in steps:
+        (node / f"step-{step}").mkdir(parents=True)
+        (node / f"step-{step}" / ".metadata").touch()
+
+
+def _errors(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+
+
+def test_optional_saves_that_are_there_are_resumed_from(tmp_path):
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 2)
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run, **OPTIONAL)) == 2
+
+
+def test_the_newer_of_the_disk_and_the_bucket_wins(tmp_path):
+    """A disk can hold an older save: one fetched earlier, or written by an attempt that
+    started over while the bucket was away."""
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 2)
+    _local_steps(tmp_path / "behind", 1)
+    assert resume.seed_from_env(_engine(tmp_path / "behind"), _env(run, **OPTIONAL)) == 2
+    _local_steps(tmp_path / "ahead", 3)
+    assert resume.seed_from_env(_engine(tmp_path / "ahead"), _env(run, **OPTIONAL)) is None
+    assert [p.name for p in (tmp_path / "ahead").iterdir()] == ["step-3"]
+
+
+@pytest.mark.parametrize("command", ["lsjson", "cat", "copy"])
+def test_a_short_refusal_costs_no_training(tmp_path, monkeypatch, command):
+    """A control plane that restarts just then is enough for one."""
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 2)
+    refused = tmp_path / "refused"
+    script = f"""if [ "$1" = {command} ] && [ "$(cat {refused} 2>/dev/null | wc -l)" -lt 3 ]; then
+    echo x >> {refused}; {REFUSES}
+fi
+exec {RCLONE} "$@\""""
+    _use(monkeypatch, tmp_path, script)
+    monkeypatch.setattr(resume, "RETRY_S", 0.2)
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run, **OPTIONAL)) == 2
+    assert refused.read_text().count("x") == 3
+
+
+@pytest.mark.parametrize("local", [0, 1])
+@pytest.mark.parametrize("script", [REFUSES, HANGS])
+def test_without_an_answer_the_run_starts_from_what_it_has_and_says_so(
+    tmp_path, monkeypatch, caplog, impatient, script, local
+):
+    _use(monkeypatch, tmp_path, script)
+    if local:
+        _local_steps(tmp_path / "ckpt", local)
+    env = _env("pfstore:b/w/r", **OPTIONAL)
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), env) is None
+    [error] = _errors(caplog)
+    assert error.startswith(f"starting from step {local}, although newer saves may exist: ")
+    assert ("AccessDenied" if script == REFUSES else "did not answer in time") in error
+
+
+@pytest.mark.parametrize("peers", [True, False])
+def test_a_refusing_bucket_is_asked_for_less_long_while_other_replicas_wait(
+    tmp_path, monkeypatch, peers
+):
+    """They stop once they have gone 60 s without a quorum."""
+    _use(monkeypatch, tmp_path, REFUSES)
+    monkeypatch.setattr(resume, "RETRY_S", 0.05)
+    monkeypatch.setattr(resume, "PEERS_S" if peers else "LOOK_S", 0.5)
+    engine = _engine(tmp_path / "ckpt", group=2 if peers else 1)
+    began = time.monotonic()
+    assert resume.seed_from_env(engine, _env("pfstore:b/w/r", **OPTIONAL)) is None
+    assert time.monotonic() - began < 10
+
+
+def test_every_wait_ends_before_others_give_up():
+    """The ranks that wait for rank 0, and the replicas that wait for this one."""
+    assert resume.SETTLE_S + resume.DONE_S < 0.9 * resume.FETCH_TIMEOUT.total_seconds()
+    assert resume.PEERS_S * 1.5 < 60
+
+
+def test_a_download_that_hangs_leaves_nothing_behind(tmp_path, monkeypatch, impatient):
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 2)
+    _use(monkeypatch, tmp_path, f'[ "$1" = copy ] && {HANGS}\nexec {RCLONE} "$@"')
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run, **OPTIONAL)) is None
+    assert list((tmp_path / "ckpt").iterdir()) == []
+
+
+def test_a_download_gets_the_time_its_size_needs():
+    assert resume._time_for(35e9) > 35e9 / 20e6  # a slow link, at 20 MB/s
+    assert resume._time_for(1e6) == resume.GET_S
+    assert resume._time_for(1e15) == resume.DONE_S
+
+
+def test_a_slow_download_is_not_cut_off(tmp_path, monkeypatch, impatient):
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 1)
+    monkeypatch.setattr(resume, "SLOW_RATE", 10.0)  # some hundred bytes: half a minute
+    _use(monkeypatch, tmp_path, f'[ "$1" = copy ] && sleep 2\nexec {RCLONE} "$@"')
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run, **OPTIONAL)) == 1
+
+
+def test_a_download_that_breaks_off_goes_on_with_the_files_it_lacks(
+    tmp_path, monkeypatch, impatient
+):
+    run, calls = tmp_path / "bucket" / "run", tmp_path / "calls"
+    _upload(run, tmp_path / "old", 1)
+    script = f"""[ "$1" = copy ] || exec {RCLONE} "$@"
+ls "$3" 2>/dev/null | tr '\\n' ' ' >> {calls}; echo >> {calls}
+[ "$(wc -l < {calls})" -ge 2 ] && exec {RCLONE} "$@"
+{RCLONE} "$@" --include '*.distcp'; echo cut > "$3/.metadata.abc.partial"; {REFUSES}"""
+    _use(monkeypatch, tmp_path, script)
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run, **OPTIONAL)) == 1
+    assert calls.read_text().splitlines() == ["", "__0_0.distcp "]
+    left = {p.name for p in (tmp_path / "ckpt" / "step-1").iterdir()}
+    assert not any(name.endswith(".partial") for name in left)
+
+
+def test_a_large_file_gets_as_long_as_short_lived_keys_last(tmp_path, monkeypatch, impatient, plane):
+    """One that is cut off starts over, so a shorter limit would never let it finish."""
+    run, asked = tmp_path / "bucket" / "run", tmp_path / "asked"
+    _upload(run, tmp_path / "old", 1)
+    monkeypatch.setattr(resume, "GET_S", 9.0)
+    monkeypatch.setattr(resume, "CALL_S", 1.0, raising=False)  # what it was: 25 minutes
+    script = f"""[ "$1" = copy ] && echo x >> {asked} && sleep 3
+exec {RCLONE} "$@\""""
+    _use(monkeypatch, tmp_path, script)
+    env = _env(run, **OPTIONAL, **plane().env())
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), env) == 1
+    assert asked.read_text() == "x\n"
+
+
+def test_a_call_ends_before_its_keys_do_and_the_next_one_has_new_keys(
+    tmp_path, monkeypatch, impatient, plane
+):
+    run, hung = tmp_path / "bucket" / "run", tmp_path / "hung"
+    _upload(run, tmp_path / "old", 1)
+    monkeypatch.setattr(resume, "GET_S", 30.0)
+    monkeypatch.setattr(bucket, "REFRESH_S", 0.0)
+    monkeypatch.setattr(bucket, "KEEP_S", 3.0)
+    keys = plane(life_s=5.0)
+    script = f"""[ "$1" = copy ] || exec {RCLONE} "$@"
+[ -e {hung} ] || {{ touch {hung}; {HANGS}; }}
+exec {RCLONE} "$@\""""
+    _use(monkeypatch, tmp_path, script)
+    began = time.monotonic()
+    env = _env(run, **OPTIONAL, **keys.env())
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), env) == 1
+    assert 2 <= time.monotonic() - began < 15
+    assert keys.calls >= 3  # to look, and before each of the two calls
+
+
+@pytest.mark.parametrize("broken", ["manifest", "shard"])
+def test_a_broken_save_gives_way_to_the_one_before_it(tmp_path, impatient, broken):
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 2)
+    if broken == "manifest":
+        (run / "step-2" / "manifest.json").write_text("{cut off")
+    else:
+        next((run / "step-2").glob("*.distcp")).unlink()
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run, **OPTIONAL)) == 1
+    assert [p.name for p in (tmp_path / "ckpt").iterdir()] == ["step-1"]
+
+
+def test_a_save_that_newer_ones_replace_meanwhile_gives_way_to_the_newest(
+    tmp_path, monkeypatch, impatient
+):
+    """The bucket keeps the newest few, and another replica goes on saving."""
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 3)
+    (run / "step-3").rename(tmp_path / "later")
+    script = f"""if [ "$1" = copy ] && [ -e {tmp_path / "later"} ]; then
+    rm -r {run}/step-1 {run}/step-2; mv {tmp_path / "later"} {run}/step-3
+fi
+exec {RCLONE} "$@\""""
+    _use(monkeypatch, tmp_path, script)
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run, **OPTIONAL)) == 3
+
+
+def test_a_full_disk_is_not_asked_again(tmp_path, monkeypatch, impatient):
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 1)
+    asked = tmp_path / "asked"
+    script = f"""[ "$1" = copy ] || exec {RCLONE} "$@"
+echo x >> {asked}; echo 'write: no space left on device' >&2; exit 1"""
+    _use(monkeypatch, tmp_path, script)
+    assert resume.seed_from_env(_engine(tmp_path / "ckpt"), _env(run, **OPTIONAL)) is None
+    assert asked.read_text() == "x\n"
+
+
+def test_an_optional_save_of_another_layout_loads_without_its_data_position(tmp_path):
+    """Where one the run asked for is refused, as the data starts over."""
+    run = tmp_path / "bucket" / "run"
+    _upload(run, tmp_path / "old", 1)  # 8 data-parallel ranks, groups of 2
+    engine = _engine(tmp_path / "ckpt", dp=4, group=1, ft=False)
+    assert resume.seed_from_env(engine, _env(run, **OPTIONAL)) == 1
+    assert engine.checkpointer.exclude_from_loading == ["dataloader"]
+
+
+@pytest.mark.parametrize("more", [{}, {**OPTIONAL, "PF_CKPT_RESUME_FROM": "pfstore:b/w/src/step-4"}])
+def test_a_save_the_run_was_told_to_start_from_is_never_skipped(tmp_path, monkeypatch, more):
+    _use(monkeypatch, tmp_path, REFUSES)
+    with pytest.raises(resume.ResumeError, match="AccessDenied"):
+        resume.seed_from_env(_engine(tmp_path / "ckpt"), _env("pfstore:b/w/r", **more))
+
+
+def _see_different_steps(monkeypatch, *others: list[int]) -> list:
+    """The other rank lists ``others`` in turn, the last one for good. Returns its answers."""
+    seen: list = []
+
+    def two_ranks(mine, _group):
+        if not (isinstance(mine, tuple) and isinstance(mine[0], list)):
+            return [mine, mine]
+        seen.append(others[min(len(seen), len(others) - 1)])
+        return [mine, (seen[-1], False)]
+
+    monkeypatch.setattr(resume, "_all", two_ranks)
+    return seen
+
+
+def test_a_stale_listing_of_a_shared_folder_is_read_again(tmp_path, monkeypatch, impatient):
+    _local_steps(tmp_path, 1, 2)
+    seen = _see_different_steps(monkeypatch, [1], [1], [2, 1])
+    engine = _engine(tmp_path)
+    assert resume.seed_from_env(engine, {"PF_CKPT_DEST": "file", **OPTIONAL}) is None
+    assert len(seen) == 3
+    assert engine.config.checkpointer.load_step == -1  # the newest, as every rank sees it
+
+
+def test_ranks_that_go_on_seeing_different_steps_load_the_same_one(
+    tmp_path, monkeypatch, impatient
+):
+    """Each would load the newest it sees. Nothing is renamed in a shared folder."""
+    from torchtitan.training_engine import TrainingEngine
+
+    _local_steps(tmp_path, 1, 2)
+    _see_different_steps(monkeypatch, [1])
+    engine, loaded = _engine(tmp_path), []
+    assert resume.seed_from_env(engine, {"PF_CKPT_DEST": "file", **OPTIONAL}) is None
+    engine.checkpointer.load = lambda step: loaded.append(step)
+    TrainingEngine.load_checkpoint(engine)
+    assert loaded == [1]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["step-1", "step-2"]
+
+
+def test_ranks_that_see_no_step_in_common_stop(tmp_path, monkeypatch, impatient):
+    """One would start over and the other go on from step 2."""
+    _local_steps(tmp_path, 2)
+    _see_different_steps(monkeypatch, [])
+    with pytest.raises(resume.ResumeError, match="Start the run again"):
+        resume.seed_from_env(_engine(tmp_path), {"PF_CKPT_DEST": "file", **OPTIONAL})
+
+
+def test_only_steps_this_code_set_aside_and_training_passed_are_removed(tmp_path):
+    kept = ["step-3", "unused-step-4-17", "unused-step-3", "unused-step-3-17-mine", "exports"]
+    for name in (*kept, "unused-step-3-17"):
+        (tmp_path / name).mkdir()
+    engine = _engine(tmp_path)
+    engine.num_completed_steps = 4  # it loaded step 3 and trained one more
+    resume.remove_unused(engine, {})
+    assert len(list(tmp_path.iterdir())) == 6
+    resume.remove_unused(engine, OPTIONAL)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(kept)
+
+
+def _seed_two_nodes(tmp_path: Path, clients=(RCLONE, RCLONE)) -> list:
+    """What each of two ranks on nodes of their own starts from: (the step it fetched, the
+    step torchtitan then finds on its disk)."""
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    procs = [
+        ctx.Process(target=_seed_optional_rank, args=(r, tmp_path, clients[r])) for r in (0, 1)
+    ]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(120)
+        assert [p.exitcode for p in procs] == [0, 0]  # None: a rank hung
+    finally:
+        for p in procs:
+            p.kill()
+    return [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1)]
+
+
+def _seed_optional_rank(rank: int, root: Path, rclone: str) -> None:
+    for name, seconds in _MOMENTS.items():
+        setattr(resume, name, seconds)
+    _seed_rank(rank, root, rclone, False, **OPTIONAL)
+    out = root / f"rank{rank}.json"
+    left = Checkpointer(root / f"node{rank}")._find_load_step()
+    out.write_text(json.dumps([json.loads(out.read_text()), left]))
+
+
+@pytest.mark.parametrize("local", [0, 1])
+@pytest.mark.parametrize("script", [REFUSES, HANGS])
+def test_every_node_does_without_a_save_that_one_can_t_fetch(tmp_path, script, local):
+    _upload(tmp_path / "bucket" / "run", tmp_path / "old", 2)
+    if local:
+        for node in ("node0", "node1"):
+            _local_steps(tmp_path / node, local)
+    clients = (RCLONE, _stand_in(tmp_path, script))
+    assert _seed_two_nodes(tmp_path, clients) == [[None, local or -1]] * 2
+
+
+def test_nodes_with_different_steps_on_disk_start_from_the_bucket_s(tmp_path):
+    """One node was replaced: the other's newer step is set aside, not removed."""
+    _upload(tmp_path / "bucket" / "run", tmp_path / "old", 2)
+    _local_steps(tmp_path / "node1", 1, 7)
+    assert _seed_two_nodes(tmp_path) == [[2, 2], [2, 2]]
+    [aside] = (tmp_path / "node1").glob("unused-step-*")
+    assert aside.name.startswith("unused-step-7-")
+    assert (aside / ".metadata").exists()
+
+
+def test_a_step_one_node_lacks_comes_from_the_bucket(tmp_path):
+    _upload(tmp_path / "bucket" / "run", tmp_path / "old", 2)
+    _local_steps(tmp_path / "node0", 1, 2)
+    _local_steps(tmp_path / "node1", 1)
+    assert _seed_two_nodes(tmp_path) == [[2, 2], [2, 2]]
+
+
+def test_without_a_bucket_nodes_start_from_the_newest_step_all_of_them_have(tmp_path):
+    _local_steps(tmp_path / "node0", 3, 5)
+    _local_steps(tmp_path / "node1", 3, 4)
+    assert _seed_two_nodes(tmp_path) == [[None, 3], [None, 3]]

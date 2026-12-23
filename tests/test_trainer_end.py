@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import torch.distributed as dist
 
+from panoengine.train import config
 from panoengine.train.config import EngineTrainer
 
 
@@ -122,3 +123,25 @@ def test_an_island_whose_ranks_hold_different_steps_stops_on_every_rank(tmp_path
         ok, mixed = json.loads((tmp_path / f"rank{r}.json").read_text())
         assert ok == "ok"
         assert "hold different steps after its first sync (1, 290)" in mixed
+
+
+def test_steps_set_aside_at_the_start_are_removed_after_the_first_step_trained(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("PF_CKPT_OPTIONAL", "1")
+    monkeypatch.setattr(config, "_place_token_data", lambda _trainer: None)
+    aside = tmp_path / "unused-step-3-17"
+    aside.mkdir()
+
+    def one_step(self, _data):
+        assert aside.exists()  # not before the trainer has trained
+        self.engine.num_completed_steps += 1
+
+    monkeypatch.setattr(config.FaultTolerantTrainer, "train_step", one_step)
+    trainer = object.__new__(EngineTrainer)
+    trainer.engine = SimpleNamespace(
+        num_completed_steps=3, checkpointer=SimpleNamespace(folder=str(tmp_path))
+    )
+    trainer._first_sync = None
+    trainer.train_step(iter(()))
+    assert not aside.exists()

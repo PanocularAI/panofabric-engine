@@ -133,11 +133,19 @@ class UsageMeter:
     def __init__(self, max_sessions: int = MAX_SESSIONS) -> None:
         self.instance = secrets.token_hex(8)
         self._counts: dict[tuple[str, str], Counts] = {}
+        self._by_key: dict[str, list[Counts]] = {}   # the same rows
         self._sessions: OrderedDict[bytes, None] = OrderedDict()   # digests, oldest first
         self._max_sessions = max_sessions
 
     def counts(self, key_id: str, model: str) -> Counts:
-        return self._counts.setdefault((key_id, model), Counts())
+        if (row := self._counts.get((key_id, model))) is None:
+            row = self._counts[key_id, model] = Counts()
+            self._by_key.setdefault(key_id, []).append(row)
+        return row
+
+    def tokens(self, key_id: str) -> int:
+        """The tokens `key_id` used, prompt and completion, over every model."""
+        return sum(c.input_tokens + c.output_tokens for c in self._by_key.get(key_id, ()))
 
     def saw_session(self, key_id: str, model: str, session: str) -> None:
         """Count `session` for (key_id, model) unless it is remembered there (see the

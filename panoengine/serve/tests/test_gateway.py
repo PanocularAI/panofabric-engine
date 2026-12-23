@@ -273,6 +273,7 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "decisions",
                                         "key-models",
                                         "upstream-key-switch",
+                                        "key-limits",
                                         "prefix-routing"]
 
     _run(scenario)

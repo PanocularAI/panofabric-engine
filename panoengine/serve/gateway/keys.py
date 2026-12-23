@@ -20,6 +20,21 @@
 # request back. The bucket lives in THIS gateway, so a key used on three
 # endpoints may make 3N a minute.
 #
+# Tokens: a key pushed with `tpm_limit` N may use N tokens a minute (prompt, cached
+# prompt tokens included, plus completion, as metered: metering.py). A request's tokens
+# are known once it is over, so a key may start requests while it has tokens left, and
+# may overdraw: what is in progress is never cut, and the key then gets 429 +
+# Retry-After until what it overdrew is refilled. A burst sent before any of it is
+# answered is therefore let in whole; `inflight_limit` bounds it. An answer that ends
+# before it reported its usage (its client left, say) counts an ESTIMATE: a token for
+# every 4 bytes of text in the request (inline media left out) and in what was sent. Only
+# the routes that run the model (routes.scheduled) are held to the limit.
+#
+# At once: a key pushed with `inflight_limit` N may have N requests in progress here, a
+# request being one from its headers to its answer's end; one more gets 429. Like the
+# rate limit, both count in THIS gateway only. What a key without limits may take of a
+# full endpoint is in app.py (fair shares).
+#
 # Blocked keys: a key pushed with `"blocked": "<reason>"` gets 402 on every
 # request, before its rate limit is consulted, and never reaches a backend. The
 # reason "budget" (its workspace is over its budget) answers `budget_exceeded`; a
@@ -40,7 +55,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -68,6 +85,8 @@ class KeyEntry:
     blocked: str | None = None       # why it is refused with 402; None: not blocked
     tier: str | None = None          # "fast" or "flex"; None: standard
     models: tuple[str, ...] | None = None  # the served names it may use; None: any
+    inflight_limit: int | None = None  # requests in progress here at once; None: no limit
+    tpm_limit: int | None = None     # tokens a minute here; None: no limit
 
 
 # A key's model list: how many served names, and how long each may be.
@@ -87,7 +106,7 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
     """(set_hash, digest -> entry) from the control plane's key-set document:
     {"set_hash": str,
      "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?, "blocked"?, "tier"?,
-               "models"?}]}.
+               "models"?, "inflight_limit"?, "tpm_limit"?}]}.
     Raises ValueError on anything else, so a malformed push never clears the keys."""
     if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
         raise ValueError('key set must be {"set_hash": ..., "keys": [...]}')
@@ -103,9 +122,10 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
         expires = k.get("expires_at")
         if expires is not None and not isinstance(expires, (int, float)):
             raise ValueError("expires_at must be Unix seconds or null")
-        rpm = k.get("rpm_limit")
-        if rpm is not None and (type(rpm) is not int or rpm < 1):
-            raise ValueError("rpm_limit must be a positive whole number or null")
+        for limit in ("rpm_limit", "inflight_limit", "tpm_limit"):
+            n = k.get(limit)
+            if n is not None and (type(n) is not int or n < 1):
+                raise ValueError(f"{limit} must be a positive whole number or null")
         blocked = k.get("blocked")
         if blocked is not None and not isinstance(blocked, str):
             raise ValueError('blocked must be a reason (a string, such as "budget") or null')
@@ -116,8 +136,9 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
         if "models" in k and not _model_list(models):
             raise ValueError(f"models must be a list of 1 to {_MAX_MODELS} different served "
                              f"names of 1 to {_MAX_MODEL_NAME} characters")
-        keys[digest.lower()] = KeyEntry(key_id, expires, rpm, blocked, tier,
-                                        tuple(models) if "models" in k else None)
+        keys[digest.lower()] = KeyEntry(key_id, expires, k.get("rpm_limit"), blocked, tier,
+                                        tuple(models) if "models" in k else None,
+                                        k.get("inflight_limit"), k.get("tpm_limit"))
     return str(body.get("set_hash") or ""), keys
 
 
@@ -150,6 +171,70 @@ class KeyRateLimiter:
         if (held := self._buckets.get(key_id)) is not None:
             rpm, tokens, at = held
             self._buckets[key_id] = (rpm, min(float(rpm), tokens + 1.0), at)
+
+
+# About how many bytes of text make a token.
+_TOKEN_BYTES = 4
+# The text in a stream's events, by the members the served APIs send it in: a string, up
+# to the quote that ends it.
+_ANSWER_TEXT = re.compile(rb'"(?:content|text|delta|thinking|reasoning|reasoning_content'
+                          rb'|partial_json|arguments)":"((?:[^"\\]|\\.)+)"')
+
+
+def prompt_text(req: object) -> int:
+    """The bytes of text in a request (its body, parsed), about: inline media (a data
+    URL, or base64 in a `data` member) left out, and a token id as long as its token."""
+    size, rest = 0, [req]
+    while rest:
+        part = rest.pop()
+        if isinstance(part, dict):
+            rest += [v for k, v in part.items() if k != "data" or not isinstance(v, str)]
+        elif isinstance(part, list):
+            rest += part
+        elif isinstance(part, str):
+            if not part.startswith("data:"):
+                size += len(part.encode(errors="surrogatepass"))
+        elif type(part) is int:
+            size += _TOKEN_BYTES
+    return size
+
+
+def answer_text(events: bytes) -> int:
+    """The bytes of text in a piece of an answer's event stream, about."""
+    return sum(map(len, _ANSWER_TEXT.findall(events)))
+
+
+class KeyTokenLimiter:
+    """A bucket of tokens per key: a minute's worth at once, refilled at tpm/60 a second,
+    emptied by what the key used (below zero, when a request used more than was left).
+    A key whose limit changes starts a fresh, full bucket. Used only from the event
+    loop, so no lock."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        # tpm, tokens left, when, and what the key had used by then
+        self._buckets: dict[str, tuple[int, float, float, int]] = {}
+        self._estimated: Counter[str] = Counter()   # the tokens no usage reported
+
+    def estimate(self, key_id: str, asked: int, sent: int) -> None:
+        """An answer of `key_id` ended without its usage: `asked` and `sent` bytes of text
+        count against its limit (see the module comment)."""
+        self._estimated[key_id] += (asked + sent) // _TOKEN_BYTES
+
+    def wait(self, key_id: str, tpm: int | None, used: int) -> float:
+        """0.0 when `key_id`, whose answers reported `used` tokens since this gateway
+        started, may start a request, else the seconds until it may."""
+        used += self._estimated[key_id]
+        if tpm is None:   # what it uses meanwhile must not count once it has a limit
+            self._buckets.pop(key_id, None)
+            return 0.0
+        now, rate = self._clock(), tpm / 60.0
+        held_tpm, left, at, seen = self._buckets.get(key_id, (tpm, float(tpm), now, used))
+        if held_tpm != tpm:
+            left, seen = float(tpm), used
+        left = min(float(tpm), left + (now - at) * rate - (used - seen))
+        self._buckets[key_id] = (tpm, left, now, used)
+        return 0.0 if left >= 1.0 else (1.0 - left) / rate
 
 
 class KeyRing:

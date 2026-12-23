@@ -29,6 +29,8 @@
 #   TARGETS=train CUDA_TAG=rocm7.2 ./docker/build-engine-image.sh   # AMD: training only
 #   ./docker/build-engine-image.sh --no-cache      # extra args pass through to `docker build`
 #
+#   PUBLIC=1 PUSH=1 ./docker/build-engine-image.sh   # refuse to build from uncommitted changes
+#
 # Override via env: REGISTRY, IMAGE_NAME, TARGETS, CUDA_TAG, CUDA_VERSION,
 # PYTHON_VERSION, PROTOC_VERSION, PYTORCH_BASE_URL, TORCH_VERSION, PUSH.
 
@@ -52,6 +54,7 @@ PYTORCH_BASE_URL="${PYTORCH_BASE_URL:-https://download.pytorch.org/whl/nightly}"
 TORCH_VERSION="${TORCH_VERSION:-}"            # exact nightly; default: the Makefile's pin for CUDA_TAG
 
 PUSH="${PUSH:-0}"
+PUBLIC="${PUBLIC:-0}"   # 1 = anybody can pull what this pushes
 EXTRA_BUILD_ARGS=("$@")   # e.g. --no-cache, --progress=plain
 
 # ---- locate the forks (sibling clones; override to build a different checkout) ----
@@ -95,6 +98,16 @@ for d in "." "$TORCHTITAN_DIR" "$TORCHFT_DIR"; do
     echo "         below describes them." >&2
   fi
 done
+if [[ "$PUBLIC" == "1" ]]; then
+  # setuptools packs whatever an earlier build left in build/, and git does not list that folder.
+  for d in "$TORCHTITAN_DIR/build" "$TORCHFT_DIR/build"; do
+    [[ ! -e "$d" ]] || { echo "ERROR: PUBLIC=1, and what is in $d would be in the image. Remove it." >&2; exit 1; }
+  done
+  if (( ${#DIRTY_TREES[@]} )); then
+    echo "ERROR: PUBLIC=1, and anybody could read those changes in the image. Commit or stash them." >&2
+    exit 1
+  fi
+fi
 
 # ---- tags -----------------------------------------------------------------
 # <cuda>-<engine sha>-tt<sha>-ft<sha>[-dirty]-<image id>[-train]. The SHAs say where the

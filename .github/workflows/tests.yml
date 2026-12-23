@@ -88,4 +88,4 @@ jobs:
           torchtitan=$(.venv/bin/python -c 'import tomllib; train = tomllib.load(open("pyproject.toml", "rb"))["project"]["optional-dependencies"]["train"]; print(next(d for d in train if d.startswith("torchtitan")))')
           uv pip install -e ".[serve]" pytest "$torchtitan"
       - name: Test
-        run: .venv/bin/python -m pytest -q panoengine/serve/tests/ tests/test_export.py
+        run: .venv/bin/python -m pytest -q panoengine/serve/tests/ tests/test_export.py tests/test_torch_pin.py

@@ -915,6 +915,11 @@ class Gateway:
             error = {"message": "This key's workspace is over its budget; it is accepted "
                                 "again once the budget is raised or renewed.",
                      "type": "budget_exceeded"}
+        elif entry.blocked == "member-limit":
+            error = {"message": "The person who made this key reached their monthly limit; the "
+                                "key is accepted again once a workspace owner raises it, or "
+                                "next month.",
+                     "type": "budget_exceeded"}
         else:   # a reason this gateway does not know: the key stays blocked
             error = {"message": "This key is blocked for its workspace; a workspace "
                                 "owner can see why.",

@@ -38,10 +38,10 @@
 #
 # Blocked keys: a key pushed with `"blocked": "<reason>"` gets 402 on every
 # request, before its rate limit is consulted, and never reaches a backend. The
-# reason "budget" (its workspace is over its budget) answers `budget_exceeded`; a
-# reason this gateway does not know still blocks the key (`key_blocked`), so a
-# newer control plane's reasons fail closed instead of refusing the whole set. It
-# stays a known key: the next push without the mark lifts the block.
+# reasons "budget" (its workspace is over its budget) and "member-limit" (whoever made
+# it is over theirs) answer `budget_exceeded`; a reason this gateway does not know
+# still blocks the key (`key_blocked`), so a newer control plane's reasons fail
+# closed instead of refusing the whole set. It stays a known key: the next push without the mark lifts the block.
 #
 # Tiers: a key pushed with `"tier": "fast"` or `"flex"` (absent: standard) is
 # scheduled ahead of or behind standard keys where the gateway sets priorities, and

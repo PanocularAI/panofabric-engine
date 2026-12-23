@@ -150,6 +150,16 @@ def test_a_blocked_key_gets_402_without_reaching_a_backend_and_is_metered():
     _run(scenario, auth_required=True, key_set=_with_blocked())
 
 
+def test_a_key_over_its_makers_limit_says_whose_it_is():
+    async def scenario(s, base, gw, seen):
+        status, text = await _chat(s, base, "kb")
+        error = json.loads(text)["error"]
+        assert (status, error["type"]) == (402, "budget_exceeded")
+        assert "The person who made this key" in error["message"]
+
+    _run(scenario, auth_required=True, key_set=_with_blocked(blocked="member-limit"))
+
+
 @pytest.mark.parametrize("reason", ["suspended", ""])
 def test_a_key_blocked_for_another_reason_gets_a_generic_402(reason):
     """A reason this gateway does not know still blocks that key (fail closed), and

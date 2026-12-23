@@ -142,6 +142,7 @@ from functools import partial
 
 import aiohttp
 from aiohttp import web
+from aiohttp.abc import AbstractAccessLogger
 from yarl import URL
 
 from panoengine.serve.gateway.answers import AnswerCheck, offered_tools, tally
@@ -1342,8 +1343,8 @@ class Gateway:
             # Every timeout is a TimeoutError: which one fired decides the answer.
             ended = flight.deadline.expired()   # by Fleet._end_requests
             read_timeout = not ended and isinstance(exc, aiohttp.SocketTimeoutError)
-            logger.warning("target %s failed mid-request: %s", target,
-                           "ended" if ended else exc)
+            logger.warning("request %s: target %s failed: %s", request.get("request_id", "-"),
+                           target, "ended" if ended else exc)
             if (resp is None and retries_left and not ended
                     and isinstance(exc, _CONNECT_ERRORS)):
                 body = json.dumps({"error": self._unavailable(target)}).encode()
@@ -1644,11 +1645,13 @@ class Gateway:
         """Control-plane push of the whole key set, replacing the previous one."""
         if (denied := self._require_admin(request)) is not None:
             return denied
+        before = self.auth.set_hash
         try:
             self.auth.replace(await request.json())
         except (ValueError, RecursionError) as exc:   # RecursionError: JSON nested too deep
             return web.json_response({"error": str(exc)}, status=400)
-        logger.info("key set %s: %d keys", self.auth.set_hash or "-", len(self.auth.keys))
+        if self.auth.set_hash != before:   # the same set is pushed every few seconds
+            logger.info("key set %s: %d keys", self.auth.set_hash or "-", len(self.auth.keys))
         return web.json_response({"set_hash": self.auth.set_hash})
 
     async def handle_usage(self, request: web.Request) -> web.Response:
@@ -1768,12 +1771,29 @@ class Gateway:
         return app
 
 
+class FailedRequestLog(AbstractAccessLogger):
+    """Logs the requests that failed (a 5xx answer), each with the X-Request-Id its client
+    was given. aiohttp's own access log is a line for every request, without that id: on a
+    busy endpoint nearly all of its log, and no help in finding one request in it. How many
+    there were is in /gateway/usage."""
+
+    def log(self, request: web.BaseRequest, response: web.StreamResponse, time: float) -> None:
+        if response.status >= 500:
+            # raw_path: a decoded one can hold a line break. Without its query, the
+            # client's own.
+            path = request.raw_path.partition("?")[0]
+            self.logger.warning("request %s: %s %s answered %d after %.1f s",
+                                request.get("request_id", "-"), request.method, path,
+                                response.status, time)
+
+
 def app_runner(gw: Gateway) -> web.AppRunner:
     """`gw`'s app, served so that a client that hangs up cancels its handler: aiohttp
     leaves the handler running by default, and a non-streaming request would keep its
     backend generating (and its in-flight slot) for an answer no one reads."""
     return Runner(gw.app(), gw.connections, gw.tls.listening if gw.tls else None,
-                  handler_cancellation=True, read_bufsize=READ_BUFFER)
+                  handler_cancellation=True, read_bufsize=READ_BUFFER,
+                  access_log=logger, access_log_class=FailedRequestLog)
 
 
 async def bind(host: str, port: int, gw: Gateway) -> web.AppRunner:

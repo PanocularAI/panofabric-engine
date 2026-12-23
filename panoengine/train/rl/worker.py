@@ -344,7 +344,9 @@ class AsyncInferenceWorker(Configurable):
         try:
             while self.config.num_rounds == 0 or rounds < self.config.num_rounds:
                 if fetch.done():
-                    result = fetch.result()  # fetch_latest never raises: None on fail
+                    # None on a failed fetch. Raises when the checkpoint is in another
+                    # format or not what its header says: no retry gets past that.
+                    result = fetch.result()
                     if result is not None:
                         version, state_dict = result
                         await self._load_checkpoint(version, state_dict)

@@ -10,12 +10,11 @@
 #     consumes any worker's rollouts, at-most-once).
 #
 # Deliberately dumb: a bounded FIFO of ``(worker_id, version, payload)``
-# batches, where ``payload`` is the workers' pickled rollout groups, stored and
-# served as opaque bytes. worker_id and version ride in HTTP headers so the
-# server never unpickles anything: rollout groups are torchtitan.rl objects,
-# and unpickling them imports torchtitan.rl, which imports vLLM -- a queue that
-# did so needed the full GPU RL stack on a CPU-only box (every push 500'd on a
-# CPU-only venv). Full -> push rejected (503); the worker waits and retries,
+# batches, where ``payload`` is the workers' rollout groups in ROLLOUT_FORMAT
+# (JSON and raw arrays: panoengine.train.rl.rollout_format). The server checks
+# the format a payload names and stores the rest unread: only the workers and
+# the trainers have the RL stack its classes come from, this process runs on a
+# CPU-only box. Full -> push rejected (503); the worker waits and retries,
 # which holds its generation to the trainer's pace. Empty -> pop returns 204
 # (the trainer polls). ``GET /stats`` reports the depth and the push/pop
 # counters, which the control plane polls to size the generator pool. Runs
@@ -30,21 +29,30 @@
 import argparse
 import asyncio
 import logging
-import pickle
 
 import aiohttp
 from aiohttp import web
 
+from panoengine.decentralized.wire_format import WireFormatError, check_format
+
 logger = logging.getLogger(__name__)
 
-#: Batch metadata headers; the body is the pickled rollout groups.
+#: Batch metadata headers; the body is the rollout groups in ROLLOUT_FORMAT.
 WORKER_ID_HEADER = "X-Rollout-Worker-Id"
 VERSION_HEADER = "X-Rollout-Version"
+
+#: The one body format the queue takes and a trainer reads. Change the number with
+#: any change panoengine.train.rl.rollout_format's older readers can't read.
+ROLLOUT_FORMAT = "panoengine-rollouts/1"
 
 
 class RolloutQueueServer:
     """Bounded queue of ``(worker_id, version, payload)`` batches, ``payload``
-    being the pickled rollout groups, kept as opaque bytes.
+    being the rollout groups in ROLLOUT_FORMAT.
+
+    A push in any other format is refused (415, naming both formats). Its place in
+    the queue holds the refusal's text instead, so the trainer learns why no batch
+    arrives (409 on that pop) and need not wait for its stall timeout.
 
     Push (``POST /rollouts``: metadata headers + payload body) and pop (``POST
     /rollouts/pop``: the same, back) are both at-most-once: a popped batch is
@@ -94,6 +102,14 @@ class RolloutQueueServer:
         if not payload:
             return web.Response(status=400, text="empty rollout payload")
         try:
+            check_format(payload, ROLLOUT_FORMAT)
+        except WireFormatError as exc:
+            refusal = f"the rollout queue refused a batch of worker {worker_id}: {exc}"
+            logger.warning("%s", refusal)
+            if not self.queue.full():
+                self.queue.put_nowait((worker_id, version, refusal))
+            return web.Response(status=415, text=refusal)
+        try:
             self.queue.put_nowait((worker_id, version, payload))
         except asyncio.QueueFull:
             self.num_rejected += 1
@@ -123,25 +139,27 @@ class RolloutQueueServer:
             worker_id, version, payload = self.queue.get_nowait()
         except asyncio.QueueEmpty:
             return web.Response(status=204)
+        headers = {WORKER_ID_HEADER: str(worker_id), VERSION_HEADER: str(version)}
+        if isinstance(payload, str):  # a refusal, see _handle_push
+            return web.Response(status=409, text=payload, headers=headers)
         self.num_popped += 1
         return web.Response(
-            body=payload,
-            content_type="application/octet-stream",
-            headers={WORKER_ID_HEADER: str(worker_id), VERSION_HEADER: str(version)},
+            body=payload, content_type="application/octet-stream", headers=headers
         )
 
 
 class RolloutQueuePushClient:
     """The generator workers' side: one HTTP POST per batch, the groups
-    pickled here and the ids in headers.
+    encoded here and the ids in headers.
 
     A full queue (503) is backpressure, not failure: ``send`` waits and retries
     until the trainer has popped room, so the worker -- which awaits each send
     before starting new groups -- generates at the trainer's pace instead of
-    racing ahead into rollouts that go stale in the queue. Any other rejection
-    or a transport failure is logged and the batch dropped: a dead or wedged
-    queue must not stall the worker, and the trainer's max_staleness bound
-    tolerates lost rollouts."""
+    racing ahead into rollouts that go stale in the queue. A queue that takes
+    another format (415) raises: no later batch would be accepted either. Any
+    other rejection or a transport failure is logged and the batch dropped: a
+    dead or wedged queue must not stall the worker, and the trainer's
+    max_staleness bound tolerates lost rollouts."""
 
     def __init__(self, queue_address: str, *, timeout_s: float = 30.0,
                  full_retry_s: float = 1.0):
@@ -156,8 +174,12 @@ class RolloutQueuePushClient:
     async def send(self, worker_id: int, version: int, groups: list) -> bool:
         """Returns True once the queue accepted the batch (waiting while it is
         full), False if it was rejected otherwise or is unreachable -- never
-        raises on a transport failure."""
-        payload = pickle.dumps(groups)
+        raises on a transport failure. Raises WireFormatError when the queue
+        takes another format than this worker writes."""
+        # Here, not at the top: the queue process has no RL stack to import.
+        from panoengine.train.rl.rollout_format import encode
+
+        payload = encode(groups)
         headers = {WORKER_ID_HEADER: str(worker_id), VERSION_HEADER: str(version)}
         try:
             async with aiohttp.ClientSession(
@@ -168,15 +190,19 @@ class RolloutQueuePushClient:
                         f"{self.queue_address}/rollouts", data=payload, headers=headers
                     ) as resp:
                         status = resp.status
+                        reason = await resp.text()
                     if status != 503:
                         break
                     await asyncio.sleep(self._full_retry_s)
                 if status == 204:
                     return True
+                if status == 415:
+                    raise WireFormatError(reason)
                 logger.warning(
-                    "rollout push to %s rejected (status=%d)",
+                    "rollout push to %s rejected (status=%d): %s",
                     self.queue_address,
                     status,
+                    reason,
                 )
                 return False
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
@@ -192,9 +218,9 @@ class RolloutQueuePopClient:
     A non-blocking poll: :meth:`pop` returns ``None`` immediately if the
     queue is empty or unreachable (the pure-learner consumer then waits
     ``queue_poll_interval_s`` and retries). It raises only when
-    ``max_unreadable_in_a_row`` batches in a row won't unpickle: one is a
+    ``max_unreadable_in_a_row`` batches in a row can't be read: one is a
     corrupt batch, dropped; a run of them means the workers send something
-    this trainer can't read (different code), and raising stops the trainer
+    this trainer can't read (another version), and raising stops the trainer
     with that cause instead of a stall timeout blaming dead workers. Multiple trainer
     replicas pop from the SAME queue concurrently -- an at-most-once claim
     per call, so no two trainers ever consume the same batch."""
@@ -215,9 +241,11 @@ class RolloutQueuePopClient:
 
     async def pop(self):
         """Returns ``(worker_id, version, groups)`` or ``None`` (empty queue,
-        unreachable/slow server, or a batch that won't unpickle -- the server
-        never reads payloads, so a bad one surfaces here and is dropped).
-        Raises RuntimeError once ``max_unreadable_in_a_row`` won't unpickle."""
+        unreachable/slow server, or a batch that can't be read or that the queue
+        refused, which is dropped). Raises RuntimeError with the reason once
+        ``max_unreadable_in_a_row`` can't."""
+        from panoengine.train.rl.rollout_format import decode
+
         try:
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self._timeout_s)
@@ -225,7 +253,7 @@ class RolloutQueuePopClient:
                 async with session.post(f"{self.queue_address}/rollouts/pop") as resp:
                     if resp.status == 204:
                         return None
-                    if resp.status != 200:
+                    if resp.status not in (200, 409):
                         logger.warning(
                             "rollout pop from %s failed (status=%d)",
                             self.queue_address,
@@ -235,19 +263,22 @@ class RolloutQueuePopClient:
                     worker_id = int(resp.headers[WORKER_ID_HEADER])
                     version = int(resp.headers[VERSION_HEADER])
                     data = await resp.read()
+                    refused = resp.status == 409
         except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError) as exc:
             # TimeoutError too: one slow response must not kill the consumer.
             logger.warning("rollout pop from %s failed: %s", self.queue_address, exc)
             return None
         try:
-            groups = pickle.loads(data)
-        except Exception as exc:  # any unpickling failure
+            if refused:
+                raise WireFormatError(data.decode())
+            groups = decode(data)
+        except Exception as exc:  # whatever a broken batch makes the reader raise
             self._unreadable_in_a_row += 1
             if self._unreadable_in_a_row >= self._max_unreadable:
                 raise RuntimeError(
                     f"{self._unreadable_in_a_row} rollout batches in a row could not "
-                    f"be unpickled (latest from worker {worker_id}, v{version}) -- "
-                    "are the workers running the same code as this trainer?"
+                    f"be read (latest from worker {worker_id}, v{version}: {exc}) -- "
+                    "are the workers running the same engine version as this trainer?"
                 ) from exc
             logger.warning(
                 "dropped an unreadable rollout batch from worker %d (v%d): %s",

@@ -31,8 +31,9 @@
 import argparse
 import asyncio
 import hashlib
-import io
+import json
 import logging
+import math
 import os
 import random
 import re
@@ -47,8 +48,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import aiohttp
+import numpy as np
 import torch
 from aiohttp import web
+
+from panoengine.decentralized.wire_format import (
+    FORMAT_HEAD,
+    WireFormatError,
+    check_format,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,12 +96,20 @@ class CheckpointManifest:
 
     @classmethod
     def from_json(cls, data: dict) -> "CheckpointManifest":
-        return cls(
-            version=data["version"],
-            num_shards=data["num_shards"],
-            shard_checksums=list(data["shard_checksums"]),
-            shard_sizes=list(data["shard_sizes"]),
-        )
+        """Raises ValueError unless ``data`` describes ``num_shards`` shards."""
+        try:
+            manifest = cls(
+                version=int(data["version"]),
+                num_shards=int(data["num_shards"]),
+                shard_checksums=[str(c) for c in data["shard_checksums"]],
+                shard_sizes=[int(n) for n in data["shard_sizes"]],
+            )
+        except (KeyError, TypeError, OverflowError) as exc:
+            raise ValueError(f"not a checkpoint manifest: {exc!r}") from exc
+        if not (manifest.num_shards == len(manifest.shard_checksums)
+                == len(manifest.shard_sizes)):
+            raise ValueError("a checkpoint manifest lists one checksum and size per shard")
+        return manifest
 
 
 def _partition_names(
@@ -116,22 +132,82 @@ def _partition_names(
     return bins
 
 
+#: A shard is a JSON line, {"format": SHARD_FORMAT, "tensors": [[name, dtype, shape],
+#: ...]}, then the tensors' raw bytes in that order.
+SHARD_FORMAT = "panoengine-checkpoint/1"
+_SHARD_DTYPES = {
+    str(dtype).removeprefix("torch."): dtype
+    for dtype in (
+        torch.float64, torch.float32, torch.float16, torch.bfloat16, torch.complex64,
+        torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8, torch.bool,
+    )
+}
+
+
+def _encode_shard(tensors: dict[str, torch.Tensor]) -> memoryview:
+    """One shard, each tensor copied once. Raises ValueError for a dtype a shard cannot
+    hold. torch copies without holding the interpreter
+    lock, so the trainer or server this runs beside goes on meanwhile."""
+    names = [[n, str(t.dtype).removeprefix("torch."), t.shape] for n, t in tensors.items()]
+    if unknown := {dtype for _, dtype, _ in names} - _SHARD_DTYPES.keys():
+        raise ValueError(f"a checkpoint shard cannot hold {', '.join(sorted(unknown))}")
+    head = (json.dumps({"format": SHARD_FORMAT, "tensors": names}) + "\n").encode()
+    shard = torch.empty(len(head) + sum(t.nbytes for t in tensors.values()), dtype=torch.uint8)
+    shard[: len(head)] = torch.frombuffer(bytearray(head), dtype=torch.uint8)
+    offset = len(head)
+    for t in tensors.values():
+        if t.nbytes:
+            raw = t.detach().contiguous().view(-1).view(torch.uint8)
+            shard[offset : offset + t.nbytes].copy_(raw)
+            offset += t.nbytes
+    return shard.numpy().data
+
+
+def _decode_shard(data: bytes) -> dict[str, torch.Tensor]:
+    """The tensors of a shard, each checked against the bytes that are there before it
+    is allocated. Raises WireFormatError for another format, ValueError for a shard
+    that does not hold what its first line says."""
+    check_format(data, SHARD_FORMAT)
+    head = re.match(rb"[^\n]*\n", data)
+    if head is None:
+        raise ValueError("a shard that ends in its first line")
+    offset = head.end()
+    tensors: dict[str, torch.Tensor] = {}
+    try:
+        specs = [
+            (str(name), _SHARD_DTYPES[dtype], [int(n) for n in shape])
+            for name, dtype, shape in json.loads(head[0])["tensors"]
+        ]
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError) as exc:
+        raise ValueError(f"a shard whose first line does not list tensors: {exc!r}") from exc
+    for name, dtype, shape in specs:
+        if not all(0 <= n < 2**63 for n in shape):
+            raise ValueError(f"shard tensor {name!r} has the shape {shape}")
+        nbytes = dtype.itemsize * math.prod(shape)
+        if nbytes > len(data) - offset:
+            raise ValueError(f"shard tensor {name!r} needs {nbytes} bytes, "
+                             f"{len(data) - offset} are left")
+        raw = torch.empty(nbytes, dtype=torch.uint8)
+        np.copyto(raw.numpy(), np.frombuffer(data, np.uint8, nbytes, offset))
+        tensors[name] = raw.view(dtype).view(shape)
+        offset += nbytes
+    if offset != len(data):
+        raise ValueError(f"{len(data) - offset} bytes after the shard's last tensor")
+    return tensors
+
+
 def shard_state_dict(
     state_dict: dict[str, torch.Tensor], num_shards: int
-) -> list[bytes]:
+) -> list[memoryview]:
     """Split a full CPU state dict into ``num_shards`` size-balanced shards,
-    each a torch.save blob of {name: tensor} for its assigned parameter
-    names. A shard may be empty (fewer params than shards) -- serialized as
-    an empty dict, valid and reassembles to nothing."""
+    each holding its assigned parameters in SHARD_FORMAT. A shard may be empty
+    (fewer params than shards): valid, and reassembles to nothing."""
     if num_shards < 1:
         raise ValueError(f"num_shards must be >= 1, got {num_shards}")
-    name_groups = _partition_names(state_dict, num_shards)
-    shards: list[bytes] = []
-    for names in name_groups:
-        buf = io.BytesIO()
-        torch.save({name: state_dict[name] for name in names}, buf)
-        shards.append(buf.getvalue())
-    return shards
+    return [
+        _encode_shard({name: state_dict[name] for name in names})
+        for names in _partition_names(state_dict, num_shards)
+    ]
 
 
 def build_manifest(version: int, shard_bytes: list[bytes]) -> CheckpointManifest:
@@ -173,7 +249,8 @@ def reassemble_state_dict(
 ) -> dict[str, torch.Tensor]:
     """Verify every shard against the manifest, then merge into one state
     dict. Raises ShardIntegrityError on the first checksum mismatch or a
-    shard-count mismatch -- never returns a partially-trusted result.
+    shard-count mismatch, and WireFormatError on a shard in another format --
+    never returns a partially-trusted result.
 
     ``consume`` drops each shard's bytes from the list as soon as they are
     loaded, so the peak is the state dict plus ONE shard instead of both in
@@ -188,7 +265,7 @@ def reassemble_state_dict(
         if consume:
             shard_bytes[idx] = None
         verify_shard(idx, data, manifest)
-        merged.update(torch.load(io.BytesIO(data), weights_only=True))
+        merged.update(_decode_shard(data))
         del data
     return merged
 
@@ -403,7 +480,10 @@ class RelayServer:
 async def _handle_publish_manifest(request: web.Request) -> web.Response:
     relay: RelayServer = request.app[_RELAY_KEY]
     version = int(request.match_info["version"])
-    manifest = CheckpointManifest.from_json(await request.json())
+    try:
+        manifest = CheckpointManifest.from_json(await request.json())
+    except ValueError as exc:
+        return web.Response(status=400, text=str(exc))
     relay.publish_manifest(version, manifest)
     return web.Response(status=204)
 
@@ -413,15 +493,26 @@ async def _handle_publish_shard(request: web.Request) -> web.Response:
     version = int(request.match_info["version"])
     idx = int(request.match_info["idx"])
     try:
+        head = await request.content.readexactly(FORMAT_HEAD)
+    except asyncio.IncompleteReadError as exc:
+        head = exc.partial  # a shard without tensors
+    try:
+        check_format(head, SHARD_FORMAT)
+    except WireFormatError as exc:
+        logger.warning("refused v%d shard %d: %s", version, idx, exc)
+        # In the reason too: it is what a publisher's own error shows.
+        return web.Response(status=415, reason=str(exc), text=str(exc))
+    try:
         tmp = relay.new_shard_file(version, idx)
     except KeyError as exc:
         return web.Response(status=404, text=str(exc))
     # Streamed to disk, never buffered whole: one shard of a 9B checkpoint is
     # ~4.5 GB. Writes go to a thread so a slow disk never stalls the loop that
     # is also serving downloads.
-    t0, size = time.perf_counter(), 0
+    t0, size = time.perf_counter(), len(head)
     try:
         with open(tmp, "wb") as f:
+            f.write(head)
             async for chunk in request.content.iter_chunked(_UPLOAD_CHUNK):
                 await asyncio.to_thread(f.write, chunk)
                 size += len(chunk)
@@ -582,7 +673,8 @@ class RelayClient:
         relays: list[str] | None = None,
     ) -> None:
         """Upload the manifest + every shard to every target relay (default:
-        the whole configured tier), so any fetcher can reach any of them."""
+        the whole configured tier), so any fetcher can reach any of them. Raises
+        WireFormatError when a relay takes another shard format."""
         targets = relays if relays is not None else self.relay_urls
         total_bytes = sum(len(d) for d in shard_bytes)
         async with aiohttp.ClientSession(
@@ -598,6 +690,8 @@ class RelayClient:
                     async with session.post(
                         f"{url}/publish/{version}/shard/{idx}", data=data
                     ) as resp:
+                        if resp.status == 415:
+                            raise WireFormatError(await resp.text())
                         resp.raise_for_status()
                 # Measured, because we could not explain the failure without it:
                 # the run that exposed the `total` timeout showed ~8.9 Gbps on
@@ -848,7 +942,8 @@ class RelayClient:
         checkpoint newer than ``min_version``, verifying checksums; a
         connection error or checksum mismatch decays that relay's
         success_rate and moves to the next. Returns ``(version, state_dict)``
-        or ``None`` if no relay has anything newer / every attempt failed."""
+        or ``None`` if no relay has anything newer / every attempt failed. Raises
+        WireFormatError when the publisher writes another shard format."""
         remaining = list(self.relay_urls)
         async with aiohttp.ClientSession(
             timeout=self._transfer_timeout

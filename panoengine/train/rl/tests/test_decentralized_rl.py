@@ -518,9 +518,20 @@ class _ExportingTrainer:
         self._calls.append(("export_stopped", reason))
 
 
+def _train_until_it_diverges(host):
+    """A diverged run raises out of train(), so its process exits non-zero."""
+    with pytest.raises(RuntimeError, match="training diverged"):
+        asyncio.run(host.train())
+
+
+def test_train_that_diverges_logs_the_line_a_supervisor_greps_for(caplog):
+    _train_until_it_diverges(_LoopHost(num_outer_steps=5, diverge_after=1))
+    assert "[replica 3] loss diverged; stopping" in caplog.messages
+
+
 def test_train_that_diverges_says_why_its_state_is_not_exported():
     host = _LoopHost(num_outer_steps=5, diverge_after=1)
-    asyncio.run(host.train())
+    _train_until_it_diverges(host)
     assert ("export",) not in host.calls
     [(_, reason)] = [c for c in host.calls if c[0] == "export_stopped"]
     assert "diverged" in reason
@@ -535,7 +546,7 @@ class _ProducingLoopHost(_LoopHost):
 
 def test_train_that_diverges_stops_producers_before_its_export_ends():
     host = _ProducingLoopHost(num_outer_steps=5, diverge_after=1)
-    asyncio.run(host.train())
+    _train_until_it_diverges(host)
     names = [c[0] for c in host.calls]
     assert names.index("stop_producers") < names.index("export_stopped")
 
@@ -720,7 +731,7 @@ def test_train_gives_up_after_consecutive_outer_sync_failures():
 
 def test_train_divergence_skips_teardown_but_cleans_up():
     host = _LoopHost(num_outer_steps=5, diverge_after=1)
-    asyncio.run(host.train())
+    _train_until_it_diverges(host)
     assert host.windows_run == 2
     assert ("teardown",) not in host.calls
     assert host.calls[-1] == ("cleanup",)

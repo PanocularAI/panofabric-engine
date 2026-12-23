@@ -124,6 +124,10 @@ ENV PATH=/opt/panoengine/.venv/bin:$PATH
 # on reaching apt mirrors on every launch (flaky); pre-baking them makes that a no-op and
 # guarantees /etc/ssh/sshd_config exists (its absence kills the pod at "apt-ssh-setup").
 #
+# Installing openssh-server also writes the machine's SSH host keys. They are removed again: every
+# container would otherwise have the same ones, readable by whoever can pull the image.
+# `ssh-keygen -A` makes new ones before sshd starts.
+#
 # libibverbs1 + ibverbs-providers + librdmacm1t64 are what NCCL needs to use InfiniBand.
 # torch's bundled NCCL dlopen()s libibverbs.so.1 at runtime and, when it is missing,
 # falls back to TCP sockets WITHOUT an error -- so a multi-node island placed on an
@@ -138,7 +142,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         openssh-server rsync \
         libgomp1 libssl3 ca-certificates iproute2 numactl \
         libibverbs1 ibverbs-providers librdmacm1t64 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*
 
 # The dependency venv (torch + torchtitan + torchft); panoengine goes on top per stage.
 COPY --from=builder /opt/panoengine /opt/panoengine

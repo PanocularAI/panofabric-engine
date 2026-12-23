@@ -1966,12 +1966,14 @@ class Gateway:
         previous ones (names.py)."""
         if (denied := self._require_admin(request)) is not None:
             return denied
+        before = self.names.set_hash
         try:
             self.names.replace(await request.json())
         except (ValueError, RecursionError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        logger.info("names %s: %s", self.names.set_hash or "-",
-                    ", ".join(self.names.names) or "none")
+        if self.names.set_hash != before:   # the same ones come again every few seconds
+            logger.info("names %s: %s", self.names.set_hash or "-",
+                        ", ".join(self.names.names) or "none")
         return web.json_response({"set_hash": self.names.set_hash})
 
     async def handle_usage(self, request: web.Request) -> web.Response:

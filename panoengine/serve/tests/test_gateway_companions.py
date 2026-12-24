@@ -128,6 +128,21 @@ def test_a_companion_that_is_down_says_so_and_leaves_the_others_alone():
     _run(scenario)
 
 
+def test_one_key_leaves_a_companions_last_slots_to_the_others():
+    async def scenario(e):
+        e.gw.max_inflight = 4
+        assert (await e.ask(key="find", model="embed"))[0] == 200   # both asked lately
+        assert (await e.ask(model="embed"))[0] == 200
+        embed = e.gw.companions["embed"]
+        embed.inflight[embed.targets[0]] = 3
+        e.gw.aside_slots["embed"]["all"] = 3
+        assert (await e.ask(model="embed"))[0] == 429
+        assert (await e.ask(key="find", model="embed"))[0] == 200
+        assert (await e.ask(model="main"))[0] == 200   # its share there is untouched
+
+    _run(scenario)
+
+
 ARGV = ["--targets", "http://127.0.0.1:1", "--served-name", "main"]
 
 

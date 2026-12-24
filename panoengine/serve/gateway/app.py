@@ -879,6 +879,7 @@ class Gateway:
                         clock=clock, probe_http=self.probe_http, load_by=load_by, slo=slo,
                         probe_headers=self._upstream_auth())
             for name, target in (companions or {}).items()}
+        self.aside_slots: dict[str, Counter[str]] = {n: Counter() for n in self.companions}
         if self.companions:
             self.capabilities = (*self.capabilities, "companions")
         # The prefill servers of a prefill/decode split (disagg.py); None: no split.
@@ -1061,18 +1062,20 @@ class Gateway:
         while next(iter(self.key_asked.values())) < now - SHARING_S:
             self.key_asked.popitem(last=False)
 
-    def _over_share(self, key_id: str, cap: int) -> bool:
-        """Whether a request of `key_id` must leave the fleet's last free slots, at `cap`
-        per target, to other keys: when no more than an eighth are free and the key holds
+    def _over_share(self, key_id: str, cap: int, companion: str | None = None) -> bool:
+        """Whether a request of `key_id` must leave the last free slots of the fleet (or of
+        a companion), at `cap` per target, to other keys: when no more than an eighth are free and the key holds
         its even share of them all. They are shared between the keys that hold some and
         one more, at most as many as asked lately (see the module comment)."""
         if not cap or len(self.key_asked) < 2:
             return False
-        free, slots = self.fleet.slots(cap)
+        fleet, held = ((self.fleet, self.key_slots) if companion is None
+                       else (self.companions[companion], self.aside_slots[companion]))
+        free, slots = fleet.slots(cap)
         if free > max(1, slots // _KEPT_SLOTS):
             return False
-        mine = self.key_slots[key_id]
-        keys = min(len(self.key_slots) + (not mine) + 1, len(self.key_asked))
+        mine = held[key_id]
+        keys = min(len(held) + (not mine) + 1, len(self.key_asked))
         return mine >= max(1, slots // keys)
 
     # ---------------------------- proxying ---------------------------- #
@@ -1401,21 +1404,19 @@ class Gateway:
                                                 session=session, cap=cap)
                 if answered is not None:
                     return answered
-            if aside is not None:
-                target = aside.pick(session, cap=cap, size=held.size)
-                if target is None:
-                    return self._overloaded(entry, counts)
-                answer = await self._forward(request, target, upstream, retries_left=0,
-                                             fleet=aside)
-                return answer.response() if isinstance(answer, _Failed) else answer
-            if self._over_share(entry.key_id, cap):
+            if self._over_share(entry.key_id, cap, None if aside is None else model):
                 self.num_over_share += 1
                 return self._no_slot(entry, counts, _full(self._limited(
                     "This endpoint is full, and this key has its share of it in use; "
                     "retry shortly.")))
-            target = self.fleet.pick(session, prefix=prefix, cap=cap, size=held.size)
+            target = (aside or self.fleet).pick(session, prefix=prefix, cap=cap, size=held.size)
             if target is None:
                 return self._overloaded(entry, counts)
+            if aside is not None:
+                with counted(self.aside_slots[model], entry.key_id):
+                    answer = await self._forward(request, target, upstream, retries_left=0,
+                                                 fleet=aside)
+                return answer.response() if isinstance(answer, _Failed) else answer
             # Entered with no await since the pick.
             with counted(self.key_slots, entry.key_id), self.fleet.keyed(prefix):
                 return await self._with_retries(request, target, upstream,

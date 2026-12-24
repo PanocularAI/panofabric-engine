@@ -183,6 +183,7 @@ from panoengine.serve.gateway.disagg import SPLIT_PATHS, TRANSFER, Prefill, pref
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy, counted
 from panoengine.serve.gateway.fleet_metrics import merge_metrics, monotonic_only
 from panoengine.serve.gateway.images import refused_part
+from panoengine.serve.gateway.judge import Opening
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,
     OPEN_KEY_ID,
@@ -241,6 +242,7 @@ from panoengine.serve.gateway.routes import (
     scheduled,
 )
 from panoengine.serve.gateway.sessions import AGENT_HEADERS, SESSION_HEADER, session_of
+from panoengine.serve.gateway.rules import read_body
 from panoengine.serve.gateway.sleep import (
     UNAVAILABLE_HEADER,
     Sleep,
@@ -1175,7 +1177,7 @@ class Gateway:
         lead = self.names.names[name]
         pinned = request.headers.get(ENDPOINT_HEADER)
         if pinned is None:
-            targets = await self._targets_of(request, name, backend_id)
+            targets = await self._targets_of(request, name, backend_id, held.size)
         else:
             targets = lead.endpoint(pinned)
             if not targets:
@@ -1216,18 +1218,25 @@ class Gateway:
             request.path, f"No endpoint behind {name} can answer now: each is starting, full "
                           "or down. Try again in a few minutes.", "endpoint_unavailable")
 
-    async def _targets_of(self, request: web.Request, name: str,
-                          backend_id: str) -> list[Target]:
+    async def _targets_of(self, request: web.Request, name: str, backend_id: str,
+                          size: int) -> list[Target]:
         """Where a request for `name` goes, best first: its rule's endpoint, else the
-        targets by their shares (names.py)."""
+        targets by their shares (names.py). A body of `size` past _THREAD_BODY is read
+        for the rules in a thread."""
         lead, req = self.names.names[name], request[ASKED]
         conversation = (session_of(request.headers, AGENT_HEADERS)
                         or prefix_key(request.path, req, chars=PREFIX_CHARS))
-        if lead.rules and (rule := await self.names.rule(
-                name, req, request.headers, conversation,
-                partial(self._onward_headers, request, backend_id))) is not None:
-            return [] if rule.target is None else [rule.target]
-        return self.names.order(lead, conversation)
+        if not lead.rules:
+            return self.names.order(lead, conversation)
+        read = partial(read_body, [r.when for r in lead.rules], req)
+        asked = (await asyncio.get_running_loop().run_in_executor(_CHECKS, read)
+                 if size > _THREAD_BODY else read())
+        rule = await self.names.rule(
+            name, lead, asked, request.headers,
+            Opening(conversation, req, partial(self._onward_headers, request, backend_id)))
+        if rule is None:
+            return self.names.order(lead, conversation)
+        return [] if rule.target is None else [rule.target]
 
     def _onward_headers(self, request: web.Request, backend_id: str,
                         passes: str) -> dict[str, str]:

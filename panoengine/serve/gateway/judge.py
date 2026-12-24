@@ -13,8 +13,8 @@
 #
 # The client waits for the judge, so it has a second (_WAIT_S), and one that does not
 # answer is left alone for half a minute. Without an answer no such rule fits, and the
-# name's shares decide. The caller's own key goes along: the judge's endpoint counts what
-# it read as that key's usage.
+# name's shares decide, for the whole conversation. The caller's own key goes along: the
+# judge's endpoint counts what it read as that key's usage.
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
 import aiohttp
 
@@ -37,6 +38,17 @@ _ENDS = 4_000
 _OTHER = "other"
 
 
+@dataclass(frozen=True)
+class Opening:
+    """How a conversation opened: which one it is (None: a request on its own), the parsed
+    body of the request, and the headers its judge gets, from what the judge's gateway is
+    shown for the caller's network (names.py Target.passes)."""
+
+    conversation: str | None
+    req: Mapping[str, object]
+    headers: Callable[[str], Mapping[str, str]]
+
+
 class Judge:
     """What the judges said of each conversation, and which of them do not answer."""
 
@@ -47,44 +59,57 @@ class Judge:
         self.asked = self.unanswered = 0
 
     def forget(self) -> None:
-        """The names changed: what was said was about the descriptions they had."""
-        self._known.clear()
-        self._until.clear()
+        """The names changed: what was said was about the descriptions they had. New dicts,
+        so that a judge still thinking does not add to them."""
+        self._known, self._until = OrderedDict(), {}
 
-    async def choose(self, http: aiohttp.ClientSession, url: str, model: str,
-                     headers: Mapping[str, str], *, name: str, conversation: str | None,
-                     kinds: Sequence[str], req: Mapping[str, object]) -> int | None:
-        """The index of the one of `kinds` that describes the conversation `req` (a parsed
-        body) belongs to; None when none does, or the judge gave no answer."""
-        key = (name, conversation or "")
-        if key in self._known:
-            self._known.move_to_end(key)
-            return self._known[key]
-        text = opening(req)
-        if not text or self._clock() < self._until.get(url, 0.0):
-            return None
-        self.asked += 1
-        try:
-            async with http.post(url + JUDGE_PATH, headers=headers, allow_redirects=False,
-                                 json=question(model, text, kinds),
-                                 timeout=aiohttp.ClientTimeout(total=_WAIT_S)) as r:
-                if r.status in (401, 403, 429):   # this caller's key, not the judge
-                    return self._no_answer(url, f"it answered {r.status}", rest_s=0.0)
-                if r.status != 200:
-                    return self._no_answer(url, f"it answered {r.status}")
-                chosen = _chosen(await r.json(), len(kinds))
-        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            return self._no_answer(url, str(exc) or type(exc).__name__)
-        if conversation is not None:
-            self._known[key] = chosen
-            if len(self._known) > _MAX_KNOWN:
-                self._known.popitem(last=False)
+    async def choose(self, http: aiohttp.ClientSession, url: str, model: str, passes: str,
+                     name: str, opening: Opening, kinds: Sequence[str]) -> int | None:
+        """The index of the one of `kinds` that describes the conversation; None when none
+        does, or the judge gave no answer. Either way it is not asked about it again: a
+        conversation keeps its model."""
+        known, key = self._known, (name, opening.conversation or "")
+        if key in known:
+            known.move_to_end(key)
+            return known[key]
+        text = first_words(opening.req)
+        chosen = None
+        if text and self._clock() >= self._until.get(url, 0.0):
+            self.asked += 1
+            try:
+                chosen = await _ask(http, url, opening.headers(passes),
+                                    question(model, text, kinds), len(kinds))
+            except _NoChoice as exc:
+                self.unanswered += 1
+                logger.warning("the judge did not choose: %s", exc)
+                if exc.down and self._known is known:
+                    self._until[url] = self._clock() + _LEAVE_ALONE_S
+        if opening.conversation is not None:
+            known[key] = chosen
+            if len(known) > _MAX_KNOWN:
+                known.popitem(last=False)
         return chosen
 
-    def _no_answer(self, url: str, why: str, *, rest_s: float = _LEAVE_ALONE_S) -> None:
-        self.unanswered += 1
-        self._until[url] = self._clock() + rest_s
-        logger.warning("the judge did not choose: %s", why)
+
+class _NoChoice(Exception):
+    """The judge gave no answer. `down`: nor will it to the next one, for a while."""
+
+    def __init__(self, why: str, *, down: bool) -> None:
+        super().__init__(why)
+        self.down = down
+
+
+async def _ask(http: aiohttp.ClientSession, url: str, headers: Mapping[str, str],
+               body: Mapping[str, object], kinds: int) -> int | None:
+    """The judge's answer. Raises _NoChoice."""
+    try:
+        async with http.post(url + JUDGE_PATH, headers=headers, allow_redirects=False,
+                             json=body, timeout=aiohttp.ClientTimeout(total=_WAIT_S)) as r:
+            if r.status != 200:   # below 500: about this caller's key, or this opening
+                raise _NoChoice(f"it answered {r.status}", down=r.status >= 500)
+            return _chosen(await r.json(), kinds)
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        raise _NoChoice(str(exc) or type(exc).__name__, down=True) from exc
 
 
 def question(model: str, text: str, kinds: Sequence[str]) -> dict[str, object]:
@@ -111,7 +136,7 @@ def _chosen(answer: object, kinds: int) -> int | None:
     return index
 
 
-def opening(req: Mapping[str, object]) -> str:
+def first_words(req: Mapping[str, object]) -> str:
     """The text of the first message a person sent in a request, long ones by their two
     ends; empty when there is none."""
     said = req.get("messages") or req.get("input") or req.get("prompt")
@@ -123,5 +148,6 @@ def opening(req: Mapping[str, object]) -> str:
                          if isinstance(p, dict) and isinstance(p.get("text"), str))
     if not isinstance(said, str):
         return ""
-    said = said.encode(errors="replace").decode()   # a lone surrogate can't be sent on
-    return said if len(said) <= 2 * _ENDS else f"{said[:_ENDS]}\n[...]\n{said[-_ENDS:]}"
+    if len(said) > 2 * _ENDS:
+        said = f"{said[:_ENDS]}\n[...]\n{said[-_ENDS:]}"
+    return said.encode(errors="replace").decode()   # a lone surrogate can't be sent on

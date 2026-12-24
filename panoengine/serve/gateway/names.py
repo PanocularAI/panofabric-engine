@@ -51,8 +51,8 @@ from aiohttp import web
 
 from panoengine.serve.gateway.bodies import Body
 from panoengine.serve.gateway.fleet import _rendezvous
-from panoengine.serve.gateway.judge import Judge
-from panoengine.serve.gateway.rules import MAX_RULES, When, fits, parse_when
+from panoengine.serve.gateway.judge import Judge, Opening
+from panoengine.serve.gateway.rules import MAX_RULES, Asked, When, fits, parse_when
 from panoengine.serve.gateway.sleep import UNAVAILABLE_HEADER
 
 logger = logging.getLogger(__name__)
@@ -175,26 +175,22 @@ class Names:
         return sorted((t for t in name.targets if t.weight > 0),
                       key=lambda t: _rendezvous(key, t.endpoint, t.weight), reverse=True)
 
-    async def rule(self, name: str, req: Mapping[str, object], headers: Mapping[str, str],
-                   conversation: str | None,
-                   to_judge: Callable[[str], Mapping[str, str]]) -> Rule | None:
-        """The first rule of `name` that fits a request (its body, parsed: `req`).
-        `to_judge`: the headers its judge gets, from what it is shown for the caller's
-        network (Target.passes)."""
-        lead = self.names[name]
+    async def rule(self, name: str, lead: Name, asked: Asked, headers: Mapping[str, str],
+                   opening: Opening) -> Rule | None:
+        """The first of `lead`'s rules, `name`'s, that fits a request: what its body holds
+        (`asked`), its headers, and for the judge how its conversation opened."""
         judged = [r for r in lead.rules if r.when.judged is not None]
         chosen: Rule | None = None
         for rule in lead.rules:
             if rule.when.judged is None:
-                if fits(rule.when, req, headers):
+                if fits(rule.when, asked, headers):
                     return rule
             elif lead.judge is None:
                 continue
             elif judged:   # asked about all of them at once, when the first one is reached
-                i = await self.judge.choose(
-                    self._http(), lead.judge.url, lead.judge.model, to_judge(lead.judge.passes),
-                    name=name, conversation=conversation,
-                    kinds=[r.when.judged or "" for r in judged], req=req)
+                i = await self.judge.choose(self._http(), lead.judge.url, lead.judge.model,
+                                            lead.judge.passes, name, opening,
+                                            [r.when.judged or "" for r in judged])
                 chosen, judged = None if i is None else judged[i], []
             if rule is chosen:
                 return rule

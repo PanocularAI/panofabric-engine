@@ -51,6 +51,7 @@ from aiohttp import web
 
 from panoengine.serve.gateway.bodies import Body
 from panoengine.serve.gateway.fleet import _rendezvous
+from panoengine.serve.gateway.judge import Judge
 from panoengine.serve.gateway.rules import MAX_RULES, When, fits, parse_when
 from panoengine.serve.gateway.sleep import UNAVAILABLE_HEADER
 
@@ -120,15 +121,12 @@ class Name:
     targets: tuple[Target, ...]
     outside: Outside | None = None
     rules: tuple[Rule, ...] = ()
+    judge: Target | None = None   # who says which of its `judged` rules fits
 
     def endpoint(self, wanted: str) -> list[Target]:
         """The endpoint a request asks for by its id, if the name leads there at all."""
         ruled = (r.target for r in self.rules if r.target is not None)
         return [t for t in (*self.targets, *ruled) if t.endpoint == wanted][:1]
-
-    def rule(self, req: Mapping[str, object], headers: Mapping[str, str]) -> Rule | None:
-        """The first rule that fits a request (its body, parsed: `req`)."""
-        return next((r for r in self.rules if fits(r.when, req, headers)), None)
 
 
 def elsewhere(status: int, headers: Mapping[str, str]) -> bool:
@@ -148,21 +146,27 @@ class Names:
         self._timeout = aiohttp.ClientTimeout(total=None, connect=_CONNECT_S,
                                               sock_read=read_timeout_s)
         self._session: aiohttp.ClientSession | None = None
+        self.judge = Judge()
 
     def replace(self, body: object) -> None:
         """The pushed names in place of the current ones; a malformed push raises
         ValueError and changes nothing."""
+        before = self.set_hash
         self.set_hash, self.names = parse_names(body)
+        if self.set_hash != before:
+            self.judge.forget()
         for name, by in list(self.answered):
             if name not in self.names:
                 del self.answered[name, by]
 
     def report(self) -> dict[str, object]:
-        """`names` in /gateway/health: which push it holds, and who answered how often."""
+        """`names` in /gateway/health: which push it holds, who answered how often, and how
+        often a judge was asked and gave no answer."""
         answered: dict[str, dict[str, int]] = {n: {} for n in self.names}
         for (name, by), n in self.answered.items():
             answered.setdefault(name, {})[by] = n
-        return {"set_hash": self.set_hash, "answered": answered}
+        return {"set_hash": self.set_hash, "answered": answered,
+                "judge": {"asked": self.judge.asked, "unanswered": self.judge.unanswered}}
 
     def order(self, name: Name, conversation: str | None) -> list[Target]:
         """The targets with a share, the one that takes `conversation` first (None: a
@@ -170,6 +174,31 @@ class Names:
         key = conversation or secrets.token_hex(8)
         return sorted((t for t in name.targets if t.weight > 0),
                       key=lambda t: _rendezvous(key, t.endpoint, t.weight), reverse=True)
+
+    async def rule(self, name: str, req: Mapping[str, object], headers: Mapping[str, str],
+                   conversation: str | None,
+                   to_judge: Callable[[str], Mapping[str, str]]) -> Rule | None:
+        """The first rule of `name` that fits a request (its body, parsed: `req`).
+        `to_judge`: the headers its judge gets, from what it is shown for the caller's
+        network (Target.passes)."""
+        lead = self.names[name]
+        judged = [r for r in lead.rules if r.when.judged is not None]
+        chosen: Rule | None = None
+        for rule in lead.rules:
+            if rule.when.judged is None:
+                if fits(rule.when, req, headers):
+                    return rule
+            elif lead.judge is None:
+                continue
+            elif judged:   # asked about all of them at once, when the first one is reached
+                i = await self.judge.choose(
+                    self._http(), lead.judge.url, lead.judge.model, to_judge(lead.judge.passes),
+                    name=name, conversation=conversation,
+                    kinds=[r.when.judged or "" for r in judged], req=req)
+                chosen, judged = None if i is None else judged[i], []
+            if rule is chosen:
+                return rule
+        return None
 
     async def send(self, request: web.Request, url: str, headers: Mapping[str, str],
                    body: Body, *, relay: Relay | None = None,
@@ -251,7 +280,8 @@ def parse_names(body: object) -> tuple[str, dict[str, Name]]:
     {"set_hash": str, "names": {<name>: {
         "targets": [{"endpoint", "url"?, "model", "weight", "pass"?}],
         "outside"?: {"name", "url", "model", "key", "apis": [...]},
-        "rules"?: [{"when": {<what>: <value>}, "target"?: <as in targets>}]}}}.
+        "rules"?: [{"when": {<what>: <value>}, "target"?: <as in targets>}],
+        "judge"?: <as in targets, with a url>}}}.
     Raises ValueError on anything else."""
     names = body.get("names") if isinstance(body, dict) else None
     if not isinstance(names, dict) or len(names) > _MAX_NAMES:
@@ -272,8 +302,11 @@ def _name(name: str, doc: object) -> Name:
     outside, rules = doc.get("outside"), doc.get("rules") or []
     if not isinstance(rules, list) or len(rules) > MAX_RULES:
         raise ValueError(f"{name} may have a list of at most {MAX_RULES} rules")
+    judge = None if doc.get("judge") is None else _target(name, doc["judge"])
+    if judge is not None and not judge.url:
+        raise ValueError(f"the judge of {name} must be another endpoint")
     return Name(parsed, None if outside is None else _outside(name, outside),
-                tuple(_rule(name, r) for r in rules))
+                tuple(_rule(name, r) for r in rules), judge)
 
 
 def _rule(name: str, doc: object) -> Rule:

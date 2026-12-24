@@ -10,7 +10,9 @@
 #                 counts four bytes of text a token, tools included and media not, as a
 #                 key's tokens a minute are estimated (keys.py). Code and languages other
 #                 than English have more tokens than that;
-#   header        a header with exactly this value.
+#   header        a header with exactly this value;
+#   judged        what kind of request it is, in words: a judge says whether it is one
+#                 (judge.py).
 
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from dataclasses import dataclass
 from panoengine.serve.gateway.keys import TOKEN_BYTES, prompt_text
 
 MAX_RULES = 8
+MAX_DESCRIPTION = 500
 # A content part that is a picture or a video, by its type or, sent without one, its key.
 _PICTURES = frozenset({"image", "image_url", "input_image", "image_pil", "image_embeds",
                        "video_url", "input_video"})
@@ -32,10 +35,12 @@ class When:
     pictures: bool = False
     longer_than: int | None = None
     header: tuple[str, str] | None = None   # its name and value
+    judged: str | None = None   # a description
 
 
 def fits(when: When, req: Mapping[str, object], headers: Mapping[str, str]) -> bool:
-    """Whether a request (its body, parsed: `req`) has what `when` asks for."""
+    """Whether a request (its body, parsed: `req`) has what `when` asks for. Never for one
+    a judge decides (judge.py)."""
     if when.pictures:
         return has_pictures(req)
     if when.longer_than is not None:
@@ -75,4 +80,6 @@ def parse_when(name: str, doc: object) -> When:
         if kind == "header" and isinstance(value, list) and len(value) == 2 \
                 and all(isinstance(v, str) and v for v in value):
             return When(header=(value[0], value[1]))
+        if kind == "judged" and isinstance(value, str) and 0 < len(value) <= MAX_DESCRIPTION:
+            return When(judged=value)
     raise ValueError(f"a rule of {name} asks for something this gateway does not know")

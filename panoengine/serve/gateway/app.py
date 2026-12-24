@@ -207,7 +207,6 @@ from panoengine.serve.gateway.names import (
     KEY_REFUSED,
     ROUTED_HEADER,
     SERVED_BY_HEADER,
-    Name,
     Names,
     Outside,
     Target,
@@ -349,8 +348,9 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # `outside` (names.py)
                 "names",
                 # a name's `rules`: requests with pictures, a long prompt or a certain
-                # header go to an endpoint of their own (rules.py)
-                "name-rules")
+                # header go to an endpoint of their own (rules.py); those a `judge` finds to
+                # be of a kind, too (judge.py)
+                "name-rules", "name-judge")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.
@@ -1156,7 +1156,7 @@ class Gateway:
         lead = self.names.names[name]
         pinned = request.headers.get(ENDPOINT_HEADER)
         if pinned is None:
-            targets = self._targets_of(request, lead)
+            targets = await self._targets_of(request, name, backend_id)
         else:
             targets = lead.endpoint(pinned)
             if not targets:
@@ -1197,14 +1197,18 @@ class Gateway:
             request.path, f"No endpoint behind {name} can answer now: each is starting, full "
                           "or down. Try again in a few minutes.", "endpoint_unavailable")
 
-    def _targets_of(self, request: web.Request, lead: Name) -> list[Target]:
-        """Where a request for a name goes, best first: its rule's endpoint, else the
+    async def _targets_of(self, request: web.Request, name: str,
+                          backend_id: str) -> list[Target]:
+        """Where a request for `name` goes, best first: its rule's endpoint, else the
         targets by their shares (names.py)."""
-        if (rule := lead.rule(request[ASKED], request.headers)) is not None:
+        lead, req = self.names.names[name], request[ASKED]
+        conversation = (session_of(request.headers, AGENT_HEADERS)
+                        or prefix_key(request.path, req, chars=PREFIX_CHARS))
+        if lead.rules and (rule := await self.names.rule(
+                name, req, request.headers, conversation,
+                partial(self._onward_headers, request, backend_id))) is not None:
             return [] if rule.target is None else [rule.target]
-        return self.names.order(lead, session_of(request.headers, AGENT_HEADERS)
-                                or prefix_key(request.path, request[ASKED],
-                                              chars=PREFIX_CHARS))
+        return self.names.order(lead, conversation)
 
     def _onward_headers(self, request: web.Request, backend_id: str,
                         passes: str) -> dict[str, str]:

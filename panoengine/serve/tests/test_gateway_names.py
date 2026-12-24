@@ -414,7 +414,8 @@ def test_the_health_report_says_who_answered():
         await w.ask(ANN)
         async with w.s.get(f"{w.front.url}/gateway/health", headers=ADMIN) as r:
             assert (await r.json())["names"] == {
-                "set_hash": "n1", "answered": {"coder": {"id-old": 1, "outside/acme": 1}}}
+                "set_hash": "n1", "answered": {"coder": {"id-old": 1, "outside/acme": 1}},
+                "judge": {"asked": 0, "unanswered": 0}}
 
     _world(scenario)
 

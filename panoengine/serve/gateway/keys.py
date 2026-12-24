@@ -51,11 +51,20 @@
 # use only those this endpoint serves: its requests for any other model get 403 from the
 # gateway, its GET /v1/models lists only those, and its GET /metrics gets 403 too
 # (app.py). Absent: every model.
+#
+# Networks: a key pushed with `"networks": ["203.0.113.0/24", ...]` (1 to 32 addresses or
+# ranges) is taken only from a client whose address is in one of them; any other gets 403.
+# The address is the connection's own: no header a client sends is asked. Where that is
+# not the client's (behind a tether, whose agent connects from this machine), the key is
+# refused, never let through. A request that came through a name on another gateway comes
+# from that gateway, which checked the client: it shows a PASS_HEADER that only the control
+# plane could have given it (names.py), made from this gateway's admin token (names_pass).
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import re
 import time
 from collections import Counter
@@ -65,6 +74,9 @@ from dataclasses import dataclass
 from aiohttp import web
 
 from panoengine.serve.gateway.rewrite import TIERS
+
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+PASS_HEADER = "X-PanoFabric-Pass"
 
 # The key id requests made with the admin token are authenticated as; its reads are
 # not metered, and its chats (the playground) are metered under PLAYGROUND_KEY_ID.
@@ -89,6 +101,7 @@ class KeyEntry:
     inflight_limit: int | None = None  # requests in progress here at once; None: no limit
     tpm_limit: int | None = None     # tokens a minute here; None: no limit
     outside: bool = False            # an outside provider may answer it (names.py)
+    networks: tuple[Network, ...] | None = None  # where it may be used from; None: anywhere
 
 
 # A key's model list: how many served names, and how long each may be.
@@ -104,11 +117,40 @@ def _model_list(models: object) -> bool:
             and len(set(models)) == len(models))
 
 
+_MAX_NETWORKS = 32
+
+
+def _networks(doc: object) -> tuple[Network, ...]:
+    """A key's `networks`, parsed; ValueError for anything but 1 to _MAX_NETWORKS addresses
+    or ranges."""
+    if type(doc) is not list or not 1 <= len(doc) <= _MAX_NETWORKS \
+            or not all(type(n) is str for n in doc):
+        raise ValueError(f"networks must be a list of 1 to {_MAX_NETWORKS} addresses or ranges")
+    return tuple(ipaddress.ip_network(n) for n in doc)   # a ValueError says which
+
+
+def from_networks(networks: tuple[Network, ...], address: str | None) -> bool:
+    """Whether a connection from `address` is in one of `networks`. An IPv4 client on an
+    IPv6 socket counts as the IPv4 address it is."""
+    try:
+        ip = ipaddress.ip_address((address or "").partition("%")[0])
+    except ValueError:
+        return False   # no address (a unix socket): not known, so not let through
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return any(ip in n for n in networks)
+
+
+def names_pass(admin_token: str) -> str:
+    """What another gateway shows this one (PASS_HEADER) with a request whose client it
+    checked. The control plane, which knows both tokens, gives it out with the names."""
+    return hmac.new(admin_token.encode(), b"names-pass", hashlib.sha256).hexdigest()
+
+
 def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
     """(set_hash, digest -> entry) from the control plane's key-set document:
     {"set_hash": str,
      "keys": [{"key_id", "sha256", "expires_at"?, "rpm_limit"?, "blocked"?, "tier"?,
-               "models"?, "inflight_limit"?, "tpm_limit"?, "outside"?}]}.
+               "models"?, "inflight_limit"?, "tpm_limit"?, "outside"?, "networks"?}]}.
     Raises ValueError on anything else, so a malformed push never clears the keys."""
     if not isinstance(body, dict) or not isinstance(body.get("keys"), list):
         raise ValueError('key set must be {"set_hash": ..., "keys": [...]}')
@@ -141,7 +183,8 @@ def parse_key_set(body: object) -> tuple[str, dict[str, KeyEntry]]:
         keys[digest.lower()] = KeyEntry(key_id, expires, k.get("rpm_limit"), blocked, tier,
                                         tuple(models) if "models" in k else None,
                                         k.get("inflight_limit"), k.get("tpm_limit"),
-                                        k.get("outside") is True)
+                                        k.get("outside") is True,
+                                        _networks(k["networks"]) if "networks" in k else None)
     return str(body.get("set_hash") or ""), keys
 
 

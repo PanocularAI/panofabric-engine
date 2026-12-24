@@ -181,6 +181,7 @@ from panoengine.serve.gateway.images import refused_part
 from panoengine.serve.gateway.keys import (
     ADMIN_KEY_ID,
     OPEN_KEY_ID,
+    PASS_HEADER,
     PLAYGROUND_KEY_ID,
     KeyEntry,
     KeyRateLimiter,
@@ -188,6 +189,8 @@ from panoengine.serve.gateway.keys import (
     KeyTokenLimiter,
     answer_text,
     client_key,
+    from_networks,
+    names_pass,
     prompt_text,
 )
 from panoengine.serve.gateway.latency import Kind, Slo, answer_kind
@@ -325,6 +328,9 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # GET /gateway/samples and POST /gateway/requests: each replica's last
                 # minute with its GPUs' load, and the last requests (recent.py)
                 "samples", "request-list",
+                # a key may be held to the networks its clients connect from, also
+                # through a name that leads to another endpoint (keys.py)
+                "key-networks",
                 # vLLM's structured-decisions route is forwarded and metered (routes.py)
                 "decisions",
                 # a pushed key may be held to models (keys.py, _model_refusal)
@@ -803,6 +809,7 @@ class Gateway:
         self.num_key_inflight = 0
         self.num_key_tokens = 0
         self.num_over_share = 0
+        self.num_wrong_network = 0   # refused for where they came from
         # Admission: requests in flight per target before the gateway answers
         # 429 instead of forwarding (0 = no cap).
         self.max_inflight = max(0, max_inflight)
@@ -946,6 +953,21 @@ class Gateway:
                 return refused
         return None
 
+    def _wrong_network(self, request: web.Request, entry: KeyEntry) -> web.Response | None:
+        """A 403 when `entry`'s key is held to networks and the request comes from none of
+        them, nor from a gateway that checked its client (keys.py); else None."""
+        if entry.networks is None or from_networks(entry.networks, request.remote):
+            return None
+        shown = request.headers.get(PASS_HEADER, "")
+        if self.auth.admin_token and hmac.compare_digest(
+                shown.encode(), names_pass(self.auth.admin_token).encode()):
+            return None
+        self.num_wrong_network += 1
+        return web.json_response({"error": {
+            "message": "This key can't be used from this network address. A workspace owner "
+                       "sees where it can be used in Settings.",
+            "type": "permission_error"}}, status=403)
+
     def _blocked(self, entry: KeyEntry) -> web.Response | None:
         """A 402 when `entry`'s key is blocked; else None."""
         if entry.blocked is None:
@@ -1059,6 +1081,8 @@ class Gateway:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
                                      status=401)
+        if (refused := self._wrong_network(request, entry)) is not None:
+            return self._refused(self._counts(request, entry, self.served_name), refused)
         # Counted like a capacity 429 in _serve: in requests_total and the meter (under
         # the base model: its body, which may name an adapter, is not read).
         limits = [self._inflight_limited]
@@ -1149,7 +1173,7 @@ class Gateway:
                 request["served_by"] = target.endpoint
                 answer = await self.names.send(
                     request, f"{target.url}{request.path}",
-                    self._onward_headers(request, backend_id), held)
+                    self._onward_headers(request, backend_id, target.passes), held)
                 if answer is not None and answer.status in KEY_REFUSED and not answer.prepared:
                     answer = not_now(request.path, _KEY_NOT_THERE.format(name=name),
                                      "key_not_ready")
@@ -1169,14 +1193,17 @@ class Gateway:
             request.path, f"No endpoint behind {name} can answer now: each is starting, full "
                           "or down. Try again in a few minutes.", "endpoint_unavailable")
 
-    def _onward_headers(self, request: web.Request, backend_id: str) -> dict[str, str]:
+    def _onward_headers(self, request: web.Request, backend_id: str,
+                        passes: str) -> dict[str, str]:
         """What another endpoint's gateway gets with a request (names.py): the caller's own
-        key, session and capture choice, and that it came through a name."""
+        key, session and capture choice, that it came through a name, and that its client's
+        address was checked here (`passes`: keys.py names_pass)."""
         sessions = {SESSION_HEADER, *(h for pair in AGENT_HEADERS for h in pair if h)}
         keep = CLIENT_HEADERS | {h.lower() for h in (*sessions, OPT_OUT_HEADER)}
         return {**{k: v for k, v in request.headers.items() if k.lower() in keep},
                 "Authorization": f"Bearer {client_key(request)}",
-                REQUEST_ID_HEADER: backend_id, ROUTED_HEADER: "1"}
+                REQUEST_ID_HEADER: backend_id, ROUTED_HEADER: "1",
+                **({PASS_HEADER: passes} if passes else {})}
 
     async def _ask_outside(self, request: web.Request, entry: KeyEntry, held: Body,
                            outside: Outside) -> web.StreamResponse | None:
@@ -1887,6 +1914,8 @@ class Gateway:
             self.num_rejected += 1
             return web.json_response({"error": "invalid or missing API key"},
                                      status=401)
+        if (refused := self._wrong_network(request, entry)) is not None:
+            return refused
         if entry.models is not None:   # the replicas' metrics name the models they serve
             return self._model_refused()
         if (refused := self._refusal(entry)) is not None:
@@ -1958,6 +1987,8 @@ class Gateway:
                     f"{self.num_key_inflight}",
                     f'panofabric_gateway_rejected_total{{reason="key_tokens"}} '
                     f"{self.num_key_tokens}",
+                    f'panofabric_gateway_rejected_total{{reason="network"}} '
+                    f"{self.num_wrong_network}",
                     f'panofabric_gateway_rejected_total{{reason="over_share"}} '
                     f"{self.num_over_share}",
                     *(f'panofabric_gateway_rejected_total{{reason="{r}"}} {n}'

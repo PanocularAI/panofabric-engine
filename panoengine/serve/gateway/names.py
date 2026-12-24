@@ -39,7 +39,7 @@ import logging
 import secrets
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -78,12 +78,14 @@ Relay = Callable[[aiohttp.ClientResponse, web.StreamResponse, AsyncIterator[byte
 @dataclass(frozen=True)
 class Target:
     """An endpoint a name leads to: its id, its gateway's address (empty: this endpoint),
-    the model name it serves, and its share of the name's conversations."""
+    the model name it serves, its share of the name's conversations, and what it is shown
+    for a key held to networks, which it can't check itself (keys.py names_pass)."""
 
     endpoint: str
     url: str
     model: str
     weight: float
+    passes: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -224,7 +226,7 @@ def outside_request(path: str, req: Mapping[str, object], model: str) -> tuple[d
 def parse_names(body: object) -> tuple[str, dict[str, Name]]:
     """(set_hash, name -> what it leads to) from the control plane's document:
     {"set_hash": str, "names": {<name>: {
-        "targets": [{"endpoint", "url"?, "model", "weight"}],
+        "targets": [{"endpoint", "url"?, "model", "weight", "pass"?}],
         "outside"?: {"name", "url", "model", "key", "apis": [...]}}}}.
     Raises ValueError on anything else."""
     names = body.get("names") if isinstance(body, dict) else None
@@ -257,7 +259,8 @@ def _target(name: str, doc: object) -> Target:
     url = doc.get("url") or ""
     return Target(_text(doc.get("endpoint"), "a target's endpoint"),
                   _url(url) if url else "", _text(doc.get("model"), "a target's model"),
-                  float(weight))
+                  float(weight),
+                  _text(doc["pass"], "a target's pass") if doc.get("pass") else "")
 
 
 def _outside(name: str, doc: object) -> Outside:

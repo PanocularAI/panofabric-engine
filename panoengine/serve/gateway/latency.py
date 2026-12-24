@@ -83,7 +83,7 @@ def answer_kind(path: str, status: int, content_type: str) -> Kind | None:
     return "whole" if path in _WHOLE_ROUTES else None
 
 
-def _nearest_rank(ordered: list[float], q: float) -> float:
+def nearest_rank(ordered: list[float], q: float) -> float:
     return ordered[math.ceil(q * len(ordered)) - 1]
 
 
@@ -121,8 +121,8 @@ class Latency:
             ordered = sorted(ms for at, ms in series.recent if at > since)
             name = _FIELD[kind]
             out[kind] = {
-                f"{name}_p50": round(_nearest_rank(ordered, 0.5), 1) if ordered else None,
-                f"{name}_p95": round(_nearest_rank(ordered, 0.95), 1) if ordered else None,
+                f"{name}_p50": round(nearest_rank(ordered, 0.5), 1) if ordered else None,
+                f"{name}_p95": round(nearest_rank(ordered, 0.95), 1) if ordered else None,
                 "samples": len(ordered),
             }
         return out

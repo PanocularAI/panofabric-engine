@@ -13,7 +13,8 @@
 #   {"state": "healthy" | "unhealthy" | "unknown", "fault": <code> | null,
 #    "detail": <words> | null, "gpus": [<one reading per GPU>]}
 # The gateway reads it beside /health and stops sending an unhealthy replica new
-# requests (gateway/fleet.py). The route always answers 200: a fault is not a dead
+# requests (gateway/fleet.py). A reading also says how hard the GPU works (load, memory,
+# temperature, power), which the gateway passes on to the control plane. The route always answers 200: a fault is not a dead
 # server, and /health keeps vLLM's own meaning. "unknown" (no NVML: no NVIDIA driver,
 # or an AMD node; or a read that failed or took too long) never drains anything.
 #
@@ -88,6 +89,12 @@ class GpuReading:
     remap_failed: bool | None = None
     retired_pending: bool | None = None
     hw_slowdown: bool | None = None
+    # How hard it works, which no rule judges: the control plane draws it.
+    load: float | None = None   # the share of the last moment it was busy, 0 to 1
+    memory_used: int | None = None   # bytes, with memory_total
+    memory_total: int | None = None
+    temperature_c: float | None = None
+    power_w: float | None = None
 
 
 @dataclass(frozen=True)
@@ -207,6 +214,11 @@ def _read_one(pynvml: Any, index: int) -> GpuReading:
         rows = _query(pynvml, lambda: pynvml.nvmlDeviceGetRemappedRows(h))
         retired = _query(pynvml, lambda: pynvml.nvmlDeviceGetRetiredPagesPendingStatus(h))
         reasons = _query(pynvml, lambda: pynvml.nvmlDeviceGetCurrentClocksEventReasons(h))
+        busy = _query(pynvml, lambda: pynvml.nvmlDeviceGetUtilizationRates(h))
+        memory = _query(pynvml, lambda: pynvml.nvmlDeviceGetMemoryInfo(h))
+        heat = _query(pynvml, lambda: pynvml.nvmlDeviceGetTemperature(
+            h, pynvml.NVML_TEMPERATURE_GPU))
+        milliwatts = _query(pynvml, lambda: pynvml.nvmlDeviceGetPowerUsage(h))
     except (_Lost, pynvml.NVMLError_GpuIsLost):
         return GpuReading(index, lost=True)
     hw = (pynvml.nvmlClocksEventReasonHwSlowdown
@@ -219,6 +231,11 @@ def _read_one(pynvml: Any, index: int) -> GpuReading:
         remap_failed=None if rows is None else bool(rows[3]),
         retired_pending=None if retired is None else retired == pynvml.NVML_FEATURE_ENABLED,
         hw_slowdown=None if reasons is None else bool(reasons & hw),
+        load=None if busy is None else busy.gpu / 100,
+        memory_used=None if memory is None else memory.used,
+        memory_total=None if memory is None else memory.total,
+        temperature_c=heat,
+        power_w=None if milliwatts is None else milliwatts / 1000,
     )
 
 

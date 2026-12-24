@@ -212,6 +212,15 @@ from panoengine.serve.gateway.names import (
 )
 from panoengine.serve.gateway.prefix import PREFIX_CHARS, prefix_key
 from panoengine.serve.gateway.probe import probe_body, probe_targets
+from panoengine.serve.gateway.recent import (
+    HUNG_UP,
+    ROWS,
+    SAMPLE_S,
+    Recent,
+    Row,
+    engine_gauges,
+    speeds,
+)
 from panoengine.serve.gateway.rewrite import Rewrites
 from panoengine.serve.gateway.routes import (
     CLIENT_HEADERS,
@@ -247,6 +256,7 @@ from panoengine.serve.metering import (
     parse_json,
     usage_from_ends,
     usage_from_json,
+    queue_time,
     usage_tokens,
 )
 
@@ -256,6 +266,8 @@ logger = logging.getLogger(__name__)
 # decoded, and the cost header is the gateway's alone to send.
 # Where a request for a name keeps its parsed body, for the next target.
 ASKED = "asked"
+# Where a request keeps its row (recent.py).
+ROW = "row"
 _KEY_NOT_THERE = ("The endpoint behind {name} doesn't take this key. A new key, or a changed name, "
                   "takes up to half a minute to get there; a key made for one endpoint only can't "
                   "use a name that leads to another.")
@@ -310,6 +322,9 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # PUT/DELETE /gateway/capture: chat answers saved as fine-tuning lines,
                 # their state in /gateway/usage (capture.py)
                 "trace-capture",
+                # GET /gateway/samples and POST /gateway/requests: each replica's last
+                # minute with its GPUs' load, and the last requests (recent.py)
+                "samples", "request-list",
                 # vLLM's structured-decisions route is forwarded and metered (routes.py)
                 "decisions",
                 # a pushed key may be held to models (keys.py, _model_refusal)
@@ -552,6 +567,8 @@ class _Upstream:
     # What a model list answer lists, on GET /v1/models from a key held to models or with
     # names pushed: those of the key's models this endpoint serves, and its names.
     models: list[str] | None = None
+    # What the control plane is told of the request (recent.py): filled in on the way.
+    row: Row | None = None
 
 
 @dataclass(frozen=True)
@@ -571,7 +588,8 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                         counts: Counts, *, strip: Strip, prices: Prices | None,
                         check: AnswerCheck | None,
                         record: Record | None = None,
-                        unreported: Callable[[int], None] | None = None) -> dict | None:
+                        unreported: Callable[[int], None] | None = None,
+                        row: Row | None = None) -> dict | None:
     """An event stream to the client, its usage record picked up on the way (and
     priced, with `prices`), and its events shown to `check` (and `record`, which needs
     `check`): that record, once the stream ended. `unreported`: see _Upstream."""
@@ -593,6 +611,8 @@ async def _relay_stream(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
         ended = True
         return sse.usage
     finally:
+        if row is not None and (told := sse.usage or sse.running) is not None:
+            row.used(told, sse.queue_ms)
         if ended and sse.usage is not None:
             counts.add_usage(sse.usage)
             if check is not None:
@@ -614,7 +634,8 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
                       counts: Counts, *, content_type: str, usage: dict | None,
                       check: AnswerCheck | None,
                       record: Record | None = None,
-                      unreported: Callable[[int], None] | None = None) -> dict | None:
+                      unreported: Callable[[int], None] | None = None,
+                      row: Row | None = None) -> dict | None:
     """A whole body to the client, its usage record read from it at the end (`usage`
     when the gateway read it already, pricing the answer), and shown to `check` (and
     `record`, which needs `check`): that record, if any. `unreported`: see _Upstream."""
@@ -640,6 +661,8 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
             usage = usage_from_ends(head, tail)
         if usage:
             counts.add_usage(usage)
+            if row is not None:
+                row.used(usage, queue_time(bytes(kept or tail or b"")))
             if check is not None and kept:
                 whole = check.body(bytes(kept))
                 tally(counts, check, usage)
@@ -654,6 +677,10 @@ async def _relay_body(chunks: AsyncIterator[bytes], resp: web.StreamResponse,
             counts.incomplete += 1
             if unreported is not None:   # `check`: only a generated answer is text
                 unreported(sent if check is not None else 0)
+
+
+async def _none() -> None:
+    return None
 
 
 async def _read_whole(chunks: AsyncIterator[bytes]) -> tuple[bytes, bool]:
@@ -794,6 +821,7 @@ class Gateway:
         self._client_headers = (CLIENT_HEADERS if upstream_key
                                 else CLIENT_HEADERS | {"authorization"})
         self._clock = clock   # monotonic seconds: last bytes
+        self.recent = Recent(clock)
         # The TLS it serves (None: plain HTTP) and checks its backends with (tls.py).
         self.tls = tls
         self._upstream_tls = upstream_tls
@@ -1002,6 +1030,19 @@ class Gateway:
     # ---------------------------- proxying ---------------------------- #
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
+        """The answer to any request that is no admin route's. One from a known key for a
+        route that runs the model leaves a row (recent.py), however it ends."""
+        status = HUNG_UP
+        try:
+            answer = await self._answer(request)
+            status = answer.status
+            return answer
+        finally:
+            if (row := request.get(ROW)) is not None:
+                row.status = status
+                self.recent.ended(row)
+
+    async def _answer(self, request: web.Request) -> web.StreamResponse:
         # Stamped on the answer (see app()); the backend gets its own unique one.
         request["request_id"], backend_id = request_ids(request)
         if not _canonical(request.path):
@@ -1023,6 +1064,9 @@ class Gateway:
         limits = [self._inflight_limited]
         if runs := scheduled(request.method, request.path):
             limits.append(self._tokens_limited)
+            request[ROW] = Row(self._clock(), request["request_id"],
+                               self._meter_id(request, entry) or "", request.path,
+                               self.served_name)
         if (refused := self._refusal(entry, *limits)) is not None:
             return self._refused(self._counts(request, entry, self.served_name), refused)
         if runs:
@@ -1145,8 +1189,10 @@ class Gateway:
         del sent   # not kept for as long as the answer takes
         request["served_by"] = label
         counts = self.meter.counts(entry.key_id, label)
+        if (row := request.get(ROW)) is not None:
+            row.model = label
         up = _Upstream({}, held, counts, Strip.NONE if asked else Strip.FINAL, path, None,
-                       tools)
+                       tools, row=row)
 
         async def relay(upstream, resp, chunks) -> None:
             counts.requests += 1
@@ -1208,6 +1254,8 @@ class Gateway:
                         if big else check())
         req = parsed if scheduled(request.method, request.path) else None
         model = self.rewrites.metered_model(req, self.served_name)
+        if (row := request.get(ROW)) is not None:
+            row.model = model
         counts = counts_for(model)
         if request.path == "/v1/responses" and isinstance(req, dict) \
                 and req.get("previous_response_id") is not None:
@@ -1258,7 +1306,7 @@ class Gateway:
         upstream = _Upstream(self._upstream_headers(request, backend_id, entry.tier), held,
                              counts, strip, request.path, prices,
                              offered_tools(request.path, req), split=split,
-                             unreported=unreported, record=record,
+                             unreported=unreported, record=record, row=row,
                              models=self._names_for(entry) if request.path == _MODELS
                              and (entry.models is not None or self.names.names) else None)
         route = self._model_route(request, req, held.size)
@@ -1570,6 +1618,8 @@ class Gateway:
         url = URL(f"{target}{request.path}{'?' if query else ''}{query}", encoded=True)
         counts = up.counts
         flight = fleet.begin(target, up.body.size)
+        if up.row is not None:
+            up.row.replica = target
         up.body.hold()
         resp: web.StreamResponse | None = None
         try:
@@ -1623,11 +1673,16 @@ class Gateway:
                         chunks, usage = await _priced(chunks, out_headers, up.prices)
                     resp = web.StreamResponse(status=upstream.status,
                                               headers=out_headers)
+                    if up.row is not None:
+                        up.row.cut = True   # until it is through
+                        up.row.stream = kind == "stream"
                     await resp.prepare(request)
                     if counts is not None and upstream.status >= 400:
                         counts.errors += 1
                     usage = await self._relay(upstream, resp, up, chunks, usage)
                     await resp.write_eof()
+                    if up.row is not None:
+                        up.row.cut = False
                     if kind is not None and usage is not None:
                         self.fleet.judge(flight, kind, usage_tokens(usage)[1])
                     return resp
@@ -1669,6 +1724,8 @@ class Gateway:
                               f"for {self.read_timeout_s:g} s"}, status=504)
             return web.json_response({"error": self._unavailable(target)}, status=502)
         finally:
+            if (row := up.row) is not None and row.stream and flight.first_byte is not None:
+                row.first_ms = round((flight.first_byte - row.started) * 1000.0, 1)
             fleet.end(target, flight)
 
     async def _prefilled(self, up: _Upstream, prefill: Prefill) -> dict | None:
@@ -1727,10 +1784,10 @@ class Gateway:
         if upstream.content_type == "text/event-stream":
             return await _relay_stream(chunks, resp, counts, strip=up.strip,
                                        prices=up.prices, check=check, record=record,
-                                       unreported=unreported)
+                                       unreported=unreported, row=up.row)
         return await _relay_body(chunks, resp, counts, content_type=upstream.content_type,
                                  usage=usage, check=check, record=record,
-                                 unreported=unreported)
+                                 unreported=unreported, row=up.row)
 
     # ---------------------------- admin ------------------------------ #
 
@@ -2005,6 +2062,43 @@ class Gateway:
             return denied
         return web.json_response({**self.meter.snapshot(), "capture": self.capture.status()})
 
+    async def handle_requests(self, request: web.Request) -> web.Response:
+        """The newest requests (recent.py), of the keys asked for only when given: `keys`
+        (key ids, or null for all) and `limit`. `replica` is a target, as in
+        /gateway/health."""
+        if (denied := self._require_admin(request)) is not None:
+            return denied
+        try:
+            asked = await request.json()
+            keys, limit = asked.get("keys"), asked.get("limit", 200)
+        except (AttributeError, ValueError, RecursionError):
+            return web.json_response({"error": "send a JSON object"}, status=400)
+        if not (keys is None or isinstance(keys, list) and all(isinstance(k, str) for k in keys)) \
+                or not isinstance(limit, int) or not 0 < limit <= ROWS:
+            return web.json_response(
+                {"error": f"`keys` is a list of key ids or null, `limit` 1 to {ROWS}"}, status=400)
+        rows = self.recent.newest(keys=None if keys is None else frozenset(keys), limit=limit)
+        return web.json_response({"instance": self.meter.instance, "requests": rows})
+
+    async def handle_samples(self, request: web.Request) -> web.Response:
+        """Each replica's last minute (recent.py): its answers' speed, its engine's queue
+        and its GPUs' load; and the requests no replica was asked for (refused ones)."""
+        if (denied := self._require_admin(request)) is not None:
+            return denied
+        fleet, rows = self.fleet, self.recent.since(SAMPLE_S)
+        known = [*fleet.targets, *fleet.draining]
+        texts = await asyncio.gather(*(self._scrape(t) if fleet.healthy.get(t) else _none()
+                                       for t in known))
+        return web.json_response({
+            "instance": self.meter.instance,
+            "seconds": SAMPLE_S,
+            "targets": {t: {**speeds([r for r in rows if r.replica == t]),
+                            **engine_gauges(text or ""),
+                            "gpus": fleet.gpus.get(t, [])}
+                        for t, text in zip(known, texts, strict=True)},
+            "elsewhere": speeds([r for r in rows if r.replica not in known]),
+        })
+
     async def handle_capture(self, request: web.Request) -> web.Response:
         """The control plane's trace capture setting (capture.py), echoing its hash."""
         if (denied := self._require_admin(request)) is not None:
@@ -2076,6 +2170,8 @@ class Gateway:
             web.put("/gateway/keys", self.handle_keys),
             web.put("/gateway/names", self.handle_names),
             web.get("/gateway/usage", self.handle_usage),
+            web.post("/gateway/requests", self.handle_requests),
+            web.get("/gateway/samples", self.handle_samples),
             web.put("/gateway/capture", self.handle_capture),
             web.delete("/gateway/capture", self.handle_capture_delete),
             web.post("/gateway/probe", self.handle_probe),

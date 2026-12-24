@@ -219,6 +219,18 @@ def ask_for_stream_usage(path: str, req: object, body: bytes) -> tuple[bytes, St
     return json.dumps({**req, "stream_options": asked}).encode(), strip
 
 
+# vLLM's per-request metrics, beside the usage record. A quote inside a JSON string is
+# escaped, so no text in the answer can pass for this member.
+_QUEUE_TIME = re.compile(rb'"queue_time_ms"\s*:\s*(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
+
+
+def queue_time(answer: bytes) -> float | None:
+    """How long the request waited in the replica's queue, in ms, when `answer` (a JSON
+    body, or a stream's last event) says (vLLM's --enable-per-request-metrics)."""
+    found = _QUEUE_TIME.search(answer)
+    return float(found[1]) if found else None
+
+
 def usage_from_json(body: bytes) -> dict | None:
     """The `usage` record of a non-streaming JSON response, if it has one."""
     try:
@@ -335,6 +347,7 @@ class SseUsageFilter:
         self._buf = b""
         self._gave_up = False
         self.usage: dict | None = None  # merged across the stream's final usage events
+        self.queue_ms: float | None = None   # from the event with the usage (queue_time)
         # choice index -> (prompt, completion) tokens so far, from running usage
         self._running: dict[int, tuple[int, int]] = {}
 
@@ -396,6 +409,7 @@ class SseUsageFilter:
             # latest non-null value per field: Anthropic repeats cumulative counts
             merged = {**(self.usage or {}), **{k: v for k, v in usage.items() if v is not None}}
             self.usage = merged
+            self.queue_ms = queue_time(line) if self.queue_ms is None else self.queue_ms
             final = chunk and not obj.get("choices")
             if final and Strip.FINAL in self._strip:
                 return None

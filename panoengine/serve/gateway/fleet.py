@@ -155,14 +155,41 @@ class Held:
     deadline: float
 
 
-def gpu_fault(body: bytes) -> tuple[str, str] | None:
-    """(fault code, detail) from a replica's /gpu/health body, or None when it
-    reports none (healthy, unknown, or a body this gateway cannot read)."""
+def gpu_report(body: bytes) -> dict:
+    """A replica's /gpu/health body, {} for one this gateway cannot read."""
     try:
         report = json.loads(body)
     except (ValueError, RecursionError):
-        return None
-    if not isinstance(report, dict) or report.get("state") != "unhealthy":
+        return {}
+    return report if isinstance(report, dict) else {}
+
+
+# What a GPU's reading says of how hard it works (serve/gpu_health.py).
+_GPU_LOAD = ("index", "load", "memory_used", "memory_total", "temperature_c", "power_w")
+_MAX_GPUS = 64
+
+
+def gpu_loads(report: dict) -> list[dict[str, float | None]]:
+    """How hard each GPU of a replica works, from its /gpu/health report; none for a
+    replica whose engine does not say (an older one, or no NVIDIA GPU)."""
+    gpus = report.get("gpus")
+    if not isinstance(gpus, list):
+        return []
+    loads = []
+    for gpu in gpus[:_MAX_GPUS]:
+        if not isinstance(gpu, dict):
+            continue
+        read = {k: v if isinstance(v := gpu.get(k), int | float) and math.isfinite(v)
+                else None for k in _GPU_LOAD}
+        if any(read[k] is not None for k in _GPU_LOAD[1:]):
+            loads.append(read)
+    return loads
+
+
+def gpu_fault(report: dict) -> tuple[str, str] | None:
+    """(fault code, detail) from a replica's /gpu/health report, or None when it
+    reports none (healthy, or unknown)."""
+    if report.get("state") != "unhealthy":
         return None
     fault, detail = report.get("fault"), report.get("detail")
     if fault not in GPU_FAULTS:
@@ -228,6 +255,8 @@ class Fleet:
         # Targets held for a GPU fault (see the module comment), and those a fault
         # could not hold because no other target could take their requests.
         self.held: dict[str, Held] = {}
+        # How hard each target's GPUs work, by its last probe (gpu_loads).
+        self.gpus: dict[str, list[dict[str, float | None]]] = {}
         self._spared: set[str] = set()
         self._turn = 0   # rotates picks among equally loaded targets
         # Picks by prefix that went to the prefix's home, and those that did not.
@@ -317,6 +346,7 @@ class Fleet:
         self._key_after.pop(target, None)
         self._epochs[target] += 1
         self._spared.discard(target)
+        self.gpus.pop(target, None)
         self.latency.forget(target)
         self.goodput.forget(target)
         self._end_requests(target, silent_s=0.0)
@@ -491,13 +521,17 @@ class Fleet:
             # that stays dead must not hang either.
             if self._misses[t] >= _DEAD_AFTER_PROBES:
                 self._end_requests(t, silent_s=_STALLED_S)
-            elif up and t not in self.held and (fault := await self._gpu_fault(t)):
-                self._hold(t, *fault)
+            elif up:
+                report = await self._gpu_report(t)
+                if t in self.healthy:   # not dropped while it was asked
+                    self.gpus[t] = gpu_loads(report)
+                if t not in self.held and (fault := gpu_fault(report)):
+                    self._hold(t, *fault)
             if up and self.check_keys:
                 await self._check_key(t)
 
-    async def _gpu_fault(self, target: str) -> tuple[str, str] | None:
-        """The fault `target`'s /gpu/health reports, if any (see gpu_fault)."""
+    async def _gpu_report(self, target: str) -> dict:
+        """What `target`'s /gpu/health answers, {} when it does not."""
         try:
             async with self._probe_http().get(
                 f"{target}/gpu/health", headers=self._probe_headers,
@@ -506,15 +540,15 @@ class Fleet:
                 if resp.status != 200:
                     if resp.status == 401:   # the route sits behind the key guard
                         self.key_refused(target)
-                    return None
+                    return {}
                 body = b""
                 async for chunk in resp.content.iter_chunked(8192):
                     body += chunk
                     if len(body) > _GPU_REPORT_LIMIT:
-                        return None
+                        return {}
         except (aiohttp.ClientError, asyncio.TimeoutError):
-            return None
-        return gpu_fault(body)
+            return {}
+        return gpu_report(body)
 
     # ------------------------- upstream keys -------------------------- #
 

@@ -12,7 +12,7 @@ import asyncio
 from aiohttp import web
 
 from panoengine.serve.gateway import Gateway
-from panoengine.serve.gateway.fleet import gpu_fault
+from panoengine.serve.gateway.fleet import gpu_fault, gpu_loads, gpu_report
 from panoengine.serve.tests.test_gateway_routing import (
     ADMIN,
     KEY,
@@ -203,15 +203,41 @@ def test_a_replica_that_fails_health_is_not_read_for_gpu_faults():
     _run(scenario, _pair)
 
 
+def test_each_probe_keeps_how_hard_a_replicas_gpus_work_also_while_it_is_held():
+    async def scenario(s, base, gw, fleet):
+        sick, well = fleet
+        gpu = {"index": 0, "uuid": "GPU-a", "load": 0.5, "memory_used": 1, "memory_total": 2,
+               "temperature_c": 60, "power_w": 300.0}
+        said = {k: v for k, v in gpu.items() if k != "uuid"}
+        sick.gpu, well.gpu = {**_sick(), "gpus": [gpu]}, None   # an older engine's 404
+        await gw.probe_once()
+        assert gw.fleet.held and gw.fleet.gpus == {sick.url: [said], well.url: []}
+        sick.gpu = {**_sick(), "gpus": [{**gpu, "load": 0.0}]}
+        await gw.probe_once()
+        assert gw.fleet.gpus[sick.url] == [{**said, "load": 0.0}]
+        await _push(s, base, [well.url])
+        assert sick.url not in gw.fleet.gpus
+
+    _run(scenario, _pair)
+
+
+def test_gpu_loads_reads_numbers_only():
+    odd = {"index": 0, "load": "high", "memory_used": float("nan"), "power_w": 1}
+    assert gpu_loads({"gpus": [odd, 3, {"index": 1}]}) == [
+        {"index": 0, "load": None, "memory_used": None, "memory_total": None,
+         "temperature_c": None, "power_w": 1}]
+    assert gpu_loads({"gpus": "x"}) == gpu_loads({}) == []
+
+
 def test_gpu_fault_reads_only_known_codes():
-    assert gpu_fault(b'{"state": "unhealthy", "fault": "gpu_ecc", "detail": "x"}') == (
+    assert gpu_fault(gpu_report(b'{"state": "unhealthy", "fault": "gpu_ecc", "detail": "x"}')) == (
         "gpu_ecc", "x")
-    assert gpu_fault(b'{"state": "unhealthy", "fault": "gpu_lost"}') == ("gpu_lost", "")
+    assert gpu_fault(gpu_report(b'{"state": "unhealthy", "fault": "gpu_lost"}')) == ("gpu_lost", "")
     long = '{"state": "unhealthy", "fault": "gpu_ecc", "detail": "' + "d" * 999 + '"}'
-    assert gpu_fault(long.encode()) == ("gpu_ecc", "d" * 300)
+    assert gpu_fault(gpu_report(long.encode())) == ("gpu_ecc", "d" * 300)
     for body in (b"", b"[]", b"not json", b'{"state": "healthy", "fault": "gpu_ecc"}',
                  b'{"state": "unhealthy", "fault": 3}'):
-        assert gpu_fault(body) is None
+        assert gpu_fault(gpu_report(body)) is None
 
 
 def test_a_held_target_is_kept_through_a_retarget_that_keeps_it():

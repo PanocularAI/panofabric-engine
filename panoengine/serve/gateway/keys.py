@@ -220,7 +220,7 @@ class KeyRateLimiter:
 
 
 # About how many bytes of text make a token.
-_TOKEN_BYTES = 4
+TOKEN_BYTES = 4
 # The text in a stream's events, by the members the served APIs send it in: a string, up
 # to the quote that ends it.
 _ANSWER_TEXT = re.compile(rb'"(?:content|text|delta|thinking|reasoning|reasoning_content'
@@ -241,7 +241,7 @@ def prompt_text(req: object) -> int:
             if not part.startswith("data:"):
                 size += len(part.encode(errors="surrogatepass"))
         elif type(part) is int:
-            size += _TOKEN_BYTES
+            size += TOKEN_BYTES
     return size
 
 
@@ -265,7 +265,7 @@ class KeyTokenLimiter:
     def estimate(self, key_id: str, asked: int, sent: int) -> None:
         """An answer of `key_id` ended without its usage: `asked` and `sent` bytes of text
         count against its limit (see the module comment)."""
-        self._estimated[key_id] += (asked + sent) // _TOKEN_BYTES
+        self._estimated[key_id] += (asked + sent) // TOKEN_BYTES
 
     def wait(self, key_id: str, tpm: int | None, used: int) -> float:
         """0.0 when `key_id`, whose answers reported `used` tokens since this gateway

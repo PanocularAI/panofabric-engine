@@ -22,6 +22,10 @@
 #     its own limits, is so everywhere. When none can, the client gets the last one's
 #     answer, which says why.
 #
+# A name may have rules (rules.py): a request that fits one goes to that rule's endpoint and
+# to no other of ours, as no other may be able to answer it (pictures, a long prompt). A
+# rule whose endpoint is not up has no target, and answers that it can't answer now.
+#
 # The outside provider: a name may have one, an API somewhere else that answers when none
 # of the targets can. It means the request leaves the workspace's own machines, so it takes
 # two yeses: the name's and the key's (`outside` in the key set). It never gets a request
@@ -47,6 +51,7 @@ from aiohttp import web
 
 from panoengine.serve.gateway.bodies import Body
 from panoengine.serve.gateway.fleet import _rendezvous
+from panoengine.serve.gateway.rules import MAX_RULES, When, fits, parse_when
 from panoengine.serve.gateway.sleep import UNAVAILABLE_HEADER
 
 logger = logging.getLogger(__name__)
@@ -101,11 +106,29 @@ class Outside:
 
 
 @dataclass(frozen=True)
+class Rule:
+    """Requests that fit `when` go to `target` (None: it can't be reached now)."""
+
+    when: When
+    target: Target | None
+
+
+@dataclass(frozen=True)
 class Name:
     """What one name leads to."""
 
     targets: tuple[Target, ...]
     outside: Outside | None = None
+    rules: tuple[Rule, ...] = ()
+
+    def endpoint(self, wanted: str) -> list[Target]:
+        """The endpoint a request asks for by its id, if the name leads there at all."""
+        ruled = (r.target for r in self.rules if r.target is not None)
+        return [t for t in (*self.targets, *ruled) if t.endpoint == wanted][:1]
+
+    def rule(self, req: Mapping[str, object], headers: Mapping[str, str]) -> Rule | None:
+        """The first rule that fits a request (its body, parsed: `req`)."""
+        return next((r for r in self.rules if fits(r.when, req, headers)), None)
 
 
 def elsewhere(status: int, headers: Mapping[str, str]) -> bool:
@@ -227,7 +250,8 @@ def parse_names(body: object) -> tuple[str, dict[str, Name]]:
     """(set_hash, name -> what it leads to) from the control plane's document:
     {"set_hash": str, "names": {<name>: {
         "targets": [{"endpoint", "url"?, "model", "weight", "pass"?}],
-        "outside"?: {"name", "url", "model", "key", "apis": [...]}}}}.
+        "outside"?: {"name", "url", "model", "key", "apis": [...]},
+        "rules"?: [{"when": {<what>: <value>}, "target"?: <as in targets>}]}}}.
     Raises ValueError on anything else."""
     names = body.get("names") if isinstance(body, dict) else None
     if not isinstance(names, dict) or len(names) > _MAX_NAMES:
@@ -245,8 +269,19 @@ def _name(name: str, doc: object) -> Name:
     parsed = tuple(_target(name, t) for t in targets)
     if len({t.endpoint for t in parsed}) < len(parsed):
         raise ValueError(f"{name} lists an endpoint twice")
-    outside = doc.get("outside")
-    return Name(parsed, None if outside is None else _outside(name, outside))
+    outside, rules = doc.get("outside"), doc.get("rules") or []
+    if not isinstance(rules, list) or len(rules) > MAX_RULES:
+        raise ValueError(f"{name} may have a list of at most {MAX_RULES} rules")
+    return Name(parsed, None if outside is None else _outside(name, outside),
+                tuple(_rule(name, r) for r in rules))
+
+
+def _rule(name: str, doc: object) -> Rule:
+    if not isinstance(doc, dict):
+        raise ValueError(f"a rule of {name} must be an object")
+    target = doc.get("target")
+    return Rule(parse_when(name, doc.get("when")),
+                None if target is None else _target(name, target))
 
 
 def _target(name: str, doc: object) -> Target:

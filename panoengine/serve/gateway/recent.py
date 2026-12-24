@@ -52,7 +52,8 @@ class Row:
     status: int = 0
     replica: str | None = None   # the target that answered last; None: none was asked
     stream: bool = False
-    cut: bool = False   # its answer began and did not end
+    cut: bool = False   # its answer began and did not end...
+    broken: bool = False   # ...because its replica failed, not because its client left
     first_ms: float | None = None
     total_ms: float = 0.0
     queue_ms: float | None = None
@@ -120,7 +121,7 @@ def speeds(rows: list[Row]) -> dict[str, float | int | None]:
     good = [r for r in rows if 200 <= r.status < 300 and not r.cut]
     return {
         "requests": len(rows),
-        "errors": sum(r.status >= 400 and r.status != HUNG_UP for r in rows),
+        "errors": sum(r.broken or (r.status >= 400 and r.status != HUNG_UP) for r in rows),
         "input_tokens": sum(r.input_tokens for r in rows),
         "output_tokens": sum(r.output_tokens for r in rows),
         "cached_tokens": sum(r.cached_tokens for r in rows),

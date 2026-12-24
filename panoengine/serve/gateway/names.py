@@ -51,7 +51,7 @@ from aiohttp import web
 
 from panoengine.serve.gateway.bodies import Body
 from panoengine.serve.gateway.fleet import _rendezvous
-from panoengine.serve.gateway.rules import MAX_RULES, When, fits, parse_when
+from panoengine.serve.gateway.rules import MAX_RULES, Asked, When, fits, parse_when
 from panoengine.serve.gateway.sleep import UNAVAILABLE_HEADER
 
 logger = logging.getLogger(__name__)
@@ -126,9 +126,9 @@ class Name:
         ruled = (r.target for r in self.rules if r.target is not None)
         return [t for t in (*self.targets, *ruled) if t.endpoint == wanted][:1]
 
-    def rule(self, req: Mapping[str, object], headers: Mapping[str, str]) -> Rule | None:
-        """The first rule that fits a request (its body, parsed: `req`)."""
-        return next((r for r in self.rules if fits(r.when, req, headers)), None)
+    def rule(self, asked: Asked, headers: Mapping[str, str]) -> Rule | None:
+        """The first rule that fits a request."""
+        return next((r for r in self.rules if fits(r.when, asked, headers)), None)
 
 
 def elsewhere(status: int, headers: Mapping[str, str]) -> bool:

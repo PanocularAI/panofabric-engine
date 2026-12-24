@@ -4,10 +4,15 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
+from panoengine.serve.gateway.keys import prompt_text
 from panoengine.serve.gateway.names import ENDPOINT_HEADER, parse_names
-from panoengine.serve.gateway.rules import When, fits, has_pictures
+from panoengine.serve.gateway import app as app_module
+from panoengine.serve.gateway import rules as rules_module
+from panoengine.serve.gateway.rules import When, fits, has_pictures, read_body
 from panoengine.serve.tests.test_gateway_names import ANN, BOB, _world
 from panoengine.serve.tests.test_gateway_routing import ADMIN
 
@@ -79,7 +84,28 @@ def test_text_about_pictures_is_no_picture_and_media_is_no_long_prompt():
     assert not has_pictures({"input": "image"})
     big = [{"role": "user", "content": [{"type": "image_url",
                                          "image_url": {"url": PNG + "A" * 9000}}]}]
-    assert not fits(When(longer_than=1000), {"messages": big}, {})
+    long = When(longer_than=1000)
+    assert not fits(long, read_body([long], {"messages": big}), {})
+
+
+@pytest.mark.parametrize("big", [False, True])
+def test_many_rules_read_a_body_once_and_a_big_one_off_the_event_loop(big, monkeypatch):
+    reads = []
+
+    def counted(req):
+        reads.append(threading.current_thread() is threading.main_thread())
+        return prompt_text(req)
+
+    monkeypatch.setattr(rules_module, "prompt_text", counted)
+    if big:
+        monkeypatch.setattr(app_module, "_THREAD_BODY", 100)
+
+    async def scenario(w):
+        await _rules(w, *(({"longer_than": 9000 - i}, w.new) for i in range(8)))
+        assert (await w.ask(text="word " * 100))[1]["from"] == "old"
+        assert reads == [not big]
+
+    _world(scenario)
 
 
 @pytest.mark.parametrize("when", [

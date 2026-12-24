@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from panoengine.serve.gateway.keys import TOKEN_BYTES, prompt_text
@@ -38,13 +38,29 @@ class When:
     judged: str | None = None   # a description
 
 
-def fits(when: When, req: Mapping[str, object], headers: Mapping[str, str]) -> bool:
-    """Whether a request (its body, parsed: `req`) has what `when` asks for. Never for one
-    a judge decides (judge.py)."""
+@dataclass(frozen=True)
+class Asked:
+    """What a name's rules need to know of a request's body, read once for all of them:
+    both walk all of it, which for a big one takes a good part of a second."""
+
+    pictures: bool = False
+    text: int = 0   # bytes, about
+
+
+def read_body(rules: Iterable[When], req: Mapping[str, object]) -> Asked:
+    """What `rules` ask of a request's body (parsed: `req`); nothing else is looked for."""
+    rules = list(rules)
+    return Asked(any(w.pictures for w in rules) and has_pictures(req),
+                 prompt_text(req) if any(w.longer_than is not None for w in rules) else 0)
+
+
+def fits(when: When, asked: Asked, headers: Mapping[str, str]) -> bool:
+    """Whether a request has what `when` asks for. Never for one a judge decides
+    (judge.py)."""
     if when.pictures:
-        return has_pictures(req)
+        return asked.pictures
     if when.longer_than is not None:
-        return prompt_text(req) > when.longer_than * TOKEN_BYTES
+        return asked.text > when.longer_than * TOKEN_BYTES
     if when.header is not None:
         name, value = when.header
         return headers.get(name) == value

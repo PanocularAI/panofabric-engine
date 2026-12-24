@@ -13,7 +13,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from panoengine.serve.gateway import judge as judge_module
-from panoengine.serve.gateway.judge import opening
+from panoengine.serve.gateway.judge import first_words
 from panoengine.serve.tests.test_gateway_names import BOB, _world
 from panoengine.serve.tests.test_gateway_routing import ADMIN
 
@@ -31,6 +31,9 @@ async def _judged(w, *, before: tuple[dict, ...] = ()):
         says = said["says"]
         if says == "late":
             await asyncio.sleep(5)
+        if says == "slow":
+            await asyncio.sleep(0.3)
+            says = "kind_1"
         if isinstance(says, int):
             return web.json_response({}, status=says)
         return web.json_response({"answers": {"kind": {"type": "choice", "choice": says}}})
@@ -77,7 +80,7 @@ def test_the_judge_picks_the_rule_and_is_asked_once_per_conversation():
     _world(scenario)
 
 
-@pytest.mark.parametrize("says", ["late", 500, 403, "kind_7"])
+@pytest.mark.parametrize("says", ["late", 500, 400, 403, "kind_7"])
 def test_without_an_answer_the_shares_decide_and_a_judge_that_is_down_rests(says, monkeypatch):
     monkeypatch.setattr(judge_module, "_WAIT_S", 0.05)
 
@@ -87,10 +90,29 @@ def test_without_an_answer_the_shares_decide_and_a_judge_that_is_down_rests(says
             assert await _who(w, "one") == "old"
             assert w.front.gw.names.report()["judge"] == {"asked": 1, "unanswered": 1}
             said["says"] = "kind_0"
-            # refused for this caller's key only, it is asked again at once
-            assert await _who(w, "two") == ("new" if says == 403 else "old")
+            # refused for this caller's key or opening only, it is asked again at once
+            assert await _who(w, "two") == ("new" if says in (400, 403) else "old")
             w.front.gw.names.judge._clock = lambda: 1e12
-            assert await _who(w, "one") == "new"   # no answer was not kept for one
+            assert await _who(w, "one") == "old"   # a conversation keeps its model
+            assert await _who(w, "three") == "new"
+
+    _world(scenario)
+
+
+def test_names_that_change_while_the_judge_thinks_do_not_keep_what_it_said():
+    async def scenario(w):
+        async with _judged(w) as said:
+            said["says"] = "slow"
+            asked = asyncio.create_task(_who(w, "one"))
+            while not said["got"]:
+                await asyncio.sleep(0.01)
+            doc = {"targets": [w.target(w.old, 1)]}   # the rules are gone
+            async with w.s.put(f"{w.front.url}/gateway/names", headers=ADMIN,
+                               json={"set_hash": "n2", "names": {"coder": doc}}) as r:
+                assert r.status == 200
+            assert await asked == "front"   # as it was when the request came
+            assert await _who(w, "one") == "old"
+            assert w.front.gw.names.judge._known == {}
 
     _world(scenario)
 
@@ -121,10 +143,10 @@ def test_an_earlier_rule_spares_the_judge():
     ({}, ""),
 ])
 def test_the_judge_reads_the_first_thing_a_person_said(req, text):
-    assert opening(req) == text
+    assert first_words(req) == text
 
 
 def test_the_judge_reads_the_ends_of_a_long_opening():
-    read = opening({"prompt": "a" * 9000 + "the question"})
+    read = first_words({"prompt": "a" * 9000 + "the question"})
     assert len(read) < 8100
     assert read.endswith("the question")

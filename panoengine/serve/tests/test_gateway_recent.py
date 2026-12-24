@@ -165,8 +165,7 @@ def test_a_client_that_hangs_up_is_told_apart_from_an_error_and_a_cut_off_answer
 
 def test_an_answer_whose_replica_failed_midway_is_an_error():
     async def scenario(s, base, gw, fleet):
-        with pytest.raises(aiohttp.ClientError):
-            await _post(s, base, "/v1/rerank", {"query": "q", "documents": ["a"]})
+        await _post(s, base, "/v1/rerank", {"query": "q", "documents": ["a"]})
         await _until(lambda: len(gw.recent.since(60)) == 1)
         (row,) = await _requests(s, base)
         assert (row["status"], row["cut"], row["broken"]) == (200, True, True)

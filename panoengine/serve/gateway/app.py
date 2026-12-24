@@ -1753,6 +1753,8 @@ class Gateway:
                 return _Failed(502, {"Content-Type": "application/json"}, body)
             if counts is not None and (resp is None or resp.status < 400):
                 counts.errors += 1   # a >= 400 status was counted already
+            if resp is not None and up.row is not None:
+                up.row.broken = True
             if resp is not None:
                 # response already started (streaming): a 502 body can no
                 # longer be sent — close the stream and let the client see a
@@ -2138,7 +2140,8 @@ class Gateway:
             "seconds": SAMPLE_S,
             "targets": {t: {**speeds([r for r in rows if r.replica == t]),
                             **engine_gauges(text or ""),
-                            "gpus": fleet.gpus.get(t, [])}
+                            # as of its last good probe: a dead replica's say nothing
+                            "gpus": fleet.gpus.get(t, []) if fleet.healthy.get(t) else []}
                         for t, text in zip(known, texts, strict=True)},
             "elsewhere": speeds([r for r in rows if r.replica not in known]),
         })

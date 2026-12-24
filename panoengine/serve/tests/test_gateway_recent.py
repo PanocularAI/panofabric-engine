@@ -45,6 +45,15 @@ class Model(Backend):
             return web.json_response({"choices": [{"message": {"content": SECRET}}],
                                       "usage": USAGE, "metrics": {"queue_time_ms": 7.5}})
 
+        @routes.post("/v1/rerank")
+        async def dies(request: web.Request) -> web.StreamResponse:
+            resp = web.StreamResponse(headers={"Content-Type": "application/json"})
+            resp.content_length = 1000
+            await resp.prepare(request)
+            await resp.write(b'{"results": [')
+            request.transport.abort()
+            return resp
+
         app.add_routes(routes)
         return app
 
@@ -154,6 +163,19 @@ def test_a_client_that_hangs_up_is_told_apart_from_an_error_and_a_cut_off_answer
     _run(scenario, lambda: [Model("a")])
 
 
+def test_an_answer_whose_replica_failed_midway_is_an_error():
+    async def scenario(s, base, gw, fleet):
+        with pytest.raises(aiohttp.ClientError):
+            await _post(s, base, "/v1/rerank", {"query": "q", "documents": ["a"]})
+        await _until(lambda: len(gw.recent.since(60)) == 1)
+        (row,) = await _requests(s, base)
+        assert (row["status"], row["cut"], row["broken"]) == (200, True, True)
+        said = await _samples(s, base)
+        assert [t["errors"] for t in said["targets"].values()] == [1]
+
+    _run(scenario, lambda: [Model("a")])
+
+
 def test_the_ring_keeps_the_newest_rows():
     clock = Clock()
     recent = Recent(clock, size=2, wall=lambda: 1000.0)
@@ -217,6 +239,8 @@ def test_samples_tell_each_replicas_minute_apart_and_the_refused_requests():
         assert said["targets"][a.url]["gpus"] == [{"index": 0, "load": 0.5}]
         assert said["targets"][b.url]["gpus"] == [] and said["targets"][b.url]["waiting"] is None
         assert said["elsewhere"]["errors"] == 1
+        gw.fleet.healthy[a.url] = False   # its last reading says nothing of now
+        assert (await _samples(s, base))["targets"][a.url]["gpus"] == []
 
     _run(scenario, lambda: [Model("a", metrics="vllm:num_requests_waiting 2.0\n"), Model("b")],
          clock=clock)

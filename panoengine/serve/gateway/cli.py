@@ -32,7 +32,7 @@ import ssl
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from panoengine.serve.gateway.app import MIN_CONNECTIONS, READ_TIMEOUT_S, Gateway, bind
 from panoengine.serve.gateway.bodies import BODY_MEMORY, MAX_BODY
@@ -234,6 +234,8 @@ class Launch:
     tether: TetherConfig | None = None
     prefill: list[str] | None = None   # the co-located prefill server (disagg.py)
     gpu_split: tuple[int, int] | None = None   # its GPUs, then the decode server's
+    # the companions' servers, by the name each answers to, co-located
+    companions: Mapping[str, list[str]] = field(default_factory=dict)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -300,6 +302,13 @@ def _parser() -> argparse.ArgumentParser:
                         "this gateway's own Python (`-m vllm.entrypoints.openai."
                         "api_server --model ...`), one shell-quoted string, run as a "
                         "second child for the first --small-targets")
+    p.add_argument("--companion", action="append", default=[], metavar="NAME=URL",
+                   help="another model on the endpoint's GPUs: a request whose `model` is "
+                        "NAME goes to the server at URL (repeat for more)")
+    p.add_argument("--companion-backend", action="append", default=[], metavar="ARGS",
+                   help="co-located: the arguments of a companion's server to this gateway's "
+                        "own Python, one shell-quoted string; one for each --companion, in "
+                        "their order")
     p.add_argument("--prefill-targets", default="",
                    help="comma-separated base URLs of the servers that PREFILL for a "
                         "prefill/decode split; --targets then decode (both started "
@@ -339,6 +348,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
                      if args.small_backend else None)
     if small_backend and (not small_targets or backend is None):
         p.error("--small-backend needs --small-targets and a backend after `--`")
+    companions, companion_backends = _companions(p, args, backend)
     raw = env.get(_SMALL_BYTES_ENV) or str(_SMALL_BYTES)
     if not raw.isdigit() or int(raw) < 1:
         p.error(f"{_SMALL_BYTES_ENV} must be a number of bytes, 1 or more, not {raw!r}")
@@ -353,8 +363,8 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
     key_set_env = env.get("PANOFABRIC_GATEWAY_KEY_SET", "")
     upstream_key = env.get("PANOFABRIC_GATEWAY_UPSTREAM_KEY", args.upstream_key)
     previous_keys = _previous_keys(p, env, upstream_key)
-    if previous_keys and (small_targets or args.prefill_targets.strip()):
-        p.error(f"{_PREVIOUS_KEYS_ENV} cannot go with --small-targets or "
+    if previous_keys and (small_targets or companions or args.prefill_targets.strip()):
+        p.error(f"{_PREVIOUS_KEYS_ENV} cannot go with --small-targets, --companion or "
                 "--prefill-targets: only --targets are switched to this gateway's key, "
                 "so an earlier key would still work on those servers")
     gw = Gateway(
@@ -380,6 +390,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         load_by=_load_by(p, args, env),
         small_targets=small_targets,
         small_max_bytes=int(raw),
+        companions=companions,
         slo=_slo(p, args, env),
         tether_targets=_tether_targets(p, env),
         prefill_targets=[t for t in args.prefill_targets.split(",") if t.strip()],
@@ -392,7 +403,26 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
     )
     tether = _tether(p, env, gw)
     return Launch("127.0.0.1" if tether else args.host, args.port, gw, backend,
-                  small_backend, tether, prefill=prefill, gpu_split=gpu_split)
+                  small_backend, tether, prefill=prefill, gpu_split=gpu_split,
+                  companions=companion_backends)
+
+
+def _companions(p: argparse.ArgumentParser, args: argparse.Namespace,
+                backend: list[str] | None) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """(name -> its server's address, name -> its server's command) of the companions."""
+    targets: dict[str, str] = {}
+    for given in args.companion:
+        name, _, url = given.partition("=")
+        if not name or not url.startswith("http") or name == args.served_name \
+                or name in targets:
+            p.error(f"--companion {given!r}: give NAME=URL, with a name no other model of "
+                    "this endpoint has")
+        targets[name] = url
+    if args.companion_backend and (backend is None
+                                   or len(args.companion_backend) != len(targets)):
+        p.error("--companion-backend: give one for each --companion, and a backend after `--`")
+    return targets, {name: [sys.executable, *shlex.split(argv)]
+                     for name, argv in zip(targets, args.companion_backend, strict=False)}
 
 
 def _tether(p: argparse.ArgumentParser, env: Mapping[str, str],
@@ -496,6 +526,7 @@ def main() -> None:
         sys.exit(asyncio.run(serve_with_backend(launch.host, launch.port, launch.gateway,
                                                 launch.backend,
                                                 small_backend=launch.small_backend,
+                                                companions=launch.companions,
                                                 prefill=launch.prefill,
                                                 gpu_split=launch.gpu_split,
                                                 tether=launch.tether)))

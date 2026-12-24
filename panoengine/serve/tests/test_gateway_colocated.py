@@ -272,8 +272,9 @@ def test_backend_command_keeps_its_own_double_dash():
 # ------------------------------------------------ with a small model -- #
 
 
-def test_with_a_small_model_it_starts_first_and_both_must_be_healthy(tmp_path):
-    """Model routing: the small model's server starts first, the model's own once the
+@pytest.mark.parametrize("beside", ["small", "companion"])
+def test_a_model_beside_it_starts_first_and_both_must_be_healthy(tmp_path, beside):
+    """Model routing, or a companion: the small model's server starts first, the model's own once the
     small one is healthy, and the gateway binds once both are; it goes when either
     backend exits, stopping the other."""
     small, large = tmp_path / "small", tmp_path / "large"
@@ -282,11 +283,14 @@ def test_with_a_small_model_it_starts_first_and_both_must_be_healthy(tmp_path):
 
     async def main() -> None:
         port, small_port, large_port = _free_port(), _free_port(), _free_port()
+        url, command = f"http://127.0.0.1:{small_port}", _stub(small, small_port)
         gw = Gateway([f"http://127.0.0.1:{large_port}"],
-                     small_targets=[f"http://127.0.0.1:{small_port}"])
+                     **({"small_targets": [url]} if beside == "small"
+                        else {"companions": {"embed": url}}))
         task = asyncio.create_task(serve_with_backend(
-            "127.0.0.1", port, gw, _stub(large, large_port),
-            small_backend=_stub(small, small_port), poll_s=0.05))
+            "127.0.0.1", port, gw, _stub(large, large_port), poll_s=0.05,
+            **({"small_backend": command} if beside == "small"
+               else {"companions": {"embed": command}})))
         try:
             await _until(lambda: (small / "env.json").exists())
             await asyncio.sleep(0.3)

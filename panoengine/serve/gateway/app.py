@@ -120,6 +120,11 @@
 # Sleeping (sleep.py; PANOFABRIC_GATEWAY_SLEEP=on): the control plane may take the last
 # replica away; a request for an answer then gets 503 "starting", and one is started.
 #
+# Companions (on with --companion): other models on the endpoint's GPUs, such as one for
+# embeddings and one for reranking, each a server of its own that a request reaches by its
+# `model`. Keys held to models, limits, metering (under the companion's name, without a
+# price) and the in-flight cap hold for them as for the endpoint's own model. Its settings
+# do not: no capture, effort, prefix routing or goodput. The fleet's figures leave them out.
 # Names (names.py; pushed with PUT /gateway/names): a `model` that is a name leads to one
 # of several endpoints, this one or another's gateway, by weight, and past them to an
 # outside provider when none can answer and both the name and the key allow it.
@@ -151,7 +156,7 @@ import secrets
 import ssl
 import time
 from collections import Counter, OrderedDict
-from collections.abc import AsyncIterator, Callable, Collection
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -582,6 +587,8 @@ class _Upstream:
     models: list[str] | None = None
     # What the control plane is told of the request (recent.py): filled in on the way.
     row: Row | None = None
+    # A companion answers it: not judged as an answer of the endpoint's own model.
+    aside: bool = False
 
 
 @dataclass(frozen=True)
@@ -729,8 +736,9 @@ async def _then(head: bytes, rest: AsyncIterator[bytes]) -> AsyncIterator[bytes]
 async def _listed(chunks: AsyncIterator[bytes], models: list[str],
                   names: Collection[str]) -> AsyncIterator[bytes]:
     """A model list answer (GET /v1/models) read whole, with only `models` in its
-    `data`, those of `names` (names.py) added, which no replica knows. Each entry's `root` (an adapter's may be where it was loaded from) becomes its
-    own id, and its `parent` null unless that is one of `models`. One that does not read
+    `data`, those of `names` (names.py, and the companions') added, which no replica of
+    the endpoint's own model knows. Each entry's `root` (an adapter's may be where it was
+    loaded from) becomes its own id, and its `parent` null unless that is one of `models`. One that does not read
     as a list, or is past the tee's limit, lists none: the rest of it is never relayed."""
     body, whole = await _read_whole(chunks)
     try:
@@ -781,13 +789,15 @@ class Gateway:
                  load_by: LoadBy = "requests", slo: Slo = Slo(),
                  tether_targets: TetherTargets | None = None,
                  small_targets: list[str] | None = None, small_max_bytes: int = 0,
+                 companions: Mapping[str, str] | None = None,
                  prefill_targets: list[str] | None = None,
                  capture_dir: str | None = None,
                  max_connections: int = 0, body_memory: int = BODY_MEMORY,
                  may_sleep: bool = False,
                  clock: Callable[[], float] = time.monotonic):
-        if may_sleep and (small_targets or prefill_targets):
-            raise ValueError("an endpoint with a small model or a prefill server can't sleep")
+        if may_sleep and (small_targets or prefill_targets or companions):
+            raise ValueError("an endpoint with a small model, a companion or a prefill server "
+                             "can't sleep")
         if read_timeout_s <= 0:
             raise ValueError("read timeout must be positive")
         self.auth = KeyRing(api_keys=api_keys or [], key_set=key_set,
@@ -863,6 +873,15 @@ class Gateway:
         self.routes = RouteCounts()
         if self.small is not None:
             self.capabilities = (*self.capabilities, "model-routing")
+        # The companions, by the name a request asks for: a fleet of one server each.
+        self.companions = {
+            name: Fleet([target], drain_s=drain_s, health_interval_s=health_interval_s,
+                        clock=clock, probe_http=self.probe_http, load_by=load_by, slo=slo,
+                        probe_headers=self._upstream_auth())
+            for name, target in (companions or {}).items()}
+        self.aside_slots: dict[str, Counter[str]] = {n: Counter() for n in self.companions}
+        if self.companions:
+            self.capabilities = (*self.capabilities, "companions")
         # The prefill servers of a prefill/decode split (disagg.py); None: no split.
         self.prefill = (Prefill(prefill_targets, health_interval_s=health_interval_s,
                                 clock=clock, probe_http=self.probe_http)
@@ -918,7 +937,8 @@ class Gateway:
         for what admission lets in flight (see MIN_CONNECTIONS); never more than the
         open-file limit has room for, as each request takes two (its client's and its
         replica's)."""
-        targets = len(self.fleet.targets) + (len(self.small.targets) if self.small else 0)
+        targets = (len(self.fleet.targets) + (len(self.small.targets) if self.small else 0)
+                   + len(self.companions))
         cap = self.max_connections or max(
             MIN_CONNECTIONS, self.max_inflight * targets + _SPARE_CONNECTIONS)
         files = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
@@ -1042,18 +1062,20 @@ class Gateway:
         while next(iter(self.key_asked.values())) < now - SHARING_S:
             self.key_asked.popitem(last=False)
 
-    def _over_share(self, key_id: str, cap: int) -> bool:
-        """Whether a request of `key_id` must leave the fleet's last free slots, at `cap`
-        per target, to other keys: when no more than an eighth are free and the key holds
+    def _over_share(self, key_id: str, cap: int, companion: str | None = None) -> bool:
+        """Whether a request of `key_id` must leave the last free slots of the fleet (or of
+        a companion), at `cap` per target, to other keys: when no more than an eighth are free and the key holds
         its even share of them all. They are shared between the keys that hold some and
         one more, at most as many as asked lately (see the module comment)."""
         if not cap or len(self.key_asked) < 2:
             return False
-        free, slots = self.fleet.slots(cap)
+        fleet, held = ((self.fleet, self.key_slots) if companion is None
+                       else (self.companions[companion], self.aside_slots[companion]))
+        free, slots = fleet.slots(cap)
         if free > max(1, slots // _KEPT_SLOTS):
             return False
-        mine = self.key_slots[key_id]
-        keys = min(len(self.key_slots) + (not mine) + 1, len(self.key_asked))
+        mine = held[key_id]
+        keys = min(len(held) + (not mine) + 1, len(self.key_asked))
         return mine >= max(1, slots // keys)
 
     # ---------------------------- proxying ---------------------------- #
@@ -1306,7 +1328,10 @@ class Gateway:
                 part = (await asyncio.get_running_loop().run_in_executor(_CHECKS, check)
                         if big else check())
         req = parsed if scheduled(request.method, request.path) else None
-        model = self.rewrites.metered_model(req, self.served_name)
+        name = parsed.get("model") if isinstance(parsed, dict) else None
+        aside = self.companions.get(name) if isinstance(name, str) else None
+        model = (self.rewrites.metered_model(req, self.served_name) if aside is None
+                 else str(name))
         if (row := request.get(ROW)) is not None:
             row.model = model
         counts = counts_for(model)
@@ -1322,9 +1347,11 @@ class Gateway:
         if part is not None:
             return self._refused(counts, self._refused_part(*part))
         # The client's own request, before the rewrites (which build new objects).
-        record = self.capture.record(request.path, req, request.headers, size=len(body),
-                                     request_id=backend_id, key_id=meter_id, model=model)
-        if (edited := self.rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
+        record = None if aside is not None else self.capture.record(
+            request.path, req, request.headers, size=len(body),
+            request_id=backend_id, key_id=meter_id, model=model)
+        rewrites = self.rewrites if aside is None else replace(self.rewrites, efforts=())
+        if (edited := rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE
         if counts is not None:
@@ -1344,9 +1371,9 @@ class Gateway:
             if (seen := session_of(request.headers, AGENT_HEADERS)) is not None:
                 self.meter.saw_session(meter_id, model, seen)
         prices = (self.prices.for_tier(entry.tier)
-                  if self.prices is not None and counts is not None else None)
+                  if self.prices is not None and counts is not None and aside is None else None)
         split = False
-        if self.prefill is not None and request.method == "POST" \
+        if self.prefill is not None and aside is None and request.method == "POST" \
                 and request.path in SPLIT_PATHS:
             sent = parse_json(body)   # what goes out, rewrites and usage asked for included
             if split := isinstance(sent, dict) and bool(sent):
@@ -1361,8 +1388,9 @@ class Gateway:
                              offered_tools(request.path, req), split=split,
                              unreported=unreported, record=record, row=row,
                              models=self._names_for(entry) if request.path == _MODELS
-                             and (entry.models is not None or self.names.names) else None)
-        route = self._model_route(request, req, held.size)
+                             and (entry.models is not None or self.names.names
+                                  or self.companions) else None, aside=aside is not None)
+        route = None if aside is not None else self._model_route(request, req, held.size)
         # Freed before the next big body is parsed (see _CHECKS), as nothing awaited since
         # this one was. A "checked" answer still needs the tools the request offered.
         req = ({k: req.get(k) for k in ("tools", "tool_choice")} if route == "checked"
@@ -1376,14 +1404,19 @@ class Gateway:
                                                 session=session, cap=cap)
                 if answered is not None:
                     return answered
-            if self._over_share(entry.key_id, cap):
+            if self._over_share(entry.key_id, cap, None if aside is None else model):
                 self.num_over_share += 1
                 return self._no_slot(entry, counts, _full(self._limited(
                     "This endpoint is full, and this key has its share of it in use; "
                     "retry shortly.")))
-            target = self.fleet.pick(session, prefix=prefix, cap=cap, size=held.size)
+            target = (aside or self.fleet).pick(session, prefix=prefix, cap=cap, size=held.size)
             if target is None:
                 return self._overloaded(entry, counts)
+            if aside is not None:
+                with counted(self.aside_slots[model], entry.key_id):
+                    answer = await self._forward(request, target, upstream, retries_left=0,
+                                                 fleet=aside)
+                return answer.response() if isinstance(answer, _Failed) else answer
             # Entered with no await since the pick.
             with counted(self.key_slots, entry.key_id), self.fleet.keyed(prefix):
                 return await self._with_retries(request, target, upstream,
@@ -1404,7 +1437,8 @@ class Gateway:
         """The models `entry`'s key may name here."""
         if entry.models is not None:
             return list(self._served_of(entry.models))
-        return [self.served_name, *sorted(self.rewrites.adapters | self.names.names.keys())]
+        return [self.served_name, *self.companions,
+                *sorted(self.rewrites.adapters | self.names.names.keys())]
 
     def _model_route(self, request: web.Request, req: object, size: int) -> Route | None:
         """Where model routing sends a chat completion (model_routing.py): the large
@@ -1463,10 +1497,12 @@ class Gateway:
         return response
 
     def _served_of(self, models: tuple[str, ...]) -> tuple[str, ...]:
-        """Those of a key's `models` this endpoint serves: its served name and adapters.
+        """Those of a key's `models` this endpoint serves: its served name, adapters and
+        companions.
         A name it does not serve would reach vLLM, whose 404 names the served ones."""
         return tuple(m for m in models if m == self.served_name
-                     or m in self.rewrites.adapters or m in self.names.names)
+                     or m in self.rewrites.adapters or m in self.companions
+                     or m in self.names.names)
 
     def _model_refusal(self, models: tuple[str, ...], path: str, req: object,
                        repeated: bool) -> web.Response | None:
@@ -1720,7 +1756,8 @@ class Gateway:
                             return _Failed(upstream.status, out_headers, b"")
                         chunks = _then(held, chunks)
                     if up.models is not None and 200 <= upstream.status < 300:
-                        chunks = _listed(chunks, up.models, self.names.names)
+                        chunks = _listed(chunks, up.models,
+                                         {*self.names.names, *self.companions})
                     if (up.prices is not None and upstream.status < 400
                             and upstream.content_type == "application/json"):
                         chunks, usage = await _priced(chunks, out_headers, up.prices)
@@ -1736,7 +1773,7 @@ class Gateway:
                     await resp.write_eof()
                     if up.row is not None:
                         up.row.cut = False
-                    if kind is not None and usage is not None:
+                    if kind is not None and usage is not None and not up.aside:
                         self.fleet.judge(flight, kind, usage_tokens(usage)[1])
                     return resp
         except asyncio.CancelledError:
@@ -1891,6 +1928,9 @@ class Gateway:
             "bodies": {"held_bytes": self.bodies.held, "max_bytes": self.bodies.limit,
                        "refused": dict(self.bodies.refused)},
             "model_routing": self._routing_report(),
+            "companions": {name: {"healthy": f.healthy[f.targets[0]],
+                                  "inflight": f.inflight[f.targets[0]]}
+                           for name, f in self.companions.items()},
             "sleep": self._sleep_report(),
             "names": self.names.report(),
             **({"prefill": self.prefill.report()} if self.prefill is not None else {}),
@@ -2244,6 +2284,8 @@ class Gateway:
             app_["prober"] = asyncio.create_task(self.fleet.health_loop())
             if self.small is not None:
                 app_["small_prober"] = asyncio.create_task(self.small.health_loop())
+            app_["companion_probers"] = [asyncio.create_task(f.health_loop())
+                                         for f in self.companions.values()]
             if self.prefill is not None:
                 app_["prefill_prober"] = asyncio.create_task(
                     self.prefill.fleet.health_loop())
@@ -2253,6 +2295,8 @@ class Gateway:
             for name in ("small_prober", "prefill_prober"):
                 if name in app_:
                     app_[name].cancel()
+            for prober in app_["companion_probers"]:
+                prober.cancel()
             await self.close()
 
         async def _drop_connections(_app) -> None:

@@ -110,7 +110,7 @@ def test_many_rules_read_a_body_once_and_a_big_one_off_the_event_loop(big, monke
 
 @pytest.mark.parametrize("when", [
     None, {}, {"pictures": False}, {"longer_than": 0}, {"longer_than": True},
-    {"header": ["X-Team"]}, {"header": ["", "x"]}, {"moon": "full"},
+    {"header": ["X-Team"]}, {"header": ["", "x"]}, {"moon": "full"}, {"judged": ""},
     {"pictures": True, "longer_than": 5},
 ])
 def test_a_rule_this_gateway_does_not_know_refuses_the_push(when):

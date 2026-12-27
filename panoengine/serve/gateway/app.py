@@ -1148,7 +1148,7 @@ class Gateway:
             else:
                 request["served_by"] = target.endpoint
                 if (row := request.get(ROW)) is not None:
-                    row.model, row.replica = target.model, target.url
+                    row.model = target.model
                 answer = await self.names.send(
                     request, f"{target.url}{request.path}",
                     self._onward_headers(request, backend_id), held)
@@ -1192,7 +1192,7 @@ class Gateway:
         request["served_by"] = label
         counts = self.meter.counts(entry.key_id, label)
         if (row := request.get(ROW)) is not None:
-            row.model = row.replica = label
+            row.model = label
         up = _Upstream({}, held, counts, Strip.NONE if asked else Strip.FINAL, path, None,
                        tools, row=row)
 
@@ -2101,7 +2101,8 @@ class Gateway:
                             # as of its last good probe: a dead replica's say nothing
                             "gpus": fleet.gpus.get(t, []) if fleet.healthy.get(t) else []}
                         for t, text in zip(known, texts, strict=True)},
-            "elsewhere": speeds([r for r in rows if r.replica is None]),
+            # Not what another endpoint answered for a name: that is its own traffic.
+            "elsewhere": speeds([r for r in rows if r.replica is None and r.status >= 400]),
         })
 
     async def handle_capture(self, request: web.Request) -> web.Response:

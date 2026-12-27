@@ -50,7 +50,8 @@ class Row:
     model: str
     at: float = 0.0   # when it came, Unix seconds
     status: int = 0
-    replica: str | None = None   # the target that answered last; None: none was asked
+    # Who answered last: a replica's address, or what a name led to; None: nobody was asked.
+    replica: str | None = None
     stream: bool = False
     cut: bool = False   # its answer began and did not end...
     broken: bool = False   # ...because its replica failed, not because its client left

@@ -241,8 +241,8 @@ from panoengine.serve.gateway.routes import (
     forwarded,
     scheduled,
 )
-from panoengine.serve.gateway.sessions import AGENT_HEADERS, SESSION_HEADER, session_of
 from panoengine.serve.gateway.rules import read_body
+from panoengine.serve.gateway.sessions import AGENT_HEADERS, SESSION_HEADER, session_of
 from panoengine.serve.gateway.sleep import (
     UNAVAILABLE_HEADER,
     Sleep,

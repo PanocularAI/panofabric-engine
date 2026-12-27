@@ -738,8 +738,9 @@ async def _listed(chunks: AsyncIterator[bytes], models: list[str],
     """A model list answer (GET /v1/models) read whole, with only `models` in its
     `data`, those of `names` (names.py, and the companions') added, which no replica of
     the endpoint's own model knows. Each entry's `root` (an adapter's may be where it was
-    loaded from) becomes its own id, and its `parent` null unless that is one of `models`. One that does not read
-    as a list, or is past the tee's limit, lists none: the rest of it is never relayed."""
+    loaded from) becomes its own id, and its `parent` null unless that is one of `models`.
+    One that does not read as a list, or is past the tee's limit, lists none: the rest of it
+    is never relayed."""
     body, whole = await _read_whole(chunks)
     try:
         listed = parse_json(body) if whole else None
@@ -1064,9 +1065,9 @@ class Gateway:
 
     def _over_share(self, key_id: str, cap: int, companion: str | None = None) -> bool:
         """Whether a request of `key_id` must leave the last free slots of the fleet (or of
-        a companion), at `cap` per target, to other keys: when no more than an eighth are free and the key holds
-        its even share of them all. They are shared between the keys that hold some and
-        one more, at most as many as asked lately (see the module comment)."""
+        a companion), at `cap` per target, to other keys: when no more than an eighth are free
+        and the key holds its even share of them all. They are shared between the keys that
+        hold some and one more, at most as many as asked lately (see the module comment)."""
         if not cap or len(self.key_asked) < 2:
             return False
         fleet, held = ((self.fleet, self.key_slots) if companion is None

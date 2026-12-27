@@ -274,8 +274,8 @@ def test_backend_command_keeps_its_own_double_dash():
 
 @pytest.mark.parametrize("beside", ["small", "companion"])
 def test_a_model_beside_it_starts_first_and_both_must_be_healthy(tmp_path, beside):
-    """Model routing, or a companion: the small model's server starts first, the model's own once the
-    small one is healthy, and the gateway binds once both are; it goes when either
+    """Model routing, or a companion: the small model's server starts first, the model's own
+    once the small one is healthy, and the gateway binds once both are; it goes when either
     backend exits, stopping the other."""
     small, large = tmp_path / "small", tmp_path / "large"
     small.mkdir()

@@ -189,13 +189,16 @@ def test_what_another_endpoint_answered_is_not_this_ones_traffic():
         await w.ask(ANN)
         w.old.sleep()
         await w.ask(ANN)   # the outside provider answers
+        w.outside.status = 500
+        assert (await w.ask(ANN))[0] == 503   # nobody could
         async with w.s.get(f"{w.front.url}/gateway/samples", headers=ADMIN) as r:
-            assert (await r.json())["elsewhere"]["requests"] == 0
+            said = (await r.json())["elsewhere"]
+        assert (said["requests"], said["errors"]) == (1, 1)
         async with w.s.post(f"{w.front.url}/gateway/requests", headers=ADMIN,
                             json={"keys": None, "limit": 9}) as r:
             rows = (await r.json())["requests"]
-        assert [(row["model"], row["replica"]) for row in rows] == [
-            ("outside/acme", "outside/acme"), ("old", w.old.url)]
+        assert [(row["model"], row["status"], row["replica"]) for row in rows[1:]] == [
+            ("outside/acme", 200, None), ("old", 200, None)]
 
     _world(scenario)
 

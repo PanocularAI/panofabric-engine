@@ -14,9 +14,10 @@
 #    "detail": <words> | null, "gpus": [<one reading per GPU>]}
 # The gateway reads it beside /health and stops sending an unhealthy replica new
 # requests (gateway/fleet.py). A reading also says how hard the GPU works (load, memory,
-# temperature, power), which the gateway passes on to the control plane. The route always answers 200: a fault is not a dead
-# server, and /health keeps vLLM's own meaning. "unknown" (no NVML: no NVIDIA driver,
-# or an AMD node; or a read that failed or took too long) never drains anything.
+# temperature, power), which the gateway passes on to the control plane. The route always
+# answers 200: a fault is not a dead server, and /health keeps vLLM's own meaning. "unknown"
+# (no NVML: no NVIDIA driver, or an AMD node; or a read that failed or took too long) never
+# drains anything.
 #
 # The rule (`verdict`): a GPU is unhealthy when it shows one of these.
 #   gpu_lost       NVML answers NVML_ERROR_GPU_IS_LOST for it: "the target GPU has

@@ -265,9 +265,9 @@ from panoengine.serve.metering import (
     ask_for_stream_usage,
     compact_json,
     parse_json,
+    queue_time,
     usage_from_ends,
     usage_from_json,
-    queue_time,
     usage_tokens,
 )
 
@@ -1199,6 +1199,8 @@ class Gateway:
                 answer = await self._serve_here(request, here, held, backend_id)
             else:
                 request["served_by"] = target.endpoint
+                if (row := request.get(ROW)) is not None:
+                    row.model, row.replica = target.model, target.url
                 answer = await self.names.send(
                     request, f"{target.url}{request.path}",
                     self._onward_headers(request, backend_id, target.passes), held)
@@ -1265,7 +1267,7 @@ class Gateway:
         request["served_by"] = label
         counts = self.meter.counts(entry.key_id, label)
         if (row := request.get(ROW)) is not None:
-            row.model = label
+            row.model = row.replica = label
         up = _Upstream({}, held, counts, Strip.NONE if asked else Strip.FINAL, path, None,
                        tools, row=row)
 
@@ -2196,7 +2198,7 @@ class Gateway:
                             # as of its last good probe: a dead replica's say nothing
                             "gpus": fleet.gpus.get(t, []) if fleet.healthy.get(t) else []}
                         for t, text in zip(known, texts, strict=True)},
-            "elsewhere": speeds([r for r in rows if r.replica not in known]),
+            "elsewhere": speeds([r for r in rows if r.replica is None]),
         })
 
     async def handle_capture(self, request: web.Request) -> web.Response:

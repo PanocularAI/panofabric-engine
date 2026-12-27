@@ -183,6 +183,26 @@ def test_a_name_leads_to_another_endpoint_with_the_callers_own_key():
     _world(scenario)
 
 
+def test_what_another_endpoint_answered_is_not_this_ones_traffic():
+    async def scenario(w):
+        await w.point((w.old, 1), outside=True)
+        await w.ask(ANN)
+        w.old.sleep()
+        await w.ask(ANN)   # the outside provider answers
+        w.outside.status = 500
+        assert (await w.ask(ANN))[0] == 503   # nobody could
+        async with w.s.get(f"{w.front.url}/gateway/samples", headers=ADMIN) as r:
+            said = (await r.json())["elsewhere"]
+        assert (said["requests"], said["errors"]) == (1, 1)
+        async with w.s.post(f"{w.front.url}/gateway/requests", headers=ADMIN,
+                            json={"keys": None, "limit": 9}) as r:
+            rows = (await r.json())["requests"]
+        assert [(row["model"], row["status"], row["replica"]) for row in rows[1:]] == [
+            ("outside/acme", 200, None), ("old", 200, None)]
+
+    _world(scenario)
+
+
 def test_a_name_may_lead_to_the_endpoint_that_answers_for_it():
     async def scenario(w):
         await w.point((w.front, 1))

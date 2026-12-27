@@ -269,7 +269,7 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "target-weights",
                                         "pooling",
                                         "session-count",
-                                        "trace-capture",
+                                        "trace-capture", "samples", "request-list",
                                         "decisions",
                                         "key-models",
                                         "upstream-key-switch",

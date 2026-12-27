@@ -249,6 +249,22 @@ class FakeNvml(types.ModuleType):
     def nvmlDeviceGetCurrentClocksEventReasons(self, h: dict) -> int:  # noqa: N802
         return self._get(h, "reasons")
 
+    NVML_TEMPERATURE_GPU = 0
+
+    def nvmlDeviceGetUtilizationRates(self, h: dict) -> types.SimpleNamespace:  # noqa: N802
+        return types.SimpleNamespace(gpu=self._get(h, "busy"), memory=1)
+
+    def nvmlDeviceGetMemoryInfo(self, h: dict) -> types.SimpleNamespace:  # noqa: N802
+        used, total = self._get(h, "memory")
+        return types.SimpleNamespace(used=used, total=total, free=total - used)
+
+    def nvmlDeviceGetTemperature(self, h: dict, sensor: int) -> int:  # noqa: N802
+        assert sensor == 0
+        return self._get(h, "heat")
+
+    def nvmlDeviceGetPowerUsage(self, h: dict) -> int:  # noqa: N802
+        return self._get(h, "milliwatts")
+
 
 def _read(monkeypatch, nvml: FakeNvml, env: dict[str, str] | None = None) -> list[GpuReading]:
     monkeypatch.setitem(sys.modules, "pynvml", nvml)
@@ -268,6 +284,16 @@ def test_the_nvml_reader_reads_each_field(monkeypatch):
                            remap_failed=True, retired_pending=True, hw_slowdown=True)
     assert c == GpuReading(2, uuid="GPU-c")
     assert (nvml.inits, nvml.shutdowns) == (1, 1)
+
+
+def test_the_nvml_reader_reads_how_hard_a_gpu_works_as_far_as_it_says(monkeypatch):
+    nvml = FakeNvml([{"busy": 87, "memory": (60, 80), "heat": 71, "milliwatts": 412_500},
+                     {"busy": 0, "heat": 30}])
+    a, b = _read(monkeypatch, nvml)
+    assert (a.load, a.memory_used, a.memory_total, a.temperature_c, a.power_w) == (
+        0.87, 60, 80, 71, 412.5)
+    assert (b.load, b.memory_used, b.temperature_c, b.power_w) == (0.0, None, 30, None)
+    assert verdict([a, b], throttled_s=0.0) is None   # no rule judges any of it
 
 
 def test_the_nvml_reader_reads_only_this_processs_gpus_and_marks_a_lost_one(monkeypatch):

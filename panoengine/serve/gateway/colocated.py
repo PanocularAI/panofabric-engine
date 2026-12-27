@@ -13,10 +13,13 @@
 # (never 0: a serving process never finishes on its own). The child gets the
 # gateway's environment minus the gateway's own secrets.
 #
-# Up to two more children, each until the gateway goes:
+# More children, each until the gateway goes:
 # - Model routing (model_routing.py): `--small-backend` names the small model's
 #   server. It starts first and alone (two vLLM servers sharing a GPU size their
 #   caches from what is free when they start, so one at a time).
+# - Companions (app.py): each `--companion NAME=URL` with a `--companion-backend` starts
+#   that model's server, one after the other and before the endpoint's own, for the same
+#   reason.
 # - A prefill/decode split on one machine (disagg.py): the decode server (after `--`)
 #   and the prefill server (`--prefill-backend`) start together on their own GPUs
 #   (`--gpu-split P,D`: the first P GPUs this process sees prefill, the next D decode).
@@ -30,6 +33,8 @@ import asyncio
 import logging
 import os
 import signal
+from collections.abc import Mapping
+from types import MappingProxyType
 
 import aiohttp
 from aiohttp import web
@@ -88,12 +93,14 @@ async def _until_healthy(gw: Gateway, target: str, poll_s: float) -> None:
 
 async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[str],
                               *, small_backend: list[str] | None = None,
+                              companions: Mapping[str, list[str]] = MappingProxyType({}),
                               prefill: list[str] | None = None,
                               gpu_split: tuple[int, int] | None = None,
                               poll_s: float = _BACKEND_POLL_S,
                               tether: TetherConfig | None = None) -> int:
     """Co-located mode (see the module comment): `backend` serves gw's first target;
     `small_backend`, when given, the small fleet's first target (model routing);
+    `companions`, the servers of gw's companions, by name;
     `prefill`, when given, the first prefill target, with `gpu_split` (prefill GPUs,
     decode GPUs) dividing this process's GPUs between the two. Returns the exit
     code."""
@@ -124,7 +131,10 @@ async def serve_with_backend(host: str, port: int, gw: Gateway, backend: list[st
     waves = [serving]
     if small_backend is not None and gw.small is not None:
         waves.insert(0, [(small_backend, env, gw.small.targets[0])])
-    fleets = [f for f in (gw.fleet, gw.small, gw.prefill and gw.prefill.fleet) if f]
+    waves[:0] = [[(argv, env, gw.companions[name].targets[0])]
+                 for name, argv in companions.items()]
+    fleets = [f for f in (gw.fleet, gw.small, gw.prefill and gw.prefill.fleet,
+                          *gw.companions.values()) if f]
     children: list[asyncio.subprocess.Process] = []
     exits: list[asyncio.Future[int]] = []
     ready: asyncio.Future | None = None

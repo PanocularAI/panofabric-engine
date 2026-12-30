@@ -32,6 +32,7 @@ import shutil
 import signal
 import sys
 import threading
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -52,7 +53,7 @@ def _number(kind, *, positive=False):
     return parse
 
 
-def parse_args(argv: list[str] | None) -> argparse.Namespace:
+def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python -m panoengine.eval",
         description="Score an OpenAI-compatible endpoint on a Verifiers taskset "
@@ -85,7 +86,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="output directory (default: ./eval-out)")
     p.add_argument("--allow-install", action="store_true",
                    help="allow installing --overlay outside the engine image's venv")
-    return p.parse_args(argv)
+    return p
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    return parser().parse_args(argv)
 
 
 def _now() -> str:
@@ -297,10 +302,11 @@ def run(args: argparse.Namespace) -> int:
     return code
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+def guarded(command: Callable[[argparse.Namespace], int], args: argparse.Namespace) -> int:
+    """``command(args)``'s exit status; a refusal exits 2 and any other error 3, each with
+    one line on stderr."""
     try:
-        return run(args)
+        return command(args)
     except core.Refusal as e:
         print(f"panoengine.eval: {e}", file=sys.stderr, flush=True)
         return 2
@@ -309,6 +315,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"panoengine.eval: attempt failed, not retryable: {type(e).__name__}: "
               f"{detail}"[:core.ERROR_CHARS], file=sys.stderr, flush=True)
         return 3
+
+
+def main(argv: list[str] | None = None) -> int:
+    return guarded(run, parse_args(argv))
 
 
 if __name__ == "__main__":

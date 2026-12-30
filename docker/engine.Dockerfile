@@ -67,6 +67,8 @@ RUN uv venv --python /usr/bin/python${PYTHON_VERSION} ${VIRTUAL_ENV}
 # `transformers` is torchtitan's undeclared transformers_modeling_backend dep, which
 # panoengine.train.pretrain.hf_transformers imports (see the Makefile for the long version).
 # Qwen3.5's GatedDeltaNet kernels come from attn-gym[linear], a declared torchtitan dep.
+# pyarrow>=26.0.1 lifts torchtitan's cap (kept for its CI's NumPy 1.x runs; we run NumPy 2):
+# 26.0.1 fixes a critical vulnerability (CVE-2026-111497). The Makefile does the same.
 # The opentelemetry-sdk cap keeps torchft importable (the Makefile says why).
 #
 # THIS repo's code is deliberately NOT in this venv: the venv becomes one ~6.6 GB layer,
@@ -76,6 +78,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,from=torchtitan,target=/src/torchtitan,rw \
     --mount=type=bind,from=torchft,target=/src/torchft,rw \
     uv pip install -r /src/torchtitan/requirements.txt \
+    && uv pip install "pyarrow>=26.0.1" \
     && uv pip install /src/torchtitan \
     && uv pip install /src/torchft "opentelemetry-sdk<1.46" \
     && uv pip install transformers

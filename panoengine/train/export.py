@@ -16,7 +16,10 @@ the trainer never writes. Two ways in, one result:
 * **From a save on disk** (``python -m panoengine.train.export ... -- <trainer args>``):
   rebuilds the run's own model (its trainer arguments, parsed as the trainer parses
   them) on CPU, loads the DCP step into it and writes the same directory. The control
-  plane runs it to export a step after the fact.
+  plane runs it to export a step after the fact. With ``--from_ps`` the arguments after
+  ``--`` are a HeLoCo parameter server's own: the run's model is the server's global
+  model, so its save (``--checkpoint_path``, ``server.pt``) is exported, and the step
+  reported is the save's revision.
 
 Either way the directory is written under a temporary name in the export root and
 finished the same way (base config and tokenizer copied in), then either published to
@@ -637,6 +640,30 @@ def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) ->
         write_hf(_cast(adapter.to_hf(state)), out, adapter.fqn_to_index_mapping)
 
 
+def load_ps_save(path: Path) -> dict:
+    """A parameter server's save (``server.pt``: its global model's state dict in fp32,
+    outer optimizer and revision), memory-mapped, so only the weights an export reads
+    are read."""
+    import torch
+
+    return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+
+
+def export_from_ps(weights: dict, out: Path, model_config, hf_assets: Path) -> None:
+    """Write a parameter server's global model (``weights``: its save's ``model``) to
+    ``out`` as Hugging Face safetensors. They must be ``model_config``'s model's own,
+    name for name and shape for shape, so a save of another model fails here, not in
+    the server that loads the export."""
+    import torch
+
+    with torch.device("meta"):
+        model = model_config.build()
+    adapter = _hf_adapter(model, model_config, hf_assets)
+    model.load_state_dict(weights, assign=True)  # strict: raises on a missing or extra name
+    with torch.inference_mode():
+        write_hf(_cast(adapter.to_hf(weights)), out, adapter.fqn_to_index_mapping)
+
+
 def trainer_config(trainer_args: list[str]):
     """The run's trainer config from its own arguments (``--module M --config C`` and
     every flag the control plane gave the trainer), as the trainer itself resolves it:
@@ -674,15 +701,52 @@ def _dcp_save(trainer_args: list[str], step: int) -> tuple[int, Path, Callable[[
     return step, assets, lambda out: export_from_dcp(saved[step], out, cfg.model, assets)
 
 
+def _ps_save(server_args: list[str]) -> tuple[int, Path, Callable[[Path], None]]:
+    """The save of the parameter server started with ``server_args``: its revision, the
+    run's base assets, and what writes its global model to a directory."""
+    from panoengine.decentralized.parameter_server import (
+        build_parser,
+        global_model_config,
+        replica_config,
+    )
+
+    try:
+        server = build_parser().parse_args(server_args)
+    except SystemExit as e:  # argparse exits on a bad option, having printed why
+        raise ValueError(
+            "the parameter server's arguments did not parse; the export's log says why"
+        ) from e
+    if not server.checkpoint_path:
+        raise ValueError("the parameter server kept no save (its --checkpoint_path is unset)")
+    path = Path(server.checkpoint_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"the parameter server has no save at {path}")
+    cfg = replica_config(server)
+    saved = load_ps_save(path)
+    assets = Path(cfg.hf_assets_path)
+    model_config = global_model_config(cfg)
+    return (
+        int(saved["revision"]),
+        assets,
+        lambda out: export_from_ps(saved["model"], out, model_config, assets),
+    )
+
+
 def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     cut = argv.index("--") if "--" in argv else len(argv)
     own, trainer = argv[:cut], argv[cut + 1 :]
     p = argparse.ArgumentParser(
         prog="python -m panoengine.train.export",
-        usage="%(prog)s --out_root DIR [--step N] [--hub_repo NAME] [--keep N] "
-        "-- <the trainer's args>",
+        usage="%(prog)s --out_root DIR [--step N | --from_ps] [--hub_repo NAME] [--keep N] "
+        "-- <the trainer's args, or with --from_ps the parameter server's>",
     )
     p.add_argument("--step", type=int, help="the save to export (default: the latest)")
+    p.add_argument(
+        "--from_ps",
+        action="store_true",
+        help="export a HeLoCo parameter server's save, the run's model: the args after -- "
+        "are the server's own (its --checkpoint_path names the save)",
+    )
     p.add_argument("--out_root", required=True, type=Path, help="exports land in <out_root>/step-N")
     p.add_argument("--hub_repo", help="commit it to this private Hugging Face repo instead")
     p.add_argument(
@@ -694,19 +758,22 @@ def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     args = p.parse_args(own)
     if args.step is not None and args.step < 0:
         p.error("--step must be a saved step (0 or more)")
+    if args.step is not None and args.from_ps:
+        p.error("--from_ps exports the server's save, which holds one revision: drop --step")
     if args.keep < 1:
         p.error("--keep must keep at least one export")
     if not trainer:
-        p.error("pass the run's trainer arguments after --")
+        p.error("pass the run's trainer arguments (or the parameter server's) after --")
     return args, trainer
 
 
 def main(argv: list[str] | None = None, *, report: Emit = emit) -> int:
     """CLI entry point; the outcome is the PFCHECKPOINT line, the exit code says ok.
 
-    The export is written under a temporary name and published like the trainer's
-    (``Publisher``). A step whose export is already on disk, complete (the trainer's,
-    or an earlier one), is not exported again: it is reported ready as it is."""
+    The export (of a trainer's save, or with ``--from_ps`` of a parameter server's) is
+    written under a temporary name and published like the trainer's (``Publisher``). A
+    step whose export is already on disk, complete (the trainer's, or an earlier one),
+    is not exported again: it is reported ready as it is."""
     from torch.distributed.checkpoint import CheckpointException
 
     args, trainer_args = _parse(sys.argv[1:] if argv is None else argv)
@@ -719,7 +786,9 @@ def main(argv: list[str] | None = None, *, report: Emit = emit) -> int:
 
     tmp = None
     try:
-        step, assets, write = _dcp_save(trainer_args, step)
+        step, assets, write = (
+            _ps_save(trainer_args) if args.from_ps else _dcp_save(trainer_args, step)
+        )
         publisher = Publisher(
             ExportSettings("final", args.out_root, args.hub_repo, args.keep),
             hf_assets=assets,

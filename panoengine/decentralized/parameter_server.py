@@ -62,7 +62,7 @@ from panoengine.decentralized.relay import (
     RelayClient,
     shard_state_dict,
 )
-from panoengine.bucket import MANIFEST, Rclone, Report, SaveSettings, report_save
+from panoengine.bucket import DRAIN_S, MANIFEST, Rclone, Report, SaveSettings, report_save
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -732,7 +732,8 @@ def fetch_ps_from_env(path: str, env: Mapping[str, str] = os.environ) -> int | N
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The server's command line."""
+    """The server's command line, also read by the export of its saves
+    (``python -m panoengine.train.export --from_ps``), which rebuilds its model from it."""
     parser = argparse.ArgumentParser(
         description="HeLoCo RL parameter server (with --relay_addr: the "
         "heloco_async_inference hub, publishing checkpoints to the relay)"
@@ -917,17 +918,19 @@ def main() -> None:
                 time.sleep(3600)
         except KeyboardInterrupt:
             logger.info("server shutting down")
-    if saves is not None:
+    if args.checkpoint_path:
         _drain(server, saves)
 
 
-def _drain(server, settings: SaveSettings) -> None:
-    """At shutdown, within ``drain_s`` in all: wait for the save being uploaded, then
-    save and upload the revisions since it (the run's last state: trainers keep no
-    full save under HeLoCo), then stop an upload still running, so no rclone outlives
-    the server."""
-    until = time.monotonic() + settings.drain_s
-    server.wait_for_checkpoint(settings.drain_s)
+def _drain(server, settings: SaveSettings | None) -> None:
+    """At shutdown, within ``drain_s`` in all (``settings``: the bucket's, if any):
+    wait for the save being written or uploaded, then save (and upload) the revisions
+    since it, the run's last state (trainers keep no full save under HeLoCo; an export
+    of the run's model is made from this save), then stop an upload still running, so
+    no rclone outlives the server."""
+    drain_s = settings.drain_s if settings is not None else DRAIN_S
+    until = time.monotonic() + drain_s
+    server.wait_for_checkpoint(drain_s)
     server.checkpoint_final()
     server.wait_for_checkpoint(max(0.0, until - time.monotonic()))
     if isinstance(server.on_checkpoint, PsUpload):

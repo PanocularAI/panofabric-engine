@@ -33,7 +33,6 @@
 
 import asyncio
 import dataclasses
-import json
 import logging
 import math
 import time
@@ -43,6 +42,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.rl.actors.monarch import system as _monarch_system
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.controller.controller import Controller
+from torchtitan.rl.observability.metrics import Metric, NoReduce
 
 # Re-exported: presets and stored specs import the loss from here.
 from torchtitan.rl.trainer.losses import GRPOLoss  # noqa: F401
@@ -628,13 +628,14 @@ class RLControllerMixin:
                 )
                 if extra:
                     logger.info("[replica %d] %s", rid, extra)
-                # One machine-readable line per window, same wire format as
-                # components/metrics.py::StdoutJsonLogger ("PFMETRICS " +
-                # JSON with a "step" key) so the platform's telemetry sink
-                # parses pretrain and RL with one grammar. This is what the
-                # PanoFabric run page charts; keys are additive.
+                # The window's metrics, keyed by global step. This loop
+                # replaces upstream's trainer loop, the only caller of the
+                # metrics processor, so it hands them over itself: to the
+                # PFMETRICS stdout line the control plane charts
+                # (StdoutJsonLogger, which the engine's loader gives every
+                # run; keys are additive) and to each experiment tracker the
+                # run turned on.
                 pf: dict = {
-                    "step": global_step,
                     "loss": float(last["loss"]),
                     "reward_mean": reward_mean,
                     "rollouts": last["num_rollouts"],
@@ -654,7 +655,10 @@ class RLControllerMixin:
                 window_yield = self._window_yield_snapshot()
                 if window_yield:
                     pf.update(window_yield)
-                logger.info("PFMETRICS %s", json.dumps(pf, sort_keys=True))
+                self.metrics_processor.log(
+                    step=global_step,
+                    metrics=[Metric(key, NoReduce(value)) for key, value in pf.items()],
+                )
                 outer += 1
 
             # Idle the engines before the held-out pass (mirrors run()'s

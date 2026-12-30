@@ -249,6 +249,66 @@ def test_dapo_math_preset():
     assert isinstance(base_rl_config().rollouter.worker.message_env, AlphabetSortEnv.Config)
 
 
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "rl_solo_qwen3_0_6b",
+        "rl_async_inference_qwen3_0_6b",
+        "rl_heloco_qwen3_0_6b",
+        "rl_heloco_async_inference_qwen3_0_6b",
+    ],
+)
+def test_loss_flag_picks_the_policy_loss_on_every_trainer_shape(preset):
+    """--loss reaches co-located, decoupled and HeLoCo trainers through the
+    loader, keeps the settings every policy loss shares, and the new loss's
+    own settings take flags after it."""
+    from torchtitan.rl.trainer.losses import GRPOLoss, IcePopLoss
+
+    from panoengine.train.cli import EngineConfigLoader, preset_flags
+
+    module = "panoengine.train.rl"
+    assert "loss" in preset_flags(module, preset)
+    cfg = EngineConfigLoader().load(
+        ["--module", module, "--config", preset, "--loss=icepop",
+         "--trainer.loss.ratio_mask_high=4"]
+    )
+    assert isinstance(cfg.trainer.loss, IcePopLoss.Config)
+    assert cfg.trainer.loss.ratio_mask_high == 4.0
+    assert cfg.trainer.loss.ratio_mask_low == 0.5  # the fork's default
+    assert cfg.trainer.loss.global_vocab_size == 151936
+    unset = EngineConfigLoader().load(["--module", module, "--config", preset])
+    assert type(unset.trainer.loss) is GRPOLoss.Config  # the preset's own
+
+
+def test_loss_keeps_a_chunked_presets_chunking_and_its_own_tuning():
+    """Naming the preset's own loss keeps it as the preset tuned it; another
+    loss replaces it inside the preset's loss chunking."""
+    pytest.importorskip("math_verify")
+    from torchtitan.components.loss import ChunkedLossWrapper
+    from torchtitan.rl.trainer.losses import CISPOLoss
+
+    from panoengine.train.rl.config_registry import rl_solo_dapo_math_qwen3_0_6b
+
+    own = rl_solo_dapo_math_qwen3_0_6b(loss="dapo").trainer.loss
+    assert own.loss_fn.ratio_clip_high == 0.28
+    cispo = rl_solo_dapo_math_qwen3_0_6b(loss="cispo").trainer.loss
+    assert isinstance(cispo, ChunkedLossWrapper.Config) and cispo.num_chunks == 8
+    assert isinstance(cispo.loss_fn, CISPOLoss.Config)
+    assert cispo.loss_fn.max_ratio == 2.0
+
+
+def test_loss_refuses_an_unknown_name_and_a_worker_preset():
+    from panoengine.train.rl.config_registry import (
+        rl_async_inference_worker_qwen3_0_6b,
+        rl_solo_qwen3_0_6b,
+    )
+
+    with pytest.raises(ValueError, match="one of"):
+        rl_solo_qwen3_0_6b(loss="ppo")
+    with pytest.raises(ValueError, match="worker preset trains nothing"):
+        rl_async_inference_worker_qwen3_0_6b(loss="icepop")
+
+
 def test_dapo_math_decoupled_presets():
     """The decoupled (pure-learner + worker-pool) DAPO-Math pair. The launcher
     derives the worker preset name from the trainer's by inserting the engine's

@@ -38,7 +38,7 @@ from torchtitan.rl.actors.monarch.trainer import TrainerActor
 
 from panoengine.decentralized.relay import BackgroundPublisher
 from panoengine.train import resume, save_upload
-from panoengine.train.export import install_from_env
+from panoengine.train.export import _all, _destroy, export_group, install_from_env
 
 logger = logging.getLogger(__name__)
 
@@ -100,12 +100,21 @@ class ServingExportTrainer(TrainerActor):
         """Start from the run's newest save on its storage destination (PF_CKPT_RESUME),
         or the one it was told to go on from, when this disk had none (or only an older
         one) for the load the trainer just did. Every rank settles on the same step
-        (resume.seed_from_env), which may also set aside a newer one this rank loaded:
-        a rank whose load was another step does it again. Then keep its saves there.
-        Returns their keeper, if any."""
+        (resume.seed_from_env), which may also set aside a newer one a rank loaded. The
+        load is a collective, so the ranks decide together: when the step changed on any
+        rank, or they still see different ones, every rank loads again, each the same
+        step; else none does. Then keep its saves there. Returns their keeper, if any."""
         loaded = _step_to_load(self.engine)
         resume.seed_from_env(self.engine)
-        if _step_to_load(self.engine) != loaded:
+        group = export_group()
+        try:
+            seen = _all((loaded, _step_to_load(self.engine)), group)
+        finally:
+            _destroy(group)
+        steps = {now for _, now in seen}
+        if len(steps) > 1:
+            resume._load_exactly(self.engine, min(steps))
+        if len(steps) > 1 or any(before != now for before, now in seen):
             self.engine.load_checkpoint()
             self._mark_model_state_dict_ready_for_push()
         return save_upload.install_from_env(self.engine)

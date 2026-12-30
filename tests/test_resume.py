@@ -674,6 +674,8 @@ class RLEngine(FakeEngine):
 
     def load_checkpoint(self):
         self.loads += 1
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier()  # dcp.load is a collective of every rank
 
 
 def _rl_trainer(folder: Path):
@@ -718,6 +720,51 @@ def test_an_rl_trainer_rank_loads_again_when_the_ranks_settle_on_another_step(
     from panoengine.train.rl.actors import _step_to_load
 
     assert _step_to_load(actor.engine) == 1
+
+
+def _rl_rank(rank: int, root: Path) -> None:
+    """One rank of a two-rank RL trainer, each on its own node, with optional saves: rank 0
+    loaded its step 2, which rank 1 lacks. Writes how often it loaded again, and the step
+    it then loads."""
+    import os
+
+    import torch.distributed as dist
+
+    from panoengine.train import save_upload
+    from panoengine.train.rl.actors import _step_to_load
+
+    for name, seconds in _MOMENTS.items():
+        setattr(resume, name, seconds)
+    os.environ.update(PF_CKPT_DEST="s3", PF_CKPT_REMOTE=str(root / "bucket"), **OPTIONAL)
+    save_upload.install_from_env = lambda engine: None  # no uploads here
+    dist.init_process_group("gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2)
+    try:
+        folder = root / f"node{rank}"
+        _local_steps(folder, *([1, 2] if rank == 0 else [1]))
+        actor, _ = _rl_trainer(folder)
+        out = [actor.engine.loads, _step_to_load(actor.engine)]
+        (root / f"rank{rank}.json").write_text(json.dumps(out))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_every_rank_of_an_rl_trainer_loads_again_or_none_does(tmp_path):
+    """The load is a collective: rank 1, whose step stayed, loads again with rank 0, whose
+    step 2 was set aside. A rank that loaded alone would wait for the other for good."""
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_rl_rank, args=(r, tmp_path)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(120)
+        assert [p.exitcode for p in procs] == [0, 0]  # None: a rank hung
+    finally:
+        for p in procs:
+            p.kill()
+    assert [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1)] == [[1, 1]] * 2
 
 
 def test_an_rl_trainer_keeps_saves_only_when_its_controller_says_so(tmp_path, monkeypatch):

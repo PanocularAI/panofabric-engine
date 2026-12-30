@@ -173,6 +173,9 @@ dev-forks: forks
 install-torchtt-ft: export VIRTUAL_ENV := $(abspath $(VENV))
 install-torchtt-ft: forks
 	$(UV_PIP_CMD) -r $(TORCHTITAN_DIR)/requirements.txt
+	# torchtitan's requirements cap pyarrow below 26, for its CI's NumPy 1.x runs; we run
+	# NumPy 2, and 26.0.1 fixes a critical vulnerability (CVE-2026-111497).
+	$(UV_PIP_CMD) "pyarrow>=26.0.1"
 	$(UV_PIP_CMD) $(TORCHTITAN_DIR)
 	# The cap: torchft.otel imports LoggingHandler from opentelemetry.sdk._logs, which
 	# opentelemetry-sdk 1.46 removed, and torchft declares only >=1.39. Drop it once

@@ -21,8 +21,14 @@ the trainer never writes. Two ways in, one result:
   model, so its save (``--checkpoint_path``, ``server.pt``) is exported, and the step
   reported is the save's revision.
 
+A LoRA fine-tune (a model with ``lora_a``/``lora_b`` adapters) is exported as a PEFT
+LoRA adapter instead: ``adapter_config.json`` and ``adapter_model.safetensors`` under
+the base model's Hugging Face module names, which vLLM and Hugging Face peft load on
+the base model's own weights (``peft_adapter``).
+
 Either way the directory is written under a temporary name in the export root and
-finished the same way (base config and tokenizer copied in), then either published to
+finished the same way (base config and tokenizer copied in, not into an adapter: its
+base model brings its own), then either published to
 the run's ONE private Hugging Face repo, one commit per step (the local copy then goes,
 also when the upload fails: the save it came from can be exported again), or moved to
 ``step-N`` and kept on disk, the latest ``PF_EXPORT_KEEP`` of them. So a ``step-N``
@@ -34,8 +40,9 @@ Each outcome is ONE stdout line the control plane parses, as it does PFMETRICS::
     PFCHECKPOINT {"step": 6, "status": "ready", "path": "/abs/step-6", "size_bytes": ...}
 
 Statuses: ``exporting``, ``ready`` (with ``path`` when kept on disk, ``hub`` =
-``owner/repo@commit`` when published), ``failed`` (with ``error``), ``removed`` (a
-kept-on-disk export dropped to bound the disk).
+``owner/repo@commit`` when published, and ``"kind": "adapter"`` for a LoRA adapter),
+``failed`` (with ``error``), ``removed`` (a kept-on-disk export dropped to bound the
+disk).
 """
 
 from __future__ import annotations
@@ -84,6 +91,12 @@ ROOM_FACTOR = 2
 # storage; derive it from the model size if larger exports run past it.
 GROUP_TIMEOUT = timedelta(hours=3)
 NON_FINITE = "the weights contain NaN/Inf values, so this step was not exported"
+# A LoRA model's adapter parameters, and the files of the PEFT adapter it is exported as.
+LORA_A, LORA_B = ".lora_a.weight", ".lora_b.weight"
+ADAPTER_CONFIG = "adapter_config.json"
+ADAPTER_WEIGHTS = "adapter_model.safetensors"
+# What PEFT names the model it wraps, in front of each Hugging Face module name.
+PEFT_PREFIX = "base_model.model."
 
 Status = Literal["exporting", "ready", "failed", "removed"]
 Emit = Callable[..., None]
@@ -176,11 +189,19 @@ def _dir_size(d: Path) -> int:
     return sum(f.stat().st_size for f in d.iterdir() if f.is_file())
 
 
+def _kind(d: Path) -> dict[str, str]:
+    """The ``kind`` a ready report carries for the export in ``d``: only an adapter says."""
+    return {"kind": "adapter"} if (d / ADAPTER_CONFIG).is_file() else {}
+
+
 def finish_dir(out: Path, hf_assets: Path) -> int:
     """Make ``out`` (HF weights just written) a servable model directory: copy in the
     base repo's config and tokenizer, drop the writer's ``sharded/`` staging copy, and
-    return the directory's size in bytes."""
+    return the directory's size in bytes. A PEFT adapter gets nothing: it is served on
+    its base model, whose own config and tokenizer come with it."""
     shutil.rmtree(out / "sharded", ignore_errors=True)  # consolidated already
+    if _kind(out):
+        return _dir_size(out)
     copied = [f for pattern in BASE_FILES for f in hf_assets.glob(pattern) if f.is_file()]
     if not any(f.name == "config.json" for f in copied):
         raise FileNotFoundError(
@@ -285,6 +306,99 @@ def write_hf(
     )
 
 
+def adapter_state(state: dict) -> dict:
+    """The LoRA adapters in a model's ``state`` (none for a model without)."""
+    return {k: v for k, v in state.items() if k.endswith((LORA_A, LORA_B))}
+
+
+@dataclass(frozen=True)
+class PeftAdapter:
+    """A LoRA model's adapters as a PEFT LoRA adapter: ``tensors`` under PEFT names,
+    and ``config``, its ``adapter_config.json``."""
+
+    tensors: dict
+    config: dict
+
+
+def _lora_settings(model_config) -> dict[str, tuple[int, float]]:
+    """Each LoRA-adapted module's ``(rank, alpha)``, by its name in the model."""
+    from torchtitan.models.base.module import Module
+
+    return {
+        fqn: (cfg.rank, cfg.alpha)
+        for fqn, cfg, *_ in model_config.traverse(Module.Config, recurse=True)
+        if hasattr(cfg, "rank") and hasattr(cfg, "alpha")
+    }
+
+
+def peft_adapter(lora: dict, sd_adapter) -> PeftAdapter:
+    """``lora`` (``adapter_state``) as a PEFT adapter on the base model's Hugging Face
+    module names, which ``sd_adapter`` (the model's state-dict adapter) gives.
+
+    Each B goes through ``sd_adapter`` as if it were its projection's weight, so a fused
+    projection's B splits exactly as the weight does (``wqkv`` by rows into q/k/v in the
+    model's own head layout, ``w13`` into gate/up), and its one A, which the parts
+    share, is copied to each: ``B_p @ A`` is the fused update's rows of part p. The
+    scale, alpha / rank, is the config's ``lora_alpha / r``."""
+    settings = _lora_settings(sd_adapter.model_config)
+    tensors, targets, used = {}, set(), set()
+    for key, b in lora.items():
+        if not key.endswith(LORA_B):
+            continue
+        module = key.removesuffix(LORA_B)
+        a = lora[module + LORA_A]
+        if a.dim() != 2:
+            raise ValueError(
+                f"the adapter on {module} is per expert, which is not exported as a PEFT "
+                "adapter yet"
+            )
+        hf = sd_adapter.to_hf({f"{module}.weight": b})
+        if not hf:
+            raise ValueError(
+                f"the adapter on {module} has no Hugging Face name, so it cannot be exported "
+                "as a PEFT adapter"
+            )
+        used.add(settings[module])
+        for hf_key, hf_b in hf.items():
+            name = PEFT_PREFIX + hf_key.removesuffix(".weight")
+            tensors[f"{name}.lora_A.weight"] = a
+            tensors[f"{name}.lora_B.weight"] = hf_b
+            targets.add(name.rsplit(".", 1)[-1])
+    if len(used) > 1:
+        raise ValueError(
+            "the model's adapters have different ranks or scales, which one PEFT adapter "
+            "config cannot hold"
+        )
+    ((rank, alpha),) = used
+    config = {
+        "peft_type": "LORA",
+        "task_type": "CAUSAL_LM",
+        "r": rank,
+        "lora_alpha": alpha,
+        "target_modules": sorted(targets),
+        "bias": "none",
+    }
+    return PeftAdapter(tensors, config)
+
+
+def write_adapter(adapter: PeftAdapter, out: Path) -> None:
+    """Write ``adapter`` to ``out``: every rank gathers its sharded tensors (a
+    collective, so every rank calls this), rank 0 writes the two files. Each tensor is
+    its own copy: safetensors refuses tensors that share memory, as the parts of a
+    fused projection share their A."""
+    from safetensors.torch import save_file
+    from torch.distributed.tensor import DTensor
+
+    tensors = {
+        k: (v.full_tensor() if isinstance(v, DTensor) else v).detach().clone()
+        for k, v in sorted(adapter.tensors.items())
+    }
+    if not _is_rank0():
+        return
+    save_file(tensors, str(out / ADAPTER_WEIGHTS))
+    (out / ADAPTER_CONFIG).write_text(json.dumps(adapter.config, indent=2) + "\n")
+
+
 def _is_rank0() -> bool:
     import torch.distributed as dist
 
@@ -377,6 +491,7 @@ class Publisher:
     def publish(self, step: int, tmp: Path) -> None:
         """Finish ``tmp`` (``step``'s weights, just written) and publish or keep it. It
         is consumed either way: moved into place, uploaded then removed, or removed."""
+        kind = _kind(tmp)
         try:
             size = finish_dir(tmp, self.hf_assets)
             if self.hub is None:
@@ -386,14 +501,17 @@ class Publisher:
             self.fail(step, tmp, _cause(e))
             return
         if self.hub is None:
-            self.report(step, "ready", path=str(out), size_bytes=_dir_size(out))
+            self.report(step, "ready", path=str(out), size_bytes=_dir_size(out), **kind)
             for gone in prune(self.root, self.settings.keep, latest=step):
                 self.report(gone, "removed")
             return
         self._drop_waiting_beyond_keep()
         prior = self._uploads[-1][2] if self._uploads else None
         thread = threading.Thread(
-            target=self._upload, args=(step, tmp, size, prior), daemon=True, name="pf-upload"
+            target=self._upload,
+            args=(step, tmp, size, prior, kind),
+            daemon=True,
+            name="pf-upload",
         )
         self._uploads.append((step, tmp, thread))
         thread.start()
@@ -425,7 +543,14 @@ class Publisher:
         for _, tmp in dropped:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def _upload(self, step: int, tmp: Path, size: int, prior: threading.Thread | None) -> None:
+    def _upload(
+        self,
+        step: int,
+        tmp: Path,
+        size: int,
+        prior: threading.Thread | None,
+        kind: dict[str, str],
+    ) -> None:
         if prior is not None:
             prior.join()  # one commit at a time, in step order
         assert self.hub is not None and self.settings.hub_repo is not None
@@ -439,7 +564,7 @@ class Publisher:
             logger.exception("publishing the step %d export failed", step)
             self._settle(step, "failed", error=_cause(e))
         else:
-            self._settle(step, "ready", size_bytes=size, hub=ref)
+            self._settle(step, "ready", size_bytes=size, hub=ref, **kind)
         finally:
             # Published, or failed: the save it came from can be exported again.
             shutil.rmtree(tmp, ignore_errors=True)
@@ -524,6 +649,7 @@ class ServingExport:
         tmp: Path | None = None
         error: str | None = None
         group = cast = hf_state = adapter = None
+        lora: dict = {}
         try:
             # Every rank makes the group first: a rank that failed before it (a broken
             # stdout on rank 0's report, say) would leave the others in its rendezvous.
@@ -531,6 +657,9 @@ class ServingExport:
             if rank0:
                 self.publisher.report(step, "exporting")
             state = checkpointer.states[MODEL].state_dict()
+            # A LoRA model is exported as its adapters, served on its base model.
+            lora = adapter_state(state)
+            state = lora or state
             if rank0:  # decides where to write and whether it fits
                 try:
                     error = self.publisher.room_error(_nbytes(state))
@@ -550,12 +679,14 @@ class ServingExport:
                 try:
                     if adapter is None:
                         raise ValueError("the model has no Hugging Face state-dict adapter")
-                    hf_state = adapter.to_hf(cast)
+                    hf_state = peft_adapter(cast, adapter) if lora else adapter.to_hf(cast)
                 except Exception as e:  # agreed on below
                     logger.exception("checkpoint export of step %d failed", step)
                     error = _cause(e)
                 error = _first(_all(error, group))
-            if error is None:
+            if error is None and lora:
+                write_adapter(hf_state, tmp)
+            elif error is None:
                 write_hf(hf_state, tmp, adapter.fqn_to_index_mapping, group)
         except (Exception, CheckpointException) as e:  # boundary: never stops training
             logger.exception("checkpoint export of step %d failed", step)
@@ -625,8 +756,8 @@ def _hf_adapter(model, model_config, hf_assets: Path):
 
 def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) -> None:
     """Load ``step_dir``'s model weights into ``model_config``'s model (built on CPU) and
-    write them to ``out`` as Hugging Face safetensors (``Publisher.publish`` finishes
-    the directory)."""
+    write them to ``out`` as Hugging Face safetensors, or a LoRA model's adapters alone
+    as a PEFT adapter (``Publisher.publish`` finishes the directory)."""
     import torch
     import torch.distributed.checkpoint as dcp
     from torchtitan.components.checkpointer import ModelWrapper
@@ -635,9 +766,13 @@ def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) ->
         model = model_config.build()
     adapter = _hf_adapter(model, model_config, hf_assets)
     state = ModelWrapper(model)._get_state_dict()
+    lora = adapter_state(state)
     with torch.inference_mode():
-        dcp.load(state, checkpoint_id=str(step_dir))
-        write_hf(_cast(adapter.to_hf(state)), out, adapter.fqn_to_index_mapping)
+        dcp.load(lora or state, checkpoint_id=str(step_dir))
+        if lora:
+            write_adapter(peft_adapter(_cast(lora), adapter), out)
+        else:
+            write_hf(_cast(adapter.to_hf(state)), out, adapter.fqn_to_index_mapping)
 
 
 def load_ps_save(path: Path) -> dict:
@@ -668,7 +803,8 @@ def trainer_config(trainer_args: list[str]):
     """The run's trainer config from its own arguments (``--module M --config C`` and
     every flag the control plane gave the trainer), as the trainer itself resolves it:
     the model, dump folder, checkpoint folder and assets are the run's, not the preset's
-    defaults."""
+    defaults. A LoRA preset's model is adapted here, as its trainer does when it builds."""
+    from models.lora.config_registry import LoRAFTConfig, apply_lora
     from panoengine.train.cli import EngineConfigLoader
     from panoengine.train.config import apply_cli_knobs
 
@@ -680,7 +816,10 @@ def trainer_config(trainer_args: list[str]):
         ) from e
     except ValueError as e:  # a bad field flag
         raise ValueError(f"the run's trainer arguments did not parse: {e}") from e
-    return apply_cli_knobs(config)
+    config = apply_cli_knobs(config)
+    if isinstance(config, LoRAFTConfig):
+        apply_lora(config)
+    return config
 
 
 def _dcp_save(trainer_args: list[str], step: int) -> tuple[int, Path, Callable[[Path], None]]:
@@ -797,7 +936,7 @@ def main(argv: list[str] | None = None, *, report: Emit = emit) -> int:
         )
         done = publisher.root / f"step-{step}"
         if not args.hub_repo and done.is_dir():
-            tracked(step, "ready", path=str(done), size_bytes=_dir_size(done))
+            tracked(step, "ready", path=str(done), size_bytes=_dir_size(done), **_kind(done))
             return 0
         tracked(step, "exporting")
         tmp = publisher.workdir(step)

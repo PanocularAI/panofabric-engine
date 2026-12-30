@@ -881,3 +881,137 @@ def test_cli_from_a_server_without_a_save_fails_on_stderr(tmp_path, monkeypatch,
 def test_cli_from_a_server_takes_no_step():
     with pytest.raises(SystemExit):
         ex.main(["--out_root", "x", "--from_ps", "--step", "3", "--", "--config", "c"])
+
+
+# ---------------------------------------------------------------- LoRA adapters
+
+_TARGETS = ["down_proj", "gate_proj", "k_proj", "o_proj", "q_proj", "up_proj", "v_proj"]
+
+
+def _lora_model(rank: int = 4, alpha: float = 8.0):
+    """A tiny Qwen3 (grouped-query attention) with LoRA on every per-layer projection, its
+    adapters moved off their zero start as training would; and the plain model's config."""
+    from torchtitan.config.transform import LoRATransform
+
+    def base():
+        return build_model_config("debugmodel", seq_len=64, parallelism=ParallelismConfig())
+
+    transform = LoRATransform(rank=rank, alpha=alpha, target_modules=["wqkv", "wo", "w13", "w2"])
+    cfg = transform.transform(base())
+    torch.manual_seed(0)
+    with torch.device("cpu"):
+        model = cfg.build()
+    model.init_weights()
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith(ex.LORA_B):
+                p.normal_(std=0.05)
+    return model, cfg, base()
+
+
+def _sd_adapter(model, cfg):
+    return type(model).state_dict_adapter_cls(cfg, None)
+
+
+def test_lora_adapter_on_the_base_model_is_the_lora_model():
+    model, cfg, plain_cfg = _lora_model()
+    state = model.state_dict()
+    lora = ex.adapter_state(state)
+    peft = ex.peft_adapter(lora, _sd_adapter(model, cfg))
+    base_hf = _sd_adapter(model, plain_cfg).to_hf({k: v for k, v in state.items() if k not in lora})
+    # What PEFT does with the adapter, written out: W += lora_alpha / r * B @ A.
+    scale = peft.config["lora_alpha"] / peft.config["r"]
+    merged = dict(base_hf)
+    for key, a in peft.tensors.items():
+        if key.endswith(".lora_A.weight"):
+            name = key.removesuffix(".lora_A.weight")
+            b = peft.tensors[f"{name}.lora_B.weight"]
+            hf_key = name.removeprefix(ex.PEFT_PREFIX) + ".weight"
+            merged[hf_key] = merged[hf_key] + scale * b @ a
+
+    def plain(hf):
+        with torch.device("cpu"):
+            m = plain_cfg.build()
+        m.load_state_dict(_sd_adapter(m, plain_cfg).from_hf(dict(hf)))
+        return dict(m.named_modules())
+
+    # Every adapted projection, fused ones included, against the plain model's.
+    adapted, base = plain(merged), plain(base_hf)
+    with torch.no_grad():
+        for name, lora_proj in model.named_modules():
+            if not hasattr(lora_proj, "lora_a"):
+                continue
+            x = torch.randn(2, 8, lora_proj.lora_a.weight.shape[1])
+            want = lora_proj(x)
+            assert torch.allclose(adapted[name](x), want, atol=1e-5, rtol=1e-5), name
+            assert not torch.allclose(base[name](x), want, atol=1e-4), name  # it adapts
+
+
+def test_lora_adapter_has_peft_names_and_config():
+    model, cfg, _ = _lora_model(rank=4, alpha=8.0)
+    peft = ex.peft_adapter(ex.adapter_state(model.state_dict()), _sd_adapter(model, cfg))
+    assert peft.config == {
+        "peft_type": "LORA", "task_type": "CAUSAL_LM", "r": 4, "lora_alpha": 8.0,
+        "target_modules": _TARGETS, "bias": "none",
+    }
+    layer0 = sorted(k for k in peft.tensors if ".layers.0." in k)
+    assert layer0 == sorted(
+        f"base_model.model.model.layers.0.{part}.{proj}.lora_{ab}.weight"
+        for part, proj in [("self_attn", p) for p in ("q_proj", "k_proj", "v_proj", "o_proj")]
+        + [("mlp", p) for p in ("gate_proj", "up_proj", "down_proj")]
+        for ab in "AB"
+    )
+
+
+def test_lora_model_is_exported_as_a_peft_adapter(tmp_path):
+    model, cfg, _ = _lora_model()
+    exporter, lines = _exporter(tmp_path, "final")
+    checkpointer = FakeCheckpointer(model, adapter=_sd_adapter(model, cfg))
+    exporter.install(engine := FakeEngine(checkpointer))
+    _train(engine, 2)
+    ready = lines.rows[-1]
+    assert (ready["status"], ready["kind"]) == ("ready", "adapter")
+    out = Path(ready["path"])
+    assert sorted(p.name for p in out.iterdir()) == [ex.ADAPTER_CONFIG, ex.ADAPTER_WEIGHTS]
+    assert json.loads((out / ex.ADAPTER_CONFIG).read_text())["r"] == 4
+    with safe_open(out / ex.ADAPTER_WEIGHTS, "pt") as f:
+        a = f.get_tensor("base_model.model.model.layers.1.self_attn.v_proj.lora_A.weight")
+    want = model.state_dict()["layers.1.attention.qkv_linear.wqkv.lora_a.weight"]
+    assert torch.equal(a, want.to(torch.bfloat16))
+
+
+def test_lora_adapter_with_nan_is_not_exported(tmp_path):
+    model, cfg, _ = _lora_model()
+    with torch.no_grad():
+        model.layers["0"].attention.wo.lora_b.weight[0, 0] = float("nan")
+    exporter, lines = _exporter(tmp_path, "final")
+    exporter.install(engine := FakeEngine(FakeCheckpointer(model, adapter=_sd_adapter(model, cfg))))
+    _train(engine, 2)
+    assert lines.statuses == [(2, "exporting"), (2, "failed")]
+    assert _on_disk(tmp_path) == []
+
+
+def test_published_adapter_is_reported_as_one(tmp_path):
+    model, cfg, _ = _lora_model()
+    exporter, lines = _exporter(tmp_path, "final", hub=FakeHub(), hub_repo="ws-r1")
+    exporter.install(engine := FakeEngine(FakeCheckpointer(model, adapter=_sd_adapter(model, cfg))))
+    _run(exporter, engine, 2)
+    assert (lines.rows[-1]["status"], lines.rows[-1]["kind"]) == ("ready", "adapter")
+
+
+def test_export_from_dcp_writes_a_lora_model_s_adapter(tmp_path):
+    model, cfg, _ = _lora_model()
+    state = ModelWrapper(model)._get_state_dict()
+    dcp.save(state, checkpoint_id=str(tmp_path / "ckpt" / "step-2"))
+    out = tmp_path / "out"
+    out.mkdir()
+    ex.export_from_dcp(tmp_path / "ckpt" / "step-2", out, cfg, _base_repo(tmp_path))
+    with safe_open(out / ex.ADAPTER_WEIGHTS, "pt") as f:
+        b = f.get_tensor("base_model.model.model.layers.0.mlp.up_proj.lora_B.weight")
+    want = state["layers.0.feed_forward.w13.lora_b.weight"][1]  # w13 = [gate, up]
+    assert torch.equal(b, want.to(torch.bfloat16))
+
+
+def test_cli_adapts_a_lora_preset_s_model():
+    cfg = ex.trainer_config(["--module", "models.lora", "--config", "lora_qwen3_0_6b"])
+    assert ex._lora_settings(cfg.model)["layers.0.attention.wo"] == (16, 32.0)

@@ -595,6 +595,66 @@ def test_a_tasks_check_status_comes_from_all_its_runs(runs, status, why):
     assert core.check_status(runs) == (status, why)
 
 
+# ------------------------------------------------------------------ difficulty filter
+
+def scored(key, scores, errors=0):
+    return ([{"task_key": key, "task_hash": f"h-{key}", "status": "scored", "score": s}
+             for s in scores]
+            + [{"task_key": key, "task_hash": f"h-{key}", "status": "error", "score": None}]
+            * errors)
+
+
+def test_tasks_solved_only_some_of_the_time_are_kept():
+    rows = (scored("easy", [1.0] * 8) + scored("seven", [1.0] * 7 + [0.2])
+            + scored("six", [1.0] * 6 + [0.0, 0.5], errors=3) + scored("one", [1.0] + [0.0] * 7)
+            + scored("never", [0.9] * 8))
+    kept, counts = core.by_difficulty(rows, solved_score=1.0, max_rate=0.75, min_solves=1)
+    assert [k["task_key"] for k in kept] == ["six", "one"]
+    assert kept[0] == {"task_key": "six", "task_hash": "h-six", "solves": 6, "tries": 8,
+                       "mean_score": 6.5 / 8}
+    assert counts == {"kept": 2, "too_easy": 2, "too_hard": 1}
+    kept, counts = core.by_difficulty(rows, solved_score=0.9, max_rate=1.0, min_solves=0)
+    assert len(kept) == 5 and counts["kept"] == 5
+
+
+def test_the_filter_runs_the_eval_with_8_tries_then_writes_the_kept_tasks(tmp_path, monkeypatch):
+    import panoengine.eval.__main__ as runner
+    from panoengine.eval import filter as difficulty
+
+    solved = {"k0": 8, "k1": 3, "k2": 0}   # tries out of 8 that score 1
+
+    def vf_run(config, taskset_id):
+        tries = tomllib.loads(config.read_text())["num_rollouts"]
+        (config.parent / "traces.jsonl").write_bytes(b"".join(
+            line(episode(key, traces=[trace({"correct": (float(n < solved[key]), 1.0)})])) + b"\n"
+            for key in solved for n in range(tries)))
+        return 0
+
+    monkeypatch.setenv("PF_EVAL_API_KEY", "sk-test")
+    monkeypatch.setattr(runner, "_prepare",
+                        lambda args: ("models.x.tasks", plan(tries=args.tries)))
+    monkeypatch.setattr(runner, "_vf_run", vf_run)
+    argv = ["--taskset", "models.x.tasks", "--base-url", CONFIG["base_url"], "--model", "m",
+            "--out", str(tmp_path)]
+    assert difficulty.main(argv) == 0
+    kept = [json.loads(x) for x in (tmp_path / "kept.jsonl").read_text().splitlines()]
+    assert [(k["task_key"], k["solves"], k["tries"]) for k in kept] == [("k1", 3, 8)]
+    # A finished eval is only filtered again.
+    monkeypatch.setattr(runner, "_vf_run", lambda *a: pytest.fail("ran the eval again"))
+    assert difficulty.main([*argv, "--min-solves", "0"]) == 0
+    assert len((tmp_path / "kept.jsonl").read_text().splitlines()) == 2
+
+
+def test_the_filter_refuses_more_min_solves_than_tries(tmp_path, capsys):
+    from panoengine.eval import filter as difficulty
+
+    argv = ["--taskset", "models.x.tasks", "--base-url", CONFIG["base_url"], "--model", "m",
+            "--out", str(tmp_path), "--tries", "2", "--min-solves", "3"]
+    assert difficulty.main(argv) == 2
+    assert "no task could be kept" in capsys.readouterr().err
+    assert not any(tmp_path.iterdir())
+
+
 _CHECKED = '''
 import verifiers.v1 as vf
 from panoengine.train.rl.harness import AgentHarness

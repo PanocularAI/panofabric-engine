@@ -525,3 +525,30 @@ def check_status(runs: list[dict]) -> tuple[str, str | None]:
             return status, why[status]
     return "ok", None
 
+
+# ------------------------------------------------------------------ difficulty filter
+
+def by_difficulty(rows: Iterable[dict], *, solved_score: float, max_rate: float,
+                  min_solves: int) -> tuple[list[dict], Counter]:
+    """The tasks worth training on, from a complete eval's tries.jsonl rows: those solved
+    (a try scoring at least ``solved_score``) in at most ``max_rate`` of their tries and
+    at least ``min_solves`` times. A group of answers that all score the same teaches
+    nothing, and training drops it. Errored tries do not count. Returns one row per kept
+    task (``task_key``, ``task_hash``, ``solves``, ``tries``, ``mean_score``) in the
+    eval's order, and how many tasks were ``kept``, ``too_easy`` and ``too_hard``."""
+    scores: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for row in rows:
+        if row["status"] != "error":
+            scores[row["task_key"], row["task_hash"]].append(row["score"])
+    kept, counts = [], Counter(kept=0, too_easy=0, too_hard=0)
+    for (key, task_hash), got in scores.items():
+        solves = sum(score >= solved_score for score in got)
+        if solves / len(got) > max_rate:
+            counts["too_easy"] += 1
+        elif solves < min_solves:
+            counts["too_hard"] += 1
+        else:
+            counts["kept"] += 1
+            kept.append({"task_key": key, "task_hash": task_hash, "solves": solves,
+                         "tries": len(got), "mean_score": sum(got) / len(got)})
+    return kept, counts

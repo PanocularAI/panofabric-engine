@@ -523,13 +523,20 @@ class RLControllerMixin:
     async def train(self):
         """Run windows until the step or time bound, validating and emitting
         the standard per-window log line (the format ___benchmark/analyze.py's
-        WINDOW_RE parses -- change them together) after each."""
+        WINDOW_RE parses -- change them together) after each.
+
+        A trainer that loaded a save goes on from its step (``start_step``):
+        its policy version and step count continue, and a step bound counts
+        the steps already trained, so the first window only finishes the one
+        the save fell in."""
         cfg = self.config
         rid = cfg.replica_id
         self._sync_every = cfg.sync_every
+        # getattr: the unit tests drive train() on bare fakes.
+        global_step = self._policy_version = getattr(self, "start_step", 0)
 
         logger.info("[replica %d] pre-training validation", rid)
-        pre_acc = self._aggregate_validation(await self._validate_fixed(0))
+        pre_acc = self._aggregate_validation(await self._validate_fixed(global_step))
 
         try:
             await self._train_setup()
@@ -544,8 +551,8 @@ class RLControllerMixin:
             if start_producers is not None:
                 start_producers()
 
-            global_step = 0
-            outer = 0
+            outer = global_step // self._sync_every
+            steps = self._sync_every - global_step % self._sync_every
             sync_failures = 0
             diverged = False
             deadline = (
@@ -558,7 +565,7 @@ class RLControllerMixin:
             ):
                 t0 = time.perf_counter()
                 window_rewards, last, global_step, diverged = await self._run_window(
-                    self._sync_every, global_step
+                    steps, global_step
                 )
                 if diverged:
                     # A supervisor greps for this line, as for "step: N" above.
@@ -656,6 +663,7 @@ class RLControllerMixin:
                     pf.update(window_yield)
                 logger.info("PFMETRICS %s", json.dumps(pf, sort_keys=True))
                 outer += 1
+                steps = self._sync_every  # as the window sync may have retargeted it
 
             # Idle the engines before the held-out pass (mirrors run()'s
             # producers-then-validate teardown order); the finally's stop is
@@ -784,6 +792,10 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
             max_num_documents=cfg.async_loop.training_batch_builder.max_num_documents,
             output_dir=cfg.dump_folder,
         )
+        # The step of the save the trainer loaded, if any, which train() goes on from;
+        # the weights a subclass publishes before then are that version's.
+        self.start_step = await self.trainer.rank0.get_policy_version.call_one()
+        self._policy_version = self.start_step
         self.training_batch_builder = (
             await self.actor_system.spawn_training_batch_builder(
                 cfg.async_loop.training_batch_builder,

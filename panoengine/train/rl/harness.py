@@ -229,17 +229,26 @@ class KeptTaskDataset(VerifiersTaskDataset):
         # Not super().__init__, which takes every task of the taskset.
         text = Path(config.tasks_file).read_text()
         keys = {json.loads(line)["task_key"] for line in text.splitlines() if line.strip()}
+        if not keys:
+            raise ValueError(
+                f"{config.tasks_file} names no task: the filter kept none. Filter again "
+                "with a higher --max-solve-rate or a lower --min-solves, or train on every "
+                "task (no tasks_file)"
+            )
         taskset = load_taskset(config.verifiers_taskset.model_copy(
             update={"id": register_local_taskset_alias(config.verifiers_taskset.id)}
         )).include(keys=sorted(keys))
         if config.shuffle:
             taskset = taskset.shuffle(config.seed)
         tasks = list(taskset)
-        if not tasks or len(tasks) != len(keys):
+        if len(tasks) != len(keys):
             raise ValueError(
                 f"{config.tasks_file} names {len(keys)} tasks, and the taskset "
-                f"{config.verifiers_taskset.id!r} has {len(tasks)} of them: filter the "
-                "taskset again (python -m panoengine.eval.filter)"
+                f"{config.verifiers_taskset.id!r} has {len(tasks)} of them. A task's key "
+                "covers all of the task, its system prompt too, and the filter scores the "
+                "taskset with its default settings: train with the taskset config at its "
+                "defaults, or make this run's settings the defaults, then filter again "
+                "(python -m panoengine.eval.filter)"
             )
         samples = [
             VerifiersTaskSample(verifiers_task_data=task.data.model_dump(mode="json"))

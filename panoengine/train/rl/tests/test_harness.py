@@ -122,6 +122,9 @@ def test_a_tasks_file_trains_on_only_the_tasks_it_names(tmp_path, monkeypatch):
     kept.write_text(kept.read_text() + '{"task_key": "gone"}\n')
     with pytest.raises(ValueError, match="names 3 tasks, and the taskset .* has 2 of them"):
         cfg.training_dataloader.dataset.build()
+    kept.write_text("")
+    with pytest.raises(ValueError, match="names no task: the filter kept none"):
+        cfg.training_dataloader.dataset.build()
 
 
 _SCORED = """

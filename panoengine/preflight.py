@@ -34,7 +34,9 @@
 #              "Socket" there means training would cross nodes over TCP. One node
 #              trains the same either way, so it only gets a note. Only InfiniBand
 #              ports count: an Ethernet NIC that also shows as an RDMA device (RoCE,
-#              a cloud's accelerated networking) is often not meant for NCCL.
+#              a cloud's accelerated networking) is often not meant for NCCL. TCP
+#              chosen on purpose (NCCL_IB_DISABLE=1 or NCCL_NET=Socket, say on a node
+#              whose InfiniBand is for storage only) passes, with a note.
 #              Skipped, with a note, on a node without nvidia-smi.
 
 from __future__ import annotations
@@ -65,6 +67,8 @@ SMI_TIMEOUT_S = 30.0
 JOIN_TIMEOUT_S = 120
 COLLECTIVE_TIMEOUT_S = 60
 ALLREDUCE_TIMEOUT_S = JOIN_TIMEOUT_S + 2 * COLLECTIVE_TIMEOUT_S
+# torchrun gives its workers 30 s to stop after it is asked to stop.
+STOP_TIMEOUT_S = 35
 # 64 MiB of float32: seconds over a slow TCP link, enough to tell NVLink from PCIe.
 ALLREDUCE_ELEMS = 16 * 2**20
 ALLREDUCE_ITERS = 5
@@ -116,19 +120,20 @@ class Result:
 def parse_gpus(text: str) -> list[GpuReading]:
     """nvidia-smi's CSV answer to the _SMI_FIELDS query. A line that is not a row (a
     warning) is skipped: a GPU that shows no row fails the count instead."""
-    rows = []
-    for line in text.splitlines():
-        cells = [c.strip() for c in line.split(",")]
-        if len(cells) != len(_SMI_FIELDS) or not cells[0].isdigit():
-            continue
-        index, uuid, ecc, pending, failed, retired = cells
-        rows.append(GpuReading(
-            int(index), uuid=uuid, lost="GPU is lost" in line,
-            ecc_uncorrected=int(ecc) if ecc.isdigit() else None,
-            remap_pending=_yes(pending), remap_failed=_yes(failed),
-            retired_pending=_yes(retired),
-        ))
-    return rows
+    return [row for line in text.splitlines() if (row := _row(line)) is not None]
+
+
+def _row(line: str) -> GpuReading | None:
+    cells = [c.strip() for c in line.split(",")]
+    if len(cells) != len(_SMI_FIELDS) or not cells[0].isdigit():
+        return None
+    index, uuid, ecc, pending, failed, retired = cells
+    return GpuReading(
+        int(index), uuid=uuid, lost="GPU is lost" in line,
+        ecc_uncorrected=int(ecc) if ecc.isdigit() else None,
+        remap_pending=_yes(pending), remap_failed=_yes(failed),
+        retired_pending=_yes(retired),
+    )
 
 
 def _yes(cell: str) -> bool | None:
@@ -147,8 +152,13 @@ def read_gpus(env: Mapping[str, str]) -> list[GpuReading] | None:
     except subprocess.TimeoutExpired as e:
         raise GpuCheckError(f"nvidia-smi did not answer within {SMI_TIMEOUT_S:.0f} s") from e
     if done.returncode != 0:
-        said = (done.stdout + done.stderr).strip().splitlines()
-        raise GpuCheckError(f"nvidia-smi failed: {said[0][:300] if said else done.returncode}")
+        # One bad GPU fails it while the others still print their rows: name the line
+        # that is no row.
+        said = next((line.strip() for line in [*done.stdout.splitlines(),
+                                               *done.stderr.splitlines()]
+                     if line.strip() and _row(line) is None), None)
+        raise GpuCheckError(f"nvidia-smi failed: {said[:300]}" if said
+                            else f"nvidia-smi failed (exit {done.returncode})")
     rows = parse_gpus(done.stdout)
     mine = own_indices(len(rows), env.get("CUDA_VISIBLE_DEVICES"),
                        lambda: [r.uuid for r in rows])
@@ -182,17 +192,24 @@ def nccl_network(logs: Iterable[str]) -> str | None:
     return next((m.group(1) for log in logs if (m := _NETWORK.search(log))), None)
 
 
+def tcp_setting(env: Mapping[str, str]) -> str | None:
+    """The setting in `env` that asks NCCL for TCP on purpose, or None."""
+    if env.get("NCCL_IB_DISABLE", "0") not in ("", "0"):
+        return "NCCL_IB_DISABLE"
+    if env.get("NCCL_NET", "").strip().lower() == "socket":
+        return "NCCL_NET"
+    return None
+
+
 def network_error(network: str | None, ports: list[str], nnodes: int,
                   env: Mapping[str, str]) -> str | None:
     """Why an island of `nnodes` must not train on this node with NCCL's `network`,
-    given its active InfiniBand `ports`; None when it may."""
-    if nnodes < 2 or not ports or network != "Socket":
+    given its active InfiniBand `ports`; None when it may (TCP asked for in `env` too)."""
+    if nnodes < 2 or not ports or network != "Socket" or tcp_setting(env):
         return None
-    disabled = env.get("NCCL_IB_DISABLE", "0") not in ("", "0")
-    return (f"NCCL fell back to TCP although the node has InfiniBand ({', '.join(ports)})"
-            + (", because NCCL_IB_DISABLE is set" if disabled else "")
-            + ". Training across nodes would run over TCP: the engine image may lack the "
-              "InfiniBand libraries, or the container may not see /dev/infiniband")
+    return (f"NCCL fell back to TCP although the node has InfiniBand ({', '.join(ports)}). "
+            "Training across nodes would run over TCP: the engine image may lack the "
+            "InfiniBand libraries, or the container may not see /dev/infiniband")
 
 
 def torchrun_argv(env: Mapping[str, str], ngpu: int, nnodes: int, out: Path) -> list[str]:
@@ -223,7 +240,13 @@ def run_allreduce(env: Mapping[str, str], ngpu: int, nnodes: int, work: Path,
         try:
             code = proc.wait(timeout=ALLREDUCE_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)   # torchrun and every worker it started
+            # Its workers run in sessions of their own, out of reach of a signal to
+            # torchrun's group: only torchrun stops them, which it does on SIGTERM.
+            proc.terminate()
+            try:
+                proc.wait(timeout=STOP_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
             code = None
     result.network = nccl_network(p.read_text(errors="replace")
                                   for p in sorted(work.glob("nccl.*.log")))
@@ -310,8 +333,10 @@ def check(env: Mapping[str, str], *, ib_root: Path = IB_ROOT) -> Result:
     if error := network_error(result.network, ports, nnodes, env):
         return result.fail("network", error)
     if ports and result.network == "Socket":
-        result.notes.append("NCCL uses TCP although the node has InfiniBand: fine on one "
-                            "node, refused on an island of several")
+        setting = tcp_setting(env)
+        result.notes.append("NCCL uses TCP although the node has InfiniBand: "
+                            + (f"{setting} asks for it" if setting
+                               else "fine on one node, refused on an island of several"))
     return result
 
 

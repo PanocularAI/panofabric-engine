@@ -72,8 +72,9 @@ python -m panoengine.preflight
 It refuses a node whose GPUs show uncorrectable memory errors, a pending or failed memory
 row remap, or fewer GPUs than `NGPU`. It then runs a short NCCL all-reduce across all the
 island's GPUs and reports its bus bandwidth. On an island of several nodes, it refuses a node
-that has an active InfiniBand port when NCCL picks plain TCP sockets instead. Use a port of
-its own for `MASTER_PORT`, not the trainer's. It prints one line, `PFPREFLIGHT {...}` (JSON),
+that has an active InfiniBand port when NCCL picks plain TCP sockets instead, unless
+`NCCL_IB_DISABLE=1` or `NCCL_NET=Socket` asks for TCP. Use a port of its own for
+`MASTER_PORT`, not the trainer's. It prints one line, `PFPREFLIGHT {...}` (JSON),
 and exits 1 when a check fails. It takes a few seconds on a healthy node. The module's header
 comment lists what it checks and what it skips.
 

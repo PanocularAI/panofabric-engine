@@ -93,10 +93,29 @@ def test_network_error(network, ports, nnodes, refused):
     assert (network_error(network, ports, nnodes, {}) is not None) is refused
 
 
-def test_network_error_names_the_ports_and_a_disabling_setting():
-    error = network_error("Socket", ["mlx5_0:1", "mlx5_1:1"], 2, {"NCCL_IB_DISABLE": "1"})
+def test_network_error_names_the_ports():
+    error = network_error("Socket", ["mlx5_0:1", "mlx5_1:1"], 2, {"NCCL_IB_DISABLE": "0"})
     assert error.startswith("NCCL fell back to TCP although the node has InfiniBand "
-                            "(mlx5_0:1, mlx5_1:1), because NCCL_IB_DISABLE is set.")
+                            "(mlx5_0:1, mlx5_1:1). Training across nodes")
+
+
+@pytest.mark.parametrize(("env", "setting"), [
+    ({"NCCL_IB_DISABLE": "1"}, "NCCL_IB_DISABLE"),
+    ({"NCCL_NET": "Socket"}, "NCCL_NET"),
+    ({"NCCL_NET": "socket"}, "NCCL_NET"),
+])
+def test_tcp_chosen_on_purpose_passes_with_a_note(tmp_path, monkeypatch, env, setting):
+    _port(tmp_path, "mlx5_0", 1, "4: ACTIVE", "InfiniBand")
+    monkeypatch.setattr(preflight, "read_gpus", lambda env: parse_gpus(HEALTHY))
+
+    def on_tcp(env, ngpu, nnodes, work, result):
+        result.network = "Socket"
+
+    monkeypatch.setattr(preflight, "run_allreduce", on_tcp)
+    result = preflight.check({"NNODES": "2", **env}, ib_root=tmp_path)
+    assert result.ok
+    assert result.notes == [
+        f"NCCL uses TCP although the node has InfiniBand: {setting} asks for it"]
 
 
 def test_torchrun_argv_takes_run_train_rendezvous(tmp_path):
@@ -153,11 +172,14 @@ def test_main_refuses_a_node_with_ecc_errors(tmp_path):
         "gpu", "GPU 1: 2 uncorrectable ECC errors since the driver loaded")
 
 
-def test_main_refuses_a_node_whose_nvidia_smi_fails(tmp_path):
-    code, result = _run(_fake_smi(tmp_path, "Unable to determine the device handle for GPU "
-                                            "0000:41:00.0: GPU is lost", code=15))
+def test_main_refuses_a_node_whose_nvidia_smi_fails_naming_the_line_that_is_no_row(tmp_path):
+    code, result = _run(_fake_smi(tmp_path, "0, GPU-a, 0, No, No, No\nUnable to determine the "
+                                            "device handle for GPU 0000:41:00.0: GPU is lost",
+                                  code=15))
     assert code == 1
-    assert result["failed"] == "gpu" and "GPU is lost" in result["error"]
+    assert (result["failed"], result["error"]) == (
+        "gpu", "nvidia-smi failed: Unable to determine the device handle for GPU "
+               "0000:41:00.0: GPU is lost")
 
 
 def test_run_allreduce_names_the_workers_error_and_nccls_network(tmp_path, monkeypatch):
@@ -173,3 +195,18 @@ def test_run_allreduce_names_the_workers_error_and_nccls_network(tmp_path, monke
     assert error == ("the NCCL all-reduce across the island's 2 GPUs failed: "
                      "NCCL error: unhandled (DistBackendError)")
     assert result.network == "Socket"
+
+
+def test_run_allreduce_asks_torchrun_to_stop_before_it_kills_it(tmp_path, monkeypatch):
+    """torchrun stops its workers on SIGTERM: it gets that first, and SIGKILL only when
+    it does not stop in time."""
+    asked = tmp_path / "asked"
+    script = ("import pathlib, signal, time; "
+              f"signal.signal(signal.SIGTERM, lambda *a: pathlib.Path({str(asked)!r}).touch()); "
+              "time.sleep(60)")
+    monkeypatch.setattr(preflight, "torchrun_argv", lambda *a: [sys.executable, "-c", script])
+    monkeypatch.setattr(preflight, "ALLREDUCE_TIMEOUT_S", 2)
+    monkeypatch.setattr(preflight, "STOP_TIMEOUT_S", 1)
+    error = preflight.run_allreduce({}, 2, 1, tmp_path, Result(node="n1"))
+    assert error == "the NCCL all-reduce across the island's 2 GPUs did not finish within 2 s"
+    assert asked.exists()

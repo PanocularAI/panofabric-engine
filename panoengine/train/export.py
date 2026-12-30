@@ -612,6 +612,14 @@ def saved_steps(folder: Path) -> dict[int, Path]:
     return dict(sorted(found.items()))
 
 
+def _hf_adapter(model, model_config, hf_assets: Path):
+    """The model's Hugging Face state-dict adapter, which names the exported weights."""
+    adapter_cls = type(model).state_dict_adapter_cls
+    if adapter_cls is None:
+        raise ValueError(f"{type(model).__name__} has no Hugging Face state-dict adapter")
+    return adapter_cls(model_config, str(hf_assets))
+
+
 def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) -> None:
     """Load ``step_dir``'s model weights into ``model_config``'s model (built on CPU) and
     write them to ``out`` as Hugging Face safetensors (``Publisher.publish`` finishes
@@ -622,10 +630,7 @@ def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) ->
 
     with torch.device("cpu"):
         model = model_config.build()
-    adapter_cls = type(model).state_dict_adapter_cls
-    if adapter_cls is None:
-        raise ValueError(f"{type(model).__name__} has no Hugging Face state-dict adapter")
-    adapter = adapter_cls(model_config, str(hf_assets))
+    adapter = _hf_adapter(model, model_config, hf_assets)
     state = ModelWrapper(model)._get_state_dict()
     with torch.inference_mode():
         dcp.load(state, checkpoint_id=str(step_dir))
@@ -649,6 +654,24 @@ def trainer_config(trainer_args: list[str]):
     except ValueError as e:  # a bad field flag
         raise ValueError(f"the run's trainer arguments did not parse: {e}") from e
     return apply_cli_knobs(config)
+
+
+def _dcp_save(trainer_args: list[str], step: int) -> tuple[int, Path, Callable[[Path], None]]:
+    """The trainer's save of ``step`` (-1: its latest): the step, the run's base assets,
+    and what writes its model to a directory."""
+    cfg = trainer_config(trainer_args)
+    if cfg.checkpointer is None:
+        raise ValueError("the run did not save checkpoints (--enable_checkpoint is off)")
+    folder = Path(cfg.dump_folder) / cfg.checkpointer.folder
+    saved = saved_steps(folder)
+    if not saved:
+        raise FileNotFoundError(f"no completed checkpoint save under {folder}")
+    if step < 0:
+        step = max(saved)
+    elif step not in saved:
+        raise FileNotFoundError(f"step {step} was not saved (saved steps: {list(saved)})")
+    assets = Path(cfg.hf_assets_path)
+    return step, assets, lambda out: export_from_dcp(saved[step], out, cfg.model, assets)
 
 
 def _parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
@@ -696,20 +719,10 @@ def main(argv: list[str] | None = None, *, report: Emit = emit) -> int:
 
     tmp = None
     try:
-        cfg = trainer_config(trainer_args)
-        if cfg.checkpointer is None:
-            raise ValueError("the run did not save checkpoints (--enable_checkpoint is off)")
-        folder = Path(cfg.dump_folder) / cfg.checkpointer.folder
-        saved = saved_steps(folder)
-        if not saved:
-            raise FileNotFoundError(f"no completed checkpoint save under {folder}")
-        if step < 0:
-            step = max(saved)
-        elif step not in saved:
-            raise FileNotFoundError(f"step {step} was not saved (saved steps: {list(saved)})")
+        step, assets, write = _dcp_save(trainer_args, step)
         publisher = Publisher(
             ExportSettings("final", args.out_root, args.hub_repo, args.keep),
-            hf_assets=Path(cfg.hf_assets_path),
+            hf_assets=assets,
             hub=HfHub(os.environ.get("HF_TOKEN")) if args.hub_repo else None,
             report=tracked,
         )
@@ -719,7 +732,7 @@ def main(argv: list[str] | None = None, *, report: Emit = emit) -> int:
             return 0
         tracked(step, "exporting")
         tmp = publisher.workdir(step)
-        export_from_dcp(saved[step], tmp, cfg.model, Path(cfg.hf_assets_path))
+        write(tmp)
     except (Exception, CheckpointException) as e:  # noqa: BLE001  CLI boundary: the outcome line carries the cause
         if tmp is not None:
             shutil.rmtree(tmp, ignore_errors=True)

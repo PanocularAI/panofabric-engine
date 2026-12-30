@@ -731,8 +731,8 @@ def fetch_ps_from_env(path: str, env: Mapping[str, str] = os.environ) -> int | N
     return revision
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+def build_parser() -> argparse.ArgumentParser:
+    """The server's command line."""
     parser = argparse.ArgumentParser(
         description="HeLoCo RL parameter server (with --relay_addr: the "
         "heloco_async_inference hub, publishing checkpoints to the relay)"
@@ -837,14 +837,24 @@ def main() -> None:
     parser.add_argument("--module", type=str, default="decentralized_rl")
     parser.add_argument("--config", type=str, required=True)
     parser.add_argument("--hf_assets_path", type=str, default=None)
-    args = parser.parse_args()
+    return parser
 
+
+def replica_config(args: argparse.Namespace):
+    """The config of the replicas the server (``args``: its parsed command line) serves,
+    which its global model is built from."""
     from panoengine.train.cli import EngineConfigLoader
 
     cfg_args = ["--module", args.module, "--config", args.config]
     if args.hf_assets_path:
         cfg_args.append(f"--hf_assets_path={args.hf_assets_path}")
-    replica_cfg = EngineConfigLoader().load(cfg_args)
+    return EngineConfigLoader().load(cfg_args)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    args = build_parser().parse_args()
+    replica_cfg = replica_config(args)
     model = build_global_model(
         global_model_config(replica_cfg), replica_cfg.hf_assets_path
     )

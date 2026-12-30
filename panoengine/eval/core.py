@@ -505,21 +505,24 @@ def _failure(check: str, result: dict) -> str:
 
 def check_status(runs: list[dict]) -> tuple[str, str | None]:
     """A task's status from its vf-validate rows (mode ``all``), one per run of the
-    checks: ``broken`` when a check fails the same way every run (the reference answer
-    does not pass, an empty answer passes, or the check raises or times out), ``flaky``
-    when a check's outcome or the empty answer's reward differs between runs,
-    ``unchecked`` when a check cannot run, else ``ok``; and why, for all but ``ok``."""
+    checks: ``broken`` when a check passes in no run (the reference answer does not
+    pass, an empty answer passes, or the check raises or times out, the same way or
+    not), ``flaky`` when a check passes in some runs only or the empty answer's reward
+    differs between runs, ``unchecked`` when a check cannot run, else ``ok``; and why,
+    for all but ``ok``."""
     why: dict[str, str] = {}
     for check in CHECKED:
         results = [run[check] for run in runs]
         outcomes = Counter(_outcome(r) for r in results)
-        if len(outcomes) > 1:
-            why.setdefault("flaky", f"{CHECKED[check]}: " + ", ".join(
-                f"{outcome} x{n}" for outcome, n in outcomes.items()))
-        elif results[0]["reason"] == "unchecked":
+        listed = ", ".join(f"{outcome} x{n}" for outcome, n in outcomes.items())
+        reasons = {r["reason"] for r in results}
+        if reasons == {"unchecked"}:
             why.setdefault("unchecked", NOT_CHECKED[check])
-        elif results[0]["reason"] != "valid":
-            why.setdefault("broken", _failure(check, results[0]))
+        elif "valid" not in reasons:
+            why.setdefault("broken", _failure(check, results[0]) if len(outcomes) == 1
+                           else f"{CHECKED[check]}: no run passes the check ({listed})")
+        elif len(outcomes) > 1:
+            why.setdefault("flaky", f"{CHECKED[check]}: {listed}")
     for status in CHECK_STATUSES[1:]:
         if status in why:
             return status, why[status]
@@ -531,9 +534,10 @@ def check_status(runs: list[dict]) -> tuple[str, str | None]:
 def by_difficulty(rows: Iterable[dict], *, solved_score: float, max_rate: float,
                   min_solves: int) -> tuple[list[dict], Counter]:
     """The tasks worth training on, from a complete eval's tries.jsonl rows: those solved
-    (a try scoring at least ``solved_score``) in at most ``max_rate`` of their tries and
-    at least ``min_solves`` times. A group of answers that all score the same teaches
-    nothing, and training drops it. Errored tries do not count. Returns one row per kept
+    (a try scoring at least ``solved_score``) in at most ``max_rate`` of their tries, and
+    either solved at least ``min_solves`` times or scored unevenly (partial credit that
+    differs between tries). A group of answers that all score the same teaches nothing,
+    and training drops it. Errored tries do not count. Returns one row per kept
     task (``task_key``, ``task_hash``, ``solves``, ``tries``, ``mean_score``) in the
     eval's order, and how many tasks were ``kept``, ``too_easy`` and ``too_hard``."""
     scores: dict[tuple[str, str], list[float]] = defaultdict(list)
@@ -545,7 +549,7 @@ def by_difficulty(rows: Iterable[dict], *, solved_score: float, max_rate: float,
         solves = sum(score >= solved_score for score in got)
         if solves / len(got) > max_rate:
             counts["too_easy"] += 1
-        elif solves < min_solves:
+        elif solves < min_solves and len(set(got)) == 1:
             counts["too_hard"] += 1
         else:
             counts["kept"] += 1

@@ -590,6 +590,11 @@ def checked(gold="valid", noop="valid", reward=0.0, error_type=None):
      "an empty answer passes (reward 1)"),
     ([checked(gold="invalid"), checked(gold="invalid", reward=0.5)], "broken",
      "the reference answer does not pass"),
+    # A check that never passes is broken, even when it fails in different ways.
+    ([checked(gold="invalid"), checked(gold="error", error_type="KeyError")], "broken",
+     "the reference answer: no run passes the check (invalid x1, error x1)"),
+    ([checked(noop="invalid", reward=1.0), checked(noop="timeout", reward=None)], "broken",
+     "an empty answer: no run passes the check (invalid (reward 1) x1, timeout x1)"),
 ])
 def test_a_tasks_check_status_comes_from_all_its_runs(runs, status, why):
     assert core.check_status(runs) == (status, why)
@@ -607,14 +612,15 @@ def scored(key, scores, errors=0):
 def test_tasks_solved_only_some_of_the_time_are_kept():
     rows = (scored("easy", [1.0] * 8) + scored("seven", [1.0] * 7 + [0.2])
             + scored("six", [1.0] * 6 + [0.0, 0.5], errors=3) + scored("one", [1.0] + [0.0] * 7)
-            + scored("never", [0.9] * 8))
+            + scored("never", [0.9] * 8) + scored("partial", [0.5] * 6 + [0.0] * 2))
     kept, counts = core.by_difficulty(rows, solved_score=1.0, max_rate=0.75, min_solves=1)
-    assert [k["task_key"] for k in kept] == ["six", "one"]
+    # "partial" is never solved, but its scores differ: its group still teaches something.
+    assert [k["task_key"] for k in kept] == ["six", "one", "partial"]
     assert kept[0] == {"task_key": "six", "task_hash": "h-six", "solves": 6, "tries": 8,
                        "mean_score": 6.5 / 8}
-    assert counts == {"kept": 2, "too_easy": 2, "too_hard": 1}
+    assert counts == {"kept": 3, "too_easy": 2, "too_hard": 1}
     kept, counts = core.by_difficulty(rows, solved_score=0.9, max_rate=1.0, min_solves=0)
-    assert len(kept) == 5 and counts["kept"] == 5
+    assert len(kept) == 6 and counts["kept"] == 6
 
 
 def test_the_filter_runs_the_eval_with_8_tries_then_writes_the_kept_tasks(tmp_path, monkeypatch):
@@ -707,3 +713,69 @@ def test_validate_finds_broken_and_flaky_graders_and_exits_1(tmp_path, monkeypat
     # --tasks takes the first N, which all pass.
     assert validate.main(["--taskset", "pf_checked_tasks", "--out", str(out), "--tasks", "1",
                           "--tries", "1"]) == 0
+
+
+def test_validate_refuses_a_taskset_that_changes_between_runs(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("verifiers")
+    from panoengine.eval import validate
+    from panoengine.train.rl import harness
+
+    def rows(key):
+        return [{"task_position": 0, "task_key": key, "index": 0, "name": None,
+                 "gold": {"reason": "valid"}, "noop": {"reason": "valid", "reward": 0.0}}]
+
+    monkeypatch.setattr(harness, "local_taskset_id", lambda module: module)
+    monkeypatch.setattr(validate, "_check", lambda taskset_id, args: [rows("a"), rows("b")])
+    assert validate.main(["--taskset", "x", "--out", str(tmp_path)]) == 2
+    assert "task 0 changed between runs" in capsys.readouterr().err
+    assert not (tmp_path / "checks.jsonl").exists()
+
+
+_ENDLESS = """
+import itertools
+import verifiers.v1 as vf
+from panoengine.train.rl.harness import AgentHarness
+
+class EndlessTaskset(vf.Taskset[vf.Task[vf.TaskData], vf.TasksetConfig]):
+    INFINITE = True
+
+    def load(self):
+        return (vf.Task(vf.TaskData(prompt=f"task {i}")) for i in itertools.count())
+
+class EndlessHarness(AgentHarness):
+    pass
+
+__all__ = ["EndlessTaskset", "EndlessHarness"]
+"""
+
+_BOXED = """
+import verifiers.v1 as vf
+from panoengine.train.rl.harness import AgentHarness
+
+class BoxedTask(vf.Task[vf.TaskData]):
+    NEEDS_CONTAINER = True
+
+class BoxedTaskset(vf.Taskset[BoxedTask, vf.TasksetConfig]):
+    def load(self):
+        return [BoxedTask(vf.TaskData(prompt="task"), self.config.task)]
+
+class BoxedHarness(AgentHarness):
+    pass
+
+__all__ = ["BoxedTaskset", "BoxedHarness"]
+"""
+
+
+@pytest.mark.parametrize(("module", "source", "refusal"), [
+    ("pf_endless_tasks", _ENDLESS, "never runs out of tasks: pass --tasks N"),
+    ("pf_boxed_tasks", _BOXED, "needs a container; validate runs tasks only as local"),
+])
+def test_validate_refuses_in_its_own_words(tmp_path, monkeypatch, capsys, module, source, refusal):
+    pytest.importorskip("verifiers")
+    from panoengine.eval import validate
+
+    (tmp_path / f"{module}.py").write_text(source)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert validate.main(["--taskset", module, "--out", str(tmp_path / "out")]) == 2
+    err = capsys.readouterr().err
+    assert refusal in err and "--runtime.type" not in err and " -n" not in err

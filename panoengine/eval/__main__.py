@@ -73,7 +73,8 @@ def parser() -> argparse.ArgumentParser:
                    "(default: %(default)s)")
     positive_int = _number(int, positive=True)
     p.add_argument("--tasks", type=positive_int, help="the first N tasks (default: all)")
-    p.add_argument("--tries", type=positive_int, default=1, help="tries per task (default: 1)")
+    p.add_argument("--tries", type=positive_int, default=1,
+                   help="tries per task (default: %(default)s)")
     p.add_argument("--concurrency", type=positive_int, default=8,
                    help="tries in flight at once (default: 8); may change on a resume")
     p.add_argument("--max-tokens", type=positive_int, help="sampling max_tokens per reply")

@@ -13,9 +13,15 @@ Writes ``--out/run-N/`` (Verifiers' results of each run) and ``--out/checks.json
 row per task with its status (``ok``, ``broken``, ``flaky`` or ``unchecked``) and why.
 Stdout carries counts and reasons only.
 
+It imports the taskset and runs its code and graders as local processes, with your
+rights and your environment (all but variables whose names contain ``API_KEY``, so an
+``HF_TOKEN`` or ``AWS_*`` reaches the task's code), as the eval runner does. Run it only
+on a taskset you trust, or in a container started with ``--network none``.
+
 Exit status: 0 no task is broken (flaky and unchecked tasks are listed); 1 some task is
 broken; 2 refused (a bad flag, an overlay that does not fit, a taskset that needs a
-container); 3 the checks could not run.
+container or never runs out of tasks, or yields other tasks on each run); 3 the checks
+could not run.
 """
 
 from __future__ import annotations
@@ -66,9 +72,8 @@ def _check(taskset_id: str, args: argparse.Namespace) -> list[list[dict]]:
     from verifiers.v1.cli.validate import run_validate
     from verifiers.v1.configs.cli.validate import ValidateConfig
 
-    runs = []
-    for n in range(1, args.tries + 1):
-        config = ValidateConfig(
+    def config(n: int) -> ValidateConfig:
+        return ValidateConfig(
             taskset=vf.taskset_config_type(taskset_id)(id=taskset_id),
             select={"limit": args.tasks},
             # Never Verifiers' default, a cloud sandbox per task.
@@ -76,10 +81,18 @@ def _check(taskset_id: str, args: argparse.Namespace) -> list[list[dict]]:
             output_dir=args.out,
             run={"dir": f"run-{n}"},
         )
+
+    first = config(1)
+    if not vf.load_taskset(first.taskset).select(first.select).bounded:
+        raise core.Refusal(f"{args.taskset} never runs out of tasks: pass --tasks N to "
+                           "check its first N")
+    runs = []
+    for n in range(1, args.tries + 1):
         try:
-            runs.append(asyncio.run(run_validate(config)))
-        except SystemExit as e:  # its refusal of a taskset that needs a container
-            raise core.Refusal(str(e.code)) from None
+            runs.append(asyncio.run(run_validate(config(n))))
+        except SystemExit:  # the only one run_validate raises: a task needs a container
+            raise core.Refusal("this taskset needs a container; validate runs tasks only "
+                               "as local processes") from None
     return runs
 
 
@@ -107,7 +120,12 @@ def run(args: argparse.Namespace) -> int:
     by_task: dict[int, list[dict]] = defaultdict(list)
     for rows in runs:
         for row in rows:
-            by_task[row["task_position"]].append(row)
+            same = by_task[row["task_position"]]
+            if same and same[0]["task_key"] != row["task_key"]:
+                raise core.Refusal(f"task {row['task_position']} changed between runs: the "
+                                   "taskset yields other tasks each time it loads (seed its "
+                                   "randomness), so no check can be compared")
+            same.append(row)
     checks = []
     for _, rows in sorted(by_task.items()):
         status, why = core.check_status(rows)

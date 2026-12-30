@@ -5,9 +5,17 @@ During RL, a group of answers to one task that all score the same teaches nothin
 training drops it. This drops such tasks before the run: it runs the eval runner (all
 of ``python -m panoengine.eval``'s flags; ``--tries`` defaults to 8 here), then writes
 ``--out/kept.jsonl``, the tasks the endpoint solved in at most ``--max-solve-rate`` of
-their tries and at least ``--min-solves`` times. Pass the temperature the run samples
-at (``--temperature 1``), so that the solve rates are the run's. Train on the kept tasks
+their tries, and either solved at least ``--min-solves`` times or scored unevenly (a
+task with partial credit that differs between tries teaches something too). A try
+counts as solved when it scores at least ``--solved-score`` (default 1): for a graded
+reward, set it to the score that means solved. Pass the temperature the run samples at
+(``--temperature 1``), so that the solve rates are the run's. Train on the kept tasks
 with ``verifiers_rollouter(..., tasks_file=...)``.
+
+It scores the taskset with its default settings, and a task's key covers all of the
+task, its system prompt too: train with the taskset config at those defaults (e.g.
+``MyTasksetConfig()``), or the run will not find the kept tasks. To keep other
+settings, make them the config's defaults before you filter.
 
 Exit status: 0 once kept.jsonl is written, else the runner's (1: rerun the same command
 to finish the eval; see ``panoengine/eval/__main__.py``). A rerun of a finished eval
@@ -78,7 +86,8 @@ def run(args: argparse.Namespace) -> int:
     hard = ("never solved" if args.min_solves == 1
             else f"solved fewer than {args.min_solves} times")
     print(f"kept {counts['kept']} of {total} tasks: {counts['too_easy']} solved in more "
-          f"than {args.max_solve_rate:.0%} of their tries, {counts['too_hard']} {hard}; "
+          f"than {args.max_solve_rate:.0%} of their tries, {counts['too_hard']} {hard} "
+          f"with the same score every try; "
           f"{path}", flush=True)
     return 0
 

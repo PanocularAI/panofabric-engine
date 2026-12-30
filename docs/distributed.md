@@ -60,6 +60,23 @@ uv run ./run_train.sh --fault_tolerance.enable --fault_tolerance.replica_id=0 --
 
 **Note:** You can also run all services for debugging purposes on a single node, by just setting the right number of GPUs e.g., `NGPU=2 CUDA_VISIBLE_DEVICES=0,1`. 
 
+### Checking the nodes first
+
+Before `run_train.sh`, you can check each node of an island with the same variables:
+
+```bash
+NGPU=8 NNODES=2 MASTER_ADDR=10.0.0.2 MASTER_PORT=29800 LOCAL_ADDR=10.0.0.3 ISHOST=false \
+python -m panoengine.preflight
+```
+
+It refuses a node whose GPUs show uncorrectable memory errors, a pending or failed memory
+row remap, or fewer GPUs than `NGPU`. It then runs a short NCCL all-reduce across all the
+island's GPUs and reports its bus bandwidth. On an island of several nodes, it refuses a node
+that has an active InfiniBand port when NCCL picks plain TCP sockets instead. Use a port of
+its own for `MASTER_PORT`, not the trainer's. It prints one line, `PFPREFLIGHT {...}` (JSON),
+and exits 1 when a check fails. It takes a few seconds on a healthy node. The module's header
+comment lists what it checks and what it skips.
+
 ### Explanation
 
 #### Environment variables:

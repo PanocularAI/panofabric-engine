@@ -87,6 +87,43 @@ def test_a_reexported_builtin_harness_is_not_the_tasksets_own(tmp_path, monkeypa
         local_taskset_id("pf_lookup_null")
 
 
+_THREE = """
+import verifiers.v1 as vf
+from panoengine.train.rl.harness import AgentHarness
+
+class ThreeConfig(vf.TasksetConfig):
+    pass
+
+class ThreeTaskset(vf.Taskset[vf.Task[vf.TaskData], ThreeConfig]):
+    def load(self):
+        return [vf.Task(vf.TaskData(prompt=f"task {i}")) for i in range(3)]
+
+class ThreeHarness(AgentHarness):
+    pass
+
+__all__ = ["ThreeTaskset", "ThreeHarness"]
+"""
+
+
+def test_a_tasks_file_trains_on_only_the_tasks_it_names(tmp_path, monkeypatch):
+    (tmp_path / "pf_three.py").write_text(textwrap.dedent(_THREE))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    mod = __import__("pf_three")
+    keys = [task.key for task in mod.ThreeTaskset(mod.ThreeConfig())]
+    kept = tmp_path / "kept.jsonl"
+    kept.write_text("".join(f'{{"task_key": "{k}", "solves": 1}}\n' for k in keys[1:]))
+    cfg = verifiers_rollouter(mod.ThreeConfig(), max_rollout_tokens=2048, tasks_file=kept)
+    dataset = cfg.training_dataloader.dataset.build()
+    prompts = {next(dataset).verifiers_task_data["prompt"] for _ in range(6)}
+    assert prompts == {"task 1", "task 2"}
+    assert cfg.training_dataloader.dataset.to_dict()["tasks_file"] == str(kept)
+    assert cfg.validation_dataset.build()  # validation keeps every task
+    # A taskset that changed since the filter ran is refused, never trained on in part.
+    kept.write_text(kept.read_text() + '{"task_key": "gone"}\n')
+    with pytest.raises(ValueError, match="names 3 tasks, and the taskset .* has 2 of them"):
+        cfg.training_dataloader.dataset.build()
+
+
 _SCORED = """
 import asyncio, os, sys
 import verifiers.v1 as vf

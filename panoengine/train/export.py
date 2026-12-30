@@ -12,6 +12,7 @@ the trainer never writes. Two ways in, one result:
 
       PF_EXPORT_POLICY=final|every_save   PF_EXPORT_DIR=<dir>
       [PF_EXPORT_HUB_REPO=<repo name>]    [PF_EXPORT_KEEP=<n, default 2>]
+      [PF_EXPORT_BASE_MODEL=<the base model's Hugging Face repo id, which an adapter names>]
 
 * **From a save on disk** (``python -m panoengine.train.export ... -- <trainer args>``):
   rebuilds the run's own model (its trainer arguments, parsed as the trainer parses
@@ -125,12 +126,14 @@ def emit(step: int, status: Status, **fields: object) -> None:
 class ExportSettings:
     """What the control plane asked for. ``hub_repo`` is the run's repo NAME, created
     private under the token owner's account; each exported step is one commit to it.
-    ``keep`` bounds the exports kept on disk when they are not published."""
+    ``keep`` bounds the exports kept on disk when they are not published.
+    ``base_model`` is the Hugging Face repo id an adapter export names as its base."""
 
     policy: Literal["final", "every_save"]
     out_root: Path
     hub_repo: str | None = None
     keep: int = 2
+    base_model: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> ExportSettings | None:
@@ -144,7 +147,11 @@ class ExportSettings:
         if keep < 1:
             raise ValueError(f"PF_EXPORT_KEEP={keep}: keep at least one export")
         return cls(
-            policy, Path(env["PF_EXPORT_DIR"]), env.get("PF_EXPORT_HUB_REPO") or None, keep
+            policy,
+            Path(env["PF_EXPORT_DIR"]),
+            env.get("PF_EXPORT_HUB_REPO") or None,
+            keep,
+            env.get("PF_EXPORT_BASE_MODEL") or None,
         )
 
 
@@ -194,13 +201,18 @@ def _kind(d: Path) -> dict[str, str]:
     return {"kind": "adapter"} if (d / ADAPTER_CONFIG).is_file() else {}
 
 
-def finish_dir(out: Path, hf_assets: Path) -> int:
+def finish_dir(out: Path, hf_assets: Path, base_model: str | None = None) -> int:
     """Make ``out`` (HF weights just written) a servable model directory: copy in the
     base repo's config and tokenizer, drop the writer's ``sharded/`` staging copy, and
-    return the directory's size in bytes. A PEFT adapter gets nothing: it is served on
-    its base model, whose own config and tokenizer come with it."""
+    return the directory's size in bytes. A PEFT adapter gets no copies: it is served on
+    its base model, whose own config and tokenizer come with it. Its config names
+    ``base_model`` when given, which peft's ``AutoPeftModel`` and the Hub read."""
     shutil.rmtree(out / "sharded", ignore_errors=True)  # consolidated already
     if _kind(out):
+        if base_model:
+            config = json.loads((out / ADAPTER_CONFIG).read_text())
+            config["base_model_name_or_path"] = base_model
+            (out / ADAPTER_CONFIG).write_text(json.dumps(config, indent=2) + "\n")
         return _dir_size(out)
     copied = [f for pattern in BASE_FILES for f in hf_assets.glob(pattern) if f.is_file()]
     if not any(f.name == "config.json" for f in copied):
@@ -493,7 +505,7 @@ class Publisher:
         is consumed either way: moved into place, uploaded then removed, or removed."""
         kind = _kind(tmp)
         try:
-            size = finish_dir(tmp, self.hf_assets)
+            size = finish_dir(tmp, self.hf_assets, self.settings.base_model)
             if self.hub is None:
                 out = _place(tmp, self.root / f"step-{step}")
         except Exception as e:  # boundary: reported on the checkpoint
@@ -929,7 +941,13 @@ def main(argv: list[str] | None = None, *, report: Emit = emit) -> int:
             _ps_save(trainer_args) if args.from_ps else _dcp_save(trainer_args, step)
         )
         publisher = Publisher(
-            ExportSettings("final", args.out_root, args.hub_repo, args.keep),
+            ExportSettings(
+                "final",
+                args.out_root,
+                args.hub_repo,
+                args.keep,
+                os.environ.get("PF_EXPORT_BASE_MODEL") or None,
+            ),
             hf_assets=assets,
             hub=HfHub(os.environ.get("HF_TOKEN")) if args.hub_repo else None,
             report=tracked,

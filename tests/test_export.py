@@ -120,9 +120,9 @@ def _run(exporter, engine, steps):
     exporter.publisher.wait()
 
 
-def _exporter(tmp_path, policy, *, hub=None, hub_repo=None, keep=2):
+def _exporter(tmp_path, policy, *, hub=None, hub_repo=None, keep=2, base_model=None):
     lines = Lines()
-    settings = ex.ExportSettings(policy, tmp_path / "exports", hub_repo, keep)
+    settings = ex.ExportSettings(policy, tmp_path / "exports", hub_repo, keep, base_model)
     publisher = ex.Publisher(settings, hf_assets=_base_repo(tmp_path), hub=hub, report=lines)
     return ex.ServingExport(settings, publisher), lines
 
@@ -148,6 +148,10 @@ def _upload_threads(exporter):
         (
             {"PF_EXPORT_POLICY": "final", "PF_EXPORT_DIR": "out", "PF_EXPORT_KEEP": "5"},
             ex.ExportSettings("final", Path("out"), None, 5),
+        ),
+        (
+            {"PF_EXPORT_POLICY": "final", "PF_EXPORT_DIR": "out", "PF_EXPORT_BASE_MODEL": "o/m"},
+            ex.ExportSettings("final", Path("out"), base_model="o/m"),
         ),
     ],
 )
@@ -973,11 +977,23 @@ def test_lora_model_is_exported_as_a_peft_adapter(tmp_path):
     assert (ready["status"], ready["kind"]) == ("ready", "adapter")
     out = Path(ready["path"])
     assert sorted(p.name for p in out.iterdir()) == [ex.ADAPTER_CONFIG, ex.ADAPTER_WEIGHTS]
-    assert json.loads((out / ex.ADAPTER_CONFIG).read_text())["r"] == 4
+    config = json.loads((out / ex.ADAPTER_CONFIG).read_text())
+    assert config["r"] == 4
+    assert "base_model_name_or_path" not in config  # none was given
     with safe_open(out / ex.ADAPTER_WEIGHTS, "pt") as f:
         a = f.get_tensor("base_model.model.model.layers.1.self_attn.v_proj.lora_A.weight")
     want = model.state_dict()["layers.1.attention.qkv_linear.wqkv.lora_a.weight"]
     assert torch.equal(a, want.to(torch.bfloat16))
+
+
+def test_lora_adapter_names_its_base_model(tmp_path):
+    """So peft's AutoPeftModelForCausalLM loads it from its repo alone."""
+    model, cfg, _ = _lora_model()
+    exporter, lines = _exporter(tmp_path, "final", base_model="org/base")
+    exporter.install(engine := FakeEngine(FakeCheckpointer(model, adapter=_sd_adapter(model, cfg))))
+    _train(engine, 2)
+    config = json.loads((Path(lines.rows[-1]["path"]) / ex.ADAPTER_CONFIG).read_text())
+    assert (config["base_model_name_or_path"], config["r"]) == ("org/base", 4)
 
 
 def test_lora_adapter_with_nan_is_not_exported(tmp_path):

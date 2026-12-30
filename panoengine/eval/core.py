@@ -477,3 +477,51 @@ def write_atomic(path: Path, text: str) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+# ------------------------------------------------------------------ task checks
+
+# What each of Verifiers' checks (vf-validate) gives the grader, and why one could not run.
+CHECKED = {"gold": "the reference answer", "noop": "an empty answer"}
+NOT_CHECKED = {"gold": "no reference answer (the task has no validate())",
+               "noop": "no reward to check"}
+CHECK_STATUSES = ("ok", "broken", "flaky", "unchecked")
+
+
+def _outcome(result: dict) -> str:
+    reward = result.get("reward")
+    # + 0.0: a sum of rewards can be -0.0 one run and 0.0 the next.
+    return result["reason"] + ("" if reward is None else f" (reward {reward + 0.0:g})")
+
+
+def _failure(check: str, result: dict) -> str:
+    if result["reason"] == "invalid":
+        return ("the reference answer does not pass" if check == "gold"
+                else f"an empty answer passes (reward {result['reward']:g})")
+    if result["reason"] == "timeout":
+        return f"{CHECKED[check]}: the check timed out"
+    return f"{CHECKED[check]}: the check raised {result.get('error_type') or 'an error'}"
+
+
+def check_status(runs: list[dict]) -> tuple[str, str | None]:
+    """A task's status from its vf-validate rows (mode ``all``), one per run of the
+    checks: ``broken`` when a check fails the same way every run (the reference answer
+    does not pass, an empty answer passes, or the check raises or times out), ``flaky``
+    when a check's outcome or the empty answer's reward differs between runs,
+    ``unchecked`` when a check cannot run, else ``ok``; and why, for all but ``ok``."""
+    why: dict[str, str] = {}
+    for check in CHECKED:
+        results = [run[check] for run in runs]
+        outcomes = Counter(_outcome(r) for r in results)
+        if len(outcomes) > 1:
+            why.setdefault("flaky", f"{CHECKED[check]}: " + ", ".join(
+                f"{outcome} x{n}" for outcome, n in outcomes.items()))
+        elif results[0]["reason"] == "unchecked":
+            why.setdefault("unchecked", NOT_CHECKED[check])
+        elif results[0]["reason"] != "valid":
+            why.setdefault("broken", _failure(check, results[0]))
+    for status in CHECK_STATUSES[1:]:
+        if status in why:
+            return status, why[status]
+    return "ok", None
+

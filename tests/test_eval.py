@@ -562,3 +562,88 @@ def test_the_bookkeeping_imports_neither_verifiers_nor_torchtitan():
             "print(sorted({m.split('.')[0] for m in sys.modules} & {'verifiers', 'torchtitan', 'torch'}))")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]"
+
+
+# ------------------------------------------------------------------ task checks
+
+def checked(gold="valid", noop="valid", reward=0.0, error_type=None):
+    """One vf-validate row of mode ``all``."""
+    return {"gold": {"reason": gold, "error_type": error_type},
+            "noop": {"reason": noop, "reward": reward, "error_type": error_type}}
+
+
+@pytest.mark.parametrize(("runs", "status", "why"), [
+    ([checked()] * 3, "ok", None),
+    ([checked(gold="invalid")] * 3, "broken", "the reference answer does not pass"),
+    ([checked(noop="invalid", reward=1.0)] * 3, "broken", "an empty answer passes (reward 1)"),
+    ([checked(gold="error", error_type="KeyError")] * 2, "broken",
+     "the reference answer: the check raised KeyError"),
+    ([checked(noop="timeout", reward=None)] * 2, "broken", "an empty answer: the check timed out"),
+    ([checked(), checked(gold="invalid"), checked()], "flaky",
+     "the reference answer: valid x2, invalid x1"),
+    ([checked(reward=0.0), checked(reward=0.5)], "flaky",
+     "an empty answer: valid (reward 0) x1, valid (reward 0.5) x1"),
+    ([checked(reward=0.0), checked(reward=-0.0)], "ok", None),
+    ([checked(gold="unchecked")] * 3, "unchecked",
+     "no reference answer (the task has no validate())"),
+    ([checked(gold="unchecked", noop="invalid", reward=1.0)] * 3, "broken",
+     "an empty answer passes (reward 1)"),
+    ([checked(gold="invalid"), checked(gold="invalid", reward=0.5)], "broken",
+     "the reference answer does not pass"),
+])
+def test_a_tasks_check_status_comes_from_all_its_runs(runs, status, why):
+    assert core.check_status(runs) == (status, why)
+
+
+_CHECKED = '''
+import verifiers.v1 as vf
+from panoengine.train.rl.harness import AgentHarness
+
+CALLS = {}
+
+class CheckedTask(vf.Task[vf.TaskData]):
+    @vf.reward(weight=1.0)
+    async def correct(self, trace: vf.Trace) -> float:
+        return float(self.data.idx == 1 or bool(trace.info.get("answer")))  # 1: empty passes
+
+    async def validate(self, trace: vf.Trace) -> bool | None:
+        idx = self.data.idx
+        CALLS[idx] = CALLS.get(idx, 0) + 1
+        if idx == 4:
+            return None                        # no reference answer
+        if idx == 3 and CALLS[idx] > 1:
+            return False                       # passes on the first run only
+        trace.info["answer"] = idx != 2        # 2: a reference answer the grader fails
+        await self.score(trace)
+        return trace.reward >= 1.0
+
+class CheckedTaskset(vf.Taskset[CheckedTask, vf.TasksetConfig]):
+    def load(self):
+        return [CheckedTask(vf.TaskData(prompt=f"task {i}"), self.config.task) for i in range(5)]
+
+class CheckedHarness(AgentHarness):
+    pass
+
+__all__ = ["CheckedTaskset", "CheckedHarness"]
+'''
+
+
+def test_validate_finds_broken_and_flaky_graders_and_exits_1(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("verifiers")
+    from panoengine.eval import validate
+
+    (tmp_path / "pf_checked_tasks.py").write_text(_CHECKED)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    out = tmp_path / "out"
+    assert validate.main(["--taskset", "pf_checked_tasks", "--out", str(out)]) == 1
+    checks = [json.loads(x) for x in (out / "checks.jsonl").read_text().splitlines()]
+    assert [(c["index"], c["status"]) for c in checks] == [
+        (0, "ok"), (1, "broken"), (2, "broken"), (3, "flaky"), (4, "unchecked")]
+    assert checks[1]["why"] == "an empty answer passes (reward 1)"
+    assert checks[2]["why"] == "the reference answer does not pass"
+    printed = capsys.readouterr().out
+    assert "5 tasks, each check run 3 times: 1 ok, 2 broken, 1 flaky, 1 unchecked" in printed
+    assert sorted(p.name for p in out.iterdir()) == ["checks.jsonl", "run-1", "run-2", "run-3"]
+    # --tasks takes the first N, which all pass.
+    assert validate.main(["--taskset", "pf_checked_tasks", "--out", str(out), "--tasks", "1",
+                          "--tries", "1"]) == 0

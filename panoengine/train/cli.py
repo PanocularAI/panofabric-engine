@@ -31,6 +31,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import os
 import sys
 import types
 import typing
@@ -39,6 +40,7 @@ from typing import Any, Literal
 
 from torchtitan.config import ConfigLoader, Configurable
 from torchtitan.config.override import OverrideConfig, parse_cli_imports
+from torchtitan.observability.metrics import MLFlowLogger, WandBLogger
 
 from panoengine.train.metrics import StdoutJsonLogger
 
@@ -272,7 +274,7 @@ class EngineConfigLoader(ConfigLoader):
                 )
             override.imports.extend(parse_cli_imports(namespace.override))
 
-        _add_stdout_metrics(config)
+        _add_metric_loggers(config)
         self._apply_launch_options(config, namespace)
         self._validate_assets_path(config)
         config.__post_init__()
@@ -284,15 +286,28 @@ class EngineConfigLoader(ConfigLoader):
         return config
 
 
-def _add_stdout_metrics(config: Any) -> None:
+# An experiment tracker's logger, and the env that turns it on: the control plane
+# sets it for a run that asks. Each logger reads the rest of its settings (team,
+# experiment, run name, group, tags, credentials) from the env itself.
+_TRACKERS = (
+    ("WANDB_PROJECT", WandBLogger.Config),
+    ("MLFLOW_TRACKING_URI", MLFlowLogger.Config),
+)
+
+
+def _add_metric_loggers(config: Any) -> None:
     """Every run prints its metrics as ``PFMETRICS`` lines, which the control
-    plane reads from stdout. Pretraining and RL configs both carry
-    ``metrics.loggers``."""
+    plane reads from stdout, and sends them to each tracker its env turns on.
+    Pretraining and RL configs both carry ``metrics.loggers``."""
     loggers = getattr(getattr(config, "metrics", None), "loggers", None)
-    if loggers is not None and not any(
-        isinstance(c, StdoutJsonLogger.Config) for c in loggers
+    if loggers is None:
+        return
+    for kind in (
+        StdoutJsonLogger.Config,
+        *(kind for env, kind in _TRACKERS if os.environ.get(env)),
     ):
-        loggers.append(StdoutJsonLogger.Config())
+        if not any(isinstance(c, kind) for c in loggers):
+            loggers.append(kind())
 
 
 def presets(module: str) -> list[str]:

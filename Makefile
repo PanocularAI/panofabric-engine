@@ -189,6 +189,10 @@ install-torchtt-ft: forks
 	# (Qwen3.5's GatedDeltaNet kernels now come from attn-gym, a declared torchtitan
 	# dependency, so flash-linear-attention is no longer installed here.)
 	$(UV_PIP_CMD) transformers
+	# torchtitan's MLflow logger, for a run that sends its metrics to MLflow (the
+	# engine turns it on from the env, panoengine/train/cli.py); torchtitan leaves
+	# it optional. The cap again, so its opentelemetry-sdk need can't lift torchft's.
+	$(UV_PIP_CMD) mlflow-skinny "opentelemetry-sdk<1.46"
 
 # ------------------------------------------------- RL runtime (PF_RL=1)
 # The decentralized-RL engine needs a stack the training-only env does NOT: vLLM (the

@@ -1,8 +1,11 @@
 """The engine's loader (panoengine.train.cli): the control plane's flag format on
 upstream's recipe configs."""
 import logging
+import sys
+import types
 
 import pytest
+from torchtitan.observability.metrics import MLFlowLogger, WandBLogger
 
 from panoengine.train.cli import EngineConfigLoader, parse_flags, preset_flags, presets
 from panoengine.train.metrics import StdoutJsonLogger
@@ -96,6 +99,25 @@ def test_every_run_prints_pfmetrics_lines(caplog):
     with caplog.at_level(logging.INFO):
         StdoutJsonLogger(StdoutJsonLogger.Config()).log({"loss": 1.5}, step=4)
     assert 'PFMETRICS {"loss": 1.5, "step": 4}' in caplog.text
+
+
+@pytest.mark.parametrize("preset", [
+    BASE, ["--module", "panoengine.train.rl.config_registry", "--config", "rl_heloco_qwen3_0_6b"],
+])
+def test_tracker_env_turns_its_logger_on(monkeypatch, preset):
+    """Pretraining and RL runs alike: the env the control plane sets for a run that
+    asks for a tracker adds that tracker's logger, once."""
+    monkeypatch.setitem(sys.modules, "mlflow", types.ModuleType("mlflow"))  # not in every env
+    monkeypatch.delenv("WANDB_PROJECT", raising=False)
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    plain = EngineConfigLoader().load(preset).metrics.loggers
+    assert [type(c) for c in plain] == [StdoutJsonLogger.Config]
+    monkeypatch.setenv("WANDB_PROJECT", "demo")
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+    tracked = EngineConfigLoader().load(preset).metrics.loggers
+    assert [type(c) for c in tracked] == [
+        StdoutJsonLogger.Config, WandBLogger.Config, MLFlowLogger.Config,
+    ]
 
 
 def test_preset_flags_lists_what_the_loader_takes():

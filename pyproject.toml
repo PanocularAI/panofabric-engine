@@ -54,6 +54,9 @@ train = [
   # import on an otherwise-complete node. Unpinned deliberately: the backend's
   # own 4.57 pin predates the 5.x we run, matched to vLLM.
   "transformers",
+  # torchtitan's MLflow logger, which the engine turns on for a run that sends its
+  # metrics to MLflow (panoengine/train/cli.py); torchtitan leaves it optional.
+  "mlflow-skinny",
   # (No flash-linear-attention: Qwen3.5's GatedDeltaNet kernels come from
   # attn-gym[linear], which torchtitan now declares itself.)
 ]

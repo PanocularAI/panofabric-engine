@@ -719,3 +719,25 @@ def test_an_rl_trainer_rank_loads_again_when_the_ranks_settle_on_another_step(
 
     assert _step_to_load(actor.engine) == 1
 
+
+def test_an_rl_trainer_keeps_saves_only_when_its_controller_says_so(tmp_path, monkeypatch):
+    """The environment alone does nothing: an engine that knows the controller's switch
+    is one that keeps the saves the environment asks for."""
+    from torchtitan.rl.actors.monarch.trainer import TrainerActor
+
+    from panoengine.train.rl.actors import ServingExportTrainer
+
+    for name, value in _env(tmp_path / "bucket" / "run").items():
+        monkeypatch.setenv(name, value)
+
+    def bare(self, *args, **kwargs):
+        self.engine = RLEngine(tmp_path / "ckpt")
+        self._push_model_state_dict_stream = None
+
+    monkeypatch.setattr(TrainerActor, "__init__", bare)
+    kept = []
+    for storage_saves in (False, True):
+        actor = object.__new__(ServingExportTrainer)
+        ServingExportTrainer.__init__(actor, storage_saves=storage_saves)
+        kept.append(actor._save_upload is not None)
+    assert kept == [False, True]

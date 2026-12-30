@@ -623,18 +623,20 @@ def test_trainer_actor_waits_for_its_save_uploads_at_the_end(endpoint):
 
 def test_the_actor_system_spawns_the_strategy_s_trainer(monkeypatch):
     """Upstream spawns its module-global TrainerActor; EngineActorSystem swaps
-    in the strategy's class for exactly that call."""
+    in the strategy's class for exactly that call, and tells it whether to keep
+    its saves on the run's storage destination."""
     upstream = _monarch_system.TrainerActor
     spawned = []
 
     async def base_spawn(self, config, *, dp_degree, **kwargs):
-        spawned.append(_monarch_system.TrainerActor)
+        spawned.append((_monarch_system.TrainerActor, kwargs["storage_saves"]))
 
     monkeypatch.setattr(MonarchActorSystem, "spawn_trainer", base_spawn)
     system = object.__new__(EngineActorSystem)
     system._trainer_actor = HeLoCoPolicyTrainer
+    system._storage_saves = True
     asyncio.run(system.spawn_trainer(None, dp_degree=1))
-    assert spawned == [HeLoCoPolicyTrainer]
+    assert spawned == [(HeLoCoPolicyTrainer, True)]
     assert _monarch_system.TrainerActor is upstream  # scoped swap
 
 

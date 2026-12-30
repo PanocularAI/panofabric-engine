@@ -88,9 +88,10 @@ class ServingExportTrainer(TrainerActor):
     schedule, the step (its policy version), and the controller's prompt stream
     (``resume_state``, which the controller reads back at setup)."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, storage_saves: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
-        self._save_upload = self._keep_saves()
+        # Only when the controller says so (RLTrainer.Config.storage_saves).
+        self._save_upload = self._keep_saves() if storage_saves else None
         # Installed after the saves' keeper, so an export (wrapped around it) never
         # delays a save's upload.
         self._serving_export = install_from_env(self.engine, kwargs.get("hf_assets_path"))

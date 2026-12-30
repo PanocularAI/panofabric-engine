@@ -75,17 +75,21 @@ class EngineActorSystem(MonarchActorSystem):
 
     ``MonarchActorSystem.spawn_trainer`` spawns its module's ``TrainerActor``;
     the strategies need their own subclass (export, DiLoCo and HeLoCo
-    endpoints), so the name is swapped for that one spawn."""
+    endpoints), so the name is swapped for that one spawn. The trainer is told
+    ``storage_saves`` (see ``RLTrainer.Config``)."""
 
-    def __init__(self, config, *, trainer_actor, host_meshes=None):
+    def __init__(self, config, *, trainer_actor, storage_saves=False, host_meshes=None):
         super().__init__(config, host_meshes=host_meshes)
         self._trainer_actor = trainer_actor
+        self._storage_saves = storage_saves
 
     async def spawn_trainer(self, config, *, dp_degree, **kwargs):
         upstream = _monarch_system.TrainerActor
         _monarch_system.TrainerActor = self._trainer_actor
         try:
-            return await super().spawn_trainer(config, dp_degree=dp_degree, **kwargs)
+            return await super().spawn_trainer(
+                config, dp_degree=dp_degree, storage_saves=self._storage_saves, **kwargs
+            )
         finally:
             _monarch_system.TrainerActor = upstream
 
@@ -113,6 +117,12 @@ class RLTrainer(Controller):
         since a preset's optimizer list is no flag-settable field."""
         rewards: RewardLimits = dataclasses.field(default_factory=RewardLimits)
         """Time and memory limits, and the environment, of the run's own reward code."""
+        storage_saves: bool = False
+        """Keep the trainer's saves on the run's storage destination, and start
+        from the newest one there, as the PF_CKPT_* environment says (see
+        panoengine.train.save_upload). Without it the trainer ignores that
+        environment. The control plane sets both, so an engine too old for this
+        refuses the run at its start instead of keeping no saves."""
 
     def __init__(self, config: "RLTrainer.Config"):
         apply_lr(config)
@@ -124,7 +134,9 @@ class RLTrainer(Controller):
 
     async def _build_actor_system(self):
         return EngineActorSystem(
-            self.config.actor_system, trainer_actor=self.trainer_actor
+            self.config.actor_system,
+            trainer_actor=self.trainer_actor,
+            storage_saves=self.config.storage_saves,
         )
 
     def _start_producers_if_local_generation(self) -> None:

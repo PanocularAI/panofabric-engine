@@ -286,26 +286,34 @@ class EngineConfigLoader(ConfigLoader):
         return config
 
 
-# An experiment tracker's logger, and the env that turns it on: the control plane
-# sets it for a run that asks. Each logger reads the rest of its settings (team,
-# experiment, run name, group, tags, credentials) from the env itself.
-_TRACKERS = (
-    ("WANDB_PROJECT", WandBLogger.Config),
-    ("MLFLOW_TRACKING_URI", MLFlowLogger.Config),
-)
+# The experiment trackers a run sends its metrics to, named in PF_METRICS_TRACKERS
+# (comma-separated) by the control plane for a run that asks. Only that variable
+# turns a logger on: WANDB_* and MLFLOW_* variables, which a user's env or a node's
+# profile may already export, carry each logger's settings (team, experiment, run
+# name, group, tags, credentials) and nothing more.
+_TRACKERS_ENV = "PF_METRICS_TRACKERS"
+_TRACKERS = {"wandb": WandBLogger.Config, "mlflow": MLFlowLogger.Config}
+
+
+def _trackers_asked() -> list[type]:
+    names = [n.strip() for n in os.environ.get(_TRACKERS_ENV, "").split(",") if n.strip()]
+    unknown = sorted(set(names) - _TRACKERS.keys())
+    if unknown:
+        raise ValueError(
+            f"{_TRACKERS_ENV} names unknown trackers {unknown}; "
+            f"known: {', '.join(_TRACKERS)}"
+        )
+    return [_TRACKERS[name] for name in names]
 
 
 def _add_metric_loggers(config: Any) -> None:
     """Every run prints its metrics as ``PFMETRICS`` lines, which the control
-    plane reads from stdout, and sends them to each tracker its env turns on.
-    Pretraining and RL configs both carry ``metrics.loggers``."""
+    plane reads from stdout, and sends them to each tracker PF_METRICS_TRACKERS
+    names. Pretraining and RL configs both carry ``metrics.loggers``."""
     loggers = getattr(getattr(config, "metrics", None), "loggers", None)
     if loggers is None:
         return
-    for kind in (
-        StdoutJsonLogger.Config,
-        *(kind for env, kind in _TRACKERS if os.environ.get(env)),
-    ):
+    for kind in (StdoutJsonLogger.Config, *_trackers_asked()):
         if not any(isinstance(c, kind) for c in loggers):
             loggers.append(kind())
 

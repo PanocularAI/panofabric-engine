@@ -54,6 +54,13 @@ def _replies_with_full_copy() -> bool:
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
+def _step_to_load(engine) -> int:
+    """The step of its checkpoint folder torchtitan's load takes (the one it was told,
+    else the newest), or -1 for none: then it loads the starting weights."""
+    step = engine.config.checkpointer.load_step
+    return step if step != -1 else engine.checkpointer._find_load_step()
+
+
 # How long an RL trainer waits at the end for its Hub uploads. The trainer AND every
 # generator still hold their GPUs while it waits, so it is far tighter than a pretrain
 # trainer's UPLOAD_WAIT_S; past it the upload is reported failed and the run ends.
@@ -91,9 +98,13 @@ class ServingExportTrainer(TrainerActor):
     def _keep_saves(self) -> save_upload.SaveUpload | None:
         """Start from the run's newest save on its storage destination (PF_CKPT_RESUME),
         or the one it was told to go on from, when this disk had none (or only an older
-        one) for the load the trainer just did: that load is done again, from the save
-        fetched. Then keep its saves there. Returns their keeper, if any."""
-        if resume.seed_from_env(self.engine) is not None:
+        one) for the load the trainer just did. Every rank settles on the same step
+        (resume.seed_from_env), which may also set aside a newer one this rank loaded:
+        a rank whose load was another step does it again. Then keep its saves there.
+        Returns their keeper, if any."""
+        loaded = _step_to_load(self.engine)
+        resume.seed_from_env(self.engine)
+        if _step_to_load(self.engine) != loaded:
             self.engine.load_checkpoint()
             self._mark_model_state_dict_ready_for_push()
         return save_upload.install_from_env(self.engine)

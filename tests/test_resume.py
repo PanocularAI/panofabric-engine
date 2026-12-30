@@ -669,6 +669,7 @@ class RLEngine(FakeEngine):
         self.checkpointer.exclude_from_loading = []
         self.checkpointer._find_load_step = Checkpointer(folder)._find_load_step
         self.parallelism_context = SimpleNamespace(dp_enabled=False)
+        self.config = SimpleNamespace(checkpointer=SimpleNamespace(load_step=-1))
         self.loads = 0
 
     def load_checkpoint(self):
@@ -698,3 +699,23 @@ def test_a_restarted_rl_trainer_goes_on_from_the_run_s_newest_save(tmp_path, mon
     assert (tmp_path / "again" / "step-2" / ".metadata").is_file()
     on_its_disk, _ = _rl_trainer(tmp_path / "again")  # torchtitan's own load found it there
     assert on_its_disk.engine.loads == 0
+
+
+@pytest.mark.parametrize("dest", ["s3", "file"])
+def test_an_rl_trainer_rank_loads_again_when_the_ranks_settle_on_another_step(
+    tmp_path, monkeypatch, impatient, dest
+):
+    """Optional saves on two machines: this rank loaded its step 2, which the other one
+    lacks. On its own disk the step is set aside; in a shared folder every rank is told
+    step 1. Either way it loads again, so both train on from step 1."""
+    env = {**_env(tmp_path / "bucket" / "run"), **OPTIONAL, "PF_CKPT_DEST": dest}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    _local_steps(tmp_path / "ckpt", 1, 2)
+    _see_different_steps(monkeypatch, [1])
+    actor, _ = _rl_trainer(tmp_path / "ckpt")
+    assert actor.engine.loads == 1
+    from panoengine.train.rl.actors import _step_to_load
+
+    assert _step_to_load(actor.engine) == 1
+

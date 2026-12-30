@@ -654,3 +654,47 @@ def test_without_a_bucket_nodes_start_from_the_newest_step_all_of_them_have(tmp_
     _local_steps(tmp_path / "node0", 3, 5)
     _local_steps(tmp_path / "node1", 3, 4)
     assert _seed_two_nodes(tmp_path) == [[None, 3], [None, 3]]
+
+
+# ------------------------------------------------------------ an RL trainer
+
+
+class RLEngine(FakeEngine):
+    """An RL trainer's engine as its actor sees it: no fault tolerance, and no data
+    loader state (the controller's prompt stream rides each save as ``resume``)."""
+
+    def __init__(self, folder: Path):
+        super().__init__(folder)
+        self.checkpointer.states = {"model": None, "resume": None}
+        self.checkpointer.exclude_from_loading = []
+        self.checkpointer._find_load_step = Checkpointer(folder)._find_load_step
+        self.parallelism_context = SimpleNamespace(dp_enabled=False)
+        self.loads = 0
+
+    def load_checkpoint(self):
+        self.loads += 1
+
+
+def _rl_trainer(folder: Path):
+    """The RL trainer actor right after torchtitan's own load, with its saves kept."""
+    from panoengine.train.rl.actors import ServingExportTrainer
+
+    actor = object.__new__(ServingExportTrainer)
+    actor.engine = RLEngine(folder)
+    actor._push_model_state_dict_stream = None  # a CPU trainer
+    return actor, actor._keep_saves()
+
+
+def test_a_restarted_rl_trainer_goes_on_from_the_run_s_newest_save(tmp_path, monkeypatch):
+    for name, value in _env(tmp_path / "bucket" / "run").items():
+        monkeypatch.setenv(name, value)
+    first, keeper = _rl_trainer(tmp_path / "first")
+    assert first.engine.loads == 0  # nothing to go on from: it trains from its weights
+    first.engine.step(2)
+    keeper.drain()
+
+    again, _ = _rl_trainer(tmp_path / "again")  # a new machine: its disk is empty
+    assert again.engine.loads == 1  # the save it fetched, loaded over the first load
+    assert (tmp_path / "again" / "step-2" / ".metadata").is_file()
+    on_its_disk, _ = _rl_trainer(tmp_path / "again")  # torchtitan's own load found it there
+    assert on_its_disk.engine.loads == 0

@@ -579,6 +579,7 @@ def test_trainer_actor_s_export_endpoints_drive_its_exporter():
     actor = object.__new__(ServingExportTrainer)
     actor.engine = object()
     actor._serving_export = exporter = _Exporter()
+    actor._save_upload = None
 
     async def both():
         await _endpoint(ServingExportTrainer, "finish_export")(actor)
@@ -598,8 +599,25 @@ def test_trainer_actor_s_export_endpoints_drive_its_exporter():
 
 def test_trainer_actor_that_exports_nothing_has_no_exporter():
     actor = object.__new__(ServingExportTrainer)
-    actor._serving_export = None
+    actor._serving_export = actor._save_upload = None
     asyncio.run(_endpoint(ServingExportTrainer, "finish_export")(actor))  # no-op
+
+
+@pytest.mark.parametrize("endpoint", ["finish_export", "stop_export"])
+def test_trainer_actor_waits_for_its_save_uploads_at_the_end(endpoint):
+    """However training ends, its saves still go up, off the actor's event loop."""
+    drained = []
+    actor = object.__new__(ServingExportTrainer)
+    actor._serving_export = None
+    actor._save_upload = SimpleNamespace(drain=lambda: drained.append(threading.get_ident()))
+    args = ("why",) if endpoint == "stop_export" else ()
+
+    async def end():
+        await _endpoint(ServingExportTrainer, endpoint)(actor, *args)
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(end())
+    assert len(drained) == 1 and loop_thread not in drained
 
 
 def test_the_actor_system_spawns_the_strategy_s_trainer(monkeypatch):

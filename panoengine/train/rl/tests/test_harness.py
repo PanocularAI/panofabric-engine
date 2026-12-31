@@ -7,6 +7,7 @@ import asyncio
 import os
 import sys
 import textwrap
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -226,3 +227,69 @@ def test_rewards_that_need_the_rollout_worker_run_there(tmp_path, monkeypatch, c
         worker._process.close()
     warnings = [r.getMessage() for r in caplog.records if "without limits" in r.getMessage()]
     assert len(warnings) == 1 and "ScoredTask.runs takes the episode's runtime" in warnings[0]
+
+
+class _Agent(harness_mod.AgentHarness):
+    """An agent loop that does what its task's prompt says."""
+
+    async def run_agent(self, client, model, messages, data, trace, *, runtime):
+        trace.info["runtime"] = runtime
+        if data.prompt == "spin":
+            while True:
+                pass
+        if data.prompt == "sleep":
+            time.sleep(4)  # a call that blocks in C, without a timeout
+        if data.prompt == "wait":
+            await asyncio.sleep(60)
+        trace.info["done"] = True
+
+
+async def _episode(prompt: str) -> vf.Trace:
+    data = vf.TaskData(idx=0, prompt=prompt)
+    agent = vf.AgentInfo(config=vf.AgentConfig(), name="agent")
+    trace = vf.Trace(task=vf.TraceTask(type="t", data=data), agent=agent)
+    ctx = SimpleNamespace(model="policy")
+    await _Agent(vf.HarnessConfig()).launch(
+        ctx, trace, "the runtime", "http://127.0.0.1:9/v1", "secret", {}, data
+    )
+    return trace
+
+
+@pytest.fixture
+def agent_loop(monkeypatch):
+    monkeypatch.setattr(harness_mod, "_AGENT_LOOP", harness_mod._AgentLoop())
+    monkeypatch.setattr(harness_mod, "_TICK_S", 0.1)
+    monkeypatch.setattr(harness_mod, "BLOCKED_S", 1.0)
+
+
+@pytest.mark.parametrize("prompt", ["spin", "sleep"])
+def test_agent_code_that_holds_its_loop_fails_its_episode_not_the_worker(agent_loop, prompt):
+    async def scenario():
+        beats = 0
+
+        async def beat():  # the rollout worker's own loop
+            nonlocal beats
+            while True:
+                beats += 1
+                await asyncio.sleep(0.1)
+
+        beating = asyncio.create_task(beat())
+        with pytest.raises(vf.HarnessError, match="held its event loop for more than 1 s"):
+            await _episode(prompt)
+        assert beats >= 8
+        beating.cancel()
+        stuck.append(harness_mod._AGENT_LOOP._thread)
+        # The next episode runs on a new loop.
+        trace = await _episode("ok")
+        assert trace.info == {"runtime": "the runtime", "done": True}
+
+    stuck = []
+    asyncio.run(scenario())
+    stuck[0].join(timeout=10)  # a busy loop is interrupted; a sleep ends by itself
+    assert not stuck[0].is_alive()
+
+
+def test_an_episode_that_waits_forever_fails_at_the_engines_limit(agent_loop, monkeypatch):
+    monkeypatch.setattr(harness_mod, "EPISODE_TIMEOUT_S", 1.0)
+    with pytest.raises(vf.HarnessError, match="ran for more than 1 s"):
+        asyncio.run(_episode("wait"))

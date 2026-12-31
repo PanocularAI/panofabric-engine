@@ -24,9 +24,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import ctypes
 import importlib
 import inspect
 import logging
+import threading
+import time
+from collections.abc import Callable, Coroutine
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -54,6 +60,14 @@ from panoengine.train.rl.rewards import changed, entries, note_failure
 logger = logging.getLogger(__name__)
 
 
+#: Seconds an episode's agent loop may run when neither the task nor the run sets a limit.
+EPISODE_TIMEOUT_S = 1800.0
+#: Seconds the agent code may hold its event loop without awaiting before the loop is
+#: given up (see _AgentLoop).
+BLOCKED_S = 60.0
+_TICK_S = 1.0
+
+
 class AgentHarness(vf.Harness[vf.HarnessConfig]):
     """A Verifiers harness that runs your agent loop in-process.
 
@@ -68,6 +82,11 @@ class AgentHarness(vf.Harness[vf.HarnessConfig]):
     ``run_agent`` a ``runtime`` parameter to get it. An agent run puts each such
     command in a box of its own (box.py); a command started any other way runs
     as the job's user, with its files, secrets and network.
+
+    The loop runs on an event loop of its own, in a thread of its own, shared by
+    the worker's episodes. An episode fails after ``EPISODE_TIMEOUT_S`` when
+    neither the task (``TaskData.timeout.agent``) nor the run sets a limit, and
+    all on the loop fail when code holds it for ``BLOCKED_S`` without awaiting.
     """
 
     APPENDS_SYSTEM_PROMPT = True
@@ -99,9 +118,108 @@ class AgentHarness(vf.Harness[vf.HarnessConfig]):
         wanted = inspect.signature(self.run_agent).parameters
         extra = {"runtime": runtime} if "runtime" in wanted else {}
 
-        async with AsyncOpenAI(base_url=endpoint, api_key=secret) as client:
-            await self.run_agent(client, ctx.model, messages, data, trace, **extra)
+        async def episode() -> None:
+            async with AsyncOpenAI(base_url=endpoint, api_key=secret) as client:
+                await self.run_agent(client, ctx.model, messages, data, trace, **extra)
+
+        # Verifiers keeps a limit the task or the run sets; this one is for the others.
+        own_limit = trace.agent.config.timeout.rollout or data.timeout.agent
+        await _AGENT_LOOP.run(episode, None if own_limit else EPISODE_TIMEOUT_S)
         return vf.ProgramResult(exit_code=0, stdout="", stderr="")
+
+
+class _AgentLoop:
+    """The event loop the worker's agent code runs on, in a thread of its own: code that
+    holds it without awaiting (time.sleep, a busy loop, a call without a timeout) stops
+    the episodes on it, not the rollout worker. A loop held for BLOCKED_S is given up:
+    its episodes fail, the code that holds it gets an exception, and the next episodes
+    run on a new loop."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._beat = 0.0
+
+    async def run(self, episode: Callable[[], Coroutine], limit_s: float | None) -> None:
+        """Run ``episode()`` there; fail it after ``limit_s`` (None: no limit of ours)."""
+
+        async def guarded() -> None:
+            with contextlib.suppress(_LoopGivenUp):  # it has failed here already
+                await episode()
+
+        future, loop = self._submit(guarded())
+        done = asyncio.wrap_future(future)
+        deadline = None if limit_s is None else time.monotonic() + limit_s
+        try:
+            while not (await asyncio.wait({done}, timeout=_TICK_S))[0]:
+                if self._given_up(loop):
+                    raise vf.HarnessError(
+                        f"code of the agent loop held its event loop for more than {BLOCKED_S:g} s "
+                        "without awaiting (time.sleep, a busy loop or a call without a timeout), "
+                        "so the episodes on it were stopped"
+                    )
+                if deadline is not None and time.monotonic() > deadline:
+                    raise vf.HarnessError(
+                        f"the agent loop ran for more than {limit_s:g} s, the engine's limit "
+                        "for an episode whose task sets no timeout.agent"
+                    )
+            done.result()
+        finally:
+            future.cancel()  # its task on the agent loop, if it still runs
+
+    def _submit(self, coro: Coroutine) -> tuple[Future, asyncio.AbstractEventLoop]:
+        with self._lock:
+            if self._loop is None:
+                self._loop = asyncio.new_event_loop()
+                self._beat = time.monotonic()
+                self._thread = threading.Thread(
+                    target=self._serve, args=(self._loop,), name="agent-loop", daemon=True
+                )
+                self._thread.start()
+            return asyncio.run_coroutine_threadsafe(coro, self._loop), self._loop
+
+    def _serve(self, loop: asyncio.AbstractEventLoop) -> None:
+        asyncio.set_event_loop(loop)
+        loop.call_soon(self._tick, loop)
+        try:
+            loop.run_forever()
+        finally:
+            loop.close()
+
+    def _tick(self, loop: asyncio.AbstractEventLoop) -> None:
+        if loop is self._loop:
+            self._beat = time.monotonic()
+        elif not asyncio.all_tasks(loop):  # given up, and its episodes ended
+            loop.stop()
+            return
+        loop.call_later(_TICK_S, self._tick, loop)
+
+    def _given_up(self, loop: asyncio.AbstractEventLoop) -> bool:
+        """Whether ``loop`` was given up; gives it up when it is held for too long."""
+        with self._lock:
+            if loop is not self._loop:
+                return True
+            if time.monotonic() - self._beat < BLOCKED_S:
+                return False
+            self._loop = None
+            thread = self._thread
+        logger.warning(
+            "code of the agent loop held its event loop for more than %g s; its episodes "
+            "fail, and the next ones run on a new loop", BLOCKED_S,
+        )
+        # Ends a busy loop in Python; a call that blocks in C gets it when it returns.
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(thread.ident), ctypes.py_object(_LoopGivenUp)
+        )
+        return True
+
+
+class _LoopGivenUp(Exception):
+    """Raised in agent code that held its event loop for too long."""
+
+
+_AGENT_LOOP = _AgentLoop()
 
 
 class ContainedVerifiersWorker(VerifiersRolloutWorker):

@@ -15,6 +15,7 @@ import os
 import shutil
 import signal
 import socket
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,8 @@ logger = logging.getLogger(__name__)
 _ROOT = CACHE_DIR / "runtimes" / "sandbox"
 #: Seconds the proxy waits for a request, or for an allowed host to answer.
 _PROXY_WAIT_S = 30.0
+#: Seconds between two looks for a box that ended, while a command waits for one (_Gate).
+_HELD_S = 0.1
 
 
 class SandboxConfig(CustomRuntimeConfig):
@@ -99,19 +102,30 @@ class SandboxBackend(RuntimeBackend):
             raise SandboxError("the runtime was not started")
         root = self.workdir.parent
         proxy = str(root / "proxy.sock") if self._proxy is not None else None
+        limits = box.limits(self.config.episodes)
         command, start = box.command_line(
             argv, workdir=str(self.workdir), tmp=str(root / "tmp"), hide=_hidden(), proxy=proxy,
             env=box.environment(runtime.process_env(env), proxied=proxy is not None),
-            limits=box.limits(self.config.episodes),
+            limits=limits,
         )
-        return await asyncio.create_subprocess_exec(
-            *command,
-            env=start,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,  # its own process group, which kill() ends
-        )
+        gate = _gate(limits["boxes"], limits["processes"], self.config.episodes)
+        if gate is not None:
+            await gate.enter()
+        pid = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                env=start,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,  # its own process group, which kill() ends
+            )
+            pid = process.pid
+        finally:
+            if gate is not None:
+                gate.started(pid)
+        return process
 
     async def teardown(self) -> None:
         if self._proxy is not None:
@@ -121,6 +135,68 @@ class SandboxBackend(RuntimeBackend):
     def cleanup(self) -> None:
         if self.workdir is not None:
             shutil.rmtree(self.workdir.parent, ignore_errors=True)
+
+
+@functools.cache
+def _gate(boxes: int, processes: int, episodes: int) -> _Gate | None:
+    """What holds back the boxes of this worker's episodes beyond the ``boxes`` that may
+    run at once (box.limits), or None when every episode's box may run. It reads what the
+    job may start at its first box, once the trainer runs, which can leave less than at
+    the start. Says so once."""
+    if boxes >= max(episodes, 1):
+        return None
+    if boxes == 0:
+        raise SandboxError(
+            "this job may now start too few processes for a command's box to get "
+            f"{box.MIN_PROCESSES}, the least a command needs, with half of them kept for the "
+            "trainer. Have fewer episodes in flight, raise the job's process limit (its "
+            "container's pids limit, or its user's ulimit -u), or run the commands without a "
+            "box: set sandbox.mode=none in the run's overrides."
+        )
+    logger.warning(
+        "%d episodes are in flight, but this job may now start processes for only %d boxes "
+        "at once, %d processes each: the commands of the other episodes wait for a box to "
+        "end. Have fewer episodes in flight, or raise the job's process limit",
+        episodes, boxes, processes,
+    )
+    return _Gate(boxes)
+
+
+class _Gate:
+    """Lets ``boxes`` boxes run at once; a command waits for one to end. It looks at the
+    boxes' processes itself, not through an event loop: a box started on an agent loop
+    that was given up (harness._AgentLoop) still frees its place when it ends."""
+
+    def __init__(self, boxes: int) -> None:
+        self.boxes = boxes
+        self._lock = threading.Lock()  # the agent loop runs in a thread of its own
+        self._pids: list[int] = []
+        self._starting = 0
+
+    async def enter(self) -> None:
+        """Wait for a place; then call started() once the box started, or failed to."""
+        while True:
+            with self._lock:
+                self._pids = [pid for pid in self._pids if not _ended(pid)]
+                if len(self._pids) + self._starting < self.boxes:
+                    self._starting += 1
+                    return
+            await asyncio.sleep(_HELD_S)
+
+    def started(self, pid: int | None) -> None:
+        """The box whose place enter() gave started as ``pid``, or None: it did not."""
+        with self._lock:
+            self._starting -= 1
+            if pid is not None:
+                self._pids.append(pid)
+
+
+def _ended(pid: int) -> bool:
+    """Whether this process's child ``pid`` has ended. Its event loop still reaps it."""
+    try:
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True  # reaped already
 
 
 def _hidden() -> list[str]:
@@ -258,14 +334,14 @@ def box_commands(config: Any) -> None:
         )
     episodes = _in_flight(config)
     limits = box.limits(episodes)
-    if limits["processes"] < box.MIN_PROCESSES:
+    if limits["boxes"] < episodes:
         raise box.BoxError(
-            f"With {episodes} episodes in flight, each command's box may start only "
-            f"{limits['processes']} processes, its share of what this job may start; a "
-            f"command needs at least {box.MIN_PROCESSES} (a shell, the program it runs and a "
-            "few helpers or threads). Have fewer episodes in flight, raise the job's process "
-            "limit (its container's pids limit, or its user's ulimit -u), or run the commands "
-            "without a box: set sandbox.mode=none in the run's overrides."
+            f"With {episodes} episodes in flight, this job may start processes for only "
+            f"{limits['boxes']} commands' boxes at once: the boxes share half of what it may "
+            f"start, and a command needs at least {box.MIN_PROCESSES} (a shell, the program it "
+            "runs and a few helpers or threads). Have fewer episodes in flight, raise the job's "
+            "process limit (its container's pids limit, or its user's ulimit -u), or run the "
+            "commands without a box: set sandbox.mode=none in the run's overrides."
         )
     if limits["processes"] < box.PROCESSES:
         logger.info(

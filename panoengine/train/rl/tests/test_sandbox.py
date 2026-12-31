@@ -516,9 +516,11 @@ def test_too_many_episodes_for_the_jobs_processes_fail_at_start(monkeypatch):
     config.async_loop = SimpleNamespace(
         max_rollouts_in_flight=48, validation=SimpleNamespace(steps=0, num_samples_per_prompt=1)
     )
-    with pytest.raises(box.BoxError, match="only 26 processes.*fewer episodes in flight"):
+    with pytest.raises(box.BoxError, match="only 40 commands' boxes.*fewer episodes in flight"):
         sandbox.box_commands(config)
-    # 4096 / 96 - 8 = 34: 4 connections, 26 processes. At 24 in flight, 77: 9 and 59.
+    # A box needs 50 for 32 processes: 4096 / 2 / 50, 40 boxes fit, each with 4096 / 80 - 8
+    # = 43: 5 connections and 33 processes. At 24 in flight, 77: 9 and 59.
+    assert box.limits(48)["boxes"] == 40 and box.limits(48)["processes"] == 33
     config.async_loop.max_rollouts_in_flight = 24
     sandbox.box_commands(config)
     assert box.limits(24)["connections"] == 9 and box.limits(24)["processes"] == 59
@@ -528,10 +530,34 @@ def test_too_many_episodes_for_the_jobs_processes_fail_at_start(monkeypatch):
 def test_a_command_runs_at_the_smallest_share(home, monkeypatch):
     """The box's init counted as one of the command's processes: at a share of one, even
     ``exec python3`` was stopped."""
-    monkeypatch.setattr(box, "_job", lambda: (22, {}))  # 22 / 2 - 8: 1 process, 1 connection
-    assert box.limits(1)["processes"] == 1
+    limits = box.limits
+    monkeypatch.setattr(box, "limits", lambda n: limits(n) | {"processes": 1, "connections": 1})
     result, _ = asyncio.run(_run("exec python3 -c 'print(1)'"))
     assert result.exit_code == 0 and result.stdout == "1\n", result
+
+
+def test_a_command_with_no_box_left_to_fit_fails_plainly(home, monkeypatch):
+    monkeypatch.setattr(box, "_job", lambda: (99, {}))  # 32 processes take 50 of each half
+    with pytest.raises(SandboxError, match="too few processes.*fewer episodes in flight"):
+        asyncio.run(_run("true"))
+
+
+@needs_box
+def test_a_share_that_shrinks_after_start_holds_commands_back(home, monkeypatch, caplog):
+    """The rollout worker reads what the job may start at its first box, once the trainer
+    runs: with 250 processes left and 4 episodes in flight, each box got 19, and a command
+    of 25 processes was stopped. Now 2 boxes run at once with 42 each, the others wait."""
+    monkeypatch.setattr(box, "_job", lambda: (250, {}))
+    command = "for i in $(seq 25); do sleep 1 & done; wait"
+
+    async def four() -> list:
+        return await asyncio.gather(*(_run(command, episodes=4) for _ in range(4)))
+
+    began = time.monotonic()
+    results = asyncio.run(four())
+    assert [result.exit_code for result, _ in results] == [0] * 4, results
+    assert time.monotonic() - began >= 2  # two at a time: two rounds of `sleep 1`
+    assert "2 boxes at once" in caplog.text
 
 
 @needs_box

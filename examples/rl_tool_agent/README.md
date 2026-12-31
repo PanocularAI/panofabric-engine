@@ -154,7 +154,10 @@ its own, made with Linux user namespaces (no root, no Docker):
   `pids.max`, or its user's process limit less what it runs already), at most 1024 per box,
   and its user's file watches and namespaces. A box needs room for at least 32 processes
   (a shell, the program it runs and a few helpers or threads; the kernel counts each thread
-  as a process); where its share is smaller, the run fails at start and says so. Have fewer
+  as a process); where its share is smaller, the run fails at start and says so. The rollout
+  worker reads what the job may start again at its first box, once the trainer runs. If
+  that leaves less, fewer boxes run at once, each with 32 processes or more, and the other
+  episodes' commands wait for one to end; the worker's log says so. Have fewer
   episodes in flight, or raise the job's process limit. Validations that pile up
   (`validation.defer_new_if_not_finished: false`) come on top.
 

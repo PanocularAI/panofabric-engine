@@ -35,6 +35,7 @@ import ctypes
 import errno
 import fcntl
 import functools
+import itertools
 import json
 import logging
 import os
@@ -70,7 +71,8 @@ OPEN_FILES = 4096
 PROCESSES = 1024
 #: Processes a command needs at least, or its box is of no use: a shell, the program it
 #: runs and a few helpers or threads (the kernel counts a thread as a process). A run
-#: whose boxes get a smaller share of what the job may start fails at start.
+#: whose boxes get a smaller share of what the job may start fails at start; should the
+#: share shrink later, fewer boxes run at once (limits).
 MIN_PROCESSES = 32
 #: Connections to the proxy one box may hold at once, at most (see limits). Its init
 #: carries each with two threads, and closes the ones above.
@@ -203,23 +205,33 @@ def environment(env: dict[str, str], *, proxied: bool) -> dict[str, str]:
 
 def limits(episodes: int) -> dict:
     """The limits of one box of a run with ``episodes`` in flight at once. Of what the
-    job's processes count against together, the boxes get half, split between the
-    episodes; the other half stays for the trainer. A box gets no more than PROCESSES
-    processes and CONNECTIONS connections to its proxy, and one connection per 8
-    processes of its share."""
+    job's processes count against together, the boxes get half, split between the boxes
+    that run at once ("boxes"): one per episode, or fewer when one per episode would give
+    a box less than MIN_PROCESSES (0: not even one box gets that many). The other half
+    stays for the trainer. A box gets no more than PROCESSES processes and CONNECTIONS
+    connections to its proxy, and one connection per 8 processes of its share."""
     left, user = _job()
-    parts = 2 * max(episodes, 1)
+    boxes = max(episodes, 1)
     processes, connections = PROCESSES, CONNECTIONS
-    if left is not None:  # the box's own processes, and its proxy's threads, count too
-        share = left // parts - _OWN
-        connections = max(1, min(CONNECTIONS, share // 8))
-        processes = max(1, min(PROCESSES, share - 2 * connections))
+    if left is not None:
+        least = next(part for part in itertools.count(1) if _share(part)[0] >= MIN_PROCESSES)
+        boxes = min(boxes, left // (2 * least))
+        processes, connections = _share(left // (2 * max(boxes, 1)))
+    parts = 2 * max(boxes, 1)
     return {
         "timeout_s": TIMEOUT_S, "cpu_s": CPU_S, "memory_gb": MEMORY_GB,
         "open_files": OPEN_FILES, "disk_free": [DISK_FREE_SHARE, DISK_FREE_GB],
-        "processes": processes, "connections": connections,
+        "processes": processes, "connections": connections, "boxes": boxes,
         "user": {name: most // parts for name, most in user.items()},
     }
+
+
+def _share(part: int) -> tuple[int, int]:
+    """The processes and proxy connections of a box given ``part`` of what the job may
+    start: the box's own processes, and its proxy's two threads a connection, count too."""
+    share = part - _OWN
+    connections = max(1, min(CONNECTIONS, share // 8))
+    return max(1, min(PROCESSES, share - 2 * connections)), connections
 
 
 @functools.cache

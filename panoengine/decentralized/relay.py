@@ -52,6 +52,7 @@ import numpy as np
 import torch
 from aiohttp import web
 
+from panoengine.decentralized.async_diloco import _byte_ranges, hub_connections
 from panoengine.decentralized.wire_format import (
     FORMAT_HEAD,
     WireFormatError,
@@ -604,16 +605,22 @@ class RelayClient:
         timeout_s: float = 30.0,
         stall_timeout_s: float = 120.0,
         site_cache_dir: str | None = None,
+        connections: int | None = None,
     ):
         """``site_cache_dir``: a directory shared with the other fetchers on this
         site (a cluster's shared filesystem). Fetchers then split each version's
         shards between them -- every shard crosses the link to the relay ONCE per
         site -- and read the rest from there (_fetch_shards_via_site). Four
         generators behind one Slurm login node pulled 4 x 18 GB per 9B version
-        through its ~1 Gbps link: ~10 min a version. None: download directly."""
+        through its ~1 Gbps link: ~10 min a version. None: download directly.
+
+        ``connections``: how many requests a direct fetch keeps in flight, over
+        whole shards or byte ranges of them (_fetch_shards); None reads
+        ``$PF_HUB_CONNECTIONS`` (default 1, one shard after another)."""
         if not relay_urls:
             raise ValueError("relay_urls must be non-empty")
         self.relay_urls = list(relay_urls)
+        self._connections = hub_connections() if connections is None else connections
         self._site_cache = Path(site_cache_dir) if site_cache_dir else None
         self._rng = rng or random.Random()
         # A checkpoint transfer is multi-GB, so `total` is the wrong bound: it
@@ -725,22 +732,40 @@ class RelayClient:
 
     async def _fetch_shards(
         self, session: aiohttp.ClientSession, url: str, manifest: CheckpointManifest
-    ) -> list[bytes] | None:
-        shard_bytes: list[bytes] = []
-        total_bytes = 0
+    ) -> list[bytearray] | None:
+        """Every shard of ``manifest``, ``connections`` requests at a time: whole
+        shards, or byte ranges of each when there are fewer shards than
+        connections. The manifest's checksums vouch for the reassembled bytes."""
+        shards = [bytearray(n) for n in manifest.shard_sizes]
+        per_shard = -(-self._connections // max(1, manifest.num_shards))
+        gate = asyncio.Semaphore(self._connections)
+
+        async def fetch(idx: int, start: int, end: int) -> None:
+            whole = (start, end) == (0, len(shards[idx]))
+            headers = None if whole else {"Range": f"bytes={start}-{end - 1}"}
+            async with gate, session.get(
+                f"{url}/shard/{manifest.version}/{idx}", headers=headers
+            ) as resp:
+                if resp.status != (200 if whole else 206):
+                    raise aiohttp.ClientResponseError(
+                        resp.request_info, resp.history, status=resp.status)
+                data = await resp.read()
+            if len(data) != end - start:
+                raise aiohttp.ClientPayloadError(
+                    f"shard {idx}: {len(data)} of {end - start} bytes")
+            shards[idx][start:end] = data
+
         t0 = time.monotonic()
         try:
-            for idx in range(manifest.num_shards):
-                async with session.get(f"{url}/shard/{manifest.version}/{idx}") as resp:
-                    if resp.status != 200:
-                        self._record_failure(url)
-                        return None
-                    data = await resp.read()
-                total_bytes += len(data)
-                shard_bytes.append(data)
+            await asyncio.gather(*(
+                fetch(idx, start, end)
+                for idx, size in enumerate(manifest.shard_sizes)
+                for start, end in _byte_ranges(size, per_shard)
+            ))
         except (aiohttp.ClientError, asyncio.TimeoutError):
             self._record_failure(url)
             return None
+        total_bytes = sum(manifest.shard_sizes)
         dt = time.monotonic() - t0
         self._record_success(url, total_bytes, dt)
         logger.info(
@@ -748,7 +773,7 @@ class RelayClient:
             manifest.version, url, manifest.num_shards, total_bytes / 1e9, dt,
             total_bytes / 1e6 / max(dt, 1e-9),
         )
-        return shard_bytes
+        return shards
 
     # ----------------------------------------------------------------- #
     # Site cache: split each version's shards across a site's fetchers.

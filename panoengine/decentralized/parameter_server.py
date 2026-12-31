@@ -54,6 +54,7 @@ from panoengine.decentralized.async_diloco import (
     AsyncDiLoCo,
     AsyncDiLoCoServer,
     DelayedNesterovOptimizer,
+    hub_connections,
 )
 from panoengine.decentralized.heloco import HeLoCoOptimizer, HeLoCoServer
 
@@ -422,6 +423,8 @@ class HeLoCoRLClient(AsyncDiLoCo):
             server's ``grace_period`` and any stall the server can hit
             mid-body; see ``AsyncDiLoCoServer.request_timeout``. Nothing in
             the RL path overrides this, so the default is the live value.
+        connections: Parallel connections per exchange (AsyncDiLoCo's);
+            ``None`` reads ``$PF_HUB_CONNECTIONS``.
     """
 
     def __init__(
@@ -438,6 +441,7 @@ class HeLoCoRLClient(AsyncDiLoCo):
         num_fragments: int = 1,
         busy_retries: int = 10,
         wire_bf16: bool = True,
+        connections: int | None = None,
     ) -> None:
         # Intentionally do NOT call super().__init__: it requires an nn.Module
         # and an inner optimizer, neither of which exists here. The parent
@@ -453,6 +457,8 @@ class HeLoCoRLClient(AsyncDiLoCo):
         # negotiated per response, default on. See async_diloco.py.
         self._wire_bf16 = wire_bf16
         self._server_bf16 = False
+        # Parallel connections per exchange, as AsyncDiLoCo (None: the env's).
+        self._connections = hub_connections() if connections is None else connections
         # Delta-download state, mirroring AsyncDiLoCo (same _session_roundtrip).
         self._have_baseline = False
         self._delta_refresh_every = 8

@@ -13,8 +13,11 @@ after every window of inner steps and pull updated global parameters back.
 Reference: https://arxiv.org/pdf/2401.09135
 """
 
+import contextlib
 import dataclasses
 from collections import OrderedDict
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 
 import json
 import logging
@@ -372,6 +375,77 @@ class _GraceBatch:
     pool_speed: float = 0.0                     # DyLU pool speed after step
 
 
+def hub_connections(env: Mapping[str, str] = os.environ) -> int:
+    """``$PF_HUB_CONNECTIONS``: how many parallel connections each transfer to the
+    hub (parameter-server push and pull, relay fetch) opens. One flow over a long
+    path often carries a fraction of what the path can; the control plane sets it
+    per island from the measured link to the hub. 1 when unset."""
+    return max(1, int(env.get("PF_HUB_CONNECTIONS") or 1))
+
+
+def _byte_ranges(nbytes: int, parts: int) -> List[Tuple[int, int]]:
+    """``[start, end)`` of ``parts`` contiguous, near-equal ranges covering
+    ``nbytes`` (fewer when there are fewer bytes than parts)."""
+    parts = max(1, min(parts, nbytes))
+    bounds = [nbytes * i // parts for i in range(parts + 1)]
+    return list(zip(bounds[:-1], bounds[1:]))
+
+
+def _in_parallel(fn: Callable[[int, int], None], ranges: List[Tuple[int, int]]) -> None:
+    """``fn(start, end)`` for every range, one thread each; re-raises the first
+    failure."""
+    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+        for future in [pool.submit(fn, a, b) for a, b in ranges]:
+            future.result()
+
+
+class _BufferReader:
+    """A body held in memory, read the way the wire code reads a socket
+    (``readline``, ``readinto``): a staged request on the server, a staged
+    response on the client."""
+
+    def __init__(self, buf: bytearray) -> None:
+        self._buf = buf
+        self._view = memoryview(buf)
+        self._pos = 0
+
+    def readline(self, limit: int = -1) -> bytes:
+        end = len(self._buf) if limit < 0 else min(len(self._buf), self._pos + limit)
+        newline = self._buf.find(b"\n", self._pos, end)
+        stop = end if newline < 0 else newline + 1
+        line = bytes(self._view[self._pos : stop])
+        self._pos = stop
+        return line
+
+    def readinto(self, view: memoryview) -> int:
+        n = min(view.nbytes, len(self._buf) - self._pos)
+        view[:n] = self._view[self._pos : self._pos + n]
+        self._pos += n
+        return n
+
+
+@dataclasses.dataclass
+class _Staged:
+    """One side of a staged exchange: a request body its ranged uploads fill, or
+    a response its ranged downloads read. ``parts`` together are the bytes."""
+    parts: List[Any]                            # bytearray / memoryview / bytes
+    size: int
+    moved: int = 0                              # bytes uploaded / downloaded so far
+    touched: float = dataclasses.field(default_factory=time.monotonic)
+
+
+def _slices(parts: List[Any], start: int, end: int) -> List[memoryview]:
+    """The bytes ``[start, end)`` of ``parts`` laid end to end, as views."""
+    out = []
+    for part in parts:
+        view = memoryview(part)
+        if start < view.nbytes and end > 0:
+            out.append(view[max(start, 0) : min(end, view.nbytes)])
+        start -= view.nbytes
+        end -= view.nbytes
+    return out
+
+
 class AsyncDiLoCoServer:
     """
     Central parameter server for AsyncDiLoCo.
@@ -424,6 +498,20 @@ class AsyncDiLoCoServer:
         ``should_quantize``).
         Failures are plain HTTP errors (500 processing / 503 at capacity),
         so a broken sync fails fast instead of wedging the worker.
+
+    **Staged exchange** (a client with ``connections`` > 1): the same request
+    and response bytes, each split over several connections, because one flow
+    over a long path often carries a fraction of what the path can.
+      - ``PUT /sync?session=S&offset=O&total=N``, in parallel: bytes
+        ``[O, O + Content-Length)`` of the request body above (``N`` bytes in
+        all), kept in memory under ``S``.
+      - ``POST /sync?session=S`` with no body, once every byte is up: handled
+        exactly as above, but answered with one JSON line ``{"staged": M}``;
+        the response (``M`` bytes) is kept under ``S``.
+      - ``GET /sync?session=S&offset=O&length=L``, in parallel: those bytes of
+        the response. The last one frees it.
+    A 503 on the POST keeps the uploaded body for the retry. A session idle
+    for ``request_timeout`` is dropped.
 
     **Security**: HTTP here is unauthenticated plaintext. Run on a trusted,
     isolated network (VPC / WireGuard or similar); anyone who can reach the
@@ -605,6 +693,21 @@ class AsyncDiLoCoServer:
         self._advertise_host: str = _resolve_advertise_host(advertise_host)
         self._session_slots = threading.BoundedSemaphore(max_sessions)
         self._shutdown_event = threading.Event()
+        # Staged exchanges by session (see the class docstring): request bodies
+        # being uploaded, and responses being downloaded. An uploaded body is
+        # wire-sized (bf16: half the fp32 model) and held until its POST is
+        # served, outside the session slots. shortcut: a body per worker that
+        # is mid-push is not counted against max_sessions; count it if a
+        # staged hub ever runs short of memory.
+        self._uploads: Dict[str, _Staged] = {}
+        self._replies: Dict[str, _Staged] = {}
+        self._staged_lock = threading.Lock()
+        self._staged_idle_s = request_timeout
+        # The largest request body a push can have: fp32 payload plus one int8
+        # scale per parameter, behind its header line.
+        self._max_body = (
+            _MAX_HEADER_BYTES + 4 * self._total_numel + 4 * len(self._param_numels)
+        )
         # Streaming request path (grace_period == 0 only): pushes are read
         # chunk-by-chunk into ONE persistent, lazily-allocated buffer set instead
         # of fresh whole-model allocations per push. The buffers are shared, so
@@ -625,9 +728,11 @@ class AsyncDiLoCoServer:
             timeout = request_timeout
 
             def do_POST(self) -> None:
-                if urlparse(self.path).path != "/sync":
+                parsed = urlparse(self.path)
+                if parsed.path != "/sync":
                     self._respond(400, b"unknown path")
                     return
+                session = parse_qs(parsed.query).get("session", [None])[0]
                 if not server_ref._session_slots.acquire(blocking=False):
                     self.send_response(503)
                     self.send_header("Retry-After", "1")
@@ -635,8 +740,13 @@ class AsyncDiLoCoServer:
                     self.end_headers()
                     return
                 try:
+                    # A staged session's body was uploaded already (do_PUT).
+                    body: BinaryIO = (
+                        self.rfile if session is None
+                        else server_ref._staged_body(session)
+                    )
                     header = json.loads(
-                        self.rfile.readline(_MAX_HEADER_BYTES)
+                        body.readline(_MAX_HEADER_BYTES)
                     )
                     is_full_sync = bool(header["flag"])
                     flat_grads: Optional[torch.Tensor] = None
@@ -691,25 +801,25 @@ class AsyncDiLoCoServer:
                         elif wire_dtype == "int8":
                             scales = _bytes_to_tensor(
                                 _read_exact(
-                                    self.rfile,
+                                    body,
                                     len(server_ref._param_numels) * 4,
                                 ),
                                 torch.float32,
                             )
                             q = _bytes_to_tensor(
-                                _read_exact(self.rfile, numel), torch.int8
+                                _read_exact(body, numel), torch.int8
                             )
                             flat_grads = _dequantize_int8(
                                 q, scales, server_ref._param_numels
                             )
                         elif wire_dtype == "bfloat16":
                             flat_grads = _bytes_to_tensor(
-                                _read_exact(self.rfile, numel * 2),
+                                _read_exact(body, numel * 2),
                                 torch.bfloat16,
                             ).to(torch.float32)
                         elif wire_dtype == "float32":
                             flat_grads = _bytes_to_tensor(
-                                _read_exact(self.rfile, numel * 4),
+                                _read_exact(body, numel * 4),
                                 torch.float32,
                             )
                         else:
@@ -724,7 +834,7 @@ class AsyncDiLoCoServer:
                         # copy, so a slow reader can't stall the next apply.
                         with server_ref._stream_lock:
                             stream_bufs = server_ref._stream_body_into_bufs(
-                                self.rfile, wire_dtype, fragment
+                                body, wire_dtype, fragment
                             )
                             resp, snapshot_flat = server_ref._handle_sync(
                                 is_full_sync=is_full_sync,
@@ -810,6 +920,12 @@ class AsyncDiLoCoServer:
                             while len(server_ref._served) > server_ref._served_max:
                                 server_ref._served.popitem(last=False)
                     head = (json.dumps(resp) + "\n").encode()
+                    if session is not None:
+                        size = server_ref._stage_reply(session, head, payload)
+                        self._respond(
+                            200, (json.dumps({"staged": size}) + "\n").encode()
+                        )
+                        return
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
                     self.send_header(
@@ -822,6 +938,8 @@ class AsyncDiLoCoServer:
                     # Fail the sync fast with a plain HTTP error: the worker
                     # drops the push and resyncs instead of wedging.
                     logger.exception("sync session failed")
+                    if session is not None:
+                        server_ref._drop_staged(session)
                     try:
                         self._respond(
                             500, f"{type(exc).__name__}: {exc}".encode()
@@ -831,9 +949,51 @@ class AsyncDiLoCoServer:
                 finally:
                     server_ref._session_slots.release()
 
+            def do_PUT(self) -> None:
+                """One byte range of a staged request body."""
+                parsed = urlparse(self.path)
+                if parsed.path != "/sync":
+                    self._respond(400, b"unknown path")
+                    return
+                try:
+                    query = parse_qs(parsed.query)
+                    session = query["session"][0]
+                    offset = int(query["offset"][0])
+                    nbytes = int(self.headers.get("Content-Length", 0))
+                    view = server_ref._stage_range(
+                        session, offset, nbytes, int(query["total"][0])
+                    )
+                    _read_exact_into(self.rfile, view)
+                    server_ref._staged_moved(server_ref._uploads, session, nbytes)
+                    self._respond(200, b"ok")
+                except Exception as exc:
+                    logger.exception("staged upload failed")
+                    try:
+                        self._respond(400, f"{type(exc).__name__}: {exc}".encode())
+                    except Exception:
+                        pass  # peer already gone
+
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
-                if parsed.path == "/heartbeat":
+                if parsed.path == "/sync":
+                    # One byte range of a staged response.
+                    query = parse_qs(parsed.query)
+                    session = query.get("session", [""])[0]
+                    try:
+                        offset = int(query["offset"][0])
+                        length = int(query["length"][0])
+                        views = server_ref._reply_range(session, offset, length)
+                    except (KeyError, ValueError) as exc:
+                        self._respond(400, f"{type(exc).__name__}: {exc}".encode())
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(length))
+                    self.end_headers()
+                    for view in views:
+                        self.wfile.write(view)
+                    server_ref._staged_moved(server_ref._replies, session, length)
+                elif parsed.path == "/heartbeat":
                     wids = parse_qs(parsed.query).get("worker_id", [])
                     if not wids:
                         self._respond(400, b"missing worker_id")
@@ -893,6 +1053,82 @@ class AsyncDiLoCoServer:
         threading.Thread(
             target=self._run_heartbeat_monitor, daemon=True
         ).start()
+
+    # ------------------------------------------------------------------ #
+    # Staged exchanges (see the class docstring).
+    # ------------------------------------------------------------------ #
+
+    def _drop_idle_locked(self) -> None:
+        cutoff = time.monotonic() - self._staged_idle_s
+        for table in (self._uploads, self._replies):
+            for session in [s for s, st in table.items() if st.touched < cutoff]:
+                del table[session]
+
+    def _stage_range(
+        self, session: str, offset: int, nbytes: int, total: int
+    ) -> memoryview:
+        """Where one uploaded range of ``session``'s request body lands; its
+        first range allocates the body."""
+        if not 0 < total <= self._max_body:
+            raise ValueError(f"a staged body of {total} bytes (at most {self._max_body})")
+        if offset < 0 or nbytes < 0 or offset + nbytes > total:
+            raise ValueError(f"bytes {offset}+{nbytes} of a {total}-byte body")
+        with self._staged_lock:
+            self._drop_idle_locked()
+            staged = self._uploads.get(session)
+            if staged is None:
+                staged = self._uploads[session] = _Staged([bytearray(total)], total)
+            elif staged.size != total:
+                raise ValueError(f"session {session} is {staged.size} bytes, not {total}")
+            staged.touched = time.monotonic()
+        return memoryview(staged.parts[0])[offset : offset + nbytes]
+
+    def _staged_moved(
+        self, table: Dict[str, _Staged], session: str, nbytes: int
+    ) -> None:
+        """Count bytes that landed (an upload) or went out (a download); a
+        response is freed once all of it went out."""
+        with self._staged_lock:
+            staged = table.get(session)
+            if staged is None:
+                return
+            staged.moved += nbytes
+            staged.touched = time.monotonic()
+            if table is self._replies and staged.moved >= staged.size:
+                del table[session]
+
+    def _staged_body(self, session: str) -> _BufferReader:
+        """``session``'s uploaded request body, which must be complete."""
+        with self._staged_lock:
+            staged = self._uploads.get(session)
+            if staged is None or staged.moved != staged.size:
+                got = 0 if staged is None else staged.moved
+                raise ValueError(f"session {session}: {got} bytes of its body uploaded")
+        return _BufferReader(staged.parts[0])
+
+    def _stage_reply(self, session: str, head: bytes, payload: memoryview) -> int:
+        """Keep ``session``'s response for its ranged downloads (and let its
+        request body go); returns its size."""
+        staged = _Staged([head, payload], len(head) + payload.nbytes)
+        with self._staged_lock:
+            self._uploads.pop(session, None)
+            self._replies[session] = staged
+        return staged.size
+
+    def _reply_range(self, session: str, offset: int, length: int) -> List[memoryview]:
+        with self._staged_lock:
+            staged = self._replies.get(session)
+            if staged is None:
+                raise KeyError(f"no staged response for session {session}")
+            if offset < 0 or length < 0 or offset + length > staged.size:
+                raise ValueError(f"bytes {offset}+{length} of a {staged.size}-byte response")
+            staged.touched = time.monotonic()
+        return _slices(staged.parts, offset, offset + length)
+
+    def _drop_staged(self, session: str) -> None:
+        with self._staged_lock:
+            self._uploads.pop(session, None)
+            self._replies.pop(session, None)
 
     def _port(self) -> int:
         return self._server.socket.getsockname()[1]
@@ -1528,6 +1764,7 @@ class AsyncDiLoCo:
         replica_pg: Optional[dist.ProcessGroup] = None,
         num_fragments: int = 1,
         wire_bf16: Optional[bool] = None,
+        connections: Optional[int] = None,
     ) -> None:
         """
         Args:
@@ -1592,6 +1829,9 @@ class AsyncDiLoCo:
                 must construct and drive this object in lockstep (same
                 ``sync_every``, same step cadence). ``None`` (default) is the
                 single-process behavior, byte-for-byte.
+            connections: How many parallel connections each exchange with the
+                server opens (its staged exchange); ``None`` reads
+                ``$PF_HUB_CONNECTIONS`` (default 1, one plain request).
             num_fragments: Fragment-wise sync with communication overlap
                 (Decoupled DiLoCo, arXiv 2604.21428). ``sync_every`` stays the
                 FULL cycle: the model is split into this many contiguous,
@@ -1637,6 +1877,7 @@ class AsyncDiLoCo:
                 "0", "false", "off")
         self._wire_bf16 = wire_bf16
         self._server_bf16 = False
+        self._connections = hub_connections() if connections is None else connections
         # Delta downloads ride the same knob as bf16 (wire_bf16=False means a
         # bitwise-fp32 wire, full stop). _have_baseline flips once
         # _global_params holds a WHOLE adopted model; the refresh counter
@@ -2613,6 +2854,11 @@ class AsyncDiLoCo:
                 body = _tensor_to_bytes(flat_grads)
 
         payload = (json.dumps(header) + "\n").encode() + body
+        # Several connections: the body goes up in parallel ranges first, once,
+        # and is not re-sent by a 503 retry. Its time counts in every attempt.
+        stage_t0 = time.monotonic()
+        session = self._stage_upload(payload)
+        staged_s = time.monotonic() - stage_t0
 
         # 503 means "all session slots busy, come back" (the server's
         # max_sessions semaphore), NOT a failure: WAIT AND RETRY THE SAME PUSH.
@@ -2622,20 +2868,12 @@ class AsyncDiLoCo:
         # for a central PS) into silent training loss, so the cap is only safe
         # with this retry. Every other error still propagates untouched.
         for attempt in range(self._busy_retries + 1):
-            request = urllib.request.Request(
-                self._server_address,
-                data=payload,
-                headers={"Content-Type": "application/octet-stream"},
-                method="POST",
-            )
             # Times the BLOCKING round trip: upload, server-side outer step, and
             # the download the worker then adopts. With num_fragments=1 this is
             # exactly the training stall at a boundary.
-            _comm_t0 = time.monotonic()
+            _comm_t0 = time.monotonic() - staged_s
             try:
-                with urllib.request.urlopen(
-                    request, timeout=self._sync_timeout
-                ) as resp:
+                with self._sync_response(payload, session) as resp:
                     resp_header = json.loads(resp.readline(_MAX_HEADER_BYTES))
                     numel = int(resp_header["numel"])
                     if numel != expected_numel:
@@ -2714,6 +2952,60 @@ class AsyncDiLoCo:
             int(resp_header["revision"]),
             bool(resp_header["applied"]),
         )
+
+    def _stage_upload(self, payload: bytes) -> Optional[str]:
+        """Upload ``payload`` in ``connections`` parallel byte ranges ahead of
+        its ``POST /sync`` (see AsyncDiLoCoServer's staged exchange); the
+        session naming it, or None with one connection."""
+        if self._connections <= 1:
+            return None
+        session = uuid.uuid4().hex
+        view = memoryview(payload)
+
+        def put(start: int, end: int) -> None:
+            request = urllib.request.Request(
+                f"{self._server_address}?session={session}"
+                f"&offset={start}&total={len(payload)}",
+                data=view[start:end],
+                headers={"Content-Type": "application/octet-stream"},
+                method="PUT",
+            )
+            with urllib.request.urlopen(request, timeout=self._sync_timeout) as resp:
+                resp.read()
+
+        _in_parallel(put, _byte_ranges(len(payload), self._connections))
+        return session
+
+    @contextlib.contextmanager
+    def _sync_response(
+        self, payload: bytes, session: Optional[str]
+    ) -> Iterator[BinaryIO]:
+        """The response of one ``POST /sync``: read off its connection, or for a
+        staged ``session`` downloaded in parallel ranges and read from memory.
+        Raises HTTPError as urlopen does (a 503 included)."""
+        request = urllib.request.Request(
+            self._server_address if session is None
+            else f"{self._server_address}?session={session}",
+            data=payload if session is None else b"",
+            headers={"Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self._sync_timeout) as resp:
+            if session is None:
+                yield resp
+                return
+            size = int(json.loads(resp.readline(_MAX_HEADER_BYTES))["staged"])
+        buf = bytearray(size)
+        view = memoryview(buf)
+
+        def get(start: int, end: int) -> None:
+            url = (f"{self._server_address}?session={session}"
+                   f"&offset={start}&length={end - start}")
+            with urllib.request.urlopen(url, timeout=self._sync_timeout) as part:
+                _read_exact_into(part, view[start:end])
+
+        _in_parallel(get, _byte_ranges(size, self._connections))
+        yield _BufferReader(buf)
 
     def _baseline_flat(self) -> torch.Tensor:
         """This worker's adopted baseline as one flat fp32 tensor, in the

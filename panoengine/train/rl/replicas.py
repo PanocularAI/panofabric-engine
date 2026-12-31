@@ -609,17 +609,17 @@ class AsyncInferenceReplica(PureLearnerReplica):
                 continue
             self._latest_published = max(self._latest_published, r["version"])
             self._window_published += 1
-            if "base" in r:
-                logger.info(
-                    "[replica %d] relay: published v%d as a patch on v%d (%d shards, "
-                    "%.3f of %.2f GB, %.2f%% of values changed, in %.1fs)",
-                    rid, r["version"], r["base"], r["num_shards"], r["bytes"] / 1e9,
-                    r["full_bytes"] / 1e9, 100 * r["changed"], r["seconds"],
-                )
+            patch = "" if "base" not in r else (
+                f"a patch on v{r['base']} of {r['patch_bytes'] / 1e9:.3f} of "
+                f"{r['full_bytes'] / 1e9:.2f} GB, {100 * r['changed']:.2f}% of values changed")
+            if r.get("kind") == "patch":
+                logger.info("[replica %d] relay: published v%d as %s (%d shards in %.1fs)",
+                            rid, r["version"], patch, r["num_shards"], r["seconds"])
                 continue
             logger.info(
-                "[replica %d] relay: published v%d (%d shards, %.2f GB in %.1fs)",
+                "[replica %d] relay: published v%d (%d shards, %.2f GB in %.1fs)%s",
                 rid, r["version"], r["num_shards"], r["bytes"] / 1e9, r["seconds"],
+                f", with {patch}" if patch else "",
             )
         return reports
 

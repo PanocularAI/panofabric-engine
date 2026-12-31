@@ -6,6 +6,7 @@
 # relays from before patches keep working on full copies.
 
 import asyncio
+import dataclasses
 
 import aiohttp
 import pytest
@@ -58,7 +59,7 @@ async def _publish(pub, version, state, urls, full_copy_every=3, num_shards=2):
     await asyncio.to_thread(pub.join)
     [report] = pub.take_reports()
     assert "error" not in report, report
-    return PATCH if "base" in report else FULL
+    return report["kind"]
 
 
 def _assert_is(got, want):
@@ -70,30 +71,37 @@ def _assert_is(got, want):
     assert checksums[0] == checksums[1]
 
 
-def _versions_fetched(relay, monkeypatch):
-    """The versions whose shards the relay serves, in order."""
-    served = []
+def _shards_served(relay, monkeypatch):
+    """The (version, shard) pairs the relay serves."""
+    served = set()
     real = relay.shard_path
 
     def recording(version, idx):
-        if not served or served[-1] != version:
-            served.append(version)
+        served.add((version, idx))
         return real(version, idx)
 
     monkeypatch.setattr(relay, "shard_path", recording)
     return served
 
 
+def _full(v):
+    return {(v, 0), (v, 1)}  # also a pure patch's two shards
+
+
+def _patch_of_full(v):
+    return {(v, 2), (v, 3)}  # the patch that follows a full copy's two shards
+
+
 def test_fetchers_that_keep_up_skip_or_start_late_assemble_every_version(monkeypatch):
-    """F P P F P P F P with a full copy every 3 versions. A fetcher that keeps up
-    downloads one patch per version; one that skips applies the patches since
-    the version it holds, or starts again from the newest full copy when that
-    is nearer; one that starts late takes that full copy and the patches after
-    it. A caller emptying the dict it got (as the worker does) changes nothing."""
+    """F P P F P P F P with a full copy every 3 versions, each with the patch
+    alongside. A fetcher that keeps up downloads only patches, one that skips
+    applies the patches since the version it holds, and one that starts late
+    takes the newest full copy and the patches after it. A caller emptying
+    the dict it got (as the worker does) changes nothing."""
 
     async def scenario():
         relay, server, url = await _start_relay(retain_last=2)
-        served = _versions_fetched(relay, monkeypatch)
+        served = _shards_served(relay, monkeypatch)
         versions = _versions(8)
         pub, kinds = BackgroundPublisher(), []
         clients = {"every": RelayClient([url]), "skipper": RelayClient([url]),
@@ -113,7 +121,7 @@ def test_fetchers_that_keep_up_skip_or_start_late_assemble_every_version(monkeyp
                     _assert_is(got, state)
                     got.clear()
                     held[name] = v
-                    downloads.append((name, v, list(served)))
+                    downloads.append((name, v, set(served)))
         finally:
             await server.close()
         return kinds, downloads
@@ -121,11 +129,43 @@ def test_fetchers_that_keep_up_skip_or_start_late_assemble_every_version(monkeyp
     kinds, downloads = asyncio.run(scenario())
     assert kinds == [FULL, PATCH, PATCH, FULL, PATCH, PATCH, FULL, PATCH]
     every = [served for name, _, served in downloads if name == "every"]
-    assert every == [[v] for v in range(1, 9)]
+    assert every == [_full(1), _full(2), _full(3), _patch_of_full(4), _full(5), _full(6),
+                     _patch_of_full(7), _full(8)]
     assert [(v, s) for name, v, s in downloads if name == "skipper"] == [
-        (1, [1]), (3, [2, 3]), (6, [4, 5, 6]), (8, [7, 8])]
+        (1, _full(1)), (3, _full(2) | _full(3)),
+        (6, _patch_of_full(4) | _full(5) | _full(6)), (8, _patch_of_full(7) | _full(8))]
     assert [(v, s) for name, v, s in downloads if name == "late"] == [
-        (6, [4, 5, 6]), (7, [7]), (8, [8])]
+        (6, _full(4) | _full(5) | _full(6)), (7, _patch_of_full(7)), (8, _full(8))]
+
+
+def test_a_fetcher_far_behind_takes_a_full_copy_when_that_costs_less(monkeypatch):
+    """Patches that change ~40% of the values each: from v1 to v5, four of them
+    cost more than the full copy v4 and the patch v5."""
+    gen = torch.Generator().manual_seed(0)
+    versions = [{"w": torch.randn(4096, generator=gen).bfloat16()}]
+    for _ in range(4):
+        w = versions[-1]["w"].clone()
+        w[torch.rand(4096, generator=gen) < 0.4] += 1
+        versions.append({"w": w})
+
+    async def scenario():
+        relay, server, url = await _start_relay()
+        served = _shards_served(relay, monkeypatch)
+        pub, client, kinds = BackgroundPublisher(), RelayClient([url]), []
+        try:
+            for v, state in enumerate(versions, 1):
+                kinds.append(await _publish(pub, v, state, [url]))
+                if v == 1:
+                    await client.fetch_latest()
+            served.clear()
+            version, got = await client.fetch_latest(min_version=1)
+        finally:
+            await server.close()
+        assert kinds == [FULL, PATCH, PATCH, FULL, PATCH] and version == 5
+        _assert_is(got, versions[-1])
+        assert served == _full(4) | _full(5)
+
+    asyncio.run(scenario())
 
 
 def test_a_site_cache_shares_patches_too(tmp_path, monkeypatch):
@@ -224,25 +264,32 @@ def test_a_relay_takes_only_the_format_its_manifest_names():
     full = shard_state_dict(versions[0], 1)
     patch = shard_patch(weight_patch.diff(versions[0], versions[1]), 1)
 
+    with_patch = dataclasses.replace(build_manifest(3, full), patch=build_manifest(
+        3, patch, base=2, digest="d", first_shard=1))
+
     async def scenario():
         relay, server, url = await _start_relay()
         statuses = []
         try:
             async with aiohttp.ClientSession() as session:
-                for version, manifest, shard in (
-                    (1, build_manifest(1, full), patch[0]),
-                    (2, build_manifest(2, patch, base=1, digest="d"), full[0]),
+                for version, manifest, idx, shard in (
+                    (1, build_manifest(1, full), 0, patch[0]),
+                    (2, build_manifest(2, patch, base=1, digest="d"), 0, full[0]),
+                    (3, with_patch, 1, full[0]),
+                    (3, with_patch, 0, full[0]),
+                    (3, with_patch, 1, patch[0]),
                 ):
                     await session.post(f"{url}/publish/{version}/manifest",
                                        json=manifest.to_json())
-                    async with session.post(f"{url}/publish/{version}/shard/0",
+                    async with session.post(f"{url}/publish/{version}/shard/{idx}",
                                             data=bytes(shard)) as resp:
                         statuses.append(resp.status)
         finally:
             await server.close()
-        return statuses
+        return statuses, relay.complete_manifest(3)
 
-    assert asyncio.run(scenario()) == [415, 415]
+    statuses, complete = asyncio.run(scenario())
+    assert statuses == [415, 415, 415, 204, 204] and complete == with_patch
 
 
 def test_the_relay_keeps_every_version_a_patch_needs(monkeypatch):

@@ -1009,16 +1009,19 @@ class AsyncDiLoCoServer:
                 except (KeyError, ValueError) as exc:
                     self._respond(400, f"{type(exc).__name__}: {exc}".encode())
                     return
-                moved = 0
                 try:
                     _read_exact_into(self.rfile, view)
-                    moved = nbytes
-                    self._respond(200, b"ok")
                 except Exception:
                     logger.exception("staged upload failed")  # peer gone mid-body
-                finally:
-                    if nbytes:  # an empty request (the opening one) claims no range
-                        server_ref._staged_moved(server_ref._uploads, session, moved)
+                    if nbytes:
+                        server_ref._staged_moved(server_ref._uploads, session, 0)
+                    return
+                # Counted before the 200: the client posts as soon as its last
+                # range is answered. An empty request (the opening one) claims
+                # no range.
+                if nbytes:
+                    server_ref._staged_moved(server_ref._uploads, session, nbytes)
+                self._respond(200, b"ok")
 
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
@@ -2958,6 +2961,9 @@ class AsyncDiLoCo:
             _comm_t0 = time.monotonic() - staged_s
             try:
                 if session and post_body and _parts(len(post_body), self._connections) > 1:
+                    # A fresh session per upload attempt: a retried one would
+                    # overlap its own ranges claimed before the failure.
+                    session = uuid.uuid4().hex
                     post_body = self._stage_upload(session, post_body)
                     staged_s = time.monotonic() - _comm_t0
                     if post_body:  # the server cannot stage: a plain exchange

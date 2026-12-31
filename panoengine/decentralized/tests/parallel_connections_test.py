@@ -231,3 +231,54 @@ def test_hub_connections():
     assert hub_connections({"PF_HUB_CONNECTIONS": "0"}) == 1
     assert hub_connections({"PF_HUB_CONNECTIONS": "1000"}) == 32
     assert hub_connections({"PF_HUB_CONNECTIONS": "eight"}) == 1
+
+
+def test_a_range_counted_late_still_completes_the_upload(small_parts):
+    """The server counts a range before answering it: the client posts as soon
+    as its last range is answered, so a handler thread that stalls after its
+    reply must not make the POST find the upload short."""
+    model = _model()
+    server = AsyncDiLoCoServer(model, optim.SGD(model.parameters(), lr=0.1), port=0)
+    real = server._staged_moved
+
+    def late(table, session, nbytes):  # the handler thread losing the GIL for a while
+        if table is server._uploads:
+            threading.Event().wait(0.05)
+        real(table, session, nbytes)
+
+    server._staged_moved = late
+    try:
+        with _client(server, model, 4, wire_bf16=False) as ad:
+            _, _, revision, applied = ad._session_roundtrip(1.0, 1.0, torch.zeros(_numel(model)))
+    finally:
+        server.shutdown()
+    assert (revision, applied) == (1, True)
+
+
+def test_a_retried_upload_starts_a_fresh_session(small_parts):
+    """A range refused after the upload opened sends the body again under a new
+    session, not over the ranges the first attempt already claimed."""
+    model = _model()
+    server = AsyncDiLoCoServer(model, optim.SGD(model.parameters(), lr=0.1), port=0)
+    real_urlopen = urllib.request.urlopen
+    sessions: list[str] = []
+    refused = threading.Event()
+
+    def busy_range_once(request, *args, **kwargs):
+        if isinstance(request, urllib.request.Request) and request.get_method() == "PUT":
+            sessions.append(request.full_url.split("session=")[1].split("&")[0])
+            if request.data and not refused.is_set():
+                refused.set()
+                raise urllib.error.HTTPError(
+                    server.address(), 503, "busy", {"Retry-After": "0"}, None)
+        return real_urlopen(request, *args, **kwargs)
+
+    try:
+        with _client(server, model, 4, wire_bf16=False) as ad, \
+                patch("urllib.request.urlopen", side_effect=busy_range_once):
+            _, _, revision, applied = ad._session_roundtrip(1.0, 1.0, torch.zeros(_numel(model)))
+    finally:
+        server.shutdown()
+    assert (revision, applied) == (1, True)
+    assert len(set(sessions)) == 2
+    assert not server._uploads, "the first attempt's session is dropped"

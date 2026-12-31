@@ -63,10 +63,15 @@ class AgentHarness(vf.Harness[vf.HarnessConfig]):
     (tool results, failed calls) in ``trace.info``; the taskset's ``@vf.reward``
     methods read it from the same trace. An exception fails the rollout, which
     then scores the rubric's ``error_reward``.
+
+    Run a command the model asked for through the episode's ``runtime``: give
+    ``run_agent`` a ``runtime`` parameter to get it. An agent run puts each such
+    command in a box of its own (box.py); a command started any other way runs
+    as the job's user, with its files, secrets and network.
     """
 
     APPENDS_SYSTEM_PROMPT = True
-    EXECUTES_CODE = False   # the loop runs here; the model gets no shell
+    EXECUTES_CODE = False   # Verifiers' own programs don't run; the loop is here
     NEEDS_CONTAINER = False
 
     async def run_agent(
@@ -78,7 +83,8 @@ class AgentHarness(vf.Harness[vf.HarnessConfig]):
         trace: vf.Trace,
     ) -> None:
         """Run one episode. ``client`` is an ``openai.AsyncOpenAI``; ``messages``
-        is the task's opening conversation in OpenAI wire format."""
+        is the task's opening conversation in OpenAI wire format. Declare a
+        ``runtime`` keyword parameter to also get the episode's runtime."""
         raise NotImplementedError
 
     async def launch(self, ctx, trace, runtime, endpoint, secret, mcp_urls, data):
@@ -90,8 +96,11 @@ class AgentHarness(vf.Harness[vf.HarnessConfig]):
             messages.append({"role": "user", "content": prompt})
         elif prompt is not None:
             messages += [message_to_wire(m) for m in prompt]
+        wanted = inspect.signature(self.run_agent).parameters
+        extra = {"runtime": runtime} if "runtime" in wanted else {}
+
         async with AsyncOpenAI(base_url=endpoint, api_key=secret) as client:
-            await self.run_agent(client, ctx.model, messages, data, trace)
+            await self.run_agent(client, ctx.model, messages, data, trace, **extra)
         return vf.ProgramResult(exit_code=0, stdout="", stderr="")
 
 
@@ -282,6 +291,7 @@ def verifiers_rollouter(
                 agent=vf.AgentConfig(
                     # The harness runs in-process, but every episode still gets
                     # a runtime; the default (Prime) would provision a cloud box.
+                    # A run's load swaps this for boxes (sandbox.box_commands).
                     runtime=vf.SubprocessConfig(),
                     max_turns=max_turns,
                     # None = the taskset module's own harness.

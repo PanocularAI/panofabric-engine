@@ -1,0 +1,212 @@
+# Copyright (c) Panocular AI.
+#
+# The Verifiers runtime of an agent run's episodes when their commands go into boxes
+# (box.py): one box per command, the episode's work folder and /tmp shared between them.
+# box_commands puts it into a run's config.
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import functools
+import logging
+import shutil
+import signal
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import verifiers.v1 as vf
+from verifiers.v1.configs.runtime import CustomRuntimeConfig
+from verifiers.v1.errors import SandboxError
+from verifiers.v1.runtimes.backends.custom import CustomRuntimeInfo
+from verifiers.v1.runtimes.backends.subprocess import SubprocessProcess, signal_process
+from verifiers.v1.runtimes.base import RuntimeBackend, RuntimeProcess
+from verifiers.v1.runtimes.runtime import Runtime
+from verifiers.v1.utils.network import network_rule_matches
+from verifiers.v1.utils.paths import CACHE_DIR
+
+from panoengine.train.rl import box
+
+logger = logging.getLogger(__name__)
+
+#: Where the episodes' folders are: hidden from every box, but for its own.
+_ROOT = CACHE_DIR / "runtimes" / "sandbox"
+#: Seconds the proxy waits for a request, or for an allowed host to answer.
+_PROXY_WAIT_S = 30.0
+
+
+class SandboxConfig(CustomRuntimeConfig):
+    """Commands in boxes (box.py), with no network but to the hosts in ``allow``."""
+
+    import_path: str = "panoengine.train.rl.sandbox.SandboxBackend"
+    allow: list[str] = []
+    """Hosts the commands may reach through the box's proxy (SandboxSettings.allow)."""
+
+
+class SandboxBackend(RuntimeBackend):
+    """Runs each command of an episode in a box of its own. Files move through a box too,
+    so that a link the model made can't take them out of it."""
+
+    # The harness runs in the rollout worker, and reaches the model on its loopback.
+    is_local = True
+    config_class = SandboxConfig
+
+    def __init__(self, config: SandboxConfig, name: str | None = None) -> None:
+        super().__init__(name)
+        self.config = config
+        self.info = CustomRuntimeInfo(**config.model_dump())
+        self.workdir: Path | None = None
+        self._proxy: asyncio.Server | None = None
+
+    async def start(self) -> None:
+        root = _ROOT / self.name
+        (root / "tmp").mkdir(parents=True)
+        (root / "work").mkdir()
+        self.workdir = root / "work"
+        self.info.id = str(self.workdir)
+        if self.config.allow:
+            serve = functools.partial(_proxy, self.config.allow)
+            self._proxy = await asyncio.start_unix_server(serve, root / "proxy.sock")
+
+    async def exec(self, runtime: Runtime, argv: list[str], env: dict[str, str]) -> RuntimeProcess:
+        return _Boxed(await self._spawn(runtime, argv, env))
+
+    async def write(self, runtime: Runtime, path: str, data: bytes) -> None:
+        script = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
+        process = await self._spawn(runtime, ["sh", "-c", script, "sh", path], {})
+        _, err = await process.communicate(data)
+        if process.returncode:
+            raise SandboxError(f"write {path!r}: {err.decode(errors='replace').strip()[-500:]}")
+
+    async def _spawn(
+        self, runtime: Runtime, argv: list[str], env: dict[str, str]
+    ) -> asyncio.subprocess.Process:
+        if self.workdir is None:
+            raise SandboxError("the runtime was not started")
+        root = self.workdir.parent
+        proxy = str(root / "proxy.sock") if self._proxy is not None else None
+        command = box.command_line(
+            argv, workdir=str(self.workdir), tmp=str(root / "tmp"),
+            hide=box.hidden(str(CACHE_DIR)), proxy=proxy,
+        )
+        return await asyncio.create_subprocess_exec(
+            *command,
+            env=box.environment(runtime.process_env(env), proxied=proxy is not None),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,  # its own process group, which kill() ends
+        )
+
+    async def teardown(self) -> None:
+        if self._proxy is not None:
+            self._proxy.close()
+        await super().teardown()
+
+    def cleanup(self) -> None:
+        if self.workdir is not None:
+            shutil.rmtree(self.workdir.parent, ignore_errors=True)
+
+
+class _Boxed(SubprocessProcess):
+    """A command in its box, whose output stops at box.OUTPUT_BYTES: then it is killed."""
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        super().__init__(process)
+        budget = [box.OUTPUT_BYTES]
+        self.stdout = _capped(process, process.stdout, budget)
+        self.stderr = _capped(process, process.stderr, budget)
+
+
+async def _capped(
+    process: asyncio.subprocess.Process, reader: asyncio.StreamReader, budget: list[int]
+) -> AsyncIterator[bytes]:
+    while chunk := await reader.read(1 << 16):
+        if len(chunk) <= budget[0]:
+            budget[0] -= len(chunk)
+            yield chunk
+            continue
+        signal_process(process, signal.SIGKILL)
+        if budget[0] >= 0:  # the first of its two streams to go over says so
+            note = f"\n[the box stopped the command: it wrote more than {box.OUTPUT_BYTES} bytes]\n"
+            yield chunk[: budget[0]] + note.encode()
+            budget[0] = -1
+        return
+
+
+async def _proxy(
+    allow: list[str], client: asyncio.StreamReader, writer: asyncio.StreamWriter
+) -> None:
+    """One connection to a box's proxy: an HTTPS tunnel (CONNECT) or a plain HTTP request,
+    to a host on ``allow`` (Verifiers' host patterns: ``pypi.org``, ``*.github.com``)."""
+    upstream: asyncio.StreamWriter | None = None
+    try:
+        head = await asyncio.wait_for(client.readuntil(b"\r\n\r\n"), _PROXY_WAIT_S)
+        method, target, _ = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ", 2)
+        if method == "CONNECT":
+            host, _, port = target.rpartition(":")
+            scheme, host, port = "https", host.strip("[]"), int(port)
+        else:
+            url = urlsplit(target)
+            scheme, host, port = url.scheme, url.hostname or "", url.port or 80
+        if not any(network_rule_matches(rule, scheme, host, port) for rule in allow):
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n")
+            writer.write(f"{host} is not on the run's sandbox.allow\n".encode())
+            return
+        reader, upstream = await asyncio.wait_for(
+            asyncio.open_connection(host, port), _PROXY_WAIT_S
+        )
+        if method == "CONNECT":
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        else:
+            upstream.write(head)
+        await asyncio.gather(_pipe(client, upstream), _pipe(reader, writer))
+    except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError,
+            asyncio.LimitOverrunError):
+        pass  # a broken request or connection ends only itself
+    finally:
+        for stream in (writer, upstream):
+            if stream is not None:
+                stream.close()
+
+
+async def _pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:
+    with contextlib.suppress(OSError):  # the other side is gone
+        while data := await source.read(1 << 16):
+            sink.write(data)
+            await sink.drain()
+        if sink.can_write_eof():
+            sink.write_eof()
+
+
+def box_commands(config: Any) -> None:
+    """Have the commands of a Verifiers agent run's episodes run in boxes (box.py), as the
+    run's ``sandbox`` settings say. Raises box.BoxError when the run wants boxes and this
+    machine can make none."""
+    if getattr(config, "num_generators", 1) == 0:
+        return  # a pure learner: its rollouts arrive done
+    environment = getattr(getattr(config, "rollouter", None), "worker", None)
+    environment = getattr(environment, "environment", None)
+    agent = getattr(environment, "agent", None)
+    # A container runtime the run chose stays: it has its own walls.
+    if not isinstance(getattr(agent, "runtime", None), vf.SubprocessConfig):
+        return
+    settings: box.SandboxSettings = getattr(config, "sandbox", box.SandboxSettings())
+    if settings.mode == "none":
+        logger.warning(
+            "the commands of this run's episodes run without a box (sandbox.mode=none): they "
+            "can read the job's files and secrets, write where it can, reach any host and "
+            "outlive their episode"
+        )
+        return
+    if not box.probe():
+        logger.warning(
+            "this machine hides parts of /proc (as a container does by default), so the "
+            "commands' boxes show the job's processes, but not their environment or memory"
+        )
+    runtime = SandboxConfig(allow=list(settings.allow))
+    config.rollouter.worker.environment = environment.model_copy(
+        update={"agent": agent.model_copy(update={"runtime": runtime})}
+    )

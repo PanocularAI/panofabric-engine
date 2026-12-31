@@ -290,11 +290,12 @@ def test_a_sparse_push_whose_reply_never_came_is_sent_again_as_it_was(landed):
 def test_a_sparse_push_dropped_by_the_server_gives_back_what_it_kept():
     """Never arrived, then refused as malformed when sent again: dropped, and
     the next push (from the same baseline) carries its window; what the
-    dropped push had kept is not counted twice."""
+    worker kept from before it is kept again, and not counted twice."""
     server, w = _server(), _SparseWindows()
     try:
         client = _client(server, sparse_push=0.5)
         client.pull()
+        w.push(client)
         gone = urllib.error.URLError(ConnectionRefusedError(111, "refused"))
         with patch("urllib.request.urlopen", side_effect=gone):
             with pytest.raises(urllib.error.URLError):

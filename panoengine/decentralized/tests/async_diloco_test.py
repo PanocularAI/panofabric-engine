@@ -1532,16 +1532,19 @@ class TestReplicaMode(TestCase):
             server.shutdown()
 
     def test_replica_fragment_rotation(self) -> None:
-        server = self._server(num_fragments=2)
-        try:
-            self._spawn(_replica_fragment_child, server.address())
-            self.assertEqual(server.status()["applied_pushes"], 4)
-        finally:
-            server.shutdown()
+        # 0: a fragment comes back at the next boundary; 1: a step after its send.
+        for delay in (0, 1):
+            with self.subTest(fragment_sync_delay=delay):
+                server = self._server(num_fragments=2)
+                try:
+                    self._spawn(_replica_fragment_child, server.address(), delay)
+                    self.assertEqual(server.status()["applied_pushes"], 4)
+                finally:
+                    server.shutdown()
 
 
 def _replica_fragment_child(
-    rank: int, dist_port: int, server_addr: str
+    rank: int, dist_port: int, server_addr: str, delay: int
 ) -> None:
     """Child for test_replica_fragment_rotation: fragment boundaries must
     stay lockstep across ranks — the pseudo-gradient gathers and adopt
@@ -1554,7 +1557,7 @@ def _replica_fragment_child(
         opt = optim.SGD(model.parameters(), lr=0.1)
         client = _fp32_client(
             server_addr, model, opt, sync_every=4, num_fragments=2,
-            replica_pg=pt_dist.group.WORLD,
+            replica_pg=pt_dist.group.WORLD, fragment_sync_delay=delay,
         )
         with client:
             # sync_every=4, P=2 → a fragment boundary every 2 steps; 8 steps

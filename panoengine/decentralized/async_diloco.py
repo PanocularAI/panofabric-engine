@@ -534,6 +534,26 @@ def _sparse_push(fraction: Optional[float], numels: List[int]) -> float:
     return fraction
 
 
+def _fragment_sync_delay(
+    delay: Optional[int], sync_every: int, num_fragments: int
+) -> int:
+    """A worker's ``fragment_sync_delay``: the inner steps it trains after
+    sending a fragment before it takes the merged fragment back; ``None``
+    reads ``$PF_FRAGMENT_SYNC_DELAY``. 0 waits the whole fragment window."""
+    delay = _env_number("PF_FRAGMENT_SYNC_DELAY") if delay is None else delay
+    window = sync_every // num_fragments
+    if delay != int(delay) or not 0 <= delay <= window or (delay and num_fragments < 2):
+        raise ValueError(
+            f"fragment_sync_delay (PF_FRAGMENT_SYNC_DELAY) is how many steps a "
+            f"worker trains after it sends a fragment before it takes the merged "
+            f"fragment back: a whole number up to the {window} steps between two "
+            f"fragment sends (sync_every / num_fragments), and 0 for all of them. "
+            f"It needs num_fragments of 2 or more. Got {delay} with "
+            f"{num_fragments} fragment(s)"
+        )
+    return int(delay)
+
+
 def _parts(nbytes: int, connections: int) -> int:
     """How many ranges a staged exchange splits ``nbytes`` into: one per
     connection, none smaller than _PART_BYTES (so 0 or 1 for a small body)."""
@@ -2411,6 +2431,7 @@ class AsyncDiLoCo:
         tokens_per_step: Optional[int] = None,
         train_below_min_s: Optional[float] = None,
         sparse_push: Optional[float] = None,
+        fragment_sync_delay: Optional[int] = None,
     ) -> None:
         """
         Args:
@@ -2486,7 +2507,8 @@ class AsyncDiLoCo:
                 in a BACKGROUND thread; its merged result is adopted at the
                 NEXT fragment boundary while the next fragment's exchange is
                 in flight — the roundtrip has a full fragment-window of steps
-                to complete before anything blocks on it. Requires
+                to complete before anything blocks on it (fewer with
+                ``fragment_sync_delay``). Requires
                 ``sync_every % num_fragments == 0`` and must match the
                 server's ``num_fragments``. 1 (default) is the legacy
                 synchronous whole-model sync, byte-for-byte.
@@ -2520,6 +2542,16 @@ class AsyncDiLoCo:
                 that takes sparse pushes; an older one gets whole pushes.
                 ``None`` reads ``$PF_SPARSE_PUSH``; unset or 0, pushes are
                 whole.
+            fragment_sync_delay: With ``num_fragments`` of 2 or more, how many
+                inner steps this worker trains after it sends a fragment
+                before it waits for the reply and takes the merged fragment
+                back, from 1 to ``sync_every / num_fragments``. What it trains
+                on that fragment meanwhile is overwritten (unless
+                ``fragment_update_alpha`` blends it), so a shorter delay keeps
+                more of it, but gives the exchange less time: the link must
+                move a fragment's push and pull in that many steps or training
+                waits. ``None`` reads ``$PF_FRAGMENT_SYNC_DELAY``; unset or 0,
+                the whole window up to the next fragment send.
         """
         if num_fragments < 1:
             raise ValueError(
@@ -2610,6 +2642,9 @@ class AsyncDiLoCo:
         ]
         self._frag_idx: int = 0
         self._inflight: Optional[_InflightPush] = None
+        self._sync_delay = _fragment_sync_delay(
+            fragment_sync_delay, sync_every, num_fragments
+        )
         self._params_by_name: Dict[str, torch.Tensor] = dict(
             model.named_parameters()
         )
@@ -2976,7 +3011,10 @@ class AsyncDiLoCo:
         # Fragment mode shortens the boundary cadence: one fragment syncs per
         # sync_every/P window, so a full rotation still moves the whole model
         # every sync_every steps (P=1: the legacy whole-model boundary).
-        if self._local_step < self._sync_every // self._num_fragments:
+        window = self._sync_every // self._num_fragments
+        if self._local_step == self._sync_delay < window:
+            self._take_inflight()
+        if self._local_step < window:
             return
 
         # Lighthouse parity: min_replicas gates EVERY quorum there, so re-check the
@@ -3204,6 +3242,16 @@ class AsyncDiLoCo:
             # Opt-in reset keeps its once-per-full-cycle cadence.
             self._inner_optimizer.state.clear()
         self._apply_dylu(new_steps)
+
+    def _take_inflight(self) -> None:
+        """Adopt the fragment in flight ``fragment_sync_delay`` steps after
+        its send, before the next fragment boundary. A failed exchange leaves
+        the resync to that boundary. Replica mode: every rank calls this at
+        the same step, so the lead's outcome broadcast stays lockstep."""
+        if self._replica_pg is not None:
+            self._join_replica_fragment()
+        else:
+            self._join_and_adopt_inflight()
 
     def _boundary_fragment(self) -> None:
         """One fragment boundary (single-process): adopt the previous

@@ -31,13 +31,16 @@ from panoengine.decentralized.async_diloco import (
 )
 from panoengine.decentralized.heloco import HeLoCoOptimizer, HeLoCoServer
 from panoengine.decentralized.tests.rejoin_test import (  # noqa: F401 (_no_backoff: autouse)
+    _LOOPS,
     _client,
+    _drained,
     _digits,
     _model,
     _no_backoff,
     _restart,
     _server,
     _unanswered_push,
+    _unsent,
     _Windows,
 )
 from panoengine.decentralized.tests.ride_out_test import _leave, _worker
@@ -474,13 +477,14 @@ def test_sparse_pushes_are_weighted_once_by_their_tokens():
         server.shutdown()
 
 
-def _trainers(server, num_fragments):
+def _trainers(server, num_fragments, sync_every=2, **kwargs):
     """rejoin_test's training-loop workers, a window of two steps, sparse."""
     models = [_model() for _ in range(2)]
     return [
         async_diloco.AsyncDiLoCo(
-            server.address(), m, torch.optim.SGD(m.parameters(), lr=1.0), sync_every=2,
-            wire_bf16=False, num_fragments=num_fragments, sparse_push=0.5,
+            server.address(), m, torch.optim.SGD(m.parameters(), lr=1.0),
+            sync_every=sync_every, wire_bf16=False, num_fragments=num_fragments,
+            sparse_push=0.5, **kwargs,
         )
         for m in models
     ]
@@ -503,43 +507,61 @@ def _loop_step(trainer, v, big, small) -> None:
     trainer._inner_optimizer.step()
 
 
-def _assert_trained(server, trainers, big, small) -> None:
+def _assert_trained(server, trainers, big, small, drained=()) -> None:
     """First halves: every step exactly once. Second halves: on the server
-    (sent whole at the end) or still kept, each step once."""
+    (sent whole at the end) or still kept, each step once. Less what was
+    trained and never sent (rejoin_test's _sent), but on the fragments whose
+    push each worker's exit ``drained``."""
     frags = trainers[0]._num_fragments
     for f in range(frags):
         frag = f if frags > 1 else None
         first, second = _halves(server, trainers[0], frag)
-        assert first == -big[f], f
-        assert -second + sum(_kept(t, frag) for t in trainers) == small[f], f
+        unsent = [
+            _unsent(t, frag) for t, d in zip(trainers, drained or [None] * len(trainers))
+            if d != f
+        ]
+        big_unsent = sum(_one([c[: c.numel() // 2] for c in u]) for u in unsent)
+        small_unsent = sum(_one([c[c.numel() // 2 :] for c in u]) for u in unsent)
+        assert first == -(big[f] - big_unsent), f
+        kept = sum(_kept(t, frag) for t in trainers)
+        assert -second + kept == small[f] - small_unsent, f
 
 
-@pytest.mark.parametrize("num_fragments", [1, 2])
-def test_the_training_loop_worker_sends_sparse_through_a_restart(num_fragments, tmp_path):
+def _one(chunks) -> float:
+    vals = torch.cat(chunks).unique()
+    assert vals.numel() == 1, vals
+    return float(vals[0])
+
+
+@pytest.mark.parametrize("num_fragments, sync_every, delay, rounds", _LOOPS)
+def test_the_training_loop_worker_sends_sparse_through_a_restart(
+    num_fragments, sync_every, delay, rounds, tmp_path
+):
     """rejoin_test's training-loop worker (whole model and fragments) with
     sparse pushes: every step's first halves land exactly once across a
     restart, and the residuals hold every second half trained."""
     path = str(tmp_path / "s.pt")
     server = _server(path, num_fragments=num_fragments)
-    trainers = _trainers(server, num_fragments)
+    trainers = _trainers(server, num_fragments, sync_every, fragment_sync_delay=delay)
     big, small, v = [0.0] * num_fragments, [0.0] * num_fragments, 0.0
     try:
         for t in trainers:
             t.__enter__()
-        for round_ in range(10):
+        for round_ in range(rounds):
             if round_ == 3:
                 server.save_checkpoint(path)
             if round_ == 6:
                 server = _restart(server, path, "sgd", *trainers, num_fragments=num_fragments)
             for t in trainers:
-                for _ in range(2):  # one window
+                for _ in range(2):  # one window (of a fragment, with eight)
                     v += 1.0
                     _loop_step(t, v, big, small)
+        drained = _drained(trainers)
     finally:
         for t in trainers:
             t.__exit__(None, None, None)
     try:
-        _assert_trained(server, trainers, big, small)
+        _assert_trained(server, trainers, big, small, drained)
     finally:
         server.shutdown()
 

@@ -11,6 +11,7 @@ import pytest
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Rollout, RolloutStatus, RolloutTurn, RolloutTurnID
 
+from panoengine.train.rl import config_registry
 from panoengine.train.rl.selfplay import (
     ArithmeticChecker,
     HeldOutArithmetic,
@@ -252,3 +253,13 @@ def test_a_held_out_problem_is_only_solved():
 def test_one_answer_per_problem_is_refused():
     with pytest.raises(ValueError, match="solver_attempts must be at least 2"):
         dataclasses.replace(selfplay_rollouter(256).worker, solver_attempts=1)
+
+
+def test_the_presets():
+    cfg = config_registry.rl_solo_selfplay_math_qwen3_0_6b()
+    assert isinstance(cfg.rollouter.worker, SelfPlayWorker.Config)
+    assert cfg.async_loop.validation.steps == 64
+    worker = config_registry.rl_async_inference_worker_selfplay_math_qwen3_0_6b()
+    assert isinstance(worker.rollouter.worker, SelfPlayWorker.Config)
+    names = {n for n in dir(config_registry) if "_selfplay_math_" in n}
+    assert len(names) == 7 * 3  # every strategy, every Qwen3 size

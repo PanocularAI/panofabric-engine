@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import ipaddress
 import logging
 import os
 import shutil
@@ -158,27 +159,47 @@ async def _proxy(
     allow: list[str], client: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> None:
     """One connection to a box's proxy: an HTTPS tunnel (CONNECT) to a host on ``allow``
-    (Verifiers' host patterns: ``pypi.org``, ``*.github.com``). Plain HTTP is refused: its
-    later requests on the connection, and its Host header, could name another host. What
-    the client sends in the tunnel is not read, so a host behind a CDN can still serve it
-    another site of the same CDN (domain fronting)."""
+    (Verifiers' host patterns: ``pypi.org``, ``*.github.com``), on port 443 unless the rule
+    names another, and only at a public address. Plain HTTP is refused: its later requests
+    on the connection, and its Host header, could name another host. What the client sends
+    in the tunnel is not read, so a host behind a CDN can still serve it another site of
+    the same CDN (domain fronting)."""
     upstream: asyncio.StreamWriter | None = None
+
+    def refuse(why: str) -> None:
+        writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n")
+        writer.write(f"{why}\n".encode())
+
     try:
         head = await asyncio.wait_for(client.readuntil(b"\r\n\r\n"), _PROXY_WAIT_S)
         method, target, _ = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ", 2)
         if method != "CONNECT":
-            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n")
-            writer.write(b"the box's proxy carries HTTPS only; plain HTTP is refused\n")
+            refuse("the box's proxy carries HTTPS only; plain HTTP is refused")
             return
         host, _, port = target.rpartition(":")
         host = host.strip("[]")
-        if not any(network_rule_matches(rule, "https", host, int(port)) for rule in allow):
-            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n")
-            writer.write(f"{host} is not on the run's sandbox.allow\n".encode())
+        # A rule without a scheme would match every port: as https://, it means 443.
+        rules = [rule if "://" in rule else f"https://{rule}" for rule in allow]
+        if not any(network_rule_matches(rule, "https", host, int(port)) for rule in rules):
+            refuse(f"{host}:{port} is not on the run's sandbox.allow")
             return
-        reader, upstream = await asyncio.wait_for(
-            asyncio.open_connection(host, int(port)), _PROXY_WAIT_S
+        # Looked up once, so that the address checked is the one connected to.
+        found = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(host, int(port), type=socket.SOCK_STREAM),
+            _PROXY_WAIT_S,
         )
+        addresses = [info[4][0] for info in found]
+        if not addresses or not all(map(_public, addresses)):
+            refuse(f"{host} has a private address, which the box's proxy does not reach")
+            return
+        for address in addresses:  # the next when one does not answer, as a client would
+            with contextlib.suppress(OSError):
+                reader, upstream = await asyncio.wait_for(
+                    asyncio.open_connection(address, int(port)), _PROXY_WAIT_S
+                )
+                break
+        if upstream is None:
+            return
         writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
         await asyncio.gather(_pipe(client, upstream), _pipe(reader, writer))
     except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError,
@@ -188,6 +209,13 @@ async def _proxy(
         for stream in (writer, upstream):
             if stream is not None:
                 stream.close()
+
+
+def _public(address: str) -> bool:
+    """Whether ``address`` is on the internet: not loopback, private, link-local (where a
+    cloud machine's metadata is, 169.254.169.254) or otherwise reserved."""
+    ip = ipaddress.ip_address(address)
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_global
 
 
 async def _pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:

@@ -6,6 +6,7 @@
 
 import asyncio
 import contextlib
+import functools
 import http.server
 import os
 import shutil
@@ -143,7 +144,8 @@ class _Hello(http.server.BaseHTTPRequestHandler):
 
 
 @needs_box
-def test_only_allowed_hosts_through_the_proxy(home):
+def test_only_allowed_hosts_through_the_proxy(home, monkeypatch):
+    monkeypatch.setattr(sandbox, "_public", lambda address: True)  # loopback stands in
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Hello)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
@@ -159,7 +161,7 @@ def test_only_allowed_hosts_through_the_proxy(home):
     )
     try:
         closed, _ = asyncio.run(_run(fetch))
-        allowed, _ = asyncio.run(_run(tunnel, allow=("127.0.0.1",)))
+        allowed, _ = asyncio.run(_run(tunnel, allow=(f"127.0.0.1:{port}",)))
         refused, _ = asyncio.run(_run(tunnel, allow=("example.org",)))
         # Plain HTTP names its host per request, and in a Host header: none gets through.
         plain, _ = asyncio.run(_run(fetch, allow=("127.0.0.1",)))
@@ -195,6 +197,58 @@ def test_a_box_holds_few_connections_to_its_proxy(home):
     result, _ = asyncio.run(scenario())
     assert result.exit_code == 0, result.stderr
     assert 0 < max(threads) <= 2 * box.CONNECTIONS + 1
+
+
+def test_the_proxy_reaches_only_https_at_public_addresses(monkeypatch):
+    """An allowed host was reachable on every port: plain HTTP on localhost:80, any service
+    on localhost:6379."""
+
+    async def hello(reader, writer):
+        writer.write(b"from the upstream")
+        await writer.drain()
+        writer.close()
+
+    async def ask(allow: list[str], target: str) -> str:
+        serve = functools.partial(sandbox._proxy, allow)
+        proxy = await asyncio.start_server(serve, "127.0.0.1", 0)
+        reader, writer = await asyncio.open_connection(*proxy.sockets[0].getsockname())
+        writer.write(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+        said = (await reader.read()).decode()
+        writer.close()
+        proxy.close()
+        return said
+
+    async def scenario():
+        upstream = await asyncio.start_server(hello, "127.0.0.1", 0)
+        port = upstream.sockets[0].getsockname()[1]
+        try:
+            said = [
+                await ask(["localhost"], f"localhost:{port}"),  # a rule without a port: 443
+                await ask(["localhost"], "localhost:443"),
+                await ask([f"localhost:{port}"], f"localhost:{port}"),
+                await ask(["169.254.169.254"], "169.254.169.254:443"),
+            ]
+            monkeypatch.setattr(sandbox, "_public", lambda address: True)
+            said.append(await ask([f"localhost:{port}"], f"localhost:{port}"))
+        finally:
+            upstream.close()
+        return said
+
+    other_port, private_443, private, metadata, allowed = asyncio.run(scenario())
+    assert "403" in other_port and "is not on the run's sandbox.allow" in other_port
+    for refused in (private_443, private, metadata):
+        assert "403" in refused and "has a private address" in refused, refused
+    assert "200 Connection established" in allowed and allowed.endswith("from the upstream")
+
+
+@pytest.mark.parametrize("address, public", [
+    ("127.0.0.1", False), ("10.1.2.3", False), ("172.16.0.1", False), ("192.168.1.1", False),
+    ("169.254.169.254", False), ("100.64.0.1", False), ("0.0.0.0", False), ("::1", False),
+    ("fe80::1", False), ("fd00::1", False), ("::ffff:127.0.0.1", False), ("1.1.1.1", True),
+    ("2606:4700:4700::1111", True), ("::ffff:1.1.1.1", True),
+])
+def test_what_the_proxy_takes_for_a_public_address(address, public):
+    assert sandbox._public(address) is public
 
 
 def _init_threads() -> list[int]:

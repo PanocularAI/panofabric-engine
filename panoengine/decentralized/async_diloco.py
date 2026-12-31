@@ -3654,8 +3654,11 @@ class AsyncDiLoCo:
         self._comm_bytes_up_total += bytes_up
         self._comm_bytes_down_total += bytes_down
         total = bytes_up + bytes_down
+        # With fragments an exchange comes every sync_every / P steps, not every
+        # sync_every (getattr: some drivers build the client through __new__).
+        every = self._sync_every // getattr(self, "_num_fragments", 1)
         payload = {
-            "step": self._sync_every * self._exchange_count,
+            "step": every * self._exchange_count,
             "comm/exchange": self._exchange_count,
             "comm/seconds": round(seconds, 4),
             "comm/bytes_up": bytes_up,

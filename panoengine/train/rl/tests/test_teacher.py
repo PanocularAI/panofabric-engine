@@ -28,10 +28,12 @@ from panoengine.train.rl.teacher import (
     TEACHER_CALL,
     TEACHER_FAILURE,
     TEACHER_LOGPROBS,
+    TEACHER_REFUSED,
     DistillSampleBuilder,
     Teacher,
     TeacherClient,
     TeacherError,
+    TeacherMismatch,
     TeacherRubric,
     check_teacher,
     teacher_metrics,
@@ -132,12 +134,15 @@ def test_scores_that_do_not_fit_the_answer_are_refused():
 # --------------------------------------------------------------------------- client
 
 
-def _answer(n_prompt, n_answer, shift=0, usage=True):
+def _answer(n_prompt, n_answer, shift=0, texts=None, usage=True):
     scores = [None] + [-0.1 * i for i in range(1, n_prompt + n_answer + shift)]
+    logprobs = {"token_logprobs": scores} if texts is None else {
+        "token_logprobs": scores, "tokens": texts,
+    }
     return httpx.Response(
         200,
         json={
-            "choices": [{"logprobs": {"token_logprobs": scores}}],
+            "choices": [{"logprobs": logprobs}],
             "usage": {"prompt_tokens": n_prompt + n_answer} if usage else None,
         },
     )
@@ -165,9 +170,9 @@ async def _no_sleep(_s):
     return None
 
 
-def _client(server, key="sk-test"):
+def _client(server, key="sk-test", decode=None):
     return TeacherClient(
-        TEACHER, key=key, transport=httpx.MockTransport(server), sleep=_no_sleep
+        TEACHER, key=key, decode=decode, transport=httpx.MockTransport(server), sleep=_no_sleep
     )
 
 
@@ -235,6 +240,42 @@ def test_an_answer_without_usage_counts_the_tokens_sent():
     assert read == 2
 
 
+def _student_text(token: int) -> str:
+    return f" t{token}"
+
+
+def test_a_teacher_that_reads_the_students_tokens_as_other_text_is_refused():
+    # A Qwen3.5 teacher reading Qwen3 ids echoes the right count; only 33 of 84 match.
+    ids = list(range(84))
+    texts = [_student_text(t) if t < 33 else f" other{t}" for t in ids]
+    server = Server(_answer(60, 24, texts=texts))
+    with pytest.raises(TeacherMismatch, match=r"as other text \(33 of 84 the same\)"):
+        asyncio.run(_client(server, decode=_student_text).logprobs(ids[:60], ids[60:]))
+
+
+def test_a_teacher_of_the_students_tokenizer_is_checked_on_its_first_answer_only():
+    ids = list(range(84))
+    same = [_student_text(t) for t in ids]
+    other = [" x"] * 84
+    server = Server(_answer(60, 24, texts=same), _answer(60, 24, texts=other))
+    client = _client(server, decode=_student_text)
+
+    for _ in range(2):
+        scores, _ = asyncio.run(client.logprobs(ids[:60], ids[60:]))
+        assert len(scores) == 24
+
+
+def test_tokens_that_are_part_of_a_character_are_not_compared():
+    # A character split over two tokens: servers spell each half their own way.
+    def decode(token):
+        return "\ufffd" if token in (1, 2) else _student_text(token)
+
+    texts = [_student_text(0), "", "é", _student_text(3)]
+    server = Server(_answer(2, 2, texts=texts))
+    scores, _ = asyncio.run(_client(server, decode=decode).logprobs([0, 1], [2, 3]))
+    assert len(scores) == 2
+
+
 # --------------------------------------------------------------------------- rubric
 
 
@@ -286,6 +327,7 @@ def test_the_rubric_notes_a_rollout_the_teacher_did_not_score():
     assert output.reward == 1.0
     assert "refused the request" in rollout.logs[TEACHER_FAILURE]
     assert TEACHER_LOGPROBS not in rollout.logs
+    assert TEACHER_REFUSED not in rollout.logs
 
 
 def test_a_rollout_the_teacher_did_not_score_is_not_trained():
@@ -299,6 +341,16 @@ def test_a_rollout_the_teacher_did_not_score_is_not_trained():
 
     assert unscored.status == RolloutStatus.ERROR_INFRA
     assert len(built.training_samples) == 1
+
+
+def test_the_rubric_notes_a_teacher_that_reads_other_text():
+    rollout = _two_turns()
+    rubric = _rubric(Server())
+    rubric._client = _client(Server(_answer(2, 2, texts=[" a"] * 4)), decode=_student_text)
+
+    asyncio.run(rubric.score_group([rollout], None))
+
+    assert "reads the student's tokens as other text" in rollout.logs[TEACHER_REFUSED]
 
 
 # --------------------------------------------------------------------------- the run
@@ -323,6 +375,12 @@ def test_a_teacher_that_stays_down_ends_the_run():
         state = check_teacher(_group(*[FAILED] * 2), state, now=60.0 * (minute + 1))
     with pytest.raises(TeacherError, match="scored none of the last 22 rollouts, over 10 min"):
         check_teacher(_group(*[FAILED] * 2), state, now=660.0)
+
+
+def test_a_teacher_that_reads_other_text_ends_the_run_at_once():
+    refused = {**FAILED, TEACHER_REFUSED: "the teacher reads the student's tokens as other text"}
+    with pytest.raises(TeacherError, match="as other text"):
+        check_teacher(_group(refused), (0, 0, 0.0), now=1.0)
 
 
 def test_one_scored_rollout_starts_the_count_again():
@@ -363,6 +421,7 @@ def test_a_teacher_scores_and_trains_a_colocated_run():
 
     rubric = cfg.rollouter.worker.rubric
     assert isinstance(rubric, TeacherRubric.Config) and rubric.rubric is task
+    assert rubric.tokenizer_path == "/tmp"  # the student's, to check the teacher reads it
     builder = cfg.async_loop.training_batch_builder.training_sample_builder
     assert builder == DistillSampleBuilder.Config(reward_weight=0.5)
 

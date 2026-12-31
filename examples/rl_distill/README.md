@@ -31,7 +31,11 @@ at temperature 1 over the whole vocabulary (the run refuses otherwise).
 - An OpenAI-compatible server whose `/v1/completions` takes a prompt as token ids and
   echoes it with log-probabilities (`echo: true`, `max_tokens: 0`, `logprobs: 0`). vLLM's
   server does. Most hosted APIs do not.
-- A model with the student's tokenizer: a bigger one of the same family.
+- A model with the student's tokenizer: a bigger one of the same family. On its first
+  answer the run compares the token texts the teacher echoes with the student's own, and
+  stops at once when they differ: a teacher of another tokenizer (Qwen3.5 for a Qwen3
+  student) takes the same token ids but scores other tokens.
+- Not split into prefill and decode servers: the prompt's scores come from computing it.
 
 Run without the control plane, the engine takes it as flags, and its key from the
 environment (never a flag, so no command line shows it):

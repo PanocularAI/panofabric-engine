@@ -21,15 +21,18 @@
 #                         no command line or saved config shows it.
 #   TeacherClient         the calls: bounded time, a few tries, then TeacherError
 #   TeacherRubric         in the rollout workers: scores a group with the task's own
-#                         rubric while the teacher scores each rollout's tokens
+#                         rubric while the teacher scores each rollout's tokens, and
+#                         checks on its first answer that it reads them as the student does
 #   DistillSampleBuilder  in the training batch builder: puts the per-token term in
 #   use_teacher           load_config's switch: puts both in place when a URL is set
-#   check_teacher         ends the run when the teacher stays down
+#   check_teacher         ends the run when the teacher stays down, or reads other text
 #   teacher_metrics       a step's teacher numbers, for the PFMETRICS line
 #
 # The teacher must take token-id prompts and use the student's tokenizer (one model
 # family, e.g. Qwen3-1.7B teaching Qwen3-0.6B), and the student samples at temperature
 # 1 over the full vocabulary, the distribution the teacher's log-probabilities are in.
+# A teacher of another tokenizer takes the ids all the same and scores other tokens, so
+# its first answer's echoed token texts are compared with the student's own.
 
 from __future__ import annotations
 
@@ -37,11 +40,13 @@ import asyncio
 import logging
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 import numpy as np
+from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.rl.rollout.rubric import Rubric, RubricOutput
 from torchtitan.rl.rollout.types import Rollout, RolloutGroup, RolloutStatus
 from torchtitan.rl.trainer.training_sample_builder import (
@@ -54,10 +59,12 @@ logger = logging.getLogger(__name__)
 #: The environment variable that holds the teacher's key (none: no Authorization).
 KEY_ENV = "PANOFABRIC_TEACHER_API_KEY"
 #: Entries of ``Rollout.logs``: the teacher's log-probability of each answer token, one
-#: list per turn; why the teacher did not score the rollout; and its call's cost.
+#: list per turn; why the teacher did not score the rollout; its call's cost; and why
+#: this teacher cannot teach this student at all, which ends the run at once.
 TEACHER_LOGPROBS = "teacher_logprobs"
 TEACHER_FAILURE = "teacher_failure"
 TEACHER_CALL = "teacher_call"
+TEACHER_REFUSED = "teacher_refused"
 
 # One try may take this long in all, so a teacher that trickles bytes cannot hold a
 # rollout. A busy teacher scoring a long answer still has room.
@@ -69,6 +76,9 @@ _REFUSED = frozenset({400, 404, 422})
 # So many rollouts in a row, over so many seconds, without a teacher score end the run.
 _MAX_UNSCORED = 10
 _MAX_UNSCORED_S = 600.0
+# A teacher of the student's tokenizer reads all its tokens as the same text, give or
+# take a few the two servers spell differently; one of another reads far fewer.
+_SAME_TEXT = 0.9
 
 
 @dataclass(kw_only=True, slots=True)
@@ -89,25 +99,34 @@ class TeacherError(RuntimeError):
     """The teacher did not score a turn; the message says why, in plain words."""
 
 
+class TeacherMismatch(TeacherError):
+    """The teacher reads the student's tokens as other text: it has another tokenizer."""
+
+
 class TeacherClient:
     """Asks the teacher for its log-probability of each answer token.
 
     Each try is bounded in time; a try that fails for a reason a retry can change
     (no answer, a timeout, a 5xx, a refused key that may not have reached the
     endpoint yet) is retried after a pause, and after the last one TeacherError says
-    what happened. ``transport`` and ``sleep`` are for tests."""
+    what happened. ``decode`` is how the student reads one token id: until an answer
+    reads the student's tokens as the same text, each is checked (TeacherMismatch).
+    ``transport`` and ``sleep`` are for tests."""
 
     def __init__(
         self,
         teacher: Teacher,
         *,
         key: str | None = None,
+        decode: Callable[[int], str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         sleep=asyncio.sleep,
     ) -> None:
         self._url = teacher.url.rstrip("/")
         self._model = teacher.model
         self._key = os.environ.get(KEY_ENV) if key is None else key
+        self._decode = decode
+        self._checked = decode is None
         self._transport = transport
         self._sleep = sleep
         self._client: httpx.AsyncClient | None = None
@@ -145,17 +164,39 @@ class TeacherClient:
                 problem = f"no answer ({type(e).__name__}: {e})" if str(e) else type(e).__name__
                 continue
             if response.status_code == 200:
-                return _answer_logprobs(response, len(prompt), len(answer))
+                scores, read, texts = _answer_logprobs(response, len(prompt), len(answer))
+                self._check_texts(body["prompt"], texts)
+                return scores, read
             problem = f"HTTP {response.status_code}: {response.text[:300]}"
             if response.status_code in _REFUSED:
                 raise TeacherError(f"the teacher at {self._url} refused the request, {problem}")
         raise TeacherError(f"the teacher at {self._url} did not answer in {_TRIES} tries: {problem}")
 
+    def _check_texts(self, ids: list[int], texts: list[str] | None) -> None:
+        """Raise TeacherMismatch unless the teacher reads the token ``ids`` as the student
+        does (``texts``, the echoed tokens): too few the same means another tokenizer.
+        A token the student decodes to part of a character is left out, as servers spell
+        those differently; an answer without texts says nothing."""
+        if self._checked or not texts:
+            return
+        pairs = [(t, s) for t, s in zip(texts, map(self._decode, ids)) if "\ufffd" not in s]
+        same = sum(t == s for t, s in pairs)
+        if same < _SAME_TEXT * len(pairs):
+            raise TeacherMismatch(
+                f"the teacher at {self._url} reads the student's tokens as other text "
+                f"({same} of {len(pairs)} the same): it has another tokenizer. Name a teacher "
+                "of the student's model family, e.g. a bigger Qwen3 for a Qwen3 student"
+            )
+        self._checked = True
 
-def _answer_logprobs(response: httpx.Response, prompt: int, answer: int) -> tuple[np.ndarray, int]:
+
+def _answer_logprobs(
+    response: httpx.Response, prompt: int, answer: int
+) -> tuple[np.ndarray, int, list[str] | None]:
     try:
         data = response.json()
-        echoed = data["choices"][0]["logprobs"]["token_logprobs"]
+        logprobs = data["choices"][0]["logprobs"]
+        echoed, texts = logprobs["token_logprobs"], logprobs.get("tokens")
         read = int((data.get("usage") or {}).get("prompt_tokens", prompt + answer))
     except (ValueError, KeyError, IndexError, TypeError) as e:
         raise TeacherError(
@@ -168,7 +209,7 @@ def _answer_logprobs(response: httpx.Response, prompt: int, answer: int) -> tupl
             f"the teacher gave {len(echoed)} log-probabilities for {prompt + answer} tokens: "
             "it must take token-id prompts and use the student's tokenizer"
         )
-    return np.asarray(scores, dtype=np.float32), read
+    return np.asarray(scores, dtype=np.float32), read, texts
 
 
 def turn_tokens(rollout: Rollout) -> list[tuple[list[int], list[int]]]:
@@ -191,18 +232,22 @@ class TeacherRubric(Rubric):
     The scores go in ``rollout.logs`` (TEACHER_LOGPROBS, and TEACHER_CALL for the
     call's time and tokens), for DistillSampleBuilder. A rollout the teacher did not
     score gets TEACHER_FAILURE, keeps its reward for the logs, and is not trained: the
-    teacher's failure says nothing of the answer."""
+    teacher's failure says nothing of the answer. One the teacher reads as other text
+    also gets TEACHER_REFUSED."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Rubric.Config):
         rubric: Rubric.Config
         """The task's own rubric."""
         teacher: Teacher = field(default_factory=Teacher)
+        tokenizer_path: str = ""
+        """The student's tokenizer (its hf_assets_path), to check that the teacher reads
+        its tokens as the same text. Empty: not checked."""
 
     def __init__(self, config: Config) -> None:
         # Not super().__init__, which builds reward functions: the task's rubric has them.
         self._rubric = config.rubric.build()
-        self._client = TeacherClient(config.teacher)
+        self._client = TeacherClient(config.teacher, decode=_decoder(config.tokenizer_path))
 
     async def score_group(self, rollouts: list[Rollout], env_input: object) -> list[RubricOutput]:
         if not rollouts or rollouts[0].group_id < 0:  # validation groups have negative ids
@@ -222,6 +267,8 @@ class TeacherRubric(Rubric):
                 tokens += read
         except TeacherError as e:
             rollout.logs[TEACHER_FAILURE] = str(e)
+            if isinstance(e, TeacherMismatch):
+                rollout.logs[TEACHER_REFUSED] = str(e)
             rollout.status = RolloutStatus.ERROR_INFRA  # not trained, not the policy's fault
             logger.warning(
                 "no teacher score for rollout group=%d/rollout=%d: %s",
@@ -230,6 +277,15 @@ class TeacherRubric(Rubric):
             return
         rollout.logs[TEACHER_LOGPROBS] = scores
         rollout.logs[TEACHER_CALL] = {"seconds": time.monotonic() - start, "tokens": tokens}
+
+
+def _decoder(tokenizer_path: str) -> Callable[[int], str] | None:
+    """How the student reads one token id, as vLLM spells an echoed token; None without
+    a tokenizer."""
+    if not tokenizer_path:
+        return None
+    tokenizer = HuggingFaceTokenizer(tokenizer_path=tokenizer_path)
+    return lambda token: tokenizer.decode([token], skip_special_tokens=False)
 
 
 class DistillSampleBuilder(TrainingSampleBuilder):
@@ -294,7 +350,9 @@ def use_teacher(config: Any) -> None:
         )
     if getattr(config, "num_generators", 1) > 0 and config.rollouter is not None:
         worker = config.rollouter.worker
-        worker.rubric = TeacherRubric.Config(rubric=worker.rubric, teacher=teacher)
+        worker.rubric = TeacherRubric.Config(
+            rubric=worker.rubric, teacher=teacher, tokenizer_path=config.hf_assets_path
+        )
     loop = getattr(config, "async_loop", None)
     if loop is not None:  # a trainer: it packs the training batches
         loop.training_batch_builder.training_sample_builder = DistillSampleBuilder.Config(
@@ -308,7 +366,11 @@ def check_teacher(
     """Count the training rollouts in a row that the teacher did not score, as
     (rollouts, groups, since when), and end the run (TeacherError) when it scored none
     of the last ones for minutes: a teacher that stays down trains nothing. Two groups
-    at least, so one prompt the teacher refuses (too long for it) is not enough."""
+    at least, so one prompt the teacher refuses (too long for it) is not enough. A
+    teacher that reads the student's tokens as other text ends it at once."""
+    refused = [r.logs[TEACHER_REFUSED] for r in group.rollouts if TEACHER_REFUSED in r.logs]
+    if refused:
+        raise TeacherError(refused[0])
     tried = [r for r in group.rollouts if TEACHER_LOGPROBS in r.logs or TEACHER_FAILURE in r.logs]
     failures = [r.logs[TEACHER_FAILURE] for r in tried if TEACHER_FAILURE in r.logs]
     if not tried:

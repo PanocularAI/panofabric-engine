@@ -514,13 +514,16 @@ class RelayServer:
             keep |= {v for v in self._manifests if v >= full}
         for version in list(self._manifests):
             if version not in keep:
-                del self._manifests[version]
-                self._landed.pop(version, None)
-                self._touched.pop(version, None)
-                # A download already streaming one of these files keeps its
-                # open fd, so unlinking never cuts a transfer short.
-                if (vdir := self._dirs.pop(version, None)) is not None:
-                    shutil.rmtree(vdir, ignore_errors=True)
+                self._drop(version)
+
+    def _drop(self, version: int) -> None:
+        self._manifests.pop(version, None)
+        self._landed.pop(version, None)
+        self._touched.pop(version, None)
+        # A download already streaming one of these files keeps its
+        # open fd, so unlinking never cuts a transfer short.
+        if (vdir := self._dirs.pop(version, None)) is not None:
+            shutil.rmtree(vdir, ignore_errors=True)
 
     def publish_manifest(self, version: int, manifest: CheckpointManifest) -> None:
         self._manifests[version] = manifest

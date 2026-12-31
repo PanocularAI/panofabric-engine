@@ -4,7 +4,8 @@
 # command gets a box of its own, made with Linux namespaces, without root or any program
 # but Python (Linux 5.14 or newer):
 #
-#   - new user, mount, pid, network, IPC and UTS namespaces;
+#   - new user, mount, pid, network, IPC and UTS namespaces; the command runs as the
+#     job's user (nobody for a root job), without privileges;
 #   - the file system read only, but for the episode's work folder and its own /tmp. The
 #     home folder, /run, /var/tmp and the runtimes' cache are empty folders in it;
 #   - a /proc of its own, and a /dev with only null, zero, full, random and urandom;

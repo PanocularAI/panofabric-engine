@@ -113,7 +113,8 @@ its own, made with Linux user namespaces (no root, no Docker):
 
 - **Files.** It sees the file system read only. It can write to the episode's work folder,
   where it starts and which the episode's commands share, and to its own `/tmp`. The home
-  folder, `/run` and `/var/tmp` are empty.
+  folder, `/run` and `/var/tmp` are empty. It runs as the job's user, or as `nobody` when
+  the job runs as root, without any privileges.
 - **Processes and devices.** It has a `/proc` of its own, so it can't see the run's other
   processes, and a `/dev` with only `null`, `zero`, `full`, `random` and `urandom`: no GPU.
 - **Environment.** It gets the run's ordinary variables, such as `PATH`, as rewards do; no

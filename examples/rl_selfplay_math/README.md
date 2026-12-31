@@ -96,8 +96,8 @@ overrides:
 The checker is `ArithmeticChecker` in `panoengine/train/rl/selfplay.py`. To check
 another kind of problem, write a class like it in your own code (`--code`) with two
 methods: `prompt(topic)`, what the proposer is asked, and `problem(reply)`, the checked
-problem or None. It returns a problem like `Problem`: its `prompt()` is what the solver
-is asked, and its `solved(reply)` grades an answer. Then make a preset with
+problem or None. A problem is an object like `Problem`, with two methods of its own:
+`prompt()`, what the solver is asked, and `solved(reply)`, whether an answer is right. Then make a preset with
 `register_task` (`panoengine/train/rl/config_registry.py`) whose function sets
 `cfg.rollouter.worker.checker` to your checker's config and
 `cfg.rollouter.validation_dataset` to fixed problems of your own.

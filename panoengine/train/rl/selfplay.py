@@ -229,8 +229,7 @@ class Solved(RewardFn):
     class Config(RewardFn.Config):
         pass
 
-    async def __call__(self, rollout: Rollout, env_input: object) -> float:
-        assert isinstance(env_input, Problem)
+    async def __call__(self, rollout: Rollout, env_input: Problem) -> float:
         return float(env_input.solved(reply_of(rollout)))
 
 
@@ -310,9 +309,10 @@ class HeldOutArithmetic(RLDataset):
 
 
 class SelfPlayWorker(MessageEnvRolloutWorker):
-    """Runs one group of proposer-solver self-play (the top of this file says how), or
-    solves one held-out problem. ``message_env`` is a PromptEnv; the rubric scores the
-    solver's answers, with the Problem as their sample."""
+    """Runs one group of proposer-solver self-play for a seed topic (text; the top of this
+    file says how), or solves one held-out problem (anything else: a Problem, or an object
+    with its ``prompt()`` and ``solved(reply)``). ``message_env`` is a PromptEnv; the rubric
+    scores the solver's answers, with the problem as their sample."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(MessageEnvRolloutWorker.Config):
@@ -364,11 +364,11 @@ class SelfPlayWorker(MessageEnvRolloutWorker):
             finally:
                 await asyncio.gather(*(env.close() for env in envs), return_exceptions=True)
 
-        if isinstance(sample, Problem):  # held out: only solved
+        if isinstance(sample, str):  # a seed topic
+            rollouts = await self._self_play(run, sample, group_id, group_size)
+        else:  # a held-out problem: only solved
             rollouts = await run(sample.prompt(), group_size, 0)
             await self._score_solvers(rollouts, sample, group_id)
-        else:
-            rollouts = await self._self_play(run, sample, group_id, group_size)
         group = RolloutGroup(group_id=group_id, rollouts=rollouts)
         group.metrics += self.flush_process_metrics(group_id)
         return group

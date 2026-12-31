@@ -416,8 +416,47 @@ def test_boxes_share_half_of_what_the_job_may_start(tmp_path, monkeypatch):
         box._job.cache_clear()
     # (4096 - 96) / 2 / 6, less the box's own processes and its proxy's threads
     assert limits["processes"] == 333 - box._OWN - 2 * box.CONNECTIONS
+    assert limits["connections"] == box.CONNECTIONS
     instances = int(Path("/proc/sys/user/max_inotify_instances").read_text())
     assert limits["user"]["max_inotify_instances"] == instances // 12
+
+
+def test_a_users_process_limit_counts_what_it_runs_already(tmp_path, monkeypatch):
+    monkeypatch.setattr(box, "_CGROUP", tmp_path)  # no pids limit to read
+    monkeypatch.setattr(box.os, "getuid", lambda: 4321)
+    monkeypatch.setattr(box.resource, "getrlimit", lambda kind: (4096, 4096))
+    monkeypatch.setattr(box, "_threads", lambda uid: 1000 if uid == 4321 else 0)
+    assert box._pids_left() == 3096
+
+
+def test_the_threads_of_a_user_are_counted():
+    assert box._threads(os.getuid()) >= threading.active_count()
+
+
+def test_too_many_episodes_for_the_jobs_processes_fail_at_start(monkeypatch):
+    """At 48 in flight under 4096 processes, each box had 1, and no command could run."""
+    monkeypatch.setattr(box, "probe", lambda hide: True)
+    monkeypatch.setattr(box, "_job", lambda: (4096, {}))
+    config = _config()
+    config.async_loop = SimpleNamespace(
+        max_rollouts_in_flight=48, validation=SimpleNamespace(steps=0, num_samples_per_prompt=1)
+    )
+    with pytest.raises(box.BoxError, match="only 26 processes.*fewer episodes in flight"):
+        sandbox.box_commands(config)
+    # 4096 / 96 - 8 = 34: 4 connections, 26 processes. At 24 in flight, 77: 9 and 59.
+    config.async_loop.max_rollouts_in_flight = 24
+    sandbox.box_commands(config)
+    assert box.limits(24)["connections"] == 9 and box.limits(24)["processes"] == 59
+
+
+@needs_box
+def test_a_command_runs_at_the_smallest_share(home, monkeypatch):
+    """The box's init counted as one of the command's processes: at a share of one, even
+    ``exec python3`` was stopped."""
+    monkeypatch.setattr(box, "_job", lambda: (22, {}))  # 22 / 2 - 8: 1 process, 1 connection
+    assert box.limits(1)["processes"] == 1
+    result, _ = asyncio.run(_run("exec python3 -c 'print(1)'"))
+    assert result.exit_code == 0 and result.stdout == "1\n", result
 
 
 @needs_box
@@ -518,6 +557,7 @@ def _config(**settings):
 
 def test_an_agent_run_gets_boxes_with_its_allow_list(monkeypatch):
     monkeypatch.setattr(box, "probe", lambda hide: True)
+    monkeypatch.setattr(box, "_job", lambda: (None, {}))  # no process limit
     config = _config(allow=["pypi.org"])
     validation = SimpleNamespace(steps=20, num_samples_per_prompt=2)
     config.async_loop = SimpleNamespace(max_rollouts_in_flight=64, validation=validation)

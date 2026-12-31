@@ -202,7 +202,7 @@ async def _pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> Non
 def box_commands(config: Any) -> None:
     """Have the commands of a Verifiers agent run's episodes run in boxes (box.py), as the
     run's ``sandbox`` settings say. Raises box.BoxError when the run wants boxes and this
-    machine can make none."""
+    machine can make none, or none that a command can use."""
     if getattr(config, "num_generators", 1) == 0:
         return  # a pure learner: its rollouts arrive done
     environment = getattr(getattr(config, "rollouter", None), "worker", None)
@@ -230,6 +230,15 @@ def box_commands(config: Any) -> None:
         )
     episodes = _in_flight(config)
     limits = box.limits(episodes)
+    if limits["processes"] < box.MIN_PROCESSES:
+        raise box.BoxError(
+            f"With {episodes} episodes in flight, each command's box may start only "
+            f"{limits['processes']} processes, its share of what this job may start; a "
+            f"command needs at least {box.MIN_PROCESSES} (a shell, the program it runs and a "
+            "few helpers or threads). Have fewer episodes in flight, raise the job's process "
+            "limit (its container's pids limit, or its user's ulimit -u), or run the commands "
+            "without a box: set sandbox.mode=none in the run's overrides."
+        )
     if limits["processes"] < box.PROCESSES:
         logger.info(
             "each command's box may start %d processes: its share of what the job may start, "

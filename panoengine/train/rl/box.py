@@ -67,8 +67,12 @@ MEMORY_GB = 8.0
 OPEN_FILES = 4096
 #: Processes and threads one command may have at a time, at most (see limits).
 PROCESSES = 1024
-#: Connections to the proxy one box may hold at once. Its init carries each with two
-#: threads, and closes the ones above.
+#: Processes a command needs at least, or its box is of no use: a shell, the program it
+#: runs and a few helpers or threads (the kernel counts a thread as a process). A run
+#: whose boxes get a smaller share of what the job may start fails at start.
+MIN_PROCESSES = 32
+#: Connections to the proxy one box may hold at once, at most (see limits). Its init
+#: carries each with two threads, and closes the ones above.
 CONNECTIONS = 32
 #: The box stops a command when the drive of its work folder has less free space than
 #: the smaller of these two: a share of the drive, and a size.
@@ -199,16 +203,19 @@ def limits(episodes: int) -> dict:
     """The limits of one box of a run with ``episodes`` in flight at once. Of what the
     job's processes count against together, the boxes get half, split between the
     episodes; the other half stays for the trainer. A box gets no more than PROCESSES
-    processes."""
+    processes and CONNECTIONS connections to its proxy, and one connection per 8
+    processes of its share."""
     left, user = _job()
     parts = 2 * max(episodes, 1)
-    processes = PROCESSES
+    processes, connections = PROCESSES, CONNECTIONS
     if left is not None:  # the box's own processes, and its proxy's threads, count too
-        processes = max(1, min(PROCESSES, left // parts - _OWN - 2 * CONNECTIONS))
+        share = left // parts - _OWN
+        connections = max(1, min(CONNECTIONS, share // 8))
+        processes = max(1, min(PROCESSES, share - 2 * connections))
     return {
         "timeout_s": TIMEOUT_S, "cpu_s": CPU_S, "memory_gb": MEMORY_GB,
         "open_files": OPEN_FILES, "disk_free": [DISK_FREE_SHARE, DISK_FREE_GB],
-        "processes": processes,
+        "processes": processes, "connections": connections,
         "user": {name: most // parts for name, most in user.items()},
     }
 
@@ -224,7 +231,8 @@ def _job() -> tuple[int | None, dict[str, int]]:
 
 def _pids_left() -> int | None:
     """The processes the job may still start: the least room a level of its cgroup has
-    (pids.max less pids.current), else its user's process limit, else None."""
+    (pids.max less pids.current), else its user's process limit less the threads it runs,
+    else None."""
     left = None
     for line in _read("/proc/self/cgroup").splitlines():
         _, kinds, path = line.split(":", 2)
@@ -239,8 +247,18 @@ def _pids_left() -> int | None:
                 left = room if left is None else min(left, room)
     if left is None and os.getuid() != 0:  # the kernel ignores root's
         soft = resource.getrlimit(resource.RLIMIT_NPROC)[0]
-        left = None if soft == resource.RLIM_INFINITY else soft
+        left = None if soft == resource.RLIM_INFINITY else soft - _threads(os.getuid())
     return left
+
+
+def _threads(uid: int) -> int:
+    """The threads the user ``uid`` runs on this machine: what its process limit counts."""
+    count = 0
+    for status in Path("/proc").glob("[0-9]*/status"):
+        text = _read(str(status))
+        if re.search(rf"^Uid:\s+{uid}\s", text, re.MULTILINE):
+            count += int(re.search(r"^Threads:\s+(\d+)", text, re.MULTILINE)[1])
+    return count
 
 
 def hidden(*more: str) -> list[str]:
@@ -546,7 +564,7 @@ def _watch(command_pid: int, spec: dict, ended: socket.socket,
     me = int(os.readlink("/proc/self"))  # 1, unless the box keeps the machine's /proc
     limits = spec["limits"]
     deadline = time.monotonic() + limits["timeout_s"]
-    slots = threading.BoundedSemaphore(CONNECTIONS)
+    slots = threading.BoundedSemaphore(limits["connections"])
     look = 0.0
     with selectors.DefaultSelector() as selector:
         selector.register(ended, selectors.EVENT_READ)
@@ -572,7 +590,7 @@ def _watch(command_pid: int, spec: dict, ended: socket.socket,
                     continue
                 conn, _ = listener.accept()
                 if not slots.acquire(blocking=False):
-                    conn.close()  # it holds CONNECTIONS already
+                    conn.close()  # it holds all it may already
                     continue
                 try:
                     threading.Thread(
@@ -588,7 +606,8 @@ def _broken(me: int, deadline: float, limits: dict, workdir: str) -> str | None:
     if time.monotonic() > deadline:
         return f"it ran for more than {limits['timeout_s']:g} s"
     tree = _tree(me)
-    if len(tree) > limits["processes"]:  # the kernel holds them a few above (_start)
+    # This init is in the tree too. The kernel holds them a few above (_start).
+    if len(tree) - 1 > limits["processes"]:
         return f"it started more than {limits['processes']} processes"
     shm = os.statvfs("/dev/shm")  # its files are memory too, mapped or not
     held = (shm.f_blocks - shm.f_bfree) * shm.f_frsize

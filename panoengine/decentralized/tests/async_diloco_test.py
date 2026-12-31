@@ -1570,6 +1570,11 @@ def _replica_fragment_child(
             rank,
             client._baseline_revision,
         )
+        # f0 (weight) came back from push 3 with the two steps every rank
+        # trained on its own shard since that send carried over.
+        server_params, _, _, _ = push_pull(server_addr, model, full_sync=False)
+        expect = server_params["weight"][_local_shard_slices(model.weight)] - 2 * 0.1
+        assert torch.allclose(model.weight.to_local(), expect), rank
     finally:
         pt_dist.destroy_process_group()
 
@@ -1840,14 +1845,18 @@ class TestFragmentSync(TestCase):
             # Adopted pushes 1..3 (revisions 1..3); push 4 drained at exit.
             self.assertEqual(client._baseline_revision, 3)
             self.assertFalse(client._pending_resync)
-            # f0 (weight) was last committed by push 3 and adopted at the
+            # f0 (weight) was last committed by push 3 and taken back at the
             # final boundary; push 4 only touched f1 — so the client's
-            # weight must equal the server's CURRENT weight exactly.
+            # baseline is the server's CURRENT weight exactly, and its weight
+            # that plus the two steps trained since push 3's send.
             server_params, _, _, _ = push_pull(
                 server.address(), model, full_sync=False
             )
             self.assertTrue(
-                torch.equal(model.weight.data, server_params["weight"])
+                torch.equal(client._global_params["weight"], server_params["weight"])
+            )
+            self.assertTrue(
+                torch.allclose(model.weight.data, server_params["weight"] - 2 * 0.1)
             )
         finally:
             server.shutdown()

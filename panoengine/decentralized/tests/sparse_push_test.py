@@ -491,34 +491,28 @@ def _trainers(server, num_fragments, sync_every=2, **kwargs):
 
 
 def _loop_step(trainer, v, big, small) -> None:
-    """One inner step: ``_pattern(127 * v)`` on every fragment but the one in
-    flight (its adopt overwrites what is trained on it meanwhile). ``big[f]``
-    and ``small[f]`` sum what fragment f's halves moved: the oracle."""
-    busy = trainer._inflight.fragment if trainer._inflight is not None else None
-    frags = trainer._num_fragments
+    """One inner step: ``_pattern(127 * v)`` on every fragment, the one in
+    flight too (its take carries that over). ``big[f]`` and ``small[f]`` sum
+    what fragment f's halves moved: the oracle."""
     trainer._inner_optimizer.zero_grad()
-    for f in range(frags):
-        on = f != busy
-        for name in trainer._scope_names(f if frags > 1 else None):
-            p = trainer._params_by_name[name]
-            p.grad = _pattern(p, 127.0 * v * on, float(on))
-        big[f] += 127.0 * v * on
-        small[f] += on
+    for p in trainer._params_by_name.values():
+        p.grad = _pattern(p, 127.0 * v, 1.0)
+    big[:] = [b + 127.0 * v for b in big]
+    small[:] = [s + 1.0 for s in small]
     trainer._inner_optimizer.step()
 
 
 def _assert_trained(server, trainers, big, small, drained=()) -> None:
     """First halves: every step exactly once. Second halves: on the server
     (sent whole at the end) or still kept, each step once. Less what was
-    trained and never sent (rejoin_test's _sent), but on the fragments whose
-    push each worker's exit ``drained``."""
+    trained and never sent (rejoin_test's _sent, with the pushes each
+    worker's exit ``drained``)."""
     frags = trainers[0]._num_fragments
     for f in range(frags):
         frag = f if frags > 1 else None
         first, second = _halves(server, trainers[0], frag)
         unsent = [
-            _unsent(t, frag) for t, d in zip(trainers, drained or [None] * len(trainers))
-            if d != f
+            _unsent(t, frag, d) for t, d in zip(trainers, drained or [None] * len(trainers))
         ]
         big_unsent = sum(_one([c[: c.numel() // 2] for c in u]) for u in unsent)
         small_unsent = sum(_one([c[c.numel() // 2 :] for c in u]) for u in unsent)
@@ -591,11 +585,12 @@ def test_what_a_sparse_worker_still_owes_is_sent_whole_at_its_end(tmp_path):
         t._inflight.thread.join()
         assert len(t._owed) == 1  # the other fragment's wait for its next push
     owed = [next(iter(t._owed)) for t in trainers]
+    drained = _drained(trainers)
     for t in trainers:
         t.__exit__(None, None, None)
     try:
         assert all(not t._owed and t._unacked is None for t in trainers)
         assert all(f not in t._residual for t, f in zip(trainers, owed))
-        _assert_trained(server, trainers, big, small)
+        _assert_trained(server, trainers, big, small, drained)
     finally:
         server.shutdown()

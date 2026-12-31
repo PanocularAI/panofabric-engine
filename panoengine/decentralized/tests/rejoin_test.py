@@ -693,36 +693,34 @@ def _trainers(server, num_fragments, count=2, sync_every=2, **kwargs):
 
 
 def _train_step(trainer, v, trained):
-    """One inner step that moves every parameter by ``v``, except the
-    fragment in flight: its adopt overwrites what is trained on it meanwhile
-    (by design, with no blend). ``trained[f]`` sums what fragment f moved:
-    the oracle."""
-    busy = trainer._inflight.fragment if trainer._inflight is not None else None
-    frags = trainer._num_fragments
+    """One inner step that moves every parameter by ``v``, the fragment in
+    flight too: its take carries that over. ``trained[f]`` sums what
+    fragment f moved: the oracle."""
     trainer._inner_optimizer.zero_grad()
-    for f in range(frags):
-        g = 0.0 if f == busy else v
-        for name in trainer._scope_names(f if frags > 1 else None):
-            p = trainer._params_by_name[name]
-            p.grad = torch.full_like(p, g)
-        trained[f] += g
+    for p in trainer._params_by_name.values():
+        p.grad = torch.full_like(p, v)
+    trained[:] = [t + v for t in trained]
     trainer._inner_optimizer.step()
 
 
-def _unsent(trainer, fragment):
+def _unsent(trainer, fragment, drained=None):
     """Per tensor of ``fragment``, flat: what ``trainer`` trained on it since
-    its last push (its baseline minus its parameters). With three fragments or
-    more a run ends before some fragments' next push, so that is never sent."""
-    return [
+    its last push (its baseline minus its parameters, less that push's own
+    part while it is the ``drained`` one). With three fragments or more a run
+    ends before some fragments' next push, so that is never sent."""
+    out = [
         (trainer._global_params[n] - trainer._params_by_name[n].detach()).reshape(-1)
         for n in trainer._scope_names(fragment)
     ]
+    if drained is not None and drained.local is not None and drained.fragment == (fragment or 0):
+        out = [c - s for c, s in zip(out, drained.local.split([c.numel() for c in out]))]
+    return out
 
 
 def _drained(trainers):
-    """The fragment each worker's exit will drain: its push lands, but is
-    never adopted, so its baseline stays behind with no step after it."""
-    return [t._inflight.fragment if t._inflight is not None else None for t in trainers]
+    """The push each worker's exit will drain: it lands, but is never taken
+    back, so that fragment's baseline stays where it was before the push."""
+    return [t._inflight for t in trainers]
 
 
 def _sent(trained, trainers, drained):
@@ -732,10 +730,9 @@ def _sent(trained, trainers, drained):
     for f in range(frags):
         unsent = 0.0
         for t, d in zip(trainers, drained):
-            if d != f:
-                vals = torch.cat(_unsent(t, f if frags > 1 else None)).unique()
-                assert vals.numel() == 1, vals
-                unsent += float(vals[0])
+            vals = torch.cat(_unsent(t, f if frags > 1 else None, d)).unique()
+            assert vals.numel() == 1, vals
+            unsent += float(vals[0])
         out.append(trained[f] - unsent)
     return out
 
@@ -819,11 +816,12 @@ def test_what_a_worker_still_owes_is_sent_at_its_end(tmp_path):
     """With fragments, a fragment's next push may not come before the end:
     on a clean exit the worker sends what it owes once more, exactly once."""
     server, trainers, trained = _owing_at_the_end(tmp_path)
+    drained = _drained(trainers)
     for t in trainers:
         t.__exit__(None, None, None)
     try:
         assert all(not t._owed and t._unacked is None for t in trainers)
-        _assert_trained(server, trainers, trained)
+        _assert_trained(server, trainers, _sent(trained, trainers, drained))
     finally:
         server.shutdown()
 

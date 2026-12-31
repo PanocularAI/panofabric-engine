@@ -217,3 +217,69 @@ def test_token_data_is_placed_at_the_step_with_the_islands_own_dp():
     ]
     trainer.dataloader = object()  # a raw-text loader keeps its own cursor
     _place_token_data(trainer)
+
+
+def _held_out(*flags):
+    cfg = _parse("--held_out_every=20", *flags)
+    return cfg.dataloader.dataset.dataset, cfg.validator
+
+
+def test_held_out_is_off_by_default():
+    assert _parse().validator is None
+
+
+def test_held_out_cuts_the_last_twentieth_of_a_local_dataset_from_training():
+    from panoengine.train.held_out import HeldOutValidator
+
+    train, validator = _held_out()
+    assert isinstance(validator, HeldOutValidator.Config) and validator.freq == 20
+    assert train.source.split == "train[:95%]"
+    held = validator.dataloader.dataset.dataset.source
+    assert held.split == "train[95%:]" and held.load_dataset_kwargs == train.source.load_dataset_kwargs
+
+
+def test_held_out_reads_a_built_in_datasets_validation_split():
+    from torchtitan.components.data.text_datasets import DATASETS
+
+    train, validator = _held_out("--dataset=c4")
+    assert train is DATASETS["c4"]  # training keeps all of it
+    assert validator.dataloader.dataset.dataset is DATASETS["c4_validation"]
+
+
+@pytest.mark.parametrize("flag, field, value", [
+    ("--held_out_dataset=c4_validation", "path", "allenai/c4"),
+    ("--held_out_dataset_path=/data/val", "path", "/data/val"),
+])
+def test_a_named_held_out_set_leaves_training_whole(flag, field, value):
+    train, validator = _held_out(flag)
+    assert train.source.split == "train"
+    assert getattr(validator.dataloader.dataset.dataset.source, field) == value
+
+
+@pytest.mark.parametrize("ft, metric", [
+    ("--fault_tolerance.enable", "held_out_loss_global"),
+    ("--fault_tolerance.no_enable", "held_out_loss"),  # nothing synchronizes: its one model
+])
+def test_the_metric_names_the_model_it_scores(ft, metric):
+    assert _held_out(ft)[1].metric == metric
+
+
+def test_held_out_follows_the_final_document_capacity():
+    cfg = apply_cli_knobs(_training("--held_out_every=5", "--local_batch_size=2", "--seq_len=1024"))
+    assert cfg.validator.dataloader.max_num_documents == cfg.dataloader.max_num_documents == 16
+
+
+@pytest.mark.parametrize("flags, match", [
+    (["--token_dataset=d"], "--token_dataset has no held-out split"),
+    (["--dataset=c4", "--dataset_path=/data/c4"], "no held-out split the engine knows"),
+    (["--fault_tolerance.enable", "--fault_tolerance.semi_sync_method=local_sgd",
+      "--fault_tolerance.sync_steps=8"], "multiple of --fault_tolerance.sync_steps=8"),
+])
+def test_held_out_refuses_what_it_cannot_score_honestly(flags, match):
+    with pytest.raises(ValueError, match=match):
+        _parse("--held_out_every=20", *flags)
+
+
+def test_token_files_take_a_named_held_out_set_from_the_presets_dataloader():
+    cfg = _parse("--token_dataset=d", "--held_out_every=20", "--held_out_dataset_path=/data/val")
+    assert cfg.validator.dataloader.dataset.dataset.source.path == "/data/val"

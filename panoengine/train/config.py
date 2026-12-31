@@ -18,6 +18,16 @@ its data where it was without a saved cursor:
 The last three give this island its slice of each step's samples when several islands
 read the same files (torchtitan's ``TokenFileDataLoader``).
 
+A held-out loss, every so many steps, on a set named like the training set
+(``panoengine.train.held_out``):
+
+    --held_out_every=<steps>   [--held_out_dataset=<DATASETS key>
+                                --held_out_dataset_path=<dir | HF repo>]
+
+Unnamed, the held-out set is the training dataset's validation split when torchtitan
+has one (``c4`` -> ``c4_validation``), else the last ``HELD_OUT_PERCENT``% of a local
+dataset, which training then leaves out.
+
 It also keeps the control plane's batch shape, in samples, which upstream replaced
 with token counts:
 
@@ -46,6 +56,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
+from torchtitan.components.data.sources import HuggingFaceRandomAccessSource
 from torchtitan.components.data.text_datasets import DATASETS, TextProcessor
 from torchtitan.components.data.token_files import TokenFileDataLoader
 from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
@@ -53,6 +64,7 @@ from torchtitan_recipes.data import c4_document_capacity
 
 from panoengine.tokenize import check_tokenizer
 from panoengine.train import resume, save_upload
+from panoengine.train.held_out import GLOBAL_METRIC, OWN_METRIC, HeldOutValidator
 from panoengine.train.export import (
     UPLOAD_WAIT_S,
     _destroy,
@@ -62,7 +74,10 @@ from panoengine.train.export import (
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["EngineTrainer", "apply_cli_knobs", "fault_tolerant"]
+__all__ = ["HELD_OUT_PERCENT", "EngineTrainer", "apply_cli_knobs", "fault_tolerant"]
+
+#: The share of a local dataset held out when it has no validation split.
+HELD_OUT_PERCENT = 5
 
 
 class EngineTrainer(FaultTolerantTrainer):
@@ -109,6 +124,15 @@ class EngineTrainer(FaultTolerantTrainer):
         """The samples this island's slice holds; the loader refuses to read another
         number per step."""
 
+        held_out_every: int | None = None
+        """Steps between held-out scores. None: no held-out loss."""
+
+        held_out_dataset: str | None = None
+        """The held-out set as a torchtitan ``DATASETS`` key, like ``dataset``."""
+
+        held_out_dataset_path: str | None = None
+        """Where the held-out set lives, like ``dataset_path``."""
+
         def __post_init__(self) -> None:
             # Accelerator graphs (on by default) need a fixed document capacity
             # per microbatch, and upstream's validation refuses a config without
@@ -141,6 +165,9 @@ class EngineTrainer(FaultTolerantTrainer):
         self._save_upload = save_upload.install_from_env(self.engine)
         # Serving-format exports, when the control plane asked for them (PF_EXPORT_*).
         self._serving_export = install_from_env(self.engine, config.hf_assets_path)
+        validator = getattr(self, "validator", None)
+        if isinstance(validator, HeldOutValidator):
+            validator.optimizers = self.engine.optim.optimizers
 
     def train(self):
         ended = False
@@ -311,10 +338,74 @@ def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:
             changes["dataloader"] = dataclasses.replace(
                 dataloader, max_num_documents=c4_document_capacity(new)
             )
+    if config.held_out_every is not None:
+        changes["dataloader"], changes["validator"] = _held_out(
+            config, changes.get("dataloader", config.dataloader)
+        )
     config = dataclasses.replace(config, **changes) if changes else config
     if config.token_dataset is not None:
         _check_document_cap(config)
     return config
+
+
+def _held_out(config: EngineTrainer.Config, train):
+    """(the training dataloader, the held-out validator) for ``--held_out_every``."""
+    every = config.held_out_every
+    ft = config.fault_tolerance
+    if ft.enable and ft.semi_sync_method == "local_sgd" and every % ft.sync_steps:
+        raise ValueError(
+            f"--held_out_every={every} must be a multiple of --fault_tolerance.sync_steps="
+            f"{ft.sync_steps} under local_sgd: its islands hold the averaged model only "
+            "right after a sync"
+        )
+    if config.held_out_dataset is not None or config.held_out_dataset_path is not None:
+        # Token files leave no text dataset to swap: the held-out set takes the preset's.
+        base = config.dataloader if config.token_dataset is not None else train
+        held = _with_dataset(base, config.held_out_dataset, config.held_out_dataset_path)
+    elif config.token_dataset is not None:
+        raise ValueError(
+            "--token_dataset has no held-out split: name a held-out set with "
+            "--held_out_dataset or --held_out_dataset_path"
+        )
+    else:
+        train, held = _split_held_out(train)
+    return train, HeldOutValidator.Config(
+        freq=every,
+        dataloader=dataclasses.replace(held, max_num_documents=train.max_num_documents),
+        metric=GLOBAL_METRIC if ft.enable else OWN_METRIC,
+    )
+
+
+def _split_held_out(dataloader):
+    """(training, held-out) dataloaders over one dataset: its validation split when
+    torchtitan has one, else its last ``HELD_OUT_PERCENT``%, which training leaves out."""
+    single = getattr(getattr(dataloader, "dataset", None), "dataset", None)
+    name = next((key for key, value in DATASETS.items() if value is single), None)
+    if name is not None and f"{name}_validation" in DATASETS:
+        return dataloader, _with_dataset(dataloader, f"{name}_validation", None)
+    source = getattr(single, "source", None)
+    if not isinstance(source, HuggingFaceRandomAccessSource.Config) or "[" in source.split:
+        raise ValueError(
+            "this dataset has no held-out split the engine knows (a validation split, or "
+            "a local dataset to cut one from): name a held-out set with "
+            "--held_out_dataset or --held_out_dataset_path"
+        )
+    cut = 100 - HELD_OUT_PERCENT
+    return (
+        _with_split(dataloader, f"{source.split}[:{cut}%]"),
+        _with_split(dataloader, f"{source.split}[{cut}%:]"),
+    )
+
+
+def _with_split(dataloader, split: str):
+    """The dataloader reading ``split`` of its one dataset's source."""
+    packing = dataloader.dataset
+    single = packing.dataset
+    source = dataclasses.replace(single.source, split=split)
+    return dataclasses.replace(
+        dataloader,
+        dataset=dataclasses.replace(packing, dataset=dataclasses.replace(single, source=source)),
+    )
 
 
 def _check_document_cap(config: EngineTrainer.Config) -> None:

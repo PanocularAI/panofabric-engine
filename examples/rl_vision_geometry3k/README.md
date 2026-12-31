@@ -26,14 +26,16 @@ three columns:
 | `problem` | the text, with one `<image>` where each image goes |
 | `answer` | the expected final answer, in LaTeX |
 
-The run downloads it on first use. Each machine that builds prompts writes the diagrams to
-`./assets/datasets/geometry3k/images` once and reads them from there. From then on the
-prompt carries the image file's bytes: the generator, the rollouts sent between machines
-and the trainer all use those bytes, never a path. So nothing has to be copied between
-machines.
+The run downloads it on first use. Each machine that loads the dataset writes its images
+to a folder of its own under `./assets/datasets/geometry3k/images` once and reads them from
+there, so two datasets never mix up their images. From then on the prompt carries the image
+file's bytes: the generator, the rollouts sent between machines and the trainer all use
+those bytes, never a path. So no image has to be copied between machines.
 
 A diagram takes 64 to 700 tokens (96 for most). With the problem and an answer of up to
-1024 tokens, it fits the preset's 2048-token context.
+1024 tokens, it fits the preset's 2048-token context. A larger image, such as a camera
+photo, is scaled down to at most 802,816 pixels, the area of 896 x 896 (784 tokens). Set
+`vision_processor.resize.max_pixels` to change that limit.
 
 ## Run it
 
@@ -53,8 +55,9 @@ python -m panoengine.train.rl.train --module panoengine.train.rl \
 ## Your own images
 
 Make a dataset with the same three columns. Keep it on the Hugging Face Hub, or as a
-folder with `data/*.parquet` files on every machine that builds prompts. Then point the
-run at it in `spec.yaml`:
+folder with `data/*.parquet` files on every machine of the run: the trainer loads it at the
+start too, also when other machines generate the answers. Then point the run at it in
+`spec.yaml`:
 
 ```yaml
 overrides:
@@ -63,6 +66,8 @@ overrides:
 ```
 
 `rollouter.validation_dataset.split` names the split to validate on (`test` by default).
+PanoFabric gives these settings, and any `vision_processor.*` one, to every machine of the
+run, so the trainer and the machines that generate read the same images the same way.
 
 The reward compares math answers. For other answers, such as a defect class or a yes or
 no, write a reward of your own in a code overlay (see `examples/rl_tool_agent`): start
@@ -81,6 +86,9 @@ One line per window, every `metrics.log_freq` steps:
 
 - `reward`: the share of right answers in the window's training rollouts (0 to 1).
 - `val`: the share of right answers on 20 fixed test problems, answered greedily.
+- `N prompts too long`: problems whose prompt alone filled the context, so the model never
+  answered them and nothing was trained on them. A warning says so once a window. Shorten
+  the problems, or lower `vision_processor.resize.max_pixels`.
 - `PFMETRICS {...}`: the same numbers as JSON. The run page charts them.
 
 `outputs/rl/rollout_samples.jsonl` keeps rollouts, one JSON object each. A turn's

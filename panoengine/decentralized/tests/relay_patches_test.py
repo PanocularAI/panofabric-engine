@@ -372,6 +372,29 @@ def test_a_patch_that_does_not_check_out_is_dropped_for_the_full_chain():
     asyncio.run(scenario())
 
 
+def test_a_patch_on_a_full_copy_without_a_digest_applies_in_the_same_fetch():
+    """A fetcher keeps no full copy that lacks a digest, but a patch on one still
+    applies while it walks the chain."""
+    versions = _versions(2)
+    full = shard_state_dict(versions[0], 2)
+    patch = shard_patch(weight_patch.diff(versions[0], versions[1]), 2)
+
+    async def scenario():
+        _, server, url = await _start_relay()
+        client = RelayClient([url])
+        try:
+            await client.publish(1, full, build_manifest(1, full))
+            await client.publish(2, patch, build_manifest(
+                2, patch, base=1, digest=weight_patch.digest(versions[1])))
+            version, got = await client.fetch_latest()
+        finally:
+            await server.close()
+        assert version == 2 and client._held[0] == 2
+        _assert_is(got, versions[1])
+
+    asyncio.run(scenario())
+
+
 def test_full_copy_every_one_keeps_no_second_copy():
     """1 turns patches off, and with them the base the publisher and every
     fetcher would keep."""

@@ -1176,7 +1176,8 @@ class RelayClient:
             return None
         fetch = (self._fetch_shards_via_site if self._site_cache is not None
                  else self._fetch_shards)
-        if chain[0].base is None:
+        state_dict = None if chain[0].base is None else self._held[1]
+        if state_dict is None:
             self._held = None  # never two full copies in memory at once
         for manifest in chain:
             shard_bytes = await fetch(session, url, manifest)
@@ -1185,7 +1186,6 @@ class RelayClient:
             if manifest.base is None:
                 state_dict = reassemble_state_dict(shard_bytes, manifest, consume=True)
             else:
-                _, state_dict = self._held
                 self._held = None  # held again once the patched weights check out
                 await asyncio.to_thread(patch_state_dict, state_dict, shard_bytes, manifest)
             # No digest: its publisher sends no patches, so holding it only costs memory.

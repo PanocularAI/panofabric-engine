@@ -1,8 +1,10 @@
 """Proposer-solver self-play: the checker never takes the proposer's word for an answer,
-and each role is rewarded and centered on its own."""
+each role is rewarded and centered on its own, and the window line reports each role."""
 
 import asyncio
 import dataclasses
+import json
+import logging
 from fractions import Fraction
 from types import SimpleNamespace
 
@@ -12,6 +14,7 @@ from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Rollout, RolloutStatus, RolloutTurn, RolloutTurnID
 
 from panoengine.train.rl import config_registry
+from panoengine.train.rl.controller import RLControllerMixin
 from panoengine.train.rl.selfplay import (
     ArithmeticChecker,
     HeldOutArithmetic,
@@ -22,6 +25,7 @@ from panoengine.train.rl.selfplay import (
     selfplay_rollouter,
     value_of,
 )
+from panoengine.train.rl.tests.test_decentralized_rl import _LoopHost
 
 CHECKER = ArithmeticChecker.Config().build()
 
@@ -263,3 +267,53 @@ def test_the_presets():
     assert isinstance(worker.rollouter.worker, SelfPlayWorker.Config)
     names = {n for n in dir(config_registry) if "_selfplay_math_" in n}
     assert len(names) == 7 * 3  # every strategy, every Qwen3 size
+
+
+# --- The window's metrics line ------------------------------------------------------
+
+
+class _SelfPlayLoopHost(_LoopHost):
+    """_LoopHost whose windows train for real, on stubbed trainer calls, on one group a
+    step whose rollouts carry per-role metrics."""
+
+    _run_window = RLControllerMixin._run_window
+
+    async def _collect_and_build(self, step):
+        def rollout(reward, *metrics):
+            turn = SimpleNamespace(metrics=[m.Metric(k, m.Mean(v)) for k, v in metrics])
+            return Rollout(
+                group_id=step,
+                rollout_id=0,
+                turns=[turn],
+                status=RolloutStatus.COMPLETED,
+                reward=reward,
+            )
+
+        rollouts = [
+            rollout(0.5, ("selfplay/proposer/reward", 0.5), ("selfplay/proposer/valid_rate", 1)),
+            rollout(0.0, ("selfplay/proposer/reward", 0.0), ("selfplay/proposer/valid_rate", 0)),
+            rollout(1.0, ("selfplay/solver/reward", 1), ("generator/queue_time_ms", 5)),
+        ]
+        packed = SimpleNamespace(min_policy_versions=[0])
+        return packed, [SimpleNamespace(group_id=step, rollouts=rollouts)]
+
+    async def _apply_training_batch(self, packed):
+        return SimpleNamespace(policy_version=self._policy_version + 1), 0.1
+
+    async def _refresh_generators(self, version):
+        pass
+
+
+def test_the_window_line_reports_each_role(caplog):
+    host = _SelfPlayLoopHost(num_outer_steps=1, sync_every=2)
+    with caplog.at_level(logging.INFO):
+        asyncio.run(host.train())
+    (window,) = [
+        json.loads(r.getMessage().removeprefix("PFMETRICS "))
+        for r in caplog.records
+        if r.getMessage().startswith("PFMETRICS ")
+    ]
+    assert window["selfplay/proposer/reward/mean"] == 0.25
+    assert window["selfplay/proposer/valid_rate/mean"] == 0.5
+    assert window["selfplay/solver/reward/mean"] == 1.0
+    assert not any(key.startswith("generator/") for key in window)

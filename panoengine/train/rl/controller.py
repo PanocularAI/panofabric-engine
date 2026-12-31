@@ -43,6 +43,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.rl.actors.monarch import system as _monarch_system
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.controller.controller import Controller
+from torchtitan.rl.observability import metrics as m
 
 # Re-exported: presets and stored specs import the loss from here.
 from torchtitan.rl.trainer.losses import GRPOLoss  # noqa: F401
@@ -50,6 +51,7 @@ from torchtitan.rl.trainer.losses import GRPOLoss  # noqa: F401
 from panoengine.train.rl.actors import ServingExportTrainer
 from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.rewards import REWARD_FAILURE
+from panoengine.train.rl.selfplay import SELFPLAY_METRICS
 
 logger = logging.getLogger(__name__)
 
@@ -367,6 +369,15 @@ class RLControllerMixin:
             r.reward for g in rollout_groups for r in g.rollouts if r.reward is not None
         ]
         reward_mean = sum(rewards) / len(rewards) if rewards else float("nan")
+        # Self-play's per-role metrics, for the window's metrics line.
+        self._window_metrics.extend(
+            metric
+            for g in rollout_groups
+            for r in g.rollouts
+            for turn in r.turns
+            for metric in turn.metrics
+            if metric.key.startswith(SELFPLAY_METRICS)
+        )
         staleness = self._batch_staleness(
             pre_optim_policy_version, packed.min_policy_versions
         )
@@ -419,6 +430,7 @@ class RLControllerMixin:
         # collection task instead of doing fwd/bwd. High fraction => generation
         # is the bottleneck (add generators); ~0 => trainer-bound.
         self._window_wait_s = 0.0
+        self._window_metrics: list[m.Metric] = []
 
         global_step += 1
         pending = asyncio.create_task(self._collect_and_build(global_step))
@@ -654,6 +666,10 @@ class RLControllerMixin:
                 window_yield = self._window_yield_snapshot()
                 if window_yield:
                     pf.update(window_yield)
+                # getattr: tests drive train() with a stubbed _run_window.
+                pf.update(
+                    m.MetricsProcessor._aggregate_metrics(getattr(self, "_window_metrics", []))
+                )
                 logger.info("PFMETRICS %s", json.dumps(pf, sort_keys=True))
                 outer += 1
 

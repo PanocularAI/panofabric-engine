@@ -134,6 +134,37 @@ of a 2 s window; the adaptive one held it 0.5 s, and after the stop a push waite
 instead of 1.0 s. With two fragments the boundaries held 0.003 s and a batch averaged 2.2
 pushes.
 
+## Smaller pushes
+
+`PF_SPARSE_PUSH=F` in every island's environment makes each push send only the fraction `F`
+of each tensor's values: the ones largest in magnitude, as int8 with their positions, 5 bytes
+a value. The island keeps what a push leaves out, and what int8 rounds off, and adds it to
+that fragment's next push, so nothing is lost but what is still kept when training ends. A
+push at `F=0.01` is about a twentieth of an int8 one; above `F=0.2` it is bigger. It is off
+by default, and pulls are unchanged.
+
+- What a push sent is what counts everywhere else: the server applies it exactly, a push sent
+  again after a lost reply is the same bytes, and after a server restart an island sends again
+  exactly what it had sent. What it kept stays with it through all of that and counts once.
+- The token weight applies to a window before any of it is kept, so nothing is weighted twice.
+- On a clean stop, what an island still owes after a server restart goes whole, with what
+  that fragment had kept. Anything else it kept is dropped when it stops.
+- It costs the island lead one more float32 copy of the model in memory, and CPU time to pick
+  the largest values: 6.5 s for a whole push of a Qwen3-0.6B-sized model on 8 CPU threads,
+  against 0.8 s for int8. With fragments this runs behind training.
+- An older parameter server takes no sparse pushes: the island sends it whole ones, carrying
+  what it kept, and says so in its log at startup. The server needs no setting.
+- The `comm/bytes_up` metric counts what each push put on the wire.
+
+Measured on one CPU machine: two islands, a 3.3M-parameter byte-level GPT on a C4 sample,
+2,000 steps each with `H=50`, so 40 pushes per island. With the server's default HeLoCo outer
+step, an int8 push was 3.32 MB and the held-out loss 1.72; at `F=0.05` a push was 0.83 MB and
+the loss 2.20; at `F=0.01`, 0.17 MB and 2.70. With a plain outer step (SGD, lr 0.7, no
+momentum) the same three gave 1.59, 1.69 and 1.90. So at equal steps sparse pushes cost
+quality, far more under the HeLoCo outer step. Pulls stayed 3.66 MB an exchange in every run,
+so they are now most of the traffic. A run this short and small is not the comparison that
+decides a default.
+
 ## Choosing at launch, not in the recipe
 
 The strategy is **not** a property of a recipe. Every recipe in `panoengine/train/` carries the

@@ -120,7 +120,9 @@ default a boundary that finds fewer islands pauses training and waits; after
 `min_replicas_timeout` (600 s) the island stops. With `PF_TRAIN_BELOW_MIN_S=T` in an island's
 environment, the islands that are left train on for `T` seconds instead, then stop with the
 reason. An island that comes back in that time rejoins as usual and the count ends. The
-control plane sets it from the run's spec. Startup still waits for the whole cohort.
+control plane sets it from the run's spec, and ends the run with that reason when an island
+stops this way, instead of starting the island again. Startup still waits for the whole
+cohort.
 
 Measured on one CPU machine with real processes (three islands with `min_replicas=3`, one at
 half speed, one stopped with `kill -9` mid-run, `T` and the timeout both 20 s): before, the

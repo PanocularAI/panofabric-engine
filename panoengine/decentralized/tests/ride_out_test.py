@@ -407,7 +407,11 @@ def test_training_stops_with_the_reason_once_the_set_time_is_over():
     try:
         _train(worker, 1.0)
         time.sleep(0.4)
-        with pytest.raises(TimeoutError, match="did not come back.*train_below_min_s"):
+        with pytest.raises(
+            TimeoutError,
+            match="training went on for 0s with fewer workers than the minimum cohort "
+            "of 2, and the others did not come back",
+        ):
             _train(worker, 1.0)
         assert server.status()["applied_pushes"] == 1
     finally:

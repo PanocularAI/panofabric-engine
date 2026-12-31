@@ -2652,17 +2652,18 @@ class AsyncDiLoCo:
         if self._below_min_since is None:
             self._below_min_since = now
             logger.warning(
-                "only %d of the %d workers min_replicas asks for are left; training "
-                "goes on with them for up to %.0fs while the others come back",
+                "only %d workers are left, fewer than the minimum cohort of %d; "
+                "training goes on with them for up to %.0fs while the others come back",
                 count, self._min_replicas, self._train_below_min_s,
             )
         elif now - self._below_min_since >= self._train_below_min_s:
+            # The control plane recognises this wording to end the run: keep it.
             raise TimeoutError(
                 f"training went on for {self._train_below_min_s:.0f}s with fewer "
-                f"than the {self._min_replicas} workers min_replicas asks for, and "
-                f"they did not come back (only {count} registered with the parameter "
-                f"server). Stopping. Raise train_below_min_s to wait longer, or "
-                f"lower min_replicas."
+                f"workers than the minimum cohort of {self._min_replicas}, and the "
+                f"others did not come back (only {count} registered with the "
+                f"parameter server). Stopping. Raise PF_TRAIN_BELOW_MIN_S to wait "
+                f"longer, or lower the minimum cohort."
             )
 
     def _cohort_count(self) -> int:

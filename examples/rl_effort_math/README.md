@@ -77,6 +77,11 @@ overrides:
 Keep the highest budget at or below `generator.sampling.max_tokens` (8192 here): an
 answer cut off there is not finished, and scores as wrong.
 
+Give each level a budget the model can reach. Every answer of twice its budget or more
+pays the same penalty, so a level whose budget is far below what the model writes today
+learns its length only from the answers that happen to come in shorter. It learns
+slowly at first.
+
 ## What the logs show
 
 Each window's metrics line (`PFMETRICS {...}`, which PanoFabric stores with the run's

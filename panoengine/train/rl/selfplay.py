@@ -18,8 +18,9 @@
 #             gains most from problems the solver gets right only sometimes.
 #
 # Credit per role: the proposals of one topic are compared with each other, and the
-# answers to one problem with each other. One role's rewards never reach the other
-# role's advantages.
+# answers to one problem with each other, each set scaled to unit spread. One role's
+# rewards never reach the other role's advantages. A set whose rewards all match teaches
+# nothing, so it is not trained on (its metrics still count).
 #
 # A validation sample is a fixed problem (HeldOutArithmetic), which the model only
 # solves, so the validation reward is the solver's accuracy on problems it never trained
@@ -39,6 +40,7 @@ from fractions import Fraction
 from renderers import Message
 from torchtitan.config import Configurable
 from torchtitan.rl.observability import metrics as m
+from torchtitan.rl.rollout.advantage import AdvantageEstimator
 from torchtitan.rl.rollout.data import IterableRolloutDataLoader, RLDataset
 from torchtitan.rl.rollout.message_env import (
     MessageEnv,
@@ -229,6 +231,18 @@ def _note(rollout: Rollout, role: str, **values: float) -> None:
         )
 
 
+def _drop_without_spread(rollouts: list[Rollout], role: str) -> None:
+    """Drop one role's set of scored rollouts when their rewards all match: their
+    advantages are all 0, so they would only add tokens to the loss's count. The trainer
+    drops such a group itself, but a self-play group holds every set of both roles, and
+    it judges them together. Their metrics still count."""
+    scored = [r for r in rollouts if r.reward is not None and r.status.is_trainable()]
+    if len({r.reward for r in scored}) == 1:
+        for rollout in scored:
+            rollout.status = RolloutStatus.DROPPED
+            rollout.logs["dropped"] = f"every {role} reward in its set is the same"
+
+
 class Solved(RewardFn):
     """The solver's reward: 1 for an answer that is the problem's, else 0."""
 
@@ -394,7 +408,9 @@ class SelfPlayWorker(MessageEnvRolloutWorker):
         solve_rates: dict[int, float | None] = {}
         for i, solvers in zip(valid, answers, strict=True):
             solve_rates[i] = await self._score_solvers(solvers, problems[i], group_id)
+            _drop_without_spread(solvers, "solver")
         self._score_proposers(proposers, problems, solve_rates, group_id)
+        _drop_without_spread(proposers, "proposer")
         return proposers + [solver for solvers in answers for solver in solvers]
 
     async def _score_solvers(
@@ -407,7 +423,7 @@ class SelfPlayWorker(MessageEnvRolloutWorker):
         for solver in solvers:
             if solver.reward is not None:
                 solved.append(float(problem.solved(reply_of(solver))))
-                _note(solver, "solver", reward=solver.reward, solve_rate=solved[-1])
+                _note(solver, "solver", reward=solver.reward)
         return sum(solved) / len(solved) if solved else None
 
     def _score_proposers(
@@ -455,5 +471,8 @@ def selfplay_rollouter(max_rollout_tokens: int) -> Rollouter.Config:
             rubric=Rubric.Config(reward_fns=[Solved.Config()], error_reward=0.0),
             message_env=PromptEnv.Config(),
             token_env=TokenEnv.Config(max_rollout_tokens=max_rollout_tokens, max_num_turns=1),
+            # Each set to unit spread: the proposer's rewards (1 - s, often near 0) spread
+            # far less than the solver's (0 or 1), so centering alone gives it far less weight.
+            advantage=AdvantageEstimator.Config(should_std_normalize=True),
         ),
     )

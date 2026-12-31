@@ -1,10 +1,12 @@
 """Proposer-solver self-play: the checker never takes the proposer's word for an answer,
-each role is rewarded and centered on its own, and the window line reports each role."""
+each role is rewarded and normalized on its own, a set without spread is not trained on,
+and the window line reports each role."""
 
 import asyncio
 import dataclasses
 import json
 import logging
+import statistics
 from fractions import Fraction
 from types import SimpleNamespace
 
@@ -12,6 +14,7 @@ import numpy as np
 import pytest
 from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.rollout.types import Rollout, RolloutStatus, RolloutTurn, RolloutTurnID
+from torchtitan.rl.trainer.training_sample_builder import TrainingSampleBuilder
 
 from panoengine.train.rl import config_registry
 from panoengine.train.rl.controller import RLControllerMixin
@@ -163,11 +166,15 @@ def _worker(script, *, solver_attempts=4) -> SelfPlayWorker:
     return worker
 
 
+def _expression(prompt: str) -> str:
+    """The expression a solver's prompt asks for."""
+    return prompt.removeprefix("Compute the exact value of ").split("\n")[0]
+
+
 def _script(prompt, rollout_id):
     if prompt.startswith("Write one arithmetic problem about fractions:"):
         return PROPOSALS[rollout_id]
-    expression = prompt.removeprefix("Compute the exact value of ").split("\n")[0]
-    return SOLVER[expression](rollout_id)
+    return SOLVER[_expression(prompt)](rollout_id)
 
 
 def _run(worker, sample, group_size):
@@ -212,12 +219,50 @@ def test_each_role_is_rewarded_on_hand_made_episodes():
 def test_each_role_s_advantages_are_its_own():
     group = _run(_worker(_script), "fractions", 4)
     proposers, answers = _by_problem(group)
-    # Proposals against each other (mean 0.125), never against the answers' rewards.
-    assert [p.advantage for p in proposers] == [-0.125, -0.125, -0.125, 0.375]
+    # Proposals against each other (rewards 0, 0, 0, 0.5), never against the answers'.
+    proposals = [p.advantage for p in proposers]
+    assert proposals == pytest.approx([-(3**-0.5)] * 3 + [3**0.5], abs=1e-4)
     # Answers against the other answers to the same problem only.
-    assert [r.advantage for r in answers["1 + 1"]] == [0.0] * 4
-    assert [r.advantage for r in answers["7 * 8"]] == [0.0] * 4
-    assert [r.advantage for r in answers["12 * 12"]] == [-0.5, 0.5, -0.5, 0.5]
+    solutions = [r.advantage for r in answers["12 * 12"]]
+    assert solutions == pytest.approx([-1, 1, -1, 1], abs=1e-4)
+    # Each set to unit spread, so the proposer's small rewards weigh as much as the solver's.
+    for advantages in (proposals, solutions):
+        assert statistics.pstdev(advantages) == pytest.approx(1, abs=1e-4)
+
+
+def _trained(group) -> list[int]:
+    """The ids of the rollouts of ``group`` the trainer trains on."""
+    builder = TrainingSampleBuilder.Config().build()
+    trained = []
+    builder.rollout_to_training_samples = lambda r: trained.append(r.rollout_id) or []
+    builder.build_from_group(rollout_group=group)
+    return trained
+
+
+def test_a_set_without_spread_is_not_trained_on():
+    group = _run(_worker(_script), "fractions", 4)
+    proposers, answers = _by_problem(group)
+    # Answers to a problem always or never solved all score the same: no signal.
+    flat = answers["1 + 1"] + answers["7 * 8"]
+    assert {r.status for r in flat} == {RolloutStatus.DROPPED}
+    assert _trained(group) == [r.rollout_id for r in proposers + answers["12 * 12"]]
+    # Their rewards and metrics still count.
+    assert [r.reward for r in flat] == [1.0] * 4 + [0.0] * 4
+    assert all(r.turns[0].metrics for r in flat)
+
+
+def test_a_group_without_any_spread_is_not_trained_on():
+    def script(prompt, rollout_id):  # one invalid problem and three always solved
+        if prompt.startswith("Write"):
+            return ["Problem: 2 ** 3", "Problem: 1 + 1", "Problem: 2 + 2", "Problem: 3 + 3"][
+                rollout_id
+            ]
+        return f"Answer: {value_of(_expression(prompt), 6)}"
+
+    group = _run(_worker(script), "fractions", 4)
+    assert len(group.rollouts) == 4 + 3 * 4
+    assert {r.status for r in group.rollouts} == {RolloutStatus.DROPPED}
+    assert _trained(group) == []
 
 
 def test_each_role_has_its_own_metrics():
@@ -231,7 +276,6 @@ def test_each_role_has_its_own_metrics():
             "selfplay/proposer/valid_rate/mean": 0.75,
             "selfplay/proposer/claim_matches/mean": 2 / 3,  # of the 3 valid problems
             "selfplay/solver/reward/mean": 0.5,  # 4 + 0 + 2 right of 12
-            "selfplay/solver/solve_rate/mean": 0.5,
         }
     )
     # The standard reward breakdown splits the roles too.
@@ -242,15 +286,16 @@ def test_each_role_has_its_own_metrics():
 
 def test_a_proposal_whose_answers_all_failed_is_not_trained_on():
     def script(prompt, rollout_id):
-        if "12 * 12" in prompt and not prompt.startswith("Write"):
+        if "1 + 1" in prompt and not prompt.startswith("Write"):
             return None
         return _script(prompt, rollout_id)
 
     group = _run(_worker(script), "fractions", 4)
     proposers, _ = _by_problem(group)
-    assert proposers[3].status is RolloutStatus.DROPPED and proposers[3].reward is None
-    # The rest are centered without it.
-    assert [p.advantage for p in proposers[:3]] == [0.0, 0.0, 0.0]
+    assert proposers[1].status is RolloutStatus.DROPPED and proposers[1].reward is None
+    # The rest (rewards 0, 0, 0.5) are normalized without it.
+    rest = [proposers[i].advantage for i in (0, 2, 3)]
+    assert rest == pytest.approx([-(2**-0.5), -(2**-0.5), 2**0.5], abs=1e-4)
 
 
 def test_a_held_out_problem_is_only_solved():
@@ -260,7 +305,6 @@ def test_a_held_out_problem_is_only_solved():
     assert [r.reward for r in group.rollouts] == [0.0, 1.0, 0.0, 1.0]
     assert {metric.key for r in group.rollouts for metric in r.turns[0].metrics} == {
         "selfplay/solver/reward",
-        "selfplay/solver/solve_rate",
     }
 
 

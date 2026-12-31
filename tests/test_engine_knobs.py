@@ -256,12 +256,12 @@ def test_a_named_held_out_set_leaves_training_whole(flag, field, value):
     assert getattr(validator.dataloader.dataset.dataset.source, field) == value
 
 
-@pytest.mark.parametrize("ft, metric", [
-    ("--fault_tolerance.enable", "held_out_loss_global"),
-    ("--fault_tolerance.no_enable", "held_out_loss"),  # nothing synchronizes: its one model
+@pytest.mark.parametrize("flags, semi_sync", [
+    (["--fault_tolerance.enable", "--fault_tolerance.semi_sync_method=heloco"], "heloco"),
+    (["--fault_tolerance.no_enable"], None),  # nothing synchronizes: its one model
 ])
-def test_the_metric_names_the_model_it_scores(ft, metric):
-    assert _held_out(ft)[1].metric == metric
+def test_the_validator_knows_whose_global_model_it_scores(flags, semi_sync):
+    assert _held_out(*flags)[1].semi_sync == semi_sync
 
 
 @pytest.mark.parametrize("flags", [[], ["--dataset=c4"]])

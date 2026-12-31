@@ -66,7 +66,7 @@ from torchtitan_recipes.data import c4_document_capacity
 
 from panoengine.tokenize import check_tokenizer
 from panoengine.train import resume, save_upload
-from panoengine.train.held_out import GLOBAL_METRIC, OWN_METRIC, HeldOutValidator
+from panoengine.train.held_out import HeldOutValidator
 from panoengine.train.export import (
     UPLOAD_WAIT_S,
     _destroy,
@@ -167,9 +167,6 @@ class EngineTrainer(FaultTolerantTrainer):
         self._save_upload = save_upload.install_from_env(self.engine)
         # Serving-format exports, when the control plane asked for them (PF_EXPORT_*).
         self._serving_export = install_from_env(self.engine, config.hf_assets_path)
-        validator = getattr(self, "validator", None)
-        if isinstance(validator, HeldOutValidator):
-            validator.optimizers = self.engine.optim.optimizers
 
     def train(self):
         ended = False
@@ -186,6 +183,10 @@ class EngineTrainer(FaultTolerantTrainer):
     _trains = False
 
     def train_step(self, data_iterator):
+        validator = getattr(self, "validator", None)
+        if not self._trains and isinstance(validator, HeldOutValidator):
+            # The semi-sync algorithm hangs on the optimizer once training has started.
+            validator.find_global_model(self.engine.optim.optimizers)
         _place_token_data(self)
         super().train_step(data_iterator)
         if not self._trains:
@@ -379,7 +380,7 @@ def _held_out(config: EngineTrainer.Config, train):
     return train, HeldOutValidator.Config(
         freq=every,
         dataloader=dataclasses.replace(held, max_num_documents=train.max_num_documents),
-        metric=GLOBAL_METRIC if ft.enable else OWN_METRIC,
+        semi_sync=ft.semi_sync_method if ft.enable else None,
     )
 
 

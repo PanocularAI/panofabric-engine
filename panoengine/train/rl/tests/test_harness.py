@@ -4,6 +4,7 @@
 # needs a generator and is exercised on GPU (examples/rl_tool_agent).
 
 import asyncio
+import ctypes
 import os
 import sys
 import textwrap
@@ -89,7 +90,7 @@ def test_a_reexported_builtin_harness_is_not_the_tasksets_own(tmp_path, monkeypa
 
 
 _SCORED = """
-import asyncio, os, sys
+import asyncio, os, sys, time
 import verifiers.v1 as vf
 from panoengine.train.rl.harness import AgentHarness
 
@@ -105,6 +106,8 @@ class ScoredTask(vf.Task[Data]):
             raise LookupError("no such judge")
         if trace.info["said"] == "wait":
             await asyncio.sleep(3)
+        if trace.info["said"] == "block":
+            time.sleep(1.5)
         trace.info["pid"] = os.getpid()
         if trace.info["said"] == "drop":
             trace.drop("the reference is wrong")
@@ -225,7 +228,7 @@ def test_rewards_that_need_the_rollout_worker_run_there(tmp_path, monkeypatch, c
             assert trace.rewards["right"].value == 2.0 and trace.info["pid"] == os.getpid()
     finally:
         worker._process.close()
-    warnings = [r.getMessage() for r in caplog.records if "without limits" in r.getMessage()]
+    warnings = [r.getMessage() for r in caplog.records if "memory limit" in r.getMessage()]
     assert len(warnings) == 1 and "ScoredTask.runs takes the episode's runtime" in warnings[0]
 
 
@@ -255,6 +258,8 @@ class _Agent(harness_mod.AgentHarness):
                 await asyncio.sleep(0.1)
         if data.prompt == "wait":
             await asyncio.sleep(60)
+        if data.prompt == "gil":
+            ctypes.PyDLL(None).usleep(2_000_000)  # C that keeps the GIL: every thread waits
         trace.info["done"] = True
 
 
@@ -340,3 +345,40 @@ def test_an_episode_that_waits_forever_fails_at_the_engines_limit(agent_loop, mo
     monkeypatch.setattr(harness_mod, "EPISODE_TIMEOUT_S", 1.0)
     with pytest.raises(vf.HarnessError, match="ran for more than 1 s"):
         asyncio.run(_episode("wait"))
+
+
+def test_a_reward_that_blocks_the_worker_side_fails_alone(tmp_path, monkeypatch, agent_loop):
+    """A reward that runs in the rollout worker (it takes a box's runtime) runs on the
+    agent loop, which fails it, not on the worker's own loop."""
+
+    class Sandbox(SubprocessBackend):
+        """Any runtime but the local folder."""
+
+    monkeypatch.setattr(harness_mod, "SubprocessBackend", type("Other", (), {}))
+    worker = _worker(tmp_path, monkeypatch, "pf_scored_blocking")
+
+    async def test():
+        blocked, yes = await asyncio.gather(
+            *(_finished(worker, said, backend=Sandbox(vf.SubprocessConfig()))
+              for said in ("block", "yes")))
+        assert "scoring: the reward code held its event loop for more than 1 s" in (
+            blocked.info["error"])
+        assert yes.rewards["right"].value == 2.0
+
+    try:
+        assert asyncio.run(_beating(test)) >= 15
+    finally:
+        worker._process.close()
+
+
+def test_code_that_holds_the_gil_fails_no_other_episode(agent_loop):
+    """The watch can't run while C code keeps the GIL: the episodes after it are not
+    taken for it."""
+
+    async def test():
+        for _ in range(3):
+            for prompt in ("gil", "nap", "ok"):
+                assert (await _episode(prompt)).info["done"]
+
+    asyncio.run(test())
+    assert harness_mod._AGENT_LOOP._thread.is_alive()

@@ -125,38 +125,49 @@ class AgentHarness(vf.Harness[vf.HarnessConfig]):
 
         # Verifiers keeps a limit the task or the run sets; this one is for the others.
         own_limit = trace.agent.config.timeout.rollout or data.timeout.agent
-        await _AGENT_LOOP.run(episode, None if own_limit else EPISODE_TIMEOUT_S)
+        await _AGENT_LOOP.run(
+            episode, None if own_limit else EPISODE_TIMEOUT_S, who="the agent loop",
+            limit="the engine's limit for an episode whose task sets no timeout.agent",
+        )
         return vf.ProgramResult(exit_code=0, stdout="", stderr="")
 
 
 class _AgentLoop:
     """The event loop the worker's agent code runs on, in a thread of its own: code that
     holds it without awaiting (time.sleep, a busy loop, a call without a timeout) stops
-    the episodes on it, not the rollout worker. Code that holds it for BLOCKED_S gets an
-    exception, which fails its episode. A loop that the same callback still holds
+    the episodes on it, not the rollout worker. A callback that holds it for BLOCKED_S
+    gets an exception, which fails its episode. A loop that the same callback still holds
     BLOCKED_S later (code blocked in C does not see the exception until it returns) is
-    given up: its episodes fail, and the next ones run on a new loop."""
+    given up: its episodes fail, and the next ones run on a new loop.
+
+    Code that holds the GIL in C (a slow regular expression) stops every thread of the
+    worker, this watch too, until it returns; then it is not told apart from the next
+    callback, which gets its full time."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._beat = 0.0
-        # The callback whose code got the exception (its frame), and when.
+        # The callback that holds the loop (its frame), since when, and when it got the
+        # exception.
         self._held: FrameType | None = None
-        self._interrupted = 0.0
+        self._since = 0.0
+        self._interrupted: float | None = None
 
-    async def run(self, episode: Callable[[], Coroutine], limit_s: float | None) -> None:
-        """Run ``episode()`` there; fail it after ``limit_s`` (None: no limit of ours)."""
+    async def run(self, work: Callable[[], Coroutine], limit_s: float | None, *, who: str,
+                  limit: str) -> None:
+        """Run ``work()`` there; fail it after ``limit_s`` (None: no limit of ours).
+        ``who`` and ``limit`` name the code and that limit in its errors."""
 
         async def guarded() -> None:
             try:
-                await episode()
+                await work()
             except _Held:
                 if asyncio.get_running_loop() is self._loop:  # else nobody waits for it
                     raise vf.HarnessError(
-                        f"the agent loop held its event loop for more than {BLOCKED_S:g} s "
-                        "without awaiting (time.sleep, a busy loop or a call without a timeout)"
+                        f"{who} held its event loop for more than {BLOCKED_S:g} s without "
+                        "awaiting (time.sleep, a busy loop or a call without a timeout)"
                     ) from None
 
         future, loop = self._submit(guarded())
@@ -171,10 +182,7 @@ class _AgentLoop:
                         "it were stopped"
                     )
                 if deadline is not None and time.monotonic() > deadline:
-                    raise vf.HarnessError(
-                        f"the agent loop ran for more than {limit_s:g} s, the engine's limit "
-                        "for an episode whose task sets no timeout.agent"
-                    )
+                    raise vf.HarnessError(f"{who} ran for more than {limit_s:g} s, {limit}")
             done.result()
         finally:
             future.cancel()  # its task on the agent loop, if it still runs
@@ -194,7 +202,12 @@ class _AgentLoop:
         asyncio.set_event_loop(loop)
         loop.call_soon(self._tick, loop)
         try:
-            loop.run_forever()
+            while True:
+                try:
+                    loop.run_forever()
+                    return
+                except _Held:
+                    continue  # it landed in the loop's own code, between two callbacks
         finally:
             loop.close()
 
@@ -202,56 +215,64 @@ class _AgentLoop:
         with self._lock:
             current = loop is self._loop
             if current:
-                self._beat, self._held = time.monotonic(), None
+                self._beat = time.monotonic()
         if not current and not asyncio.all_tasks(loop):  # given up, and its episodes ended
             loop.stop()
             return
         loop.call_later(_TICK_S, self._tick, loop)
 
     def _given_up(self, loop: asyncio.AbstractEventLoop) -> bool:
-        """Whether ``loop`` was given up. Interrupts the code that holds it for too long,
-        and gives it up when that does not free it."""
+        """Whether ``loop`` was given up. Interrupts the callback that holds it for
+        BLOCKED_S, and gives it up when that does not free it in BLOCKED_S more."""
         with self._lock:
             if loop is not self._loop:
                 return True
             now = time.monotonic()
-            if now - self._beat < BLOCKED_S:
+            # Which callback holds the loop, once it missed two beats.
+            callback = None if now - self._beat < 2 * _TICK_S else _callback(self._thread)
+            if callback is not self._held:  # another one, or none: its time starts now
+                self._held, self._since, self._interrupted = callback, now, None
                 return False
-            callback = _callback(self._thread)
-            if self._held is not None and callback is not self._held:
-                # The code that got the exception let go; the next one gets its full time.
-                self._beat, self._held = now, None
+            if callback is None or now - self._since < BLOCKED_S:
                 return False
-            if self._held is None:
-                self._held, self._interrupted = callback, now
-                thread = self._thread
+            gave_up = self._interrupted is not None
+            if not gave_up:
+                self._interrupted = now
+                _interrupt(self._thread, callback)
             elif now - self._interrupted < BLOCKED_S:
                 return False
             else:
                 self._loop = self._held = None
-                thread = None
-        if thread is None:
+        if not gave_up:
             logger.warning(
-                "the agent loops' event loop stayed held: its episodes fail, and the next "
-                "ones run on a new loop"
+                "code of an agent loop held its event loop for more than %g s; it gets an "
+                "exception", BLOCKED_S,
             )
-            return True
+            return False
         logger.warning(
-            "code of an agent loop held its event loop for more than %g s; it gets an "
-            "exception", BLOCKED_S,
+            "the agent loops' event loop stayed held: its episodes fail, and the next ones "
+            "run on a new loop"
         )
-        # Raised where that code runs: at once in Python, once it returns from C.
-        ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            ctypes.c_ulong(thread.ident), ctypes.py_object(_Held)
-        )
-        return False
+        return True
 
 
-class _Held(Exception):
-    """Raised in agent code that held its event loop for too long."""
+class _Held(BaseException):
+    """Raised in agent code that held its event loop for too long. Not an Exception, so
+    that code which catches those (Verifiers' scoring, an agent's tool calls) lets it
+    pass, as it does asyncio's CancelledError."""
 
 
 _HANDLE_RUN = asyncio.events.Handle._run.__code__
+
+
+def _interrupt(thread: threading.Thread, callback: FrameType) -> None:
+    """Raise _Held in ``callback``, the code ``thread`` runs: at once in Python, once it
+    returns from C. Taken back when the thread left that callback before it landed, as it
+    would then land in other code."""
+    ident = ctypes.c_ulong(thread.ident)
+    ctypes.pythonapi.PyThreadState_SetAsyncExc(ident, ctypes.py_object(_Held))
+    if _callback(thread) is not callback:
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ident, None)
 
 
 def _callback(thread: threading.Thread) -> FrameType | None:
@@ -270,7 +291,8 @@ class ContainedVerifiersWorker(VerifiersRolloutWorker):
     the task's ``@vf.reward`` and ``@vf.metric`` methods, its judges, and the programs
     they start through ``runtime``. The agent loop, its tools and the task's other hooks
     run in this process. So do the rewards of a task when one of them takes a ``runtime``
-    that is not a local folder, or the ``deployment``: only this process has those.
+    that is not a local folder (a box too), or the ``deployment``: only this process has
+    those. They run on the agent loop (_AgentLoop), with rewards.timeout_s.
 
     A reward can change the trace's rewards, metrics and ``info``, record judge usage and
     drop the trace; other changes stay in its process."""
@@ -288,10 +310,18 @@ class ContainedVerifiersWorker(VerifiersRolloutWorker):
         score_here = task_type.score
 
         async def score(task, trace, runtime=None, deployment=None) -> None:
-            if self._needs_this_process(task, runtime):
-                await score_here(task, trace, runtime, deployment)
-            else:
-                await self._score_trace(task, trace, runtime)
+            if not self._needs_this_process(task, runtime):
+                return await self._score_trace(task, trace, runtime)
+            # On the agent loop, which fails code that holds it, not on the worker's.
+            own_limit = trace.agent.config.timeout.scoring or task.data.timeout.scoring
+            try:
+                await _AGENT_LOOP.run(
+                    lambda: score_here(task, trace, runtime, deployment),
+                    None if own_limit else config.limits.timeout_s,
+                    who="the reward code", limit="rewards.timeout_s",
+                )
+            except vf.HarnessError as error:
+                raise TaskError(f"scoring: {error}") from None
 
         # Verifiers calls the task's own score() deep inside an episode. Only this
         # process's class changes: the reward process scores with the original.
@@ -307,7 +337,8 @@ class ContainedVerifiersWorker(VerifiersRolloutWorker):
                     self._warned = True
                     logger.warning(
                         "%s.%s takes the episode's runtime or deployment, which only the "
-                        "rollout worker has: this task's rewards run there, without limits",
+                        "rollout worker has: this task's rewards run there, with time limits "
+                        "but without the reward process's memory limit and walls",
                         type(task).__name__, fn.__name__,
                     )
                 return True

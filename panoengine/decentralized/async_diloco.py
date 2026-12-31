@@ -2445,17 +2445,7 @@ class AsyncDiLoCo:
         deadline = time.monotonic() + self._min_replicas_timeout
         last_seen = -1
         while True:
-            count = -1
-            try:
-                with urllib.request.urlopen(self._status_url, timeout=10.0) as resp:
-                    snap = json.loads(resp.read())
-                    # finished_count matters as much as worker_count: an island that
-                    # completed its steps has left for a GOOD reason, and blocking on
-                    # it deadlocks the slower island's last boundary (run 9a64a0588dc3).
-                    count = (int(snap.get("worker_count", 0))
-                             + int(snap.get("finished_count", 0)))
-            except Exception as e:  # noqa: BLE001 - the server may still be coming up
-                logger.debug("cohort probe failed: %s", e)
+            count = self._cohort_count()
             if count >= self._min_replicas:
                 if not startup or last_seen >= 0:
                     logger.info(
@@ -2483,6 +2473,22 @@ class AsyncDiLoCo:
                     f"min_replicas=0 to allow a solo run."
                 )
             time.sleep(min(2.0, self._heartbeat_interval))
+
+    def _cohort_count(self) -> int:
+        """Workers registered with the server, finished ones included; -1 when
+        the server could not be asked."""
+        assert self._status_url is not None
+        try:
+            with urllib.request.urlopen(self._status_url, timeout=10.0) as resp:
+                snap = json.loads(resp.read())
+                # finished_count matters as much as worker_count: an island that
+                # completed its steps has left for a GOOD reason, and blocking on
+                # it deadlocks the slower island's last boundary (run 9a64a0588dc3).
+                return (int(snap.get("worker_count", 0))
+                        + int(snap.get("finished_count", 0)))
+        except Exception as e:  # noqa: BLE001 - the server may still be coming up
+            logger.debug("cohort probe failed: %s", e)
+            return -1
 
     def __enter__(self) -> "AsyncDiLoCo":
         # Start heartbeats before the initial pull: on a large model the pull

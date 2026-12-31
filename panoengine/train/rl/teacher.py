@@ -43,7 +43,7 @@ from typing import Any
 import httpx
 import numpy as np
 from torchtitan.rl.rollout.rubric import Rubric, RubricOutput
-from torchtitan.rl.rollout.types import Rollout, RolloutGroup
+from torchtitan.rl.rollout.types import Rollout, RolloutGroup, RolloutStatus
 from torchtitan.rl.trainer.training_sample_builder import (
     TrainingSample,
     TrainingSampleBuilder,
@@ -156,7 +156,7 @@ def _answer_logprobs(response: httpx.Response, prompt: int, answer: int) -> tupl
     try:
         data = response.json()
         echoed = data["choices"][0]["logprobs"]["token_logprobs"]
-        read = int(data.get("usage", {}).get("prompt_tokens", prompt + answer))
+        read = int((data.get("usage") or {}).get("prompt_tokens", prompt + answer))
     except (ValueError, KeyError, IndexError, TypeError) as e:
         raise TeacherError(
             f"the teacher's answer has no token log-probabilities ({e!r}): it must be an "
@@ -190,7 +190,8 @@ class TeacherRubric(Rubric):
 
     The scores go in ``rollout.logs`` (TEACHER_LOGPROBS, and TEACHER_CALL for the
     call's time and tokens), for DistillSampleBuilder. A rollout the teacher did not
-    score gets TEACHER_FAILURE, keeps its reward, and trains on it alone."""
+    score gets TEACHER_FAILURE, keeps its reward for the logs, and is not trained: the
+    teacher's failure says nothing of the answer."""
 
     @dataclass(kw_only=True, slots=True)
     class Config(Rubric.Config):
@@ -221,6 +222,7 @@ class TeacherRubric(Rubric):
                 tokens += read
         except TeacherError as e:
             rollout.logs[TEACHER_FAILURE] = str(e)
+            rollout.status = RolloutStatus.ERROR_INFRA  # not trained, not the policy's fault
             logger.warning(
                 "no teacher score for rollout group=%d/rollout=%d: %s",
                 rollout.group_id, rollout.rollout_id, e,
@@ -246,12 +248,12 @@ class DistillSampleBuilder(TrainingSampleBuilder):
         self._reward_weight = config.reward_weight
 
     def rollout_to_training_samples(self, rollout: Rollout) -> list[TrainingSample]:
+        scores = rollout.logs.get(TEACHER_LOGPROBS)
+        if scores is None:
+            return []  # unscored: TeacherRubric marks such rollouts untrainable
         samples = super().rollout_to_training_samples(rollout)
         for sample in samples:
             sample.advantage *= self._reward_weight
-        scores = rollout.logs.get(TEACHER_LOGPROBS)
-        if scores is None:
-            return samples
         # Each turn's answer is in one sample, in turn order: the samples' answer
         # tokens, in order, are the turns' answers one after another.
         teacher = np.concatenate([np.asarray(s, dtype=np.float32) for s in scores])

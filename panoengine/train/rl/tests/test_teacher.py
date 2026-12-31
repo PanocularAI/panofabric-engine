@@ -99,15 +99,13 @@ def test_a_token_without_a_student_logprob_gets_no_term():
     np.testing.assert_allclose(sample.advantage[sample.loss_mask], [0.0, 1.0, 0.25])
 
 
-def test_a_rollout_the_teacher_did_not_score_trains_on_its_weighted_reward():
+def test_a_rollout_the_teacher_did_not_score_gives_no_sample():
     rollout = _two_turns()
     rollout.logs[TEACHER_FAILURE] = "down"
 
-    (sample,) = DistillSampleBuilder.Config(reward_weight=2.0).build().rollout_to_training_samples(
-        rollout
-    )
+    builder = DistillSampleBuilder.Config(reward_weight=2.0).build()
 
-    np.testing.assert_allclose(sample.advantage[sample.loss_mask], [1.0, 1.0, 1.0])
+    assert builder.rollout_to_training_samples(rollout) == []
 
 
 def test_a_group_whose_rewards_match_still_trains_on_the_teacher():
@@ -134,13 +132,13 @@ def test_scores_that_do_not_fit_the_answer_are_refused():
 # --------------------------------------------------------------------------- client
 
 
-def _answer(n_prompt, n_answer, shift=0):
+def _answer(n_prompt, n_answer, shift=0, usage=True):
     scores = [None] + [-0.1 * i for i in range(1, n_prompt + n_answer + shift)]
     return httpx.Response(
         200,
         json={
             "choices": [{"logprobs": {"token_logprobs": scores}}],
-            "usage": {"prompt_tokens": n_prompt + n_answer},
+            "usage": {"prompt_tokens": n_prompt + n_answer} if usage else None,
         },
     )
 
@@ -231,6 +229,12 @@ def test_a_teacher_with_another_tokenization_is_refused():
         asyncio.run(_client(server).logprobs([1], [2]))
 
 
+def test_an_answer_without_usage_counts_the_tokens_sent():
+    server = Server(_answer(1, 1, usage=False))
+    _, read = asyncio.run(_client(server).logprobs([1], [2]))
+    assert read == 2
+
+
 # --------------------------------------------------------------------------- rubric
 
 
@@ -282,6 +286,19 @@ def test_the_rubric_notes_a_rollout_the_teacher_did_not_score():
     assert output.reward == 1.0
     assert "refused the request" in rollout.logs[TEACHER_FAILURE]
     assert TEACHER_LOGPROBS not in rollout.logs
+
+
+def test_a_rollout_the_teacher_did_not_score_is_not_trained():
+    unscored, scored = _two_turns(), _two_turns()
+    asyncio.run(_rubric(Server(httpx.Response(400))).score_group([unscored], None))
+    scored.logs[TEACHER_LOGPROBS] = [[-0.5, -1.0], [-0.25]]
+
+    built = DistillSampleBuilder.Config().build().build_from_group(
+        rollout_group=RolloutGroup(group_id=1, rollouts=[unscored, scored])
+    )
+
+    assert unscored.status == RolloutStatus.ERROR_INFRA
+    assert len(built.training_samples) == 1
 
 
 # --------------------------------------------------------------------------- the run

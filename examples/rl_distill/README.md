@@ -61,9 +61,8 @@ Each window's `PFMETRICS` line (of its last step) adds:
 | `teacher_unscored` | answers the teacher did not score |
 
 A teacher call has a bounded time and three tries. An answer the teacher could not score
-keeps its reward and trains on `reward_weight` times it alone (the log says why: `no
-teacher score for rollout ...`). A teacher that scores nothing for 10 minutes ends the run,
-quoting its last error.
+is not trained on (the log says why: `no teacher score for rollout ...`). A teacher that
+scores nothing for 10 minutes ends the run, quoting its last error.
 
 ## A short run
 

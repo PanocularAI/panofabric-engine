@@ -203,30 +203,32 @@ def test_a_site_cache_shares_patches_too(tmp_path, monkeypatch):
     assert sorted(d.name[:3] for d in tmp_path.glob("*/*")) == ["p2-", "p3-"]
 
 
-def test_older_fetchers_get_full_copies(monkeypatch):
+def test_older_fetchers_get_full_copies():
     """A fetcher from before patches asks for the newest version with no query:
-    the relay offers it the newest full copy, which it decodes as ever."""
+    the relay offers it the newest full copy. It reads only the keys it knows,
+    so it fetches the full copy's own shards and not the patch after them."""
 
     async def scenario():
-        relay, server, url = await _start_relay()
-        versions = _versions(3)
-        pub = BackgroundPublisher()
+        _, server, url = await _start_relay()
+        versions, pub = _versions(5), BackgroundPublisher()
         try:
             for v, state in enumerate(versions, 1):
                 await _publish(pub, v, state, [url])
             async with aiohttp.ClientSession() as session:
                 async with session.get(f"{url}/manifest/latest") as resp:
-                    manifest = CheckpointManifest.from_json(await resp.json())
+                    data = await resp.json()
                 async with session.get(f"{url}/manifest/latest?patches=1") as resp:
                     newest = CheckpointManifest.from_json(await resp.json())
+                old = CheckpointManifest(**{k: data[k] for k in (
+                    "version", "num_shards", "shard_checksums", "shard_sizes")})
                 shards = []
-                for idx in range(manifest.num_shards):
-                    async with session.get(f"{url}/shard/{manifest.version}/{idx}") as resp:
+                for idx in range(old.num_shards):
+                    async with session.get(f"{url}/shard/{old.version}/{idx}") as resp:
                         shards.append(await resp.read())
         finally:
             await server.close()
-        assert (manifest.version, manifest.base, newest.version, newest.base) == (1, None, 3, 2)
-        _assert_is(reassemble_state_dict(shards, manifest), versions[0])
+        assert (old.version, data["patch"]["base"], newest.version, newest.base) == (4, 3, 5, 4)
+        _assert_is(reassemble_state_dict(shards, old), versions[3])
 
     asyncio.run(scenario())
 

@@ -67,19 +67,23 @@ def hand_off_transport(
 ) -> str:
     """What carries a weight hand-off from the trainer to the generators, for its
     log line: the ``model_state_dict_transport`` backend (NIXL reads over UCX by
-    default) and whether this host has an RDMA device for it, or TorchStore.
+    default) and the RDMA devices on this host (the controller's, which on a
+    multi-node island is not every node), or TorchStore.
 
-    UCX does not say which of its transports a read took. It takes RDMA when the
-    host has a device (and ``UCX_TLS`` allows it) and otherwise falls back to
-    TCP, or to shared memory between processes on one host. ``UCX_PROTO_INFO=y``
-    in the run's environment prints the exact choice."""
+    Only what is known is said: UCX does not report which of its transports a
+    read took. It can take RDMA when the reading host has a device (and
+    ``UCX_TLS`` allows it), and otherwise TCP, or shared memory between
+    processes on one host. ``UCX_PROTO_INFO=y`` in the run's environment makes
+    each process print its choice."""
     if config is None:
         return "TorchStore"
     names = sorted(p.name for p in rdma_devices.iterdir()) if rdma_devices.is_dir() else []
-    rdma = (f"RDMA devices {', '.join(names)}" if names
-            else "no RDMA device, so TCP or shared memory")
     tls = env.get("UCX_TLS")
-    return f"{config.backend} ({rdma}" + (f"; UCX_TLS={tls}" if tls else "") + ")"
+    return (
+        f"{config.backend} (RDMA devices present on this host: {', '.join(names) or 'none'}"
+        + (f"; UCX_TLS={tls}" if tls else "")
+        + "; the transport UCX picked is not reported)"
+    )
 
 
 #: So many rollouts in a row, over so many seconds, without a computed reward end the run.

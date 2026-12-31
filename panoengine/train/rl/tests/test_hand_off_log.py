@@ -13,14 +13,16 @@ def test_hand_off_transport_names_the_rdma_devices(tmp_path):
     (tmp_path / "mlx5_1").mkdir()
     config = SimpleNamespace(backend="nixl")
     assert hand_off_transport(config, rdma_devices=tmp_path, env={}) == (
-        "nixl (RDMA devices mlx5_0, mlx5_1)")
+        "nixl (RDMA devices present on this host: mlx5_0, mlx5_1; "
+        "the transport UCX picked is not reported)")
 
 
 def test_hand_off_transport_without_rdma(tmp_path):
     config = SimpleNamespace(backend="nixl")
     assert hand_off_transport(
         config, rdma_devices=tmp_path / "absent", env={"UCX_TLS": "tcp"}
-    ) == "nixl (no RDMA device, so TCP or shared memory; UCX_TLS=tcp)"
+    ) == ("nixl (RDMA devices present on this host: none; UCX_TLS=tcp; "
+          "the transport UCX picked is not reported)")
     assert hand_off_transport(None) == "TorchStore"
 
 

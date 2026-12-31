@@ -65,6 +65,7 @@ from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
 
 from panoengine.train.rl.controller import RLTrainer
+from panoengine.train.rl.effort import apply_effort
 from panoengine.train.rl.replicas import (
     AsyncInferenceReplica,
     DiLoCoRLReplica,
@@ -329,8 +330,9 @@ def wrap_replica(cls, base: RLTrainer.Config, **kwargs):
 
 # === Presets =================================================================
 #
-# A preset is named ``<strategy>[_dapo_math]_<model>_<size>``, e.g.
-# rl_heloco_qwen3_5_9b or rl_heloco_async_inference_worker_dapo_math_qwen3_4b.
+# A preset is named ``<strategy>[_<task>]_<model>_<size>``, e.g.
+# rl_heloco_qwen3_5_9b or rl_heloco_async_inference_worker_dapo_math_qwen3_4b. The
+# tasks: dapo_math, and dapo_math_effort (the same, at effort levels: effort.py).
 # The names are the API (specs pin them, controld getattr()s them, derives the
 # generator preset by inserting "_worker" after the strategy segment, and reads
 # the size off the suffix), so they are all defined -- but generated from the
@@ -500,6 +502,7 @@ def _apply_dapo_math(cfg: RLTrainer.Config, *, colocated: bool) -> None:
 
 
 _BASE_RL_CONFIG_ARGS = frozenset(inspect.signature(base_rl_config).parameters)
+_DAPO_MATH_TASKS = ("dapo_math", "dapo_math_effort")
 
 
 def _build(strategy: str, model: str, flavor: str, task: str | None, **kwargs):
@@ -509,15 +512,17 @@ def _build(strategy: str, model: str, flavor: str, task: str | None, **kwargs):
     kwargs = {"model": model, "flavor": flavor, **overrides, **kwargs}
     layout = copy.deepcopy(_LAYOUT.get((kwargs["model"], kwargs["flavor"]), {}))
     kwargs = {**layout, **kwargs}
-    if task == "dapo_math":
+    if task in _DAPO_MATH_TASKS:
         kwargs.setdefault("seq_len", _DAPO_MATH_SEQ_LEN)
     if role != "colocated":
         kwargs.pop("num_generators", None)  # no local generators in this role
     base = base_rl_config(
         **{k: kwargs.pop(k) for k in _BASE_RL_CONFIG_ARGS & kwargs.keys()}
     )
-    if task == "dapo_math":
+    if task in _DAPO_MATH_TASKS:
         _apply_dapo_math(base, colocated=role == "colocated")
+    if task == "dapo_math_effort":
+        apply_effort(base.rollouter)
     if role == "worker":
         # A worker emits whole GRPO groups; a trainer expecting N siblings
         # cannot use groups of any other size.
@@ -578,5 +583,5 @@ for _strategy in _STRATEGIES:
         _args = (_strategy, _model, _flavor)
         _register(globals(), *_args, None, functools.partial(_build, *_args, None))
         if _model == "qwen3":  # the recipe pins the Qwen3 (thinking) renderer
-            _build_dapo = functools.partial(_build, *_args, "dapo_math")
-            _register(globals(), *_args, "dapo_math", _build_dapo)
+            for _task in _DAPO_MATH_TASKS:
+                _register(globals(), *_args, _task, functools.partial(_build, *_args, _task))

@@ -415,6 +415,24 @@ def _warn_bad_hub_connections(raw: str) -> None:
     logger.warning("PF_HUB_CONNECTIONS=%r is not a whole number; using 1 connection", raw)
 
 
+def _env_number(name: str, env: Mapping[str, str] = os.environ) -> float:
+    """``$name`` as a finite number of at least 0; 0 when unset or not one."""
+    raw = env.get(name) or "0"
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _warn_bad_env_number(name, raw)
+        return 0.0
+    return value
+
+
+@functools.cache
+def _warn_bad_env_number(name: str, raw: str) -> None:
+    logger.warning("%s=%r is not a number of at least 0; ignoring it", name, raw)
+
+
 def _parts(nbytes: int, connections: int) -> int:
     """How many ranges a staged exchange splits ``nbytes`` into: one per
     connection, none smaller than _PART_BYTES (so 0 or 1 for a small body)."""
@@ -533,6 +551,16 @@ class AsyncDiLoCoServer:
     warning what does not land. A worker restarted under a new id loses its
     windows since the last finished save; none is applied twice.
 
+    **Weighting by tokens.** Islands train different amounts in a window (DyLU,
+    different batch sizes). A worker that knows its tokens per step says in
+    each push how many tokens it trained (``tokens``); the server keeps each
+    worker's latest count and replies with their mean (``tokens_ref``). The
+    worker scales its next push by its tokens over that mean, so an island
+    that trained half the tokens of another counts half, and equal islands
+    count exactly as before. The worker applies the weight, not the server,
+    so a push it sends again after a restart keeps the weight it had and is
+    never weighted twice. A push without a count weighs 1.
+
     **Transport**: each sync is a single worker-initiated HTTP ``POST /sync``
     carrying length-prefixed, coalesced buffers — no per-tensor round trips
     and no side-channel process group. Because the server never dials the
@@ -547,7 +575,8 @@ class AsyncDiLoCoServer:
         ``"worker_id": str``, ``"push_id": int``, ``"gen": str`` (the
         server process the worker's baseline came from) and ``"resend": 1``
         (a push sent again: the reply carries no parameters, the worker keeps
-        its own), followed, when ``flag == 1`` (full sync; ``flag == 0`` is
+        its own) and ``"tokens": int`` (the tokens it trained), followed, when
+        ``flag == 1`` (full sync; ``flag == 0`` is
         pull-only), by the raw pseudo-gradient payload:
           - ``dtype == "float32"``: ``numel × 4`` bytes.
           - ``dtype == "int8"`` (``should_quantize``): one fp32 scale per
@@ -567,7 +596,8 @@ class AsyncDiLoCoServer:
         with an id landed at) on an applied push, and ``"restored": int`` and
         ``"applied_id": int`` (with no parameters) on a push refused after a
         restart (``rejoin`` tells a worker all this is understood here; an
-        older server sends none of these keys)
+        older server sends none of these keys), and ``"tokens_ref": float``
+        (the workers' mean tokens per push) once any push said its tokens
         followed by ``numel × 4`` raw float32 bytes of the global params —
         the pushed fragment's slice for a fragment push, the whole model
         otherwise (the download is never quantized — see
@@ -743,6 +773,9 @@ class AsyncDiLoCoServer:
         # finished worker can never be mistaken for a lost one (see the /done handler).
         self._finished: set[str] = set()
         self._heartbeat_timeout: float = heartbeat_timeout
+        # Each worker's tokens in its latest push that said them (see "Weighting
+        # by tokens"); a worker that leaves is forgotten.
+        self._tokens: Dict[str, int] = {}
 
         # Global-model revision: incremented on every committed outer step.
         self._revision: int = 0
@@ -848,6 +881,9 @@ class AsyncDiLoCoServer:
                     push_id = header.get("push_id")
                     gen = header.get("gen")
                     resend = bool(header.get("resend"))
+                    tokens = int(header.get("tokens") or 0)
+                    if tokens < 0:
+                        raise ValueError(f"a push of {tokens} tokens")
                     flat_grads: Optional[torch.Tensor] = None
                     stream_bufs: Optional[Dict[str, torch.Tensor]] = None
                     # Streaming read (grace off): land the body in the shared
@@ -947,6 +983,7 @@ class AsyncDiLoCoServer:
                                 worker_id=worker_id,
                                 push_id=push_id,
                                 gen=gen,
+                                tokens=tokens,
                             )
                     else:
                         resp, snapshot_flat = server_ref._handle_sync(
@@ -960,6 +997,7 @@ class AsyncDiLoCoServer:
                             worker_id=worker_id,
                             push_id=push_id,
                             gen=gen,
+                            tokens=tokens,
                         )
 
                     if resend:
@@ -1145,6 +1183,7 @@ class AsyncDiLoCoServer:
                     with server_ref._lock:
                         server_ref._finished.add(wids[0])
                         server_ref._heartbeats.pop(wids[0], None)
+                        server_ref._forget_worker_locked(wids[0])
                         n = len(server_ref._finished)
                     logger.info(f"Worker finished: {wids[0]} ({n} done)")
                     self._respond(200, b"ok")
@@ -1360,12 +1399,17 @@ class AsyncDiLoCoServer:
                 for wid, ts in list(self._heartbeats.items()):
                     if ts < cutoff:
                         del self._heartbeats[wid]
+                        self._forget_worker_locked(wid)
                         departed.append(wid)
                 n = len(self._heartbeats)
             for wid in departed:
                 logger.info(
                     f"Worker departed (no heartbeat): {wid} ({n} active)"
                 )
+
+    def _forget_worker_locked(self, worker_id: str) -> None:
+        """What the server learned about a worker that left. Hold ``self._lock``."""
+        self._tokens.pop(worker_id, None)
 
     def active_workers(self) -> Dict[str, float]:
         """
@@ -1818,6 +1862,7 @@ class AsyncDiLoCoServer:
         worker_id: Optional[str] = None,
         push_id: Optional[int] = None,
         gen: Optional[str] = None,
+        tokens: int = 0,
     ) -> Tuple[Dict[str, Any], torch.Tensor]:
         """
         Process one worker sync (transport-independent core; the HTTP handler
@@ -1839,6 +1884,8 @@ class AsyncDiLoCoServer:
         server process the worker's baseline came from) lets a restarted
         server refuse a push with what the worker needs to send its lost
         pushes again (see the class docstring, "Surviving a restart").
+        ``tokens`` (0: not said) feeds the reference every reply carries (see
+        "Weighting by tokens").
 
         Returns ``({"new_steps", "revision", "applied", ...}, flat_params)``.
         """
@@ -1866,6 +1913,8 @@ class AsyncDiLoCoServer:
                     else baseline_revision > self._revision
                 )
                 dup = not stale and last is not None and push[1] <= last[0]
+                if tokens and worker_id is not None:
+                    self._tokens[worker_id] = tokens
                 if stale and gen is not None:
                     reply["restored"] = self._survived_to_locked(gen)
                     reply["applied_id"] = last[0] if last is not None else 0
@@ -1957,6 +2006,8 @@ class AsyncDiLoCoServer:
             reply["gen"] = self._gen
             if self._checkpoint_path is not None:
                 reply["saved"], reply["saving"] = self._saved, self._saving
+            if self._tokens:
+                reply["tokens_ref"] = sum(self._tokens.values()) / len(self._tokens)
         reply.update(new_steps=new_steps, revision=revision, applied=applied)
         return reply, snapshot_flat
 
@@ -1997,7 +2048,8 @@ class _Unacked:
     payload: torch.Tensor  # flat fp32, before any wire encoding
     fragment: Optional[int]
     # ``payload`` = ``local`` (this worker's baseline minus its parameters
-    # then) + ``owed`` (its pushes a restart lost); either may be None.
+    # then), times its token weight, + ``owed`` (its pushes a restart lost,
+    # weighted already); either may be None.
     local: Optional[torch.Tensor]
     owed: Optional[torch.Tensor]
 
@@ -2156,6 +2208,7 @@ class AsyncDiLoCo:
         wire_bf16: Optional[bool] = None,
         transient_retries: int = 2,
         connections: Optional[int] = None,
+        tokens_per_step: Optional[int] = None,
     ) -> None:
         """
         Args:
@@ -2242,6 +2295,12 @@ class AsyncDiLoCo:
                 its reply was lost is not applied twice. A push still without
                 a reply after that is kept and sent again at a later boundary
                 instead of being dropped. Defaults to 2.
+            tokens_per_step: Tokens this worker (the whole replica) trains per
+                inner step. Each push then says how many tokens it trained, and
+                is weighted by them against the cohort's mean (see
+                ``AsyncDiLoCoServer``, "Weighting by tokens"). ``None`` reads
+                ``$PF_TOKENS_PER_STEP``; unset or 0, pushes carry no count and
+                weigh as they always did.
         """
         if num_fragments < 1:
             raise ValueError(
@@ -2276,6 +2335,9 @@ class AsyncDiLoCo:
         self._wire_bf16 = wire_bf16
         self._server_bf16 = False
         self._connections = hub_connections() if connections is None else connections
+        self._tokens_per_step = int(
+            _env_number("PF_TOKENS_PER_STEP") if tokens_per_step is None else tokens_per_step
+        )
         # Delta downloads ride the same knob as bf16 (wire_bf16=False means a
         # bitwise-fp32 wire, full stop). _have_baseline flips once
         # _global_params holds a WHOLE adopted model; the refresh counter
@@ -2728,6 +2790,19 @@ class AsyncDiLoCo:
         elapsed = time.monotonic() - self._window_start
         return self._local_step / elapsed if elapsed > 0 else 0.0
 
+    def _window_tokens(self) -> Optional[int]:
+        """Tokens trained in the window just ended; None when this worker does
+        not know its tokens per step."""
+        # shortcut: a push after a failed one carries every window since, but
+        # counts only the last; count since the baseline if resyncs get common.
+        return self._local_step * self._tokens_per_step or None
+
+    def _token_weight(self, tokens: int) -> float:
+        """A push's weight: its tokens over the cohort's mean tokens per push,
+        from the server's last reply (1 before it gives one, or an older one)."""
+        ref = self._reply.get("tokens_ref")
+        return tokens / float(ref) if ref else 1.0
+
     def _apply_dylu(self, new_steps: int) -> None:
         """Adopt a DyLU window-length recommendation. ``new_steps`` always
         means the FULL cycle; fragment mode rounds it to a multiple of P so
@@ -2763,10 +2838,13 @@ class AsyncDiLoCo:
         """Start one fragment exchange in the background. The 503 busy-retry
         loop lives inside _session_roundtrip and works unchanged there."""
         inflight = _InflightPush(fragment=fragment)
+        tokens = self._window_tokens()  # here: the main thread resets the step count
 
         def _run() -> None:
             try:
-                inflight.result = self._push_roundtrip(speed, flat_grads, fragment)
+                inflight.result = self._push_roundtrip(
+                    speed, flat_grads, fragment, tokens=tokens
+                )
             except BaseException as exc:  # surfaced at join, never raised here
                 inflight.error = exc
 
@@ -2950,7 +3028,9 @@ class AsyncDiLoCo:
                 speed = self._local_step / elapsed if elapsed > 0 else 0.0
             try:
                 flat_params, new_steps, revision, applied = (
-                    self._push_roundtrip(speed, torch.cat(grad_chunks))
+                    self._push_roundtrip(
+                        speed, torch.cat(grad_chunks), tokens=self._window_tokens()
+                    )
                 )
                 if applied:
                     outcome = (
@@ -3266,6 +3346,7 @@ class AsyncDiLoCo:
         fragment: Optional[int] = None,
         push_id: Optional[int] = None,
         resend: bool = False,
+        tokens: Optional[int] = None,
     ) -> Tuple[torch.Tensor, int, int, bool]:
         """
         One push/pull cycle: a single HTTP POST to the server's /sync
@@ -3299,6 +3380,8 @@ class AsyncDiLoCo:
             header["gen"] = self._gen
         if resend:
             header["resend"] = 1
+        if tokens:
+            header["tokens"] = tokens
         if self._wire_bf16:
             # Download negotiation: an old server ignores this key and replies
             # fp32 with no `dtype` field; a new one replies bf16 AND names it.
@@ -3582,11 +3665,18 @@ class AsyncDiLoCo:
         speed: float,
         grads: Optional[torch.Tensor],
         fragment: Optional[int] = None,
+        *,
+        tokens: Optional[int] = None,
     ) -> Tuple[torch.Tensor, int, int, bool]:
         """Push ``grads`` (this worker's baseline minus its parameters; None:
         nothing new) under a new id, with the pushes a restart lost that this
         fragment still owes. Until its reply comes it is kept, so a failed
         push is sent again later (:meth:`_resend_unacked`), not dropped.
+
+        ``tokens`` (the tokens ``grads`` trained) goes in the header and
+        weights ``grads`` (:meth:`_token_weight`) before anything is kept:
+        what is owed or sent again carries the weight it had, so it is never
+        weighted twice.
 
         A refusal after a restart (``restored`` in the reply) is answered at
         once: the pushes it lost, and this one if it did not survive, go
@@ -3594,12 +3684,16 @@ class AsyncDiLoCo:
         refusal is returned as it came (``applied`` False). Lead only."""
         key = fragment or 0
         owed = self._owed.pop(key, None)
-        payload = owed if grads is None else grads if owed is None else grads + owed
+        sent = grads
+        if grads is not None and tokens:
+            weight = self._token_weight(tokens)
+            sent = grads if weight == 1.0 else grads * weight
+        payload = owed if sent is None else sent if owed is None else sent + owed
         self._push_seq += 1
         push_id = self._push_seq
         self._unacked = _Unacked(push_id, payload, fragment, grads, owed)
         result = self._session_roundtrip(
-            1.0, speed, payload, fragment, push_id=push_id
+            1.0, speed, payload, fragment, push_id=push_id, tokens=tokens
         )
         self._unacked = None
         reply = self._reply
@@ -3810,7 +3904,7 @@ class AsyncDiLoCo:
         flat_grads = torch.cat(grad_chunks)
 
         flat_params, new_steps, revision, applied = self._push_roundtrip(
-            speed, flat_grads
+            speed, flat_grads, tokens=self._window_tokens()
         )
 
         if not applied:

@@ -1,9 +1,11 @@
 """The engine-owned CLI knobs (panoengine.train.config) through the engine's
 loader, i.e. exactly the argv the control plane builds."""
+from types import SimpleNamespace
+
 import pytest
 
 from panoengine.train.cli import EngineConfigLoader
-from panoengine.train.config import apply_cli_knobs
+from panoengine.train.config import apply_cli_knobs, tokens_per_step
 
 BASE = ["--module", "models.llama3", "--config", "llama3_debugmodel"]
 
@@ -217,3 +219,18 @@ def test_token_data_is_placed_at_the_step_with_the_islands_own_dp():
     ]
     trainer.dataloader = object()  # a raw-text loader keeps its own cursor
     _place_token_data(trainer)
+
+
+@pytest.mark.parametrize("dp_enabled,expected", [(False, 2 * 4096), (True, 2 * 4096 * 4)])
+def test_tokens_per_step_counts_this_islands_ranks(dp_enabled, expected):
+    """Accumulation x microbatch tokens x this island's DP ranks, not every island's."""
+    mesh = SimpleNamespace(size=lambda: 4)
+    trainer = SimpleNamespace(
+        engine=SimpleNamespace(parallelism_context=SimpleNamespace(
+            dp_enabled=dp_enabled, get_mesh=lambda name: mesh)),
+        gradient_accumulation_steps=2,
+        num_pp_microbatches=1,
+        config=SimpleNamespace(training=SimpleNamespace(
+            num_tokens_per_microbatch_per_dp_rank=4096)),
+    )
+    assert tokens_per_step(trainer) == expected

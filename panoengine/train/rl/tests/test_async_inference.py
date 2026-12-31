@@ -495,6 +495,11 @@ def test_worker_site_cache_dir(monkeypatch):
     assert worker_mod._site_relay_cache() is None
 
 
+def test_worker_refuses_a_site_relay_without_its_site():
+    with pytest.raises(ValueError, match="needs site"):
+        AsyncInferenceWorker(SimpleNamespace(site_relay_host="10.0.0.7", site=""))
+
+
 def test_relay_advertises_only_complete_versions():
     """A manifest whose shards are still landing is not "latest": a fetcher
     would 404 on the missing shards and re-download the rest on every retry."""

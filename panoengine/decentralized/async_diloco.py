@@ -437,6 +437,7 @@ class _GraceBatch:
     grads_list: List[Dict[str, torch.Tensor]]  # per-worker pseudo_grads, arrival order
     speeds: List[float]                         # per-worker speeds (for DyLU pool)
     pushes: List[Optional[Tuple[str, int]]]     # per-worker (worker_id, push_id)
+    dtypes: List[str]                           # per-worker wire dtype
     opened: float                               # time.monotonic() of its first push
     claimed: bool = False                       # processor has been elected
     done: bool = False                          # results (or error) are ready
@@ -990,8 +991,8 @@ class AsyncDiLoCoServer:
                         is_full_sync and server_ref._grace_period == 0.0
                     )
                     fragment: Optional[int] = None
+                    wire_dtype = header.get("dtype", "float32")
                     if is_full_sync:
-                        wire_dtype = header.get("dtype", "float32")
                         numel = int(header["numel"])
                         # A fragmented server accepts only fragment pushes at
                         # its own P; a P=1 server only the legacy whole-model
@@ -1087,6 +1088,7 @@ class AsyncDiLoCoServer:
                                 push_id=push_id,
                                 gen=gen,
                                 tokens=tokens,
+                                wire_dtype=wire_dtype,
                             )
                     else:
                         resp, snapshot_flat = server_ref._handle_sync(
@@ -1101,6 +1103,7 @@ class AsyncDiLoCoServer:
                             push_id=push_id,
                             gen=gen,
                             tokens=tokens,
+                            wire_dtype=wire_dtype,
                         )
 
                     if resend:
@@ -1853,11 +1856,14 @@ class AsyncDiLoCoServer:
         pseudo_grads: Dict[str, torch.Tensor],
         fragment: int = 0,
         push: Optional[Tuple[str, int]] = None,
+        wire_dtype: str = "float32",
     ) -> None:
         """
         Apply one worker's pseudo-gradient as one outer step. Subclasses may
         override to transform the gradient first (e.g. HeLoCo block
         correction) as long as they end with ``_commit_step_locked``.
+        ``wire_dtype`` is how the push came: a ``sparse_int8`` one is 0
+        wherever it sent nothing.
         """
         with self._lock:
             self._commit_step_locked(pseudo_grads, fragment, push)
@@ -1935,6 +1941,7 @@ class AsyncDiLoCoServer:
         worker_speed: float,
         push: Optional[Tuple[str, int]] = None,
         fragment: int = 0,
+        wire_dtype: str = "float32",
     ) -> Tuple[_GraceBatch, bool]:
         """Accumulate pseudo-grads into ``fragment``'s grace window and wait.
 
@@ -1955,11 +1962,13 @@ class AsyncDiLoCoServer:
             batch = self._grace_batches.get(fragment)
             if batch is None:
                 batch = self._grace_batches[fragment] = _GraceBatch(
-                    grads_list=[], speeds=[], pushes=[], opened=time.monotonic()
+                    grads_list=[], speeds=[], pushes=[], dtypes=[],
+                    opened=time.monotonic(),
                 )
             batch.grads_list.append(pseudo_grads)
             batch.speeds.append(worker_speed)
             batch.pushes.append(push)
+            batch.dtypes.append(wire_dtype)
 
             while not (batch.done or batch.claimed):
                 with self._lock:
@@ -2010,6 +2019,7 @@ class AsyncDiLoCoServer:
         push_id: Optional[int] = None,
         gen: Optional[str] = None,
         tokens: int = 0,
+        wire_dtype: str = "float32",
     ) -> Tuple[Dict[str, Any], torch.Tensor]:
         """
         Process one worker sync (transport-independent core; the HTTP handler
@@ -2032,7 +2042,8 @@ class AsyncDiLoCoServer:
         server refuse a push with what the worker needs to send its lost
         pushes again (see the class docstring, "Surviving a restart").
         ``tokens`` (the worker's tokens per step; 0: not said) feeds the mean
-        a reply carries (see "Weighting by tokens").
+        a reply carries (see "Weighting by tokens"). ``wire_dtype`` (the
+        push's ``dtype``) goes on to :meth:`_apply_one`.
 
         Returns ``({"new_steps", "revision", "applied", ...}, flat_params)``.
         """
@@ -2100,7 +2111,7 @@ class AsyncDiLoCoServer:
                 snapshot_flat, revision = self._snapshot_flat(fragment)
             elif self._grace_period > 0.0:
                 batch, i_am_processor = self._grace_accumulate_and_wait(
-                    pseudo_grads, worker_speed, push, fragment or 0
+                    pseudo_grads, worker_speed, push, fragment or 0, wire_dtype
                 )
 
                 if i_am_processor:
@@ -2112,8 +2123,10 @@ class AsyncDiLoCoServer:
 
                         # Apply each worker's update sequentially (paper
                         # Algorithm 2: θ ← sync(θ, w.update) in arrival order)
-                        for grads, one in zip(batch.grads_list, batch.pushes):
-                            self._apply_one(grads, fragment or 0, one)
+                        for grads, one, dtype in zip(
+                            batch.grads_list, batch.pushes, batch.dtypes
+                        ):
+                            self._apply_one(grads, fragment or 0, one, dtype)
 
                         batch.snapshot_flat, batch.revision = (
                             self._snapshot_flat(fragment)
@@ -2140,7 +2153,7 @@ class AsyncDiLoCoServer:
                 with self._lock:
                     self._record_speeds_locked([worker_speed])
                     pool_speed = self._pool_speed_locked()
-                self._apply_one(pseudo_grads, fragment or 0, push)
+                self._apply_one(pseudo_grads, fragment or 0, push, wire_dtype)
                 applied = True
                 snapshot_flat, revision = self._snapshot_flat(fragment)
                 new_steps = self._dylu_steps(worker_speed, pool_speed)

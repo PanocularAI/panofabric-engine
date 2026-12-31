@@ -20,9 +20,11 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch import nn
 
 from panoengine.decentralized import async_diloco
 from panoengine.decentralized.async_diloco import _read_sparse_int8, _sparsify_int8
+from panoengine.decentralized.heloco import HeLoCoOptimizer, HeLoCoServer
 from panoengine.decentralized.tests.rejoin_test import (  # noqa: F401 (_no_backoff: autouse)
     _client,
     _digits,
@@ -141,6 +143,30 @@ def test_the_server_applies_exactly_what_a_sparse_push_sent(grace_period, built)
         [(sent, _)] = built
         assert torch.equal(_flat(server), -sent)
         assert torch.equal(client._residual[0], window - sent)
+    finally:
+        server.shutdown()
+
+
+def test_heloco_compares_a_sparse_push_with_its_momentum_where_it_sent():
+    """A push that sends 1% of a tensor, along the momentum where it sends and
+    twice its size: against the whole momentum it is nearly orthogonal
+    (cosine about 0.1), and block correction would take about half of it away;
+    where it sent, it is aligned and passes whole. The same tensor sent as int8
+    is still corrected as before."""
+    torch.manual_seed(3)
+    model = nn.Linear(100, 100, bias=False)
+    server = HeLoCoServer(model, HeLoCoOptimizer(model.parameters(), lr=1.0), port=0)
+    try:
+        m = torch.randn(100, 100)
+        server._outer_optimizer.state[model.weight]["m"] = m
+        push = {"weight": 20 * m * (torch.rand(100, 100) < 0.01)}
+        with patch.object(server, "_commit_step_locked") as commit:
+            server._apply_one(push, 0, None, "sparse_int8")
+            server._apply_one(push, 0, None, "int8")
+        (sparse, *_), _ = commit.call_args_list[0]
+        (dense, *_), _ = commit.call_args_list[1]
+        assert torch.equal(sparse["weight"], push["weight"])
+        assert (dense["weight"] - push["weight"]).norm() > 0.4 * push["weight"].norm()
     finally:
         server.shutdown()
 

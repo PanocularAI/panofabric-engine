@@ -257,9 +257,10 @@ def _init(libc: ctypes.CDLL, spec: dict, command: list[str]):
 
 def _mounts(libc: ctypes.CDLL, spec: dict, kept: dict) -> None:
     _mount(libc, None, "/", None, _MS_REC | _MS_PRIVATE)
-    hidden = [path for path in spec["hide"] if path != "/" and os.path.isdir(path)]
+    # Real paths: a home folder can be a link, to where the Python install is too.
+    hidden = [os.path.realpath(p) for p in spec["hide"] if os.path.isdir(p)]
     for path in hidden:
-        if os.path.isdir(path):  # else in a folder hidden already
+        if path != "/" and os.path.isdir(path):  # else in a folder hidden already
             _mount(libc, "tmpfs", path, "tmpfs", _MS_NOSUID | _MS_NODEV, "size=1m,mode=755")
     _mount(libc, "tmpfs", "/dev", "tmpfs", _MS_NOSUID | _MS_NOEXEC, "size=1m,mode=755")
     for name in _DEVICES:
@@ -273,7 +274,8 @@ def _mounts(libc: ctypes.CDLL, spec: dict, kept: dict) -> None:
     _mount(libc, "tmpfs", "/dev/shm", "tmpfs", _MS_NOSUID | _MS_NODEV, "size=64m")
     _bind(libc, kept[spec["tmp"]], "/tmp")
     # The work folder, a mount of its own to be writable, and the Python install if hidden.
-    keep = [p for p in spec["keep"] if any(os.path.commonpath([p, h]) == h for h in hidden)]
+    keep = [p for p in spec["keep"]
+            if any(os.path.commonpath([os.path.realpath(p), h]) == h for h in hidden if h != "/")]
     for path in (spec["workdir"], *keep):
         if path in kept:
             os.makedirs(path, exist_ok=True)

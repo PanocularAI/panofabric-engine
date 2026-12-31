@@ -508,14 +508,28 @@ def _warn_bad_env_number(name: str, raw: str) -> None:
     logger.warning("%s=%r is not a number of at least 0; ignoring it", name, raw)
 
 
-def _sparse_push(fraction: Optional[float]) -> float:
-    """A worker's ``sparse_push``: the fraction of each tensor a push sends;
-    ``None`` reads ``$PF_SPARSE_PUSH``. 0 sends whole pushes."""
+# A sparse push sends 5 bytes a value (int8 and an int32 position), a whole
+# int8 push 1: from this fraction up a sparse one is no smaller.
+_MAX_SPARSE_PUSH = 0.2
+
+
+def _sparse_push(fraction: Optional[float], numels: List[int]) -> float:
+    """A worker's ``sparse_push``, for a model of tensors of ``numels``
+    values: the fraction of each tensor a push sends; ``None`` reads
+    ``$PF_SPARSE_PUSH``. 0 sends whole pushes."""
     fraction = _env_number("PF_SPARSE_PUSH") if fraction is None else fraction
-    if not 0.0 <= fraction <= 1.0:
+    if not 0.0 <= fraction < _MAX_SPARSE_PUSH:
         raise ValueError(
             f"sparse_push (PF_SPARSE_PUSH) is the fraction of each tensor a push "
-            f"sends, from 0 to 1; got {fraction}"
+            f"sends, from 0 to below {_MAX_SPARSE_PUSH}; got {fraction}. A sparse "
+            f"push sends 5 bytes a value (the value and its position) and a whole "
+            f"int8 push 1, so from {_MAX_SPARSE_PUSH} up it saves nothing"
+        )
+    if fraction and max(numels, default=0) > 2**31:
+        raise ValueError(
+            f"sparse_push (PF_SPARSE_PUSH) cannot be used with this model: it has "
+            f"a tensor of {max(numels)} values, more than the 2**31 a sparse push "
+            f"can tell apart (it sends each value's position as a 32-bit number)"
         )
     return fraction
 
@@ -2496,7 +2510,8 @@ class AsyncDiLoCo:
                 unset or 0, training pauses at the boundary and waits for the
                 cohort as at startup (``min_replicas_timeout``).
             sparse_push: The fraction of each parameter tensor a push sends,
-                from 0 to 1: only its values largest in magnitude, as int8
+                from 0 to below 0.2 (from there up a whole int8 push is no
+                bigger): only its values largest in magnitude, as int8
                 (``sparse_int8`` in ``AsyncDiLoCoServer``'s wire format). What a
                 push leaves out, and what int8 rounds off, is kept per fragment
                 and added to that fragment's next push, so nothing is lost but
@@ -2639,7 +2654,7 @@ class AsyncDiLoCo:
         self._owed: Dict[int, torch.Tensor] = {}
         # Sparse pushes (see sparse_push): per fragment, what its pushes left
         # out; the server says whether it takes them.
-        self._sparse_push = _sparse_push(sparse_push)
+        self._sparse_push = _sparse_push(sparse_push, self._param_numels)
         self._server_sparse = False
         self._residual: Dict[int, torch.Tensor] = {}
         # The window right after a resync started from stale params and an

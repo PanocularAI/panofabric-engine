@@ -491,10 +491,6 @@ class HeLoCoRLClient(AsyncDiLoCo):
         self._reply: dict = {}
         self._own = _OwnPushes()
         self._owed: dict[int, torch.Tensor] = {}
-        # Sparse pushes, as in AsyncDiLoCo.__init__.
-        self._sparse_push = _sparse_push(sparse_push)
-        self._server_sparse = False
-        self._residual: dict[int, torch.Tensor] = {}
         # Unique per instance: every replica must register under a distinct
         # id, hostname-prefixed for readable server logs. It also names this
         # replica's pushes (push ids) and staged exchanges.
@@ -511,6 +507,10 @@ class HeLoCoRLClient(AsyncDiLoCo):
         self._param_numels: list[int] = [
             self._global_params[name].numel() for name in self._param_names
         ]
+        # Sparse pushes, as in AsyncDiLoCo.__init__.
+        self._sparse_push = _sparse_push(sparse_push, self._param_numels)
+        self._server_sparse = False
+        self._residual: dict[int, torch.Tensor] = {}
         self._total_numel: int = sum(self._param_numels)
         # Fragment-wise sync: the same deterministic partition the server
         # derives (must match the server's --num_fragments).

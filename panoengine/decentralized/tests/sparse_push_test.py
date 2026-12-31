@@ -23,7 +23,12 @@ import torch
 from torch import nn
 
 from panoengine.decentralized import async_diloco
-from panoengine.decentralized.async_diloco import _read_sparse_int8, _sparsify_int8
+from panoengine.decentralized.async_diloco import (
+    _MAX_SPARSE_PUSH,
+    _read_sparse_int8,
+    _sparse_push,
+    _sparsify_int8,
+)
 from panoengine.decentralized.heloco import HeLoCoOptimizer, HeLoCoServer
 from panoengine.decentralized.tests.rejoin_test import (  # noqa: F401 (_no_backoff: autouse)
     _client,
@@ -36,6 +41,23 @@ from panoengine.decentralized.tests.rejoin_test import (  # noqa: F401 (_no_back
     _Windows,
 )
 from panoengine.decentralized.tests.ride_out_test import _leave, _worker
+
+
+@pytest.fixture(autouse=True)
+def _half_of_each_tensor(monkeypatch):
+    """The oracle pushes half of every tensor, more than a worker may (it
+    would save no bytes); that limit has a test of its own."""
+    monkeypatch.setattr(async_diloco, "_MAX_SPARSE_PUSH", 1.0)
+
+
+def test_a_fraction_that_saves_nothing_or_a_tensor_too_big_is_refused(monkeypatch):
+    monkeypatch.setattr(async_diloco, "_MAX_SPARSE_PUSH", _MAX_SPARSE_PUSH)
+    with pytest.raises(ValueError, match="saves nothing"):
+        _sparse_push(_MAX_SPARSE_PUSH, [4])
+    with pytest.raises(ValueError, match="32-bit"):
+        _sparse_push(0.01, [4, 2**31 + 1])
+    assert _sparse_push(0.01, [2**31]) == 0.01
+    assert _sparse_push(0.0, [2**31 + 1]) == 0.0  # off: whole pushes only
 
 
 # --------------------------------------------------------------------------- #

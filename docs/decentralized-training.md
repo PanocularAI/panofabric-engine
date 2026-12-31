@@ -90,6 +90,20 @@ the result against a sha256 of the weights the trainer published. The trainer an
 the weights in host memory for this. A generator or relay from before patches works on
 full copies only, so such a generator sees a new version once per full copy.
 
+Generators on many sites would each pull every version from the one relay on the hub, so its
+uplink limits them all. A site can run a relay of its own instead. Set
+`ASYNC_INFERENCE_SITE` to the same name on the site's generators, and
+`ASYNC_INFERENCE_SITE_RELAY_HOST` to its own address on one of them: that one runs the site
+relay on a free port and tells the hub relay where it is. The site relay pulls each shard from
+the hub relay once, on the first request, and streams it to every generator that asks while it
+still arrives. Patches pass through it like full copies. Manifests still come from the hub
+relay, so the site relay's bytes are checked against the hub's sha256 sums, and the site relay
+checks each shard against them too before it keeps it. A generator whose site relay fails, is
+gone, or serves bytes that do not check out takes the shards from the hub relay, and tries the
+site relay again five minutes later. Set `ASYNC_INFERENCE_RELAY_TOKEN` on the site's
+generators: the site relay answers only requests that carry it. The control plane sets all of
+these on a site with two or more of a run's generators, where its machines reach each other.
+
 ## Where the implementations live
 
 These algorithms are **not** in this repo. They subclass upstream internals, so they live in

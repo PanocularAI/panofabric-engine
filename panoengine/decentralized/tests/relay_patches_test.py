@@ -373,14 +373,19 @@ def test_a_patch_that_does_not_check_out_is_dropped_for_the_full_chain():
 
 
 def test_full_copy_every_one_keeps_no_second_copy():
-    """1 turns patches off, and with them the base the publisher would keep."""
+    """1 turns patches off, and with them the base the publisher and every
+    fetcher would keep."""
 
     async def scenario():
         _, server, url = await _start_relay()
-        pub, versions = BackgroundPublisher(), _versions(3)
+        pub, versions, client = BackgroundPublisher(), _versions(3), RelayClient([url])
         try:
-            kinds = [await _publish(pub, v, s, [url], full_copy_every=1)
-                     for v, s in enumerate(versions, 1)]
+            kinds = []
+            for v, state in enumerate(versions, 1):
+                kinds.append(await _publish(pub, v, state, [url], full_copy_every=1))
+                version, got = await client.fetch_latest(min_version=v - 1)
+                assert version == v and client._held is None
+                _assert_is(got, state)
         finally:
             await server.close()
         assert pub._base == {}

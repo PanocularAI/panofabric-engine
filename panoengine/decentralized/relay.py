@@ -89,7 +89,9 @@ class CheckpointManifest:
     A full copy's shards hold the weights (SHARD_FORMAT). A patch's shards hold
     what changed since version ``base`` (PATCH_FORMAT), and ``digest`` is
     weight_patch.digest of the patched weights, so a fetcher checks the weights
-    it assembled and not only the bytes it downloaded. A full copy may carry
+    it assembled and not only the bytes it downloaded. A publisher that sends
+    patches also gives a full copy's digest: fetchers keep only such a version
+    as the base for the patches to come. A full copy may carry
     ``patch``, the same version as a patch, whose shards follow its own on the
     relay from ``first_shard`` on: a fetcher that holds the version before
     then never downloads the full copy."""
@@ -732,7 +734,8 @@ class RelayClient:
         ``$PF_HUB_CONNECTIONS`` (default 1, one shard after another).
 
         A fetcher keeps the weights it last assembled, as the base the next
-        patches apply to: one more copy of the weights in host memory."""
+        patches apply to, when their publisher sends patches: one more copy of
+        the weights in host memory."""
         if not relay_urls:
             raise ValueError("relay_urls must be non-empty")
         self.relay_urls = list(relay_urls)
@@ -1185,7 +1188,8 @@ class RelayClient:
                 _, state_dict = self._held
                 self._held = None  # held again once the patched weights check out
                 await asyncio.to_thread(patch_state_dict, state_dict, shard_bytes, manifest)
-            self._held = (manifest.version, state_dict)
+            # No digest: its publisher sends no patches, so holding it only costs memory.
+            self._held = (manifest.version, state_dict) if manifest.digest else None
         return state_dict
 
     async def _chain(
@@ -1322,15 +1326,15 @@ class BackgroundPublisher:
             if patch is not None and weight_patch.nbytes(patch) >= full_bytes:
                 patch = None
         full = patch is None or self._patches_since_full >= full_copy_every - 1
+        digest = weight_patch.digest(state) if full_copy_every > 1 else ""
         if patch is not None:
             patch_shards = shard_patch(patch, num_shards)
-            digest = weight_patch.digest(state)
         if not full:
             shards = patch_shards
             manifest = build_manifest(version, shards, base=self._base_version, digest=digest)
         else:
             shards = shard_state_dict(state, num_shards)
-            manifest = build_manifest(version, shards)
+            manifest = build_manifest(version, shards, digest=digest)
             if patch is not None:  # so a fetcher that kept up downloads only the patch
                 manifest = dataclasses.replace(manifest, patch=build_manifest(
                     version, patch_shards, base=self._base_version, digest=digest,

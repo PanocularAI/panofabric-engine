@@ -64,9 +64,7 @@ class SandboxBackend(RuntimeBackend):
 
     async def start(self) -> None:
         root = _ROOT / self.name
-        (root / "tmp").mkdir(parents=True)
-        (root / "work").mkdir()
-        self.workdir = root / "work"
+        self.workdir, _ = box.folders(root)
         self.info.id = str(self.workdir)
         if self.config.allow:
             sock = socket.socket(socket.AF_UNIX)

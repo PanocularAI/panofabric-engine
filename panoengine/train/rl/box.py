@@ -58,6 +58,8 @@ PROXY_PORT = 3128
 BOX_FAILED = 125
 #: Exit code of a command the box stopped for breaking a limit.
 STOPPED = 137
+#: Who a job that runs as root runs its commands as, inside and outside the box.
+_INSIDE, _NOBODY = 1000, 65534
 #: The name of the box's first process, which a probe looks for in /proc/1/comm.
 _INIT_NAME = b"pf-box"
 #: Seconds between two looks at a command's time, memory and processes.
@@ -148,9 +150,7 @@ def probe(hide: list[str]) -> bool:
     if tuple(map(int, re.findall(r"\d+", release)[:2])) < (5, 14):
         raise BoxError(_cannot(f"Linux {release} is older than 5.14, which the box needs"))
     with tempfile.TemporaryDirectory(prefix="pf-box-probe-") as root:
-        work, tmp = Path(root, "work"), Path(root, "tmp")
-        work.mkdir()
-        tmp.mkdir()
+        work, tmp = folders(Path(root))
         command = command_line(
             ["cat", "/proc/1/comm"], workdir=str(work), tmp=str(tmp), hide=hide, proxy=None
         )
@@ -167,6 +167,16 @@ def probe(hide: list[str]) -> bool:
         ]
         raise BoxError(_cannot(said[-1]))
     return done.stdout.strip() == _INIT_NAME
+
+
+def folders(root: Path) -> tuple[Path, Path]:
+    """Make an episode's work folder and /tmp in ``root``, for its boxes to write to."""
+    work, tmp = root / "work", root / "tmp"
+    for path in (work, tmp):
+        path.mkdir(parents=True)
+        if os.getuid() == 0:  # the commands run as nobody (see _main)
+            os.chown(path, _NOBODY, _NOBODY)
+    return work, tmp
 
 
 def _cannot(said: str) -> str:
@@ -205,22 +215,49 @@ def _main(spec: dict, command: list[str]) -> None:
     libc = ctypes.CDLL(None, use_errno=True)
     try:
         uid, gid = os.getuid(), os.getgid()
+        # Root ignores the kernel's process limit and owns every root file, so a root
+        # job's commands run as nobody (_start). Only a process left outside may map
+        # nobody into the box: a helper, which waits for the namespaces.
+        helper = _map_nobody(os.pipe()) if uid == 0 else None
         flags = (_CLONE_NEWUSER | _CLONE_NEWNS | _CLONE_NEWPID | _CLONE_NEWNET
                  | _CLONE_NEWIPC | _CLONE_NEWUTS)
         _check(libc.unshare(flags), "unshare")
-        # Inside, the job's user, or 1000 for root: a user that is not 0 there has no
-        # privileges left once it starts a program.
-        for name, text in (("uid_map", f"{uid or 1000} {uid} 1"), ("setgroups", "deny"),
-                           ("gid_map", f"{gid or 1000} {gid} 1")):
-            Path(f"/proc/self/{name}").write_text(text)
+        if helper is not None:
+            pid, done = helper
+            os.write(done, b"go")
+            if os.waitpid(pid, 0)[1]:
+                raise OSError(0, "the map of nobody could not be written")
+        else:
+            for name, text in (("uid_map", f"{uid} {uid} 1"), ("setgroups", "deny"),
+                               ("gid_map", f"{gid} {gid} 1")):
+                Path(f"/proc/self/{name}").write_text(text)
+        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)  # end with the rollout worker
+        init = os.fork()  # the first process of the new pid namespace
     except OSError as error:
         _fail(error)
-    libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)  # end with the rollout worker
-    init = os.fork()  # the first process of the new pid namespace
     if init == 0:
         _init(libc, spec, command)
     _, status = os.waitpid(init, 0)
     os._exit(_exit_code(status))
+
+
+def _map_nobody(pipe: tuple[int, int]) -> tuple[int, int]:
+    """Start the helper that maps root and nobody into this process's user namespace,
+    once it has one: root (0) stays root there, nobody is _INSIDE. Returns its pid and
+    the end of ``pipe`` that tells it to go."""
+    wait, done = pipe
+    pid = os.fork()
+    if pid:
+        os.close(wait)
+        return pid, done
+    try:
+        if os.read(wait, 2) != b"go":
+            os._exit(1)  # the namespaces could not be made
+        for name in ("uid_map", "gid_map"):
+            Path(f"/proc/{os.getppid()}/{name}").write_text(f"0 0 1\n{_INSIDE} {_NOBODY} 1")
+    except OSError:
+        os._exit(1)
+    os._exit(0)
 
 
 def _init(libc: ctypes.CDLL, spec: dict, command: list[str]):
@@ -294,17 +331,23 @@ def _start(libc: ctypes.CDLL, command: list[str], spec: dict) -> None:
     try:
         limits = spec["limits"]
         data = int((limits["memory_gb"] + _RESERVED_GB) * 2**30)  # what it may reserve
-        for kind, value in ((resource.RLIMIT_NPROC, limits["processes"]),
+        # A few more for the box's own processes: _broken stops the box at the limit.
+        for kind, value in ((resource.RLIMIT_NPROC, limits["processes"] + 8),
                             (resource.RLIMIT_CPU, limits["cpu_s"]),
                             (resource.RLIMIT_DATA, data)):
             hard = resource.getrlimit(kind)[1]
             if hard == resource.RLIM_INFINITY or value < hard:
                 resource.setrlimit(kind, (value, value))
-        libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)  # no set-user-ID program gains rights
+        if os.getuid() == 0:  # a root job's: as nobody, with no rights left
+            os.setgroups([])
+            os.setresgid(_INSIDE, _INSIDE, _INSIDE)
+            os.setresuid(_INSIDE, _INSIDE, _INSIDE)
+        # No set-user-ID program gains rights, not even one of root's.
+        libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
         os.chdir(spec["workdir"])
         os.execvp(command[0], command)
-    except OSError as error:
-        print(f"{command[0]}: {error.strerror}", file=sys.stderr, flush=True)
+    except OSError as error:  # the work folder, or the program
+        print(f"{error.filename or command[0]}: {error.strerror}", file=sys.stderr, flush=True)
     os._exit(127)
 
 
@@ -343,8 +386,7 @@ def _broken(me: int, deadline: float, limits: dict) -> str | None:
     if time.monotonic() > deadline:
         return f"it ran for more than {limits['timeout_s']:g} s"
     tree = _tree(me)
-    # The kernel counts threads too, for a job that does not run as root.
-    if len(tree) > limits["processes"]:
+    if len(tree) > limits["processes"]:  # the kernel holds them a few above (_start)
         return f"it started more than {limits['processes']} processes"
     if sum(map(_memory, tree)) > limits["memory_gb"] * 2**30:
         return f"it used more than {limits['memory_gb']:g} GB of memory"

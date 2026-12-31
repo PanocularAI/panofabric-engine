@@ -675,32 +675,51 @@ def test_a_worker_or_server_from_before_push_ids(tmp_path):
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("num_fragments", [1, 2])
-def test_the_training_loop_worker_through_a_restart(num_fragments, tmp_path):
-    """AsyncDiLoCo (whole model and fragments): every push it makes of its own
-    training lands exactly once across a restart."""
-    path = str(tmp_path / "s.pt")
-    server = _server(path, num_fragments=num_fragments)
-    models = [_model(), _model()]
-    trainers = [
+def _trainers(server, num_fragments, count=2):
+    """AsyncDiLoCo as the training loop drives it, a window of two steps."""
+    models = [_model() for _ in range(count)]
+    return [
         AsyncDiLoCo(
             server.address(), m, optim.SGD(m.parameters(), lr=1.0), sync_every=2,
             wire_bf16=False, num_fragments=num_fragments,
         )
         for m in models
     ]
-    pushed = [0.0] * num_fragments  # per fragment: every local push, summed
-    for t in trainers:
-        real = t._push_roundtrip
 
-        def record(speed, grads, fragment=None, __real=real):
-            if grads is not None:
-                assert grads.unique().numel() == 1
-                pushed[fragment or 0] += float(grads[0])
-            return __real(speed, grads, fragment)
 
-        t._push_roundtrip = record
-    trained = 0.0
+def _train_step(trainer, v, trained):
+    """One inner step that moves every parameter by ``v``, except the
+    fragment in flight: its adopt overwrites what is trained on it meanwhile
+    (by design, with no blend). ``trained[f]`` sums what fragment f moved:
+    the oracle."""
+    busy = trainer._inflight.fragment if trainer._inflight is not None else None
+    frags = trainer._num_fragments
+    trainer._inner_optimizer.zero_grad()
+    for f in range(frags):
+        g = 0.0 if f == busy else v
+        for name in trainer._scope_names(f if frags > 1 else None):
+            p = trainer._params_by_name[name]
+            p.grad = torch.full_like(p, g)
+        trained[f] += g
+    trainer._inner_optimizer.step()
+
+
+def _assert_trained(server, trainers, trained):
+    """The server moved each fragment by exactly what the workers trained."""
+    frags = trainers[0]._num_fragments
+    for f in range(frags):
+        got = _value(server, trainers[0], f) if frags > 1 else _value(server)
+        assert got == -trained[f], f"fragment {f}: {got} vs {-trained[f]}"
+
+
+@pytest.mark.parametrize("num_fragments", [1, 2])
+def test_the_training_loop_worker_through_a_restart(num_fragments, tmp_path):
+    """AsyncDiLoCo (whole model and fragments): every step it trains lands
+    exactly once across a restart."""
+    path = str(tmp_path / "s.pt")
+    server = _server(path, num_fragments=num_fragments)
+    trainers, trained = _trainers(server, num_fragments), [0.0] * num_fragments
+    v = 0.0
     try:
         for t in trainers:
             t.__enter__()
@@ -711,21 +730,14 @@ def test_the_training_loop_worker_through_a_restart(num_fragments, tmp_path):
                 server = _restart(
                     server, path, "sgd", *trainers, num_fragments=num_fragments
                 )
-            for m, t in zip(models, trainers):
-                for v in (float(round_ + 1), 0.0):  # one window: two inner steps
-                    t._inner_optimizer.zero_grad()
-                    for p in m.parameters():
-                        p.grad = torch.full_like(p, v)
-                    t._inner_optimizer.step()
-                    trained += v
+            for t in trainers:
+                for _ in range(2):  # one window
+                    v += 1.0
+                    _train_step(t, v, trained)
     finally:
         for t in trainers:
             t.__exit__(None, None, None)
     try:
-        for f in range(num_fragments):
-            got = _value(server, trainers[0], f) if num_fragments > 1 else _value(server)
-            assert got == -pushed[f]
-        if num_fragments == 1:
-            assert pushed[0] == trained  # every window trained was pushed
+        _assert_trained(server, trainers, trained)
     finally:
         server.shutdown()

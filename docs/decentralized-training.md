@@ -57,33 +57,63 @@ stay the same; each send is P times smaller, so the stream on the link is steadi
 An island takes a piece back `d` steps after it sent it. By default `d = sync_steps / P`,
 the next send. Set `PF_FRAGMENT_SYNC_DELAY=d` in the island's environment (or
 `fragment_sync_delay=d` on `AsyncDiLoCo`) to take it back sooner, from 1 to `sync_steps / P`.
-What the island trains on a piece while it is away is overwritten when it comes back (unless
-`fragment_update_alpha` blends it), so it keeps `d / sync_steps` less of its training: half at
-P=2 with the default `d`, an eighth at P=8. A smaller `d` keeps more, but gives the link less
-time.
+Here 0 means the default, the whole gap to the next send. DiLoCo's
+`--fault_tolerance.fragment_sync_delay=0` is the opposite: it waits at once.
 
-The link speed at which a sync never makes training wait, for a model of N values:
+What the island trains on a piece while it is away is carried over when the piece comes back:
+`p = merged + (p_now - p_send)`. That goes with the piece's next push, so every step still
+lands once, across restarts, token weights and sparse pushes. A smaller `d` only gives the
+link less time. A probe that counts what reaches the server: P=2 kept 0.51 of its training
+when the take overwrote the piece, 0.99 now; P=8 kept 0.86, now 0.98 (the rest is the last
+pieces of a run, never sent). If the server's window advice (DyLU) makes `sync_steps / P`
+shorter than `d`, a piece comes back at the next send, and the island says so once.
 
-    link = 8 * N * (up + 2) / P / (d * step time)   bits per second
+The link one island needs to the parameter server, for a model of N values:
+
+    link = 8 * N * (up + 2) / P / (d * step time)   bits per second: no sync makes it wait
 
 `up` is 2 bytes a value (bf16 pushes) or 1 (int8, `should_quantize`); the pull is bf16. At the
-default `d` this equals the run's mean rate. With P=1 every sync stops training, whatever the
-link. A whole-model sync pulls int8 differences instead, so P=1 moves fewer bytes than P≥2.
+default `d` this is the run's mean rate whatever P: more pieces make each send smaller, not
+the total. With P=1 every sync stops training. A whole-model sync pulls int8 differences
+instead, so at
+
+    link = 8 * N * (up + 1) / step time   bits per second
+
+each sync stops the island for one step. Both are per island: the server's own link carries
+every island's. A server `grace_period` of `d` steps or more can make islands wait at every
+take, whatever their link. Each exchange's `comm/*` metrics carry the inner steps the island
+had trained when it ended (0 for the first pull).
 
 Measured on CPU: two islands, HeLoCo, a 3.3M-value byte-level model, `sync_steps=48`, 1,200
-steps, bf16 wire; two seeds for P=2 and P=8. Peak is the most bytes in any one second.
+steps, bf16 wire, over loopback. The busiest second is the most bytes in any one second,
+each send spread over its own transfer time.
 
-| P | Bytes per send | Bytes per island | Peak, one island | Peak, both | Held-out loss |
-|---|---|---|---|---|---|
-| 1 | 10.2 MB | 256 MB | 13.3 MB/s | 23.3 MB/s | 1.95 |
-| 2 | 6.65 MB | 332 MB | 6.71 MB/s | 13.4 MB/s | 2.09, 2.07 |
-| 8 | 1.66 MB | 332 MB | 3.95 MB/s | 7.90 MB/s | 1.94, 1.97 |
-| 8, `d=1` | 1.66 MB | 332 MB | 3.95 MB/s | 7.90 MB/s | 1.97 |
+| P | Bytes per send | Bytes per island | Busiest second, one island | Both islands |
+|---|---|---|---|---|
+| 1 | 10.2 MB | 256 MB | 13.3 MB | 23.3 MB |
+| 2 | 6.65 MB | 332 MB | 6.71 MB | 13.4 MB |
+| 8 | 1.66 MB | 332 MB | 3.95 MB | 7.90 MB |
 
-Going from 2 to 8 pieces cut the peak by 41% at the same total. P=2 lost about 0.1 of held-out
-loss to P=8, as expected from it discarding half of each piece's training. A short CPU run
-over loopback says nothing about a slow link, GPU islands or long training, so this is not
-the convergence comparison a new default needs.
+Going from 2 to 8 pieces made each send 4 times smaller and the busiest second 41% lighter,
+at the same total. Over loopback a send takes well under a second, so this measures the size
+of a burst, not what a slow link needs: the formula above says that.
+
+Held-out loss at equal steps, when the take overwrote what the island trained while a piece
+was away, and now that it carries it over:
+
+| P | Seed | Overwritten | Carried over |
+|---|---|---|---|
+| 2 | 1 | 2.15 | 2.05 |
+| 2 | 2 | 2.08 | 1.96 |
+| 8 | 1 | 1.98 | 1.91 |
+| 8 | 2 | 1.95 | 1.98 |
+| 8 | 3 | 1.93 | 1.94 |
+
+Carrying over gained about 0.1 at P=2, where overwriting dropped half of each piece's
+training. At P=8 the two are level on average (1.94 against 1.95), inside the 0.04 that one
+setting moves between repeats, since asynchronous timing changes the order of merges. P=1
+scored 1.95 in one run. A short CPU run over loopback says nothing about a slow link, GPU islands or
+long training.
 
 ## When the parameter server restarts
 
@@ -238,7 +268,7 @@ Useful knobs on the same config node:
 |---|---|
 | `--fault_tolerance.sync_steps` | Window length `H`: local steps between exchanges. Larger = less traffic, more drift. |
 | `--fault_tolerance.num_fragments` | How many pieces to stagger (see above). |
-| `--fault_tolerance.fragment_sync_delay` | Inner steps to wait before blocking on a fragment's sync (the "tau" of the Streaming DiLoCo paper). Improves overlap, costs quality. DiLoCo only: HeLoCo islands read `PF_FRAGMENT_SYNC_DELAY` (see above). |
+| `--fault_tolerance.fragment_sync_delay` | Inner steps to wait before blocking on a fragment's sync (the "tau" of the Streaming DiLoCo paper); 0 blocks at once. Improves overlap, costs quality. DiLoCo only: HeLoCo islands read `PF_FRAGMENT_SYNC_DELAY`, where 0 means the whole gap to the next send (see above). |
 | `--fault_tolerance.fragment_update_alpha` | Mixes local and global parameters after a sync. 0.0 = take the global parameters, keeping replicas identical. |
 | `--fault_tolerance.rank0_synchronization_only` | Only rank 0 of a replica joins the exchange. Required for islands of differing size. |
 

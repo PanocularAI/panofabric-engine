@@ -76,6 +76,21 @@ def test_what_pushes_send_and_keep_adds_up_to_every_window():
     assert ever.all()
 
 
+def test_a_big_tensor_sends_about_its_fraction_largest_first():
+    """Past ``_PICK_SAMPLE`` values the threshold comes from a sample: about
+    the fraction is sent, every value sent is larger than every one kept, and
+    the server reads back exactly what the worker counts as sent."""
+    torch.manual_seed(4)
+    x = torch.randn(200_000)
+    sent, body = _sparsify_int8(x, [x.numel()], 0.01)
+    picked = sent != 0
+    assert 1800 < picked.sum() < 2200
+    assert x[picked].abs().min() >= x[~picked].abs().max()
+    got = torch.empty_like(x)
+    _read_sparse_int8(io.BytesIO(body), [x.numel()], [got])
+    assert torch.equal(got, sent)
+
+
 def test_a_sparse_body_reads_back_bit_for_bit():
     torch.manual_seed(1)
     numels = [1000, 3, 64, 5]

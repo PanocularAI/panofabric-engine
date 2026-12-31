@@ -225,13 +225,21 @@ def _dequantize_int8(
     return flat
 
 
+# A sparse push finds each bigger tensor's threshold in a sample this size.
+_PICK_SAMPLE = 1 << 16
+
+
 def _sparsify_int8(
     flat: torch.Tensor, numels: List[int], fraction: float
 ) -> Tuple[torch.Tensor, bytes]:
     """
-    A sparse push: of each parameter tensor, only its ``ceil(fraction × numel)``
-    values largest in magnitude, int8-quantized as :func:`_quantize_int8` does
-    (one scale per tensor, from the values sent). A value that rounds to 0 is
+    A sparse push: of each parameter tensor, only about ``fraction × numel``
+    of its values largest in magnitude, int8-quantized as
+    :func:`_quantize_int8` does (one scale per tensor, from the values sent).
+    The values sent are all those at least the ``ceil(fraction × n)``-th
+    largest of a random sample of ``n`` = ``_PICK_SAMPLE`` of them (of all of
+    them, in a smaller tensor), so the count varies a little; it is on the
+    wire. That costs a fraction of a full sort. A value that rounds to 0 is
     not sent.
 
     Returns ``(sent, body)``: ``sent`` is ``flat`` with every value not sent
@@ -244,9 +252,18 @@ def _sparsify_int8(
     scales = torch.empty(len(numels), dtype=torch.float32)
     counts = torch.empty(len(numels), dtype=torch.int32)
     parts: List[bytes] = []
+    gen = torch.Generator().manual_seed(0)  # the same sample every push
     for i, (x, out) in enumerate(zip(flat.split(numels), sent.split(numels))):
-        pos = x.abs().topk(math.ceil(fraction * x.numel()), sorted=False).indices
-        scale = x[pos].abs().max().item() / 127.0 or 1.0  # all zero: any scale
+        a = x.abs()
+        if a.numel() > _PICK_SAMPLE:
+            a_s = a[torch.randint(a.numel(), (_PICK_SAMPLE,), generator=gen)]
+        else:
+            a_s = a
+        th = a_s.kthvalue(a_s.numel() - math.ceil(fraction * a_s.numel()) + 1).values
+        # At a threshold of 0 every zero would be picked, and none sent.
+        pos = (a >= th if th > 0 else a > 0).nonzero().squeeze(1)
+        top = a[pos].max().item() if pos.numel() else 0.0
+        scale = top / 127.0 or 1.0  # nothing to send: any scale
         q = torch.round(x[pos] / scale).clamp_(-127, 127).to(torch.int8)
         pos, q = pos[q != 0], q[q != 0]
         scales[i], counts[i] = scale, q.numel()

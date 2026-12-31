@@ -239,6 +239,8 @@ class _Agent(harness_mod.AgentHarness):
                 pass
         if data.prompt == "sleep":
             time.sleep(4)  # a call that blocks in C, without a timeout
+        if data.prompt == "doze":
+            time.sleep(1.5)
         if data.prompt == "nap":
             for _ in range(30):
                 await asyncio.sleep(0.1)
@@ -294,6 +296,21 @@ def test_agent_code_that_spins_fails_its_episode_only(agent_loop):
 
     assert asyncio.run(_beating(test)) >= 8
     assert harness_mod._AGENT_LOOP._thread.is_alive()
+
+
+def test_code_that_blocks_in_c_for_a_while_fails_its_episode_only(agent_loop):
+    async def test():
+        # One after the other: each gets its own exception, when its sleep ends.
+        first, second, nap = await asyncio.gather(
+            _episode("doze"), _episode("doze"), _episode("nap"), return_exceptions=True
+        )
+        for dozed in (first, second):
+            assert "held its event loop for more than 1 s" in str(dozed)
+        assert nap.info["done"]
+
+    loop = harness_mod._AGENT_LOOP
+    assert asyncio.run(_beating(test)) >= 15
+    assert loop._loop is not None and loop._thread.is_alive()  # never given up
 
 
 def test_agent_code_blocked_in_c_fails_the_episodes_on_its_loop(agent_loop):

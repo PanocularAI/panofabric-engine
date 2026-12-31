@@ -149,7 +149,11 @@ class _AgentLoop:
             try:
                 await episode()
             except _Held:
-                if asyncio.get_running_loop() is self._loop:  # else nobody waits for it
+                with self._lock:  # it let go of the loop, which runs on
+                    current = asyncio.get_running_loop() is self._loop
+                    if current:
+                        self._beat, self._interrupted = time.monotonic(), None
+                if current:  # else nobody waits for it
                     raise vf.HarnessError(
                         f"the agent loop held its event loop for more than {BLOCKED_S:g} s "
                         "without awaiting (time.sleep, a busy loop or a call without a timeout)"

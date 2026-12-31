@@ -35,16 +35,18 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 from torch.distributed.tensor import DTensor
-from torchft.local_sgd import DiLoCo
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.components.validator import Validator
 
-from panoengine.decentralized.async_diloco import AsyncDiLoCo, _local_shard_slices
+if TYPE_CHECKING:
+    from torchft.local_sgd import DiLoCo
+
+    from panoengine.decentralized.async_diloco import AsyncDiLoCo
 
 __all__ = ["GLOBAL_METRIC", "HELD_OUT_TOKENS", "OWN_METRIC", "HeldOutValidator", "global_model"]
 
@@ -130,9 +132,11 @@ class HeldOutValidator(Validator):
         """Find the semi-sync algorithm the run trains under, once it has started: a
         run that should synchronize and has none would score the island's own
         weights as the global model, so it stops here instead."""
-        self._sync = _semi_sync(optimizers)
-        expected = _SYNC_CLASSES.get(self.config.semi_sync)
-        if expected is not None and not isinstance(self._sync, expected):
+        expected = _sync_class(self.config.semi_sync)
+        if expected is None:  # nothing kept apart: the model is scored as it is
+            return
+        self._sync = _semi_sync(optimizers, expected)
+        if self._sync is None:
             raise RuntimeError(
                 f"the held-out loss of a {self.config.semi_sync} run scores the global "
                 f"model {expected.__name__} keeps, and the optimizer has no "
@@ -154,8 +158,18 @@ class HeldOutValidator(Validator):
             logger.exception("the held-out score at step %d failed; training goes on", step)
 
 
-#: The class keeping the global model, per semi-sync method that keeps one apart.
-_SYNC_CLASSES = {"diloco": DiLoCo, "heloco": AsyncDiLoCo}
+def _sync_class(method: str | None) -> type[DiLoCo | AsyncDiLoCo] | None:
+    """The class keeping the global model under the semi-sync ``method``, if it keeps
+    one apart. Imported only then: a run without it, or an export, needs no torchft."""
+    if method == "diloco":
+        from torchft.local_sgd import DiLoCo
+
+        return DiLoCo
+    if method == "heloco":
+        from panoengine.decentralized.async_diloco import AsyncDiLoCo
+
+        return AsyncDiLoCo
+    return None
 
 
 def _share(sequences: list[Any], size: int, rank: int, group: int) -> list[Any]:
@@ -231,12 +245,14 @@ def global_model(sync: DiLoCo | AsyncDiLoCo | None) -> Iterator[None]:
                 local.copy_(own)
 
 
-def _semi_sync(optimizers: torch.optim.Optimizer) -> DiLoCo | AsyncDiLoCo | None:
-    """The semi-sync algorithm training runs under, found where it hangs: on the
-    optimizer's step hooks, the one reference to it the trainer keeps."""
+def _semi_sync(
+    optimizers: torch.optim.Optimizer, cls: type[DiLoCo | AsyncDiLoCo]
+) -> DiLoCo | AsyncDiLoCo | None:
+    """The semi-sync algorithm (a ``cls``) training runs under, found where it hangs:
+    on the optimizer's step hooks, the one reference to it the trainer keeps."""
     for hook in optimizers._optimizer_step_post_hooks.values():
         owner = getattr(hook, "__self__", None)
-        if isinstance(owner, (DiLoCo, AsyncDiLoCo)):
+        if isinstance(owner, cls):
             return owner
     return None
 
@@ -245,6 +261,12 @@ def _global_values(
     sync: DiLoCo | AsyncDiLoCo | None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """(this rank's part of a parameter, the global value for that part) per parameter."""
+    if sync is None:
+        return
+    from torchft.local_sgd import DiLoCo
+
+    from panoengine.decentralized.async_diloco import AsyncDiLoCo, _local_shard_slices
+
     if isinstance(sync, DiLoCo):
         # A fragment's backup is its global value at its last sync, already this
         # rank's shard.

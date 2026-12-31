@@ -7,6 +7,8 @@ import dataclasses
 import json
 import logging
 import socket
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import create_autospec
 
@@ -248,6 +250,13 @@ def test_local_sgd_and_a_run_without_sync_score_the_model_as_it_is():
         v = _validator(semi_sync=method)
         v.find_global_model(torch.optim.SGD(_model().parameters(), lr=0.1))
         assert v._sync is None
+
+
+def test_a_run_without_decentralized_sync_needs_no_torchft():
+    """The trainer's config, and so an export, imports the sync classes only when the
+    run synchronizes: here torchft is not installed."""
+    code = "import sys; sys.modules['torchft'] = None; import panoengine.train.config"
+    subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
 
 
 def test_a_score_lands_every_freq_steps_and_not_at_step_one():

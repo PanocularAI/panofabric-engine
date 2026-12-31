@@ -362,13 +362,19 @@ class DelayedNesterovOptimizer(optim.Optimizer):
                     p.add_(-g / N, alpha=lr)
 
 
+#: A grace batch waits at least this share of ``grace_period`` for an island that
+#: is due: the slack for an island a little later than its own last gap says.
+_GRACE_MIN_SHARE: float = 0.1
+
+
 @dataclasses.dataclass
 class _GraceBatch:
-    """One grace-period aggregation window.
+    """One grace-period aggregation window, of one fragment (0 at P=1).
 
     Created by the first worker to arrive. Subsequent workers that arrive
-    before ``deadline`` append their pseudo-gradients to ``grads_list``.
-    The first thread whose ``deadline`` has passed becomes the *processor*:
+    before it closes (see ``AsyncDiLoCoServer._grace_wait_locked``) append
+    their pseudo-gradients to ``grads_list``. The first thread that finds it
+    due to close becomes the *processor*:
     at claim time the batch is detached from the server (late arrivals open
     a fresh batch), so the processor can safely iterate ``grads_list``. It
     applies each worker's update sequentially (matching paper Algorithm 2:
@@ -380,7 +386,7 @@ class _GraceBatch:
     grads_list: List[Dict[str, torch.Tensor]]  # per-worker pseudo_grads, arrival order
     speeds: List[float]                         # per-worker speeds (for DyLU pool)
     pushes: List[Optional[Tuple[str, int]]]     # per-worker (worker_id, push_id)
-    deadline: float                             # time.monotonic() deadline
+    opened: float                               # time.monotonic() of its first push
     claimed: bool = False                       # processor has been elected
     done: bool = False                          # results (or error) are ready
     error: Optional[str] = None                 # set if the processor failed
@@ -705,11 +711,19 @@ class AsyncDiLoCoServer:
                 worker→server pseudo-gradients are quantized, following the
                 DiLoCo int8 practice. Must match the worker's
                 ``should_quantize`` setting.
-            grace_period: Seconds the server waits after the first worker
-                delivers pseudo-gradients before applying the outer step.
-                Workers arriving within the window have their gradients
-                averaged into a single outer step (§3.3 of the paper).
-                0.0 (default) disables grace-period aggregation.
+            grace_period: The longest the server waits after the first worker
+                delivers pseudo-gradients (of one fragment) before applying
+                them: workers arriving within the window are applied as one
+                batch, and each gets the model with all of them (§3.3 of the
+                paper). The wait adapts: it ends once every worker still in the
+                run has pushed, and otherwise lasts until the last one due is
+                expected, from its own gap between its pushes of that fragment,
+                plus a tenth of ``grace_period``; it never waits for a worker
+                that left (no heartbeat, or finished) or one not due within
+                ``grace_period``. A worker that has not pushed that fragment
+                twice yet, and any batch while the server knows no worker by
+                name, gets the whole ``grace_period``. 0.0 (default) disables
+                grace-period aggregation.
             checkpoint_path: File path for periodic server-state checkpoints
                 (global model, outer optimizer state, revision, push ids and
                 the server processes before this one). If the file exists at
@@ -727,14 +741,9 @@ class AsyncDiLoCoServer:
                 per-parameter, so P fragment pushes commit bitwise the same
                 state as one whole-model push of the same deltas. Must match
                 the workers' ``num_fragments``. 1 (default) is the legacy
-                whole-model protocol. Incompatible with ``grace_period`` > 0
-                (grace batches whole-model gradient dicts).
+                whole-model protocol. With ``grace_period`` each fragment
+                batches on its own.
         """
-        if num_fragments > 1 and grace_period > 0.0:
-            raise ValueError(
-                "fragment-wise sync (num_fragments > 1) is incompatible with "
-                "grace_period batching"
-            )
         self._lock = threading.Lock()
         self._model = model
         self._outer_optimizer = outer_optimizer
@@ -759,8 +768,12 @@ class AsyncDiLoCoServer:
 
         self._quantize: bool = should_quantize
         self._grace_period: float = grace_period
-        self._grace_batch: Optional[_GraceBatch] = None
+        # The open grace batch of each fragment (see _GraceBatch).
+        self._grace_batches: Dict[int, _GraceBatch] = {}
         self._grace_cond: threading.Condition = threading.Condition()
+        # (worker, fragment) -> when its last push of that fragment came, and the
+        # gap before that one (None after its first): when it is due next.
+        self._arrivals: Dict[Tuple[str, int], Tuple[float, Optional[float]]] = {}
         self._dylu_H: int = dylu_H
         self._dylu_timeout: float = dylu_timeout
         self._dylu_percentile: float = dylu_percentile
@@ -934,19 +947,22 @@ class AsyncDiLoCoServer:
                         if use_streaming:
                             pass  # body is read under the stream lock below
                         elif wire_dtype == "int8":
+                            # One scale per parameter the push covers.
+                            numels = (
+                                server_ref._param_numels
+                                if fragment is None
+                                else server_ref._param_numels[
+                                    slice(*server_ref._frag_bounds[fragment])
+                                ]
+                            )
                             scales = _bytes_to_tensor(
-                                _read_exact(
-                                    body,
-                                    len(server_ref._param_numels) * 4,
-                                ),
+                                _read_exact(body, len(numels) * 4),
                                 torch.float32,
                             )
                             q = _bytes_to_tensor(
                                 _read_exact(body, numel), torch.int8
                             )
-                            flat_grads = _dequantize_int8(
-                                q, scales, server_ref._param_numels
-                            )
+                            flat_grads = _dequantize_int8(q, scales, numels)
                         elif wire_dtype == "bfloat16":
                             flat_grads = _bytes_to_tensor(
                                 _read_exact(body, numel * 2),
@@ -1185,6 +1201,7 @@ class AsyncDiLoCoServer:
                         server_ref._heartbeats.pop(wids[0], None)
                         server_ref._forget_worker_locked(wids[0])
                         n = len(server_ref._finished)
+                    server_ref._wake_grace_batches()
                     logger.info(f"Worker finished: {wids[0]} ({n} done)")
                     self._respond(200, b"ok")
                 elif parsed.path == "/status":
@@ -1402,6 +1419,8 @@ class AsyncDiLoCoServer:
                         self._forget_worker_locked(wid)
                         departed.append(wid)
                 n = len(self._heartbeats)
+            if departed:
+                self._wake_grace_batches()
             for wid in departed:
                 logger.info(
                     f"Worker departed (no heartbeat): {wid} ({n} active)"
@@ -1410,6 +1429,14 @@ class AsyncDiLoCoServer:
     def _forget_worker_locked(self, worker_id: str) -> None:
         """What the server learned about a worker that left. Hold ``self._lock``."""
         self._tokens.pop(worker_id, None)
+        for key in [k for k in self._arrivals if k[0] == worker_id]:
+            del self._arrivals[key]
+
+    def _wake_grace_batches(self) -> None:
+        """A worker left: open grace batches stop waiting for it. Call without
+        ``self._lock`` (a batch takes it inside ``_grace_cond``)."""
+        with self._grace_cond:
+            self._grace_cond.notify_all()
 
     def active_workers(self) -> Dict[str, float]:
         """
@@ -1784,48 +1811,79 @@ class AsyncDiLoCoServer:
     # Grace-period aggregation                                            #
     # ------------------------------------------------------------------ #
 
+    def _note_arrival_locked(self, worker_id: str, fragment: int) -> None:
+        """A fresh push of ``fragment`` from ``worker_id`` came now (see
+        ``_arrivals``). Hold ``self._lock``."""
+        now = time.monotonic()
+        last = self._arrivals.get((worker_id, fragment))
+        self._arrivals[(worker_id, fragment)] = (
+            now, None if last is None else now - last[0]
+        )
+
+    def _grace_wait_locked(self, batch: _GraceBatch, fragment: int) -> float:
+        """How long after its first push ``batch`` closes (see ``grace_period``
+        in the constructor). Hold ``self._lock``."""
+        longest = self._grace_period
+        live = (
+            set(self._heartbeats) | {w for w, _ in self._arrivals}
+        ) - self._finished
+        if not live:
+            return longest  # no worker known by name: the fixed window
+        shortest = longest * _GRACE_MIN_SHARE
+        wait: Optional[float] = None  # None: no worker still in the run is due
+        for worker in live - {p[0] for p in batch.pushes if p is not None}:
+            last, gap = self._arrivals.get((worker, fragment), (0.0, None))
+            if gap is None:
+                return longest  # not learned yet
+            due = last + gap - batch.opened
+            if -gap < due <= longest:  # due within the window, or a little late
+                wait = max(wait or 0.0, due + shortest)
+        return 0.0 if wait is None else min(max(wait, shortest), longest)
+
     def _grace_accumulate_and_wait(
         self,
         pseudo_grads: Dict[str, torch.Tensor],
         worker_speed: float,
         push: Optional[Tuple[str, int]] = None,
+        fragment: int = 0,
     ) -> Tuple[_GraceBatch, bool]:
-        """Accumulate pseudo-grads into the current grace window and wait.
+        """Accumulate pseudo-grads into ``fragment``'s grace window and wait.
 
         Returns ``(batch, is_processor)``.  If ``is_processor`` is True the
         caller must process the batch and call :meth:`_grace_batch_publish`
         (with an error on failure) to unblock all waiting threads. At claim
-        time the batch is detached from ``self._grace_batch`` so workers
+        time the batch is detached from ``self._grace_batches`` so workers
         arriving after the processor election open a fresh batch instead of
-        racing the processor's iteration of ``grads_list``.
+        racing the processor's iteration of ``grads_list``. The close time is
+        worked out again whenever a thread wakes: a push that completes the
+        batch, or a worker leaving, closes it at once.
 
         Non-processor threads return only after the batch is published; they
         must check ``batch.error``.
         """
         i_am_processor = False
         with self._grace_cond:
-            now = time.monotonic()
-            if self._grace_batch is None:
-                self._grace_batch = _GraceBatch(
-                    grads_list=[pseudo_grads],
-                    speeds=[worker_speed],
-                    pushes=[push],
-                    deadline=now + self._grace_period,
+            batch = self._grace_batches.get(fragment)
+            if batch is None:
+                batch = self._grace_batches[fragment] = _GraceBatch(
+                    grads_list=[], speeds=[], pushes=[], opened=time.monotonic()
                 )
-            else:
-                self._grace_batch.grads_list.append(pseudo_grads)
-                self._grace_batch.speeds.append(worker_speed)
-                self._grace_batch.pushes.append(push)
-
-            batch = self._grace_batch
+            batch.grads_list.append(pseudo_grads)
+            batch.speeds.append(worker_speed)
+            batch.pushes.append(push)
 
             while not (batch.done or batch.claimed):
-                remaining = batch.deadline - time.monotonic()
+                with self._lock:
+                    remaining = (
+                        batch.opened
+                        + self._grace_wait_locked(batch, fragment)
+                        - time.monotonic()
+                    )
                 if remaining <= 0:
                     batch.claimed = True
                     # Detach: late arrivals open a fresh batch; grads_list is
                     # now safe for the processor to iterate without the lock.
-                    self._grace_batch = None
+                    del self._grace_batches[fragment]
                     i_am_processor = True
                     break
                 self._grace_cond.wait(timeout=remaining)
@@ -1915,6 +1973,8 @@ class AsyncDiLoCoServer:
                 dup = not stale and last is not None and push[1] <= last[0]
                 if tokens and worker_id is not None:
                     self._tokens[worker_id] = tokens
+                if worker_id is not None and not (stale or dup):
+                    self._note_arrival_locked(worker_id, fragment or 0)
                 if stale and gen is not None:
                     reply["restored"] = self._survived_to_locked(gen)
                     reply["applied_id"] = last[0] if last is not None else 0
@@ -1951,7 +2011,7 @@ class AsyncDiLoCoServer:
                 snapshot_flat, revision = self._snapshot_flat(fragment)
             elif self._grace_period > 0.0:
                 batch, i_am_processor = self._grace_accumulate_and_wait(
-                    pseudo_grads, worker_speed, push
+                    pseudo_grads, worker_speed, push, fragment or 0
                 )
 
                 if i_am_processor:
@@ -1964,9 +2024,11 @@ class AsyncDiLoCoServer:
                         # Apply each worker's update sequentially (paper
                         # Algorithm 2: θ ← sync(θ, w.update) in arrival order)
                         for grads, one in zip(batch.grads_list, batch.pushes):
-                            self._apply_one(grads, push=one)
+                            self._apply_one(grads, fragment or 0, one)
 
-                        batch.snapshot_flat, batch.revision = self._snapshot_flat()
+                        batch.snapshot_flat, batch.revision = (
+                            self._snapshot_flat(fragment)
+                        )
                     except Exception as exc:
                         self._grace_batch_publish(
                             batch, error=f"{type(exc).__name__}: {exc}"

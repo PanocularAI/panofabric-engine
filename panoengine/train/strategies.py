@@ -60,12 +60,16 @@ import sys
 
 import torch
 from torch import nn
+from torch.distributed.tensor import Shard
 from torchtitan.components.optim import AdamW, DistMuon, OptimizersContainer
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.distributed.flex_shard import BucketConfig, ComputeLayout, Owned
+from torchtitan.distributed.flex_shard import BlockShard, BucketConfig, ComputeLayout, Owned
 from torchtitan.experiments.torchft.config.job_config import FaultTolerance
 from torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainer
+from torchtitan.models.common.attention import QKVLinear
+from torchtitan.models.common.attention.gdn import GDN
 from torchtitan.models.common.linear import GroupedLinear
+from torchtitan.models.qwen3_5.model import Qwen35Attention
 
 __all__ = ["semi_sync", "adamw", "muon"]
 
@@ -173,27 +177,40 @@ def adamw(lr: float = 8e-4, **kwargs) -> OptimizersContainer.Config:
 
 #: Where a transformer block's parameters start: ``layers.<n>.``, under whatever the
 #: model puts in front (a Hugging Face model nests it in ``model.``).
-_BLOCK = re.compile(r"(?:^|\.)layers\.\d+\.")
+_BLOCK = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 
 
 def muon(model, optimizers: OptimizersContainer.Config, parallelism: ParallelismConfig):
     """``optimizers`` with Muon in front of the preset's AdamW, for ``--optimizer=muon``.
 
     Muon (torchtitan's ``DistMuon``) takes every hidden weight matrix of ``model``: the
-    weight of each linear layer inside a transformer block. A stack of matrices (a fused
-    gate/up weight, MoE experts) is a batch, one Newton-Schulz per matrix; a fused
-    query/key/value weight is one matrix. The preset's AdamW keeps the rest: embeddings,
-    the output head, norms, biases and convolutions, as Moonlight splits them
-    (arXiv 2502.16982).
+    weight of each linear layer inside a transformer block. It splits them as the
+    fork's own Muon recipes do (``torchtitan_recipes/models/qwen3_8_flash_next.py``):
+
+    - A weight that packs several projections head by head (a fused query/key/value
+      weight, Qwen3.5's query-and-gate) is one matrix per head, so every query, key,
+      value and gate head gets an update of the same size. As one matrix, the parts
+      with smaller gradients got smaller updates.
+    - A stack of matrices (a fused gate/up weight, MoE experts) is split by matrix
+      over the data-parallel ranks, one Newton-Schulz per matrix.
+    - Any other weight is one matrix, gathered whole on one rank for its update.
+
+    The preset's AdamW keeps the rest: embeddings, the output head, norms, biases,
+    convolutions, and Qwen3.5's linear-attention input projection, which packs
+    per-head decay and beta rows that Newton-Schulz would only rescale.
 
     Muon's settings are the fork's defaults, Keller Jordan's: momentum 0.95 with
     Nesterov, 5 Newton-Schulz steps with coefficients (3.4445, -4.7750, 2.0315). Its
-    update is scaled to AdamW's size (``match_rms_adamw``, Moonlight's rule), so it takes
-    the preset's learning rate and weight decay, and ``--lr`` sets both optimizers.
+    update is scaled to AdamW's size (``match_rms_adamw``, Moonlight's rule,
+    arXiv 2502.16982), so it takes the preset's learning rate and weight decay, and
+    ``--lr`` sets both optimizers.
 
-    Each matrix is gathered whole on one rank of its data-parallel shard group for its
-    update. Tensor, context and expert parallelism shard matrices in ways that layout
-    does not cover, so they are refused.
+    Each transformer block is one bucket: a rank stages one block's weights at a time,
+    and the exchange of the next block overlaps the Newton-Schulz of this one. With
+    FSDP's CPU offload, Newton-Schulz runs on the GPU.
+
+    Tensor, context and expert parallelism shard matrices in ways these layouts do not
+    cover, so they are refused.
     """
     for kind in ("tensor", "context", "expert"):
         degree = getattr(parallelism, f"{kind}_parallel_degree")
@@ -209,32 +226,53 @@ def muon(model, optimizers: OptimizersContainer.Config, parallelism: Parallelism
             f"engine's presets have; this one has {optimizers.optimizers}"
         )
     with torch.device("meta"):
-        modules = model.build().named_modules()
-    names = [
-        f"{name}.weight"
-        for name, module in modules
-        if isinstance(module, (nn.Linear, GroupedLinear))
-        and _BLOCK.search(f"{name}.")
-        and module.weight.requires_grad
-    ]
-    if not names:
+        modules = dict(model.build().named_modules())
+    head_dims: dict[str, int] = {}  # a fused projection's linear layer -> its head size
+    adamw_only: set[str] = set()
+    for name, module in modules.items():
+        if isinstance(module, QKVLinear):
+            head_dims[f"{name}.wqkv"] = module.head_dim
+        elif isinstance(module, Qwen35Attention):
+            head_dims[f"{name}.wq"] = module.head_dim  # per head: query rows, gate rows
+        elif isinstance(module, GDN):
+            adamw_only.add(f"{name}.in_proj")
+    layouts = {}
+    for name, module in modules.items():
+        if not (
+            isinstance(module, (nn.Linear, GroupedLinear))
+            and _BLOCK.search(f"{name}.")
+            and module.weight.requires_grad
+            and name not in adamw_only
+        ):
+            continue
+        if name in head_dims:
+            placement = BlockShard(dim=0, block_sizes=(head_dims[name],))
+        elif module.weight.ndim > 2:
+            placement = Shard(0)
+        else:
+            placement = Owned()
+        layouts[f"{name}.weight"] = ComputeLayout(
+            shardings_by_mesh_axis={"dp_shard": placement}, compute_dtype=torch.bfloat16
+        )
+    if not layouts:
         raise ValueError(
             "--optimizer=muon found no linear layers in transformer blocks "
             "(layers.<n>.) in this model: use AdamW"
         )
     # The optimizer container matches names with wrappers in them (activation
     # checkpointing's), so the pattern allows any segments between block and leaf.
-    leaves = sorted({_BLOCK.split(name, maxsplit=1)[1] for name in names})
+    leaves = sorted({_BLOCK.split(name, maxsplit=1)[-1] for name in layouts})
     pattern = rf"(?:^|\.)layers\.\d+\.(?:.+\.)?(?:{'|'.join(map(re.escape, leaves))})$"
-    whole = ComputeLayout(
-        shardings_by_mesh_axis={"dp_shard": Owned()}, compute_dtype=torch.bfloat16
-    )
+    blocks = dict.fromkeys(_BLOCK.search(name)[1] for name in layouts)  # in model order
     hidden = DistMuon.Config(
         pattern=pattern,
-        compute_sharding_by_fqn={name: whole for name in names},
-        bucket_configs=(BucketConfig(name="hidden matrices", patterns=("*",)),),
+        compute_sharding_by_fqn=layouts,
+        bucket_configs=tuple(
+            BucketConfig(name=f"layers.{i}", patterns=(f"*layers.{i}.*",)) for i in blocks
+        ),
         lr=adamw.lr,
         weight_decay=adamw.weight_decay,
         adjust_lr_fn="match_rms_adamw",
+        ns_device="accelerator" if parallelism.fsdp_enable_cpu_offloading else None,
     )
     return dataclasses.replace(optimizers, optimizers=[hidden, adamw])

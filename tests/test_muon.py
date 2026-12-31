@@ -2,6 +2,7 @@
 state through a save and a resume, and a DiLoCo inner loop on it."""
 import multiprocessing
 import re
+from fnmatch import fnmatch
 from pathlib import Path
 
 import pytest
@@ -11,11 +12,14 @@ import torch.distributed.checkpoint as dcp
 from torch import optim
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
-from torch.distributed.tensor import distribute_tensor
+from torch.distributed.tensor import Shard, distribute_tensor
 from torchtitan.components.optim import AdamW, DistMuon, OptimizersContainer
+from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.distributed.flex_shard import BlockShard, Owned
 from torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainer
 
 from panoengine.decentralized.async_diloco import AsyncDiLoCo, AsyncDiLoCoServer
+from panoengine.train import strategies
 from panoengine.train.cli import EngineConfigLoader
 from panoengine.train.config import apply_cli_knobs
 
@@ -65,9 +69,12 @@ def test_muon_takes_the_hidden_matrices_and_the_presets_adamw_the_rest():
     [
         (
             "models.qwen3_5", "qwen35_debugmodel",
-            ["layers.0.attention.in_proj.weight", "layers.0.feed_forward.w13.weight"],
-            ["layers.0.attention.conv_q.weight", "layers.0.attention.A_log",
-             "layers.0.attention.norm.weight", "tok_embeddings.weight", "lm_head.weight"],
+            ["layers.0.attention.out_proj.weight", "layers.0.feed_forward.w13.weight",
+             "layers.3.attention.wq.weight", "layers.3.attention.wk.weight"],
+            # in_proj packs per-head decay and beta rows with q, k, v and z
+            ["layers.0.attention.in_proj.weight", "layers.0.attention.conv_q.weight",
+             "layers.0.attention.A_log", "layers.0.attention.norm.weight",
+             "tok_embeddings.weight", "lm_head.weight"],
         ),
         (
             "models.gpt_oss", "gptoss_debugmodel",
@@ -81,6 +88,49 @@ def test_muon_takes_the_hidden_matrices_and_the_presets_adamw_the_rest():
 def test_muon_leaves_vectors_biases_and_convolutions_to_adamw(module, preset, muon, adamw):
     names, _ = _muon_names(_config("--optimizer=muon", module=module, config=preset))
     assert set(muon) <= names and not set(adamw) & names
+
+
+@pytest.mark.parametrize(
+    ("module", "preset", "layouts"),
+    [
+        (
+            "models.llama3", "llama3_debugmodel",
+            {"attention.qkv_linear.wqkv": BlockShard(dim=0, block_sizes=(16,)),
+             "attention.wo": Owned(), "feed_forward.w13": Shard(0), "feed_forward.w2": Owned()},
+        ),
+        (
+            "models.qwen3_5", "qwen35_debugmodel",
+            {"attention.wq": BlockShard(dim=0, block_sizes=(64,)), "attention.wk": Owned()},
+        ),
+        (
+            "models.gpt_oss", "gptoss_debugmodel",
+            {"attention.qkv_linear.wqkv": BlockShard(dim=0, block_sizes=(64,)),
+             "feed_forward.routed_experts.w13": Shard(0), "feed_forward.router.gate": Owned()},
+        ),
+    ],
+)  # fmt: skip
+def test_muon_splits_fused_heads_and_stacks_and_buckets_each_block(module, preset, layouts):
+    config = _config("--optimizer=muon", module=module, config=preset)
+    muon = config.optim.optimizer.optimizers[0]
+    names, model = _muon_names(config)
+    block = 3 if module == "models.qwen3_5" else 0  # Qwen3.5's first full-attention block
+    for leaf, placement in layouts.items():
+        layout = muon.compute_sharding_by_fqn[f"layers.{block}.{leaf}.weight"]
+        assert layout.shardings_by_mesh_axis == {"dp_shard": placement}, leaf
+    # One bucket per block, in order, and every matrix in exactly one of them
+    blocks = range(len(model.layers))
+    assert [b.patterns for b in muon.bucket_configs] == [(f"*layers.{i}.*",) for i in blocks]
+    for name in names:
+        buckets = [b.name for b in muon.bucket_configs if fnmatch(name, b.patterns[0])]
+        assert buckets == [".".join(name.split(".")[:2])], name
+    assert muon.ns_device is None  # the weights are on the GPU already
+
+
+def test_muon_runs_newton_schulz_on_the_gpu_when_fsdp_offloads_to_the_cpu():
+    config = _config()
+    offloaded = ParallelismConfig(fsdp_enable_cpu_offloading=True)
+    hidden, _ = strategies.muon(config.model, config.optim.optimizer, offloaded).optimizers
+    assert hidden.ns_device == "accelerator"
 
 
 @pytest.mark.parametrize(
@@ -193,6 +243,34 @@ def _save_resume_main(rank: int, root: Path) -> None:
             o.step()
         for (name, a), b in zip(model.named_parameters(), resumed_model.parameters()):
             assert torch.equal(a.full_tensor(), b.full_tensor()), name
+    finally:
+        dist.destroy_process_group()
+
+
+def test_muon_gives_every_head_of_a_fused_projection_an_update_of_one_size(tmp_path):
+    store = f"file://{tmp_path / 'store'}"
+    dist.init_process_group("gloo", init_method=store, rank=0, world_size=1)
+    try:
+        config = _config("--optimizer=muon", "--lr=0.01")
+        model = _llama(config, sharded=True)
+        opt = config.optim.optimizer.build(model_parts=[model])
+        qkv = model.layers["0"].attention.qkv_linear
+        wqkv, head_dim = qkv.wqkv.weight, qkv.head_dim
+        before = wqkv.full_tensor().clone()
+        _grads(model, seed=0)
+        # Heads whose gradients are 1x to 48x apart, as a real model's query, key and
+        # value parts differ. As one matrix, the small ones got the small updates.
+        heads = wqkv.shape[0] // head_dim
+        scale = torch.arange(1.0, heads + 1).repeat_interleave(head_dim)[:, None]
+        wqkv.grad = distribute_tensor(
+            wqkv.grad.full_tensor() * scale, wqkv.device_mesh, wqkv.placements
+        )
+        opt.step()
+        lr, decay = 0.01, opt.optimizers[0].param_groups[0]["weight_decay"]
+        update = before * (1 - lr * decay) - wqkv.full_tensor()
+        rms = update.view(heads, head_dim, -1).pow(2).mean((1, 2)).sqrt() / lr
+        # match_rms_adamw scales each head's orthogonal update to about 0.2
+        assert rms.max() / rms.min() < 1.1 and 0.15 < rms.mean() < 0.25, rms
     finally:
         dist.destroy_process_group()
 

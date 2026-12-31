@@ -51,9 +51,12 @@ rather than a whole model.
 
 Islands train with the preset's AdamW unless `--optimizer=muon` is set. Muon then updates
 every linear layer's weight inside the transformer blocks, and AdamW keeps the embeddings,
-the output head, norms, biases and convolutions. MuLoCo, from Meta and Mila, reports
-that Muon inside DiLoCo makes better pseudo-gradients than AdamW as the number of islands
-grows, and that it works with quantized and streamed exchanges.
+the output head, norms, biases, convolutions and Qwen3.5's linear-attention input
+projection. A weight that packs several projections, like a fused query/key/value weight,
+is updated one attention head at a time, as torchtitan's own Muon recipes do. MuLoCo,
+from Meta and Mila, reports that Muon inside DiLoCo makes better pseudo-gradients than
+AdamW as the number of islands grows, and that it works with quantized and streamed
+exchanges.
 
 Muon uses torchtitan's `DistMuon` with its defaults (momentum 0.95, Nesterov, 5
 Newton-Schulz steps), and scales its update to AdamW's size, so the preset's learning rate

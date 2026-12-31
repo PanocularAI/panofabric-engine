@@ -21,7 +21,9 @@
 #     the paper's exact rule, which keeps one flaky-but-occasionally-fast
 #     relay from permanently starving the others.
 #   - BackgroundPublisher: the trainer-side upload, run on a thread so
-#     training pauses only for the device->host copy.
+#     training pauses only for the device->host copy. After the first version
+#     it publishes most versions as a lossless patch on the one before
+#     (weight_patch), with a full copy every few versions.
 #
 # Needs torch (state-dict tensors) but never the torchtitan training stack or
 # vLLM, so the standalone relay-server process stays CPU-only, like heloco's
@@ -52,6 +54,7 @@ import numpy as np
 import torch
 from aiohttp import web
 
+from panoengine.decentralized import weight_patch
 from panoengine.decentralized.async_diloco import _byte_ranges, hub_connections
 from panoengine.decentralized.wire_format import (
     FORMAT_HEAD,
@@ -80,12 +83,19 @@ _SITE_CLAIM_STALE_S = 120.0
 @dataclass(frozen=True, slots=True)
 class CheckpointManifest:
     """Describes one published checkpoint version: enough for a fetcher to
-    know how many shards to ask for and verify each one it receives."""
+    know how many shards to ask for and verify each one it receives.
+
+    A full copy's shards hold the weights (SHARD_FORMAT). A patch's shards hold
+    what changed since version ``base`` (PATCH_FORMAT), and ``digest`` is
+    weight_patch.digest of the patched weights, so a fetcher checks the weights
+    it assembled and not only the bytes it downloaded."""
 
     version: int
     num_shards: int
     shard_checksums: list[str] = field(default_factory=list)
     shard_sizes: list[int] = field(default_factory=list)
+    base: int | None = None
+    digest: str = ""
 
     def to_json(self) -> dict:
         return {
@@ -93,6 +103,10 @@ class CheckpointManifest:
             "num_shards": self.num_shards,
             "shard_checksums": self.shard_checksums,
             "shard_sizes": self.shard_sizes,
+            # Always there, null on a full copy: a publisher reads a manifest
+            # without it as a relay that predates patches (takes_patches_on).
+            "base": self.base,
+            "digest": self.digest,
         }
 
     @classmethod
@@ -104,12 +118,16 @@ class CheckpointManifest:
                 num_shards=int(data["num_shards"]),
                 shard_checksums=[str(c) for c in data["shard_checksums"]],
                 shard_sizes=[int(n) for n in data["shard_sizes"]],
+                base=None if data.get("base") is None else int(data["base"]),
+                digest=str(data.get("digest", "")),
             )
         except (KeyError, TypeError, OverflowError) as exc:
             raise ValueError(f"not a checkpoint manifest: {exc!r}") from exc
         if not (manifest.num_shards == len(manifest.shard_checksums)
                 == len(manifest.shard_sizes)):
             raise ValueError("a checkpoint manifest lists one checksum and size per shard")
+        if manifest.base is not None and not manifest.digest:
+            raise ValueError("a patch's manifest gives the digest of the weights it makes")
         return manifest
 
 
@@ -117,6 +135,8 @@ def _partition_names(sizes: dict[str, int], num_shards: int) -> list[list[str]]:
     """Greedy size-balanced bin-packing of names into num_shards groups by their
     byte ``sizes``: sort descending, always add to the currently lightest bin.
     Deterministic given a deterministic dict iteration order."""
+    if num_shards < 1:
+        raise ValueError(f"num_shards must be >= 1, got {num_shards}")
     names = sorted(sizes, key=sizes.__getitem__, reverse=True)
     bins: list[list[str]] = [[] for _ in range(num_shards)]
     bin_bytes = [0] * num_shards
@@ -205,8 +225,6 @@ def shard_state_dict(
     """Split a full CPU state dict into ``num_shards`` size-balanced shards,
     each holding its assigned parameters in SHARD_FORMAT. A shard may be empty
     (fewer params than shards): valid, and reassembles to nothing."""
-    if num_shards < 1:
-        raise ValueError(f"num_shards must be >= 1, got {num_shards}")
     sizes = {name: t.nbytes for name, t in state_dict.items()}
     return [
         _encode_shard([(name, state_dict[name]) for name in names])
@@ -214,9 +232,34 @@ def shard_state_dict(
     ]
 
 
-def build_manifest(version: int, shard_bytes: list[bytes]) -> CheckpointManifest:
+#: A patch shard is a shard in this format whose tensors come in pairs under a
+#: weight's name: the positions that changed, then their new values (weight_patch).
+PATCH_FORMAT = "panoengine-patch/1"
+
+
+def shard_patch(patch: weight_patch.Patch, num_shards: int) -> list[memoryview]:
+    """Split a patch into ``num_shards`` size-balanced PATCH_FORMAT shards."""
+    sizes = {name: where.nbytes + values.nbytes for name, (where, values) in patch.items()}
+    return [
+        _encode_shard([(name, t) for name in names for t in patch[name]], PATCH_FORMAT)
+        for names in _partition_names(sizes, num_shards)
+    ]
+
+
+def _decode_patch(data: bytes) -> weight_patch.Patch:
+    entries = _decode_entries(data, PATCH_FORMAT)
+    pairs = list(zip(entries[::2], entries[1::2]))
+    if len(entries) % 2 or any(where[0] != values[0] for where, values in pairs):
+        raise ValueError("a patch shard lists each weight's positions, then its values")
+    return {name: (where, values) for (name, where), (_, values) in pairs}
+
+
+def build_manifest(
+    version: int, shard_bytes: list[bytes], *, base: int | None = None, digest: str = ""
+) -> CheckpointManifest:
     """Compute the SHA-256 checksum + size of each shard for a manifest a
-    fetcher can verify against before trusting the reassembled state dict."""
+    fetcher can verify against before trusting the reassembled state dict.
+    ``base`` and ``digest`` describe a patch (CheckpointManifest)."""
     checksums = [hashlib.sha256(b).hexdigest() for b in shard_bytes]
     sizes = [len(b) for b in shard_bytes]
     return CheckpointManifest(
@@ -224,6 +267,8 @@ def build_manifest(version: int, shard_bytes: list[bytes]) -> CheckpointManifest
         num_shards=len(shard_bytes),
         shard_checksums=checksums,
         shard_sizes=sizes,
+        base=base,
+        digest=digest,
     )
 
 
@@ -272,6 +317,33 @@ def reassemble_state_dict(
         merged.update(_decode_shard(data))
         del data
     return merged
+
+
+def patch_state_dict(
+    state: dict[str, torch.Tensor], shard_bytes: list[bytes], manifest: CheckpointManifest
+) -> None:
+    """Apply patch version ``manifest`` to ``state``, the weights of
+    ``manifest.base``, in place. Raises ShardIntegrityError when a shard fails
+    its checksum, or the patch does not fit ``state`` or does not make the
+    weights that were published (``state`` is then half-written);
+    WireFormatError for a shard in another format."""
+    if len(shard_bytes) != manifest.num_shards:
+        raise ShardIntegrityError(
+            f"expected {manifest.num_shards} shards, got {len(shard_bytes)}"
+        )
+    patch: weight_patch.Patch = {}
+    for idx, data in enumerate(shard_bytes):
+        verify_shard(idx, data, manifest)
+        patch.update(_decode_patch(data))
+    try:
+        weight_patch.apply(state, patch)
+    except ValueError as exc:
+        raise ShardIntegrityError(f"version {manifest.version}: {exc}") from exc
+    if weight_patch.digest(state) != manifest.digest:
+        raise ShardIntegrityError(
+            f"version {manifest.version} patched onto version {manifest.base} "
+            "is not the weights that were published"
+        )
 
 
 # --------------------------------------------------------------------- #
@@ -388,6 +460,13 @@ class RelayServer:
         complete = [v for v in self._manifests if self.complete_manifest(v)]
         return max(complete) if complete else None
 
+    def latest_full_version(self) -> int | None:
+        """The newest complete full copy: what a fetcher that predates patches
+        is offered, and where every newer patch's chain starts."""
+        full = [v for v, m in self._manifests.items()
+                if m.base is None and self.complete_manifest(v)]
+        return max(full, default=None)
+
     def complete_manifest(self, version: int) -> CheckpointManifest | None:
         """``version``'s manifest once all its shards have landed, else None."""
         m = self._manifests.get(version)
@@ -403,6 +482,11 @@ class RelayServer:
         keep = set(sorted(self._manifests, reverse=True)[: self.retain_last])
         now = time.monotonic()
         keep |= {v for v, t in self._touched.items() if now - t < _IN_USE_S}
+        # A patch is useless without every version back to its full copy.
+        full = self.latest_full_version()
+        if full is not None and any(
+                m.base is not None and v > full for v, m in self._manifests.items()):
+            keep |= {v for v in self._manifests if v >= full}
         for version in list(self._manifests):
             if version not in keep:
                 del self._manifests[version]
@@ -500,8 +584,10 @@ async def _handle_publish_shard(request: web.Request) -> web.Response:
         head = await request.content.readexactly(FORMAT_HEAD)
     except asyncio.IncompleteReadError as exc:
         head = exc.partial  # a shard without tensors
+    manifest = relay.get_manifest(version)
+    fmt = SHARD_FORMAT if manifest is None or manifest.base is None else PATCH_FORMAT
     try:
-        check_format(head, SHARD_FORMAT)
+        check_format(head, fmt)
     except WireFormatError as exc:
         logger.warning("refused v%d shard %d: %s", version, idx, exc)
         # In the reason too: it is what a publisher's own error shows.
@@ -534,7 +620,9 @@ async def _handle_publish_shard(request: web.Request) -> web.Response:
 
 async def _handle_manifest_latest(request: web.Request) -> web.Response:
     relay: RelayServer = request.app[_RELAY_KEY]
-    version = relay.latest_version()
+    # A fetcher that predates patches cannot apply them: it gets full copies.
+    version = (relay.latest_version() if "patches" in request.query
+               else relay.latest_full_version())
     if version is None:
         return web.Response(status=404, text="no checkpoint published yet")
     relay.touch(version)
@@ -619,10 +707,14 @@ class RelayClient:
 
         ``connections``: how many requests a direct fetch keeps in flight, over
         whole shards or byte ranges of them (_fetch_shards); None reads
-        ``$PF_HUB_CONNECTIONS`` (default 1, one shard after another)."""
+        ``$PF_HUB_CONNECTIONS`` (default 1, one shard after another).
+
+        A fetcher keeps the weights it last assembled, as the base the next
+        patches apply to: one more copy of the weights in host memory."""
         if not relay_urls:
             raise ValueError("relay_urls must be non-empty")
         self.relay_urls = list(relay_urls)
+        self._held: tuple[int, dict[str, torch.Tensor]] | None = None
         self._connections = hub_connections() if connections is None else connections
         self._site_cache = Path(site_cache_dir) if site_cache_dir else None
         self._rng = rng or random.Random()
@@ -710,17 +802,31 @@ class RelayClient:
                 # number instead of a guess.
                 dt = time.perf_counter() - t0
                 logger.info(
-                    "published checkpoint v%d to %s: %d shards, %.2f GB in "
-                    "%.1fs (%.0f MB/s)",
-                    version, url, len(shard_bytes), total_bytes / 1e9, dt,
+                    "published %s to %s: %d shards, %.2f GB in %.1fs (%.0f MB/s)",
+                    _label(manifest), url, len(shard_bytes), total_bytes / 1e9, dt,
                     total_bytes / 1e6 / max(dt, 1e-9),
                 )
+
+    async def takes_patches_on(self, version: int) -> bool:
+        """Whether every relay holds ``version`` complete and takes patches on it:
+        a relay that predates patches lists no "base" in its manifests."""
+        async with aiohttp.ClientSession(timeout=self._transfer_timeout) as session:
+            for url in self.relay_urls:
+                try:
+                    async with session.get(f"{url}/manifest/{version}") as resp:
+                        if resp.status != 200 or "base" not in await resp.json():
+                            return False
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    return False
+        return True
 
     async def _fetch_manifest(
         self, session: aiohttp.ClientSession, url: str, min_version: int
     ) -> CheckpointManifest | None:
         try:
-            async with session.get(f"{url}/manifest/latest") as resp:
+            # An older relay ignores the query and offers its newest full copy.
+            async with session.get(f"{url}/manifest/latest",
+                                   params={"patches": "1"}) as resp:
                 if resp.status == 404:
                     return None
                 resp.raise_for_status()
@@ -783,8 +889,8 @@ class RelayClient:
         dt = time.monotonic() - t0
         self._record_success(url, total_bytes, dt)
         logger.info(
-            "fetched checkpoint v%d from %s: %d shards, %.2f GB in %.1fs (%.0f MB/s)",
-            manifest.version, url, manifest.num_shards, total_bytes / 1e9, dt,
+            "fetched %s from %s: %d shards, %.2f GB in %.1fs (%.0f MB/s)",
+            _label(manifest), url, manifest.num_shards, total_bytes / 1e9, dt,
             total_bytes / 1e6 / max(dt, 1e-9),
         )
         return shards
@@ -891,15 +997,23 @@ class RelayClient:
                         and int(m[1]) > min_version), reverse=True)
         for version, tag in found:
             try:
-                async with session.get(f"{url}/manifest/{version}") as resp:
-                    if resp.status != 200:
-                        continue
-                    manifest = CheckpointManifest.from_json(await resp.json())
+                manifest = await self._version_manifest(session, url, version)
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 return None
-            if self._site_version_dir(url, manifest).name == f"v{version}-{tag}":
+            if (manifest is not None
+                    and self._site_version_dir(url, manifest).name == f"v{version}-{tag}"):
                 return manifest
         return None
+
+    @staticmethod
+    async def _version_manifest(
+        session: aiohttp.ClientSession, url: str, version: int
+    ) -> CheckpointManifest | None:
+        """``version``'s manifest while the relay holds it complete, else None."""
+        async with session.get(f"{url}/manifest/{version}") as resp:
+            if resp.status != 200:
+                return None
+            return CheckpointManifest.from_json(await resp.json())
 
     @staticmethod
     def _prune_site_cache(current: Path) -> None:
@@ -954,9 +1068,9 @@ class RelayClient:
             self._record_success(url, downloaded_bytes, dt)
         total = sum(len(d) for d in shards.values())
         logger.info(
-            "fetched checkpoint v%d via site cache: downloaded shards %s from %s "
+            "fetched %s via site cache: downloaded shards %s from %s "
             "(%.2f GB), read %d from the cache; %.2f GB in %.1fs",
-            manifest.version, downloaded, url, downloaded_bytes / 1e9,
+            _label(manifest), downloaded, url, downloaded_bytes / 1e9,
             manifest.num_shards - len(downloaded), total / 1e9, dt,
         )
         try:
@@ -982,7 +1096,12 @@ class RelayClient:
         connection error or checksum mismatch decays that relay's
         success_rate and moves to the next. Returns ``(version, state_dict)``
         or ``None`` if no relay has anything newer / every attempt failed. Raises
-        WireFormatError when the publisher writes another shard format."""
+        WireFormatError when the publisher writes another shard format.
+
+        A patch version is reached from the weights this client holds through
+        every patch in between, or from the newest full copy (_assemble). The
+        returned tensors stay this client's and change in place at its next
+        fetch: a caller copies what it keeps past that. One fetch at a time."""
         remaining = list(self.relay_urls)
         async with aiohttp.ClientSession(
             timeout=self._transfer_timeout
@@ -999,25 +1118,75 @@ class RelayClient:
                     manifest = await self._fetch_manifest(session, url, min_version)
                 if manifest is None:
                     continue
-                fetch = (self._fetch_shards_via_site if self._site_cache is not None
-                         else self._fetch_shards)
-                shard_bytes = await fetch(session, url, manifest)
-                if shard_bytes is None:
-                    continue
                 try:
-                    state_dict = reassemble_state_dict(
-                        shard_bytes, manifest, consume=True)
-                except ShardIntegrityError:
+                    state_dict = await self._assemble(session, url, manifest)
+                except ShardIntegrityError as exc:
                     logger.warning(
-                        "relay %s served a corrupted shard for version %d; "
+                        "relay %s served a corrupted version %d (%s); "
                         "trying another relay",
                         url,
                         manifest.version,
+                        exc,
                     )
                     self._record_failure(url)
                     continue
-                return manifest.version, state_dict
+                if state_dict is None:
+                    continue
+                return manifest.version, dict(state_dict)
         return None
+
+    async def _assemble(
+        self, session: aiohttp.ClientSession, url: str, target: CheckpointManifest
+    ) -> dict[str, torch.Tensor] | None:
+        """The weights of ``target``, which this client then holds. None when a
+        download fails or a version on the way is gone from the relay. Raises
+        ShardIntegrityError for a version that does not check out."""
+        chain = await self._chain(session, url, target)
+        if chain is None:
+            return None
+        fetch = (self._fetch_shards_via_site if self._site_cache is not None
+                 else self._fetch_shards)
+        if chain[0].base is None:
+            self._held = None  # never two full copies in memory at once
+        for manifest in chain:
+            shard_bytes = await fetch(session, url, manifest)
+            if shard_bytes is None:
+                return None
+            if manifest.base is None:
+                state_dict = reassemble_state_dict(shard_bytes, manifest, consume=True)
+            else:
+                _, state_dict = self._held
+                self._held = None  # held again once the patched weights check out
+                await asyncio.to_thread(patch_state_dict, state_dict, shard_bytes, manifest)
+            self._held = (manifest.version, state_dict)
+        return state_dict
+
+    async def _chain(
+        self, session: aiohttp.ClientSession, url: str, target: CheckpointManifest
+    ) -> list[CheckpointManifest] | None:
+        """The versions to fetch to reach ``target``, oldest first: patches back to
+        the version this client holds, or back to a full copy, whichever comes
+        first (and so costs least). None when one is gone from the relay."""
+        held = self._held[0] if self._held is not None else None
+        chain = [target]
+        while chain[-1].base is not None and chain[-1].base != held:
+            try:
+                manifest = await self._version_manifest(session, url, chain[-1].base)
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                manifest = None
+            if manifest is None:
+                logger.warning("relay %s no longer holds version %d, which version %d "
+                               "patches", url, chain[-1].base, chain[-1].version)
+                self._record_failure(url)
+                return None
+            chain.append(manifest)
+        return chain[::-1]
+
+
+def _label(manifest: CheckpointManifest) -> str:
+    if manifest.base is None:
+        return f"checkpoint v{manifest.version}"
+    return f"checkpoint v{manifest.version} (a patch on v{manifest.base})"
 
 
 # --------------------------------------------------------------------- #
@@ -1038,10 +1207,22 @@ class BackgroundPublisher:
 
     One upload at a time, because the buffers are reused: callers must not
     ``stage()`` while ``busy()``. Outcomes (success or the exception text) are
-    collected for ``take_reports()``, never raised on the thread."""
+    collected for ``take_reports()``, never raised on the thread.
+
+    A version goes out as a lossless patch on the last upload that succeeded
+    (weight_patch) when every relay holds that one and takes patches, and the
+    patch is smaller than the weights. Otherwise, and at least every
+    ``full_copy_every`` versions, it goes out as a full copy: a fetcher that
+    starts late applies at most ``full_copy_every - 1`` patches, and one that
+    predates patches still gets every full copy. The base is kept by swapping
+    the staging buffers with it, one more copy of the weights in host memory
+    (none when ``full_copy_every`` is 1)."""
 
     def __init__(self):
         self._buffers: dict[str, torch.Tensor] = {}
+        self._base: dict[str, torch.Tensor] = {}
+        self._base_version = 0
+        self._patches_since_full = 0
         self._staged: list[str] = []
         self._thread: threading.Thread | None = None
         self._reports: list[dict] = []
@@ -1061,30 +1242,60 @@ class BackgroundPublisher:
         dst.copy_(tensor, non_blocking=dst.is_pinned())
         self._staged.append(name)
 
-    def start(self, version: int, relay_urls: list[str], num_shards: int) -> None:
+    def start(
+        self, version: int, relay_urls: list[str], num_shards: int, full_copy_every: int
+    ) -> None:
         if torch.cuda.is_available():
             torch.cuda.current_stream().synchronize()  # the non-blocking copies landed
         state = {name: self._buffers[name] for name in self._staged}
         self._staged = []
         self._thread = threading.Thread(
-            target=self._upload, args=(version, state, relay_urls, num_shards),
+            target=self._upload,
+            args=(version, state, relay_urls, num_shards, full_copy_every),
             name=f"relay-publish-v{version}", daemon=True,
         )
         self._thread.start()
 
-    def _upload(self, version, state, relay_urls, num_shards) -> None:
+    def _upload(self, version, state, relay_urls, num_shards, full_copy_every) -> None:
         t0 = time.perf_counter()
         try:
-            shards = shard_state_dict(state, num_shards)
-            manifest = build_manifest(version, shards)
-            asyncio.run(RelayClient(relay_urls).publish(version, shards, manifest))
-            report = {"version": version, "num_shards": manifest.num_shards,
-                      "bytes": sum(manifest.shard_sizes),
-                      "seconds": time.perf_counter() - t0}
+            report = asyncio.run(self._publish(
+                version, state, RelayClient(relay_urls), num_shards, full_copy_every))
+            report["seconds"] = time.perf_counter() - t0
         except Exception as exc:  # reported to the controller, not lost on the thread
             report = {"version": version, "error": f"{type(exc).__name__}: {exc}"}
         with self._lock:
             self._reports.append(report)
+
+    async def _publish(
+        self, version: int, state: dict[str, torch.Tensor], client: RelayClient,
+        num_shards: int, full_copy_every: int,
+    ) -> dict:
+        full_bytes = sum(t.nbytes for t in state.values())
+        patch = None
+        if (self._base_version and self._patches_since_full < full_copy_every - 1
+                and await client.takes_patches_on(self._base_version)):
+            patch = weight_patch.diff(self._base, state)
+        if patch is not None and weight_patch.nbytes(patch) < full_bytes:
+            shards = shard_patch(patch, num_shards)
+            manifest = build_manifest(version, shards, base=self._base_version,
+                                      digest=weight_patch.digest(state))
+        else:
+            patch = None
+            shards = shard_state_dict(state, num_shards)
+            manifest = build_manifest(version, shards)
+        await client.publish(version, shards, manifest)
+        report = {"version": version, "num_shards": manifest.num_shards,
+                  "bytes": sum(manifest.shard_sizes), "full_bytes": full_bytes}
+        if patch is not None:
+            report["base"] = self._base_version
+            report["changed"] = weight_patch.num_changed(patch) / max(
+                1, sum(t.numel() for t in state.values()))
+        self._patches_since_full = 0 if patch is None else self._patches_since_full + 1
+        if full_copy_every > 1:
+            self._buffers, self._base = self._base, state
+            self._base_version = version
+        return report
 
     def take_reports(self) -> list[dict]:
         with self._lock:

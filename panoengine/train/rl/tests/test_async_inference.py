@@ -863,7 +863,8 @@ def test_worker_free_runs_without_a_newer_checkpoint(monkeypatch):
 
 def _group(num_tokens=4, reward=0.5):
     turn = SimpleNamespace(
-        prompt_token_ids=[0] * 2, completion_token_ids=[0] * (num_tokens - 1)
+        prompt_token_ids=[0] * 2, completion_token_ids=[0] * (num_tokens - 1),
+        metrics=[],
     )
     return SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn], reward=reward, logs={})])
 

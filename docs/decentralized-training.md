@@ -87,14 +87,21 @@ island sends only the push the restart refused, and the rest of its progress is 
 
 Three things keep the islands that are training from waiting on the others.
 
-**Each push counts by the tokens behind it.** Islands train different amounts in a window
-(DyLU, different batch sizes). Each push says how many tokens it trained; the server keeps
-each island's latest count and replies with their mean, and the island scales its next push
-by its tokens over that mean. An island that trained half the tokens of another counts half,
-and equal islands count exactly as before. The island applies the weight itself, so a push it
-sends again after a server restart keeps its weight and is never weighted twice. The engine's
-trainer sets `PF_TOKENS_PER_STEP` from its batch shape; without it, or against an older
-server, pushes weigh as they always did.
+**Each push counts by the tokens behind it.** This is on by default. Each push says how
+many tokens its island trains per step; the server keeps each island's latest count and
+replies with their mean, and the island scales its next push by its tokens per step over that
+mean. An island with half the batch of another counts half. Islands with the same batch
+weigh exactly 1, so their runs are unchanged, bit for bit; runs whose islands have different
+batch sizes change. The weight is per step, not per window, because a push already grows
+with the steps behind it: weighting it by its window's tokens too would make an island with
+twice the steps (DyLU) count four times as much. An island's first push weighs 1, since the
+mean does not hold its count yet. The island applies the weight itself, so a push it sends
+again after a server restart keeps its weight and is never weighted twice. The engine's
+trainer sets `PF_TOKENS_PER_STEP` from its batch shape. To turn weighting off, set
+`PF_TOKENS_PER_STEP=0` in every island's environment; an older server also gives no weights.
+With HeLoCo, the block correction does not scale with the push: its confidence
+`|D|/(|D| + kappa*|m|)` falls as a push gets smaller, so a push weighted down is shrunk and
+rotated a little less than it would be at weight 1.
 
 **The grace window adapts, per fragment.** `--grace_period=G` on the parameter server applies
 pushes of one fragment that arrive close together as one batch, so each island gets the model

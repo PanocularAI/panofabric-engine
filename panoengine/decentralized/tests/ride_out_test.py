@@ -22,12 +22,13 @@ from panoengine.decentralized.parameter_server import HeLoCoRLClient, param_meta
 from panoengine.decentralized.tests.rejoin_test import _model, _server, _value
 
 
-def _worker(server, **kwargs) -> AsyncDiLoCo:
-    """A worker in its context (initial pull done) whose every step is a window."""
+def _worker(server, sync_every=1, **kwargs) -> AsyncDiLoCo:
+    """A worker in its context (initial pull done), by default one whose every
+    step is a window."""
     model = _model()
     worker = AsyncDiLoCo(
         server.address(), model, optim.SGD(model.parameters(), lr=1.0),
-        sync_every=1, wire_bf16=False, **kwargs,
+        sync_every=sync_every, wire_bf16=False, **kwargs,
     )
     return worker.__enter__()
 
@@ -39,6 +40,18 @@ def _train(worker: AsyncDiLoCo, v: float) -> None:
     for p in worker._model.parameters():
         p.grad = torch.full_like(p, v)
     opt.step()
+
+
+def _landed(server, workers) -> list:
+    """Each worker in turn trains one whole window of steps that move every
+    parameter by -1 each: what each of those pushes moved the server by."""
+    moved = []
+    for w in workers:
+        before = _value(server)
+        for _ in range(w._sync_every):
+            _train(w, 1.0)
+        moved.append(before - _value(server))
+    return moved
 
 
 def _leave(*workers: AsyncDiLoCo) -> None:
@@ -76,16 +89,73 @@ def test_pushes_are_weighted_by_their_tokens_against_the_mean():
         server.shutdown()
 
 
-def test_a_worker_without_a_count_weighs_one_and_stays_out_of_the_mean():
-    """An older worker says no tokens: its pushes weigh 1, and the mean is the
-    newer worker's alone, so that one weighs 1 too."""
+def test_a_new_workers_first_push_weighs_one():
+    """A trains 1 token a step alone; B joins at 8. B's first push weighs 1
+    (the mean it was told on joining, A's 1, does not hold B's own count), not
+    8. Then the mean is 4.5: B weighs 8/4.5, A 1/4.5 (A's next push still
+    weighs 1, by the mean in its last reply)."""
     server = _server()
+    a = _worker(server, tokens_per_step=1)
+    try:
+        assert _landed(server, [a, a]) == [1.0, 1.0]
+        b = _worker(server, tokens_per_step=8)
+        assert "tokens_ref" not in b._reply
+        assert _landed(server, [b, a, b, a, b]) == pytest.approx(
+            [1.0, 1.0, 8 / 4.5, 1 / 4.5, 8 / 4.5]
+        )
+        _leave(b)
+    finally:
+        _leave(a)
+        server.shutdown()
+
+
+def test_islands_with_the_same_batch_and_unequal_steps_weigh_one():
+    """A trains 4 steps a window, B 2, at the same tokens per step: weighted per
+    step, every push counts as it is, 4 and 2 (per window it would be 4 x 4/3
+    and 2 x 2/3: steps counted twice)."""
+    server = _server()
+    a = _worker(server, sync_every=4, tokens_per_step=1)
+    b = _worker(server, sync_every=2, tokens_per_step=1)
+    try:
+        assert _landed(server, [a, b, a, b, a, b]) == [4.0, 2.0] * 3
+    finally:
+        _leave(a, b)
+        server.shutdown()
+
+
+def test_unequal_steps_and_batches_count_the_same_per_token():
+    """A: 2 steps a window of 3 tokens each, B: 4 steps of 1. Each push weighs
+    its tokens per step over the mean, 2 once both counts are in: A 1.5, B 0.5.
+    So A's window of 6 tokens moves 3 and B's of 4 moves 2, 0.5 a token both."""
+    server = _server()
+    a = _worker(server, sync_every=2, tokens_per_step=3)
+    b = _worker(server, sync_every=4, tokens_per_step=1)
+    try:
+        # a: no mean yet -> 1; b: its own count not in its mean yet -> 1;
+        # a: mean of {3} -> 1; then b 1/2, a 3/2, b 1/2.
+        assert _landed(server, [a, b, a, b, a, b]) == [2.0, 4.0, 2.0, 2.0, 3.0, 2.0]
+    finally:
+        _leave(a, b)
+        server.shutdown()
+
+
+@pytest.mark.parametrize("off_switch", [False, True])
+def test_a_worker_without_a_count_weighs_one_and_stays_out_of_the_mean(
+    off_switch, monkeypatch
+):
+    """An older worker, or one with PF_TOKENS_PER_STEP=0, says no tokens: its
+    pushes weigh 1, it is told no mean, and the mean is the newer worker's
+    alone, so that one weighs 1 too."""
+    server = _server()
+    if off_switch:
+        monkeypatch.setenv("PF_TOKENS_PER_STEP", "0")
     new, old = _worker(server, tokens_per_step=3), _worker(server)
     try:
         for w in (new, old, new, old):
             _train(w, 1.0)
         assert _value(server) == -4.0
-        assert old._reply["tokens_ref"] == 3.0
+        assert "tokens_ref" not in old._reply
+        assert new._reply["tokens_ref"] == 3.0
     finally:
         _leave(new, old)
         server.shutdown()

@@ -2271,6 +2271,7 @@ class AsyncDiLoCo:
         transient_retries: int = 2,
         connections: Optional[int] = None,
         tokens_per_step: Optional[int] = None,
+        train_below_min_s: Optional[float] = None,
     ) -> None:
         """
         Args:
@@ -2363,6 +2364,12 @@ class AsyncDiLoCo:
                 ``AsyncDiLoCoServer``, "Weighting by tokens"). ``None`` reads
                 ``$PF_TOKENS_PER_STEP``; unset or 0, pushes carry no count and
                 weigh as they always did.
+            train_below_min_s: Mid-run, how long this worker trains on when
+                fewer than ``min_replicas`` workers are left, before it stops
+                with the reason. A worker that comes back (registers again)
+                ends the count. ``None`` reads ``$PF_TRAIN_BELOW_MIN_S``;
+                unset or 0, training pauses at the boundary and waits for the
+                cohort as at startup (``min_replicas_timeout``).
         """
         if num_fragments < 1:
             raise ValueError(
@@ -2522,6 +2529,12 @@ class AsyncDiLoCo:
         # never /status.
         self._min_replicas = int(min_replicas or 0)
         self._min_replicas_timeout = float(min_replicas_timeout)
+        self._train_below_min_s = (
+            _env_number("PF_TRAIN_BELOW_MIN_S")
+            if train_below_min_s is None
+            else train_below_min_s
+        )
+        self._below_min_since: Optional[float] = None  # monotonic, while below
         self._status_url: Optional[str] = (
             urlunparse(urlparse(server_address)._replace(path="/status", query=""))
             if server_address
@@ -2544,7 +2557,8 @@ class AsyncDiLoCo:
         Checked at STARTUP and again at every sync boundary, mirroring the
         lighthouse: ``min_replicas`` there gates every quorum, not just the first,
         so a cohort that shrinks mid-run stops training instead of quietly
-        degrading to solo pushes. ``startup`` only changes the log wording.
+        degrading to solo pushes. ``startup`` only changes the log wording. With
+        ``train_below_min_s`` the boundaries use :meth:`_check_cohort` instead.
 
         Counts replicas, not ranks: a 4-GPU island registers once.
 
@@ -2597,6 +2611,49 @@ class AsyncDiLoCo:
                     f"min_replicas=0 to allow a solo run."
                 )
             time.sleep(min(2.0, self._heartbeat_interval))
+
+    def _check_cohort(self) -> None:
+        """At a window boundary: is the cohort still ``min_replicas`` strong?
+
+        With ``train_below_min_s`` the worker trains on below the floor for
+        that long, counted from the first boundary that found it below, and
+        then stops with the reason; a boundary that finds the cohort back ends
+        the count. A probe that fails (server out of reach) changes nothing:
+        the push path deals with that. Without it, the boundary waits as at
+        startup (:meth:`_await_cohort`). Lead only, like the gate.
+        """
+        if self._train_below_min_s <= 0:
+            self._await_cohort(startup=False)
+            return
+        if self._min_replicas <= 1 or not self._is_lead or self._status_url is None:
+            return
+        count = self._cohort_count()
+        if count < 0:
+            return
+        if count >= self._min_replicas:
+            if self._below_min_since is not None:
+                logger.info(
+                    "cohort back: %d/%d workers registered; training as before",
+                    count, self._min_replicas,
+                )
+            self._below_min_since = None
+            return
+        now = time.monotonic()
+        if self._below_min_since is None:
+            self._below_min_since = now
+            logger.warning(
+                "only %d of the %d workers min_replicas asks for are left; training "
+                "goes on with them for up to %.0fs while the others come back",
+                count, self._min_replicas, self._train_below_min_s,
+            )
+        elif now - self._below_min_since >= self._train_below_min_s:
+            raise TimeoutError(
+                f"training went on for {self._train_below_min_s:.0f}s with fewer "
+                f"than the {self._min_replicas} workers min_replicas asks for, and "
+                f"they did not come back (only {count} registered with the parameter "
+                f"server). Stopping. Raise train_below_min_s to wait longer, or "
+                f"lower min_replicas."
+            )
 
     def _cohort_count(self) -> int:
         """Workers registered with the server, finished ones included; -1 when
@@ -2765,8 +2822,9 @@ class AsyncDiLoCo:
 
         # Lighthouse parity: min_replicas gates EVERY quorum there, so re-check the
         # cohort at every sync boundary here. Pushing into a cohort that has shrunk
-        # below the floor is the silent-solo-training failure this exists to stop.
-        self._await_cohort(startup=False)
+        # below the floor is the silent-solo-training failure this exists to stop,
+        # unless train_below_min_s allows it for a while.
+        self._check_cohort()
 
         if self._replica_pg is not None:
             self._boundary_replica()

@@ -1,7 +1,8 @@
 # Copyright (c) Panocular AI.
 #
-# Riding out stalls: pushes weighted by the tokens behind them, and the
-# adaptive grace window (per fragment, never waiting for a worker that left). Outer SGD lr=1 on a model that
+# Riding out stalls: pushes weighted by the tokens behind them, the adaptive
+# grace window (per fragment, never waiting for a worker that left), and
+# training on below min_replicas for a set time. Outer SGD lr=1 on a model that
 # starts at zero, so every server value below is exact in fp32.
 
 import threading
@@ -275,5 +276,69 @@ def test_int8_fragment_pushes_go_through_a_grace_batch():
         (client,) = _fragment_clients(server, 1, should_quantize=True)
         assert _push_all([client], 1) == [1]
         assert _value(server, client, 1) == pytest.approx(-1.0)
+    finally:
+        server.shutdown()
+
+
+# --------------------------------------------------------------------------- #
+# Training on below min_replicas                                               #
+# --------------------------------------------------------------------------- #
+
+
+def _below_min_worker(server, counts, **kwargs) -> AsyncDiLoCo:
+    """A worker needing 2 whose cohort probes answer ``counts`` in turn (the
+    first one at startup); -1 is a probe that failed."""
+    model = _model()
+    worker = AsyncDiLoCo(
+        server.address(), model, optim.SGD(model.parameters(), lr=1.0),
+        sync_every=1, wire_bf16=False, min_replicas=2, **kwargs,
+    )
+    answers = iter(counts)
+    worker._cohort_count = lambda: next(answers)
+    return worker.__enter__()
+
+
+@pytest.mark.parametrize("from_env", [False, True])
+def test_training_goes_on_below_min_replicas_for_the_set_time(from_env, monkeypatch):
+    server = _server()
+    if from_env:
+        monkeypatch.setenv("PF_TRAIN_BELOW_MIN_S", "60")
+    kwargs = {} if from_env else {"train_below_min_s": 60.0}
+    worker = _below_min_worker(server, [2, 1, 1, -1, 1], **kwargs)
+    try:
+        started = time.monotonic()
+        for _ in range(4):
+            _train(worker, 1.0)
+        assert time.monotonic() - started < 5.0  # no boundary waited
+        assert server.status()["applied_pushes"] == 4
+    finally:
+        _leave(worker)
+        server.shutdown()
+
+
+def test_a_worker_coming_back_ends_the_count():
+    """Below at one boundary, back at the next: the next drop counts afresh."""
+    server = _server()
+    worker = _below_min_worker(server, [2, 1, 2, 1], train_below_min_s=0.3)
+    try:
+        _train(worker, 1.0)  # below: the count starts
+        time.sleep(0.4)
+        _train(worker, 1.0)  # back
+        _train(worker, 1.0)  # below again, the count starts over
+        assert server.status()["applied_pushes"] == 3
+    finally:
+        _leave(worker)
+        server.shutdown()
+
+
+def test_training_stops_with_the_reason_once_the_set_time_is_over():
+    server = _server()
+    worker = _below_min_worker(server, [2, 1, 1], train_below_min_s=0.3)
+    try:
+        _train(worker, 1.0)
+        time.sleep(0.4)
+        with pytest.raises(TimeoutError, match="did not come back.*train_below_min_s"):
+            _train(worker, 1.0)
+        assert server.status()["applied_pushes"] == 1
     finally:
         server.shutdown()

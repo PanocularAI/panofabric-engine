@@ -136,7 +136,9 @@ commands see the run's processes there, but not their environment or memory.
 Your agent loop runs in the rollout worker, on an event loop of its own that the worker's
 episodes share. An episode fails after 30 minutes unless its task sets `timeout.agent`.
 Code that holds the loop for a minute without awaiting (`time.sleep`, a busy loop, a request
-without a timeout) fails the episodes on it, and the next ones run on a new loop.
+without a timeout) gets an exception, which fails its episode. If the loop is still held a
+minute later, as by a call that blocks in C, the episodes on it fail and the next ones run on
+a new loop.
 
 | Setting | Default | |
 |---|---|---|

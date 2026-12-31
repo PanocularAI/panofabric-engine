@@ -239,6 +239,9 @@ class _Agent(harness_mod.AgentHarness):
                 pass
         if data.prompt == "sleep":
             time.sleep(4)  # a call that blocks in C, without a timeout
+        if data.prompt == "nap":
+            for _ in range(30):
+                await asyncio.sleep(0.1)
         if data.prompt == "wait":
             await asyncio.sleep(60)
         trace.info["done"] = True
@@ -262,30 +265,48 @@ def agent_loop(monkeypatch):
     monkeypatch.setattr(harness_mod, "BLOCKED_S", 1.0)
 
 
-@pytest.mark.parametrize("prompt", ["spin", "sleep"])
-def test_agent_code_that_holds_its_loop_fails_its_episode_not_the_worker(agent_loop, prompt):
-    async def scenario():
-        beats = 0
+async def _beating(test):
+    """``test()``, and how often the rollout worker's own loop got a turn meanwhile."""
+    beats = 0
 
-        async def beat():  # the rollout worker's own loop
-            nonlocal beats
-            while True:
-                beats += 1
-                await asyncio.sleep(0.1)
+    async def beat():
+        nonlocal beats
+        while True:
+            beats += 1
+            await asyncio.sleep(0.1)
 
-        beating = asyncio.create_task(beat())
-        with pytest.raises(vf.HarnessError, match="held its event loop for more than 1 s"):
-            await _episode(prompt)
-        assert beats >= 8
+    beating = asyncio.create_task(beat())
+    try:
+        await test()
+    finally:
         beating.cancel()
+    return beats
+
+
+def test_agent_code_that_spins_fails_its_episode_only(agent_loop):
+    async def test():
+        spin, nap = await asyncio.gather(
+            _episode("spin"), _episode("nap"), return_exceptions=True
+        )
+        assert isinstance(spin, vf.HarnessError)
+        assert "held its event loop for more than 1 s" in str(spin)
+        assert nap.info["done"]  # the same loop, freed
+
+    assert asyncio.run(_beating(test)) >= 8
+    assert harness_mod._AGENT_LOOP._thread.is_alive()
+
+
+def test_agent_code_blocked_in_c_fails_the_episodes_on_its_loop(agent_loop):
+    async def test():
+        with pytest.raises(vf.HarnessError, match="stayed held"):
+            await _episode("sleep")
         stuck.append(harness_mod._AGENT_LOOP._thread)
-        # The next episode runs on a new loop.
-        trace = await _episode("ok")
+        trace = await _episode("ok")  # on a new loop
         assert trace.info == {"runtime": "the runtime", "done": True}
 
     stuck = []
-    asyncio.run(scenario())
-    stuck[0].join(timeout=10)  # a busy loop is interrupted; a sleep ends by itself
+    assert asyncio.run(_beating(test)) >= 15
+    stuck[0].join(timeout=10)  # its sleep ends, and so does the loop it held
     assert not stuck[0].is_alive()
 
 

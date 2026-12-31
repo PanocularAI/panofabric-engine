@@ -47,6 +47,21 @@ Streaming DiLoCo). Two rules:
 Fragments also cut the parameter server's peak memory, since it holds one fragment in flight
 rather than a whole model.
 
+## The optimizer inside each island
+
+Islands train with the preset's AdamW unless `--optimizer=muon` is set. Muon then updates
+every linear layer's weight inside the transformer blocks, and AdamW keeps the embeddings,
+the output head, norms, biases and convolutions. MuLoCo, from Meta and Mila, reports
+that Muon inside DiLoCo makes better pseudo-gradients than AdamW as the number of islands
+grows, and that it works with quantized and streamed exchanges.
+
+Muon uses torchtitan's `DistMuon` with its defaults (momentum 0.95, Nesterov, 5
+Newton-Schulz steps), and scales its update to AdamW's size, so the preset's learning rate
+and weight decay carry over and `--lr` sets both. Its state, one momentum buffer per weight,
+goes into saves and back on resume like AdamW's. It needs data parallelism only: tensor,
+context and expert parallelism are refused, and so are LoRA runs, which train thin adapter
+matrices rather than whole weights.
+
 ## Choosing at launch, not in the recipe
 
 The strategy is **not** a property of a recipe. Every recipe in `panoengine/train/` carries the

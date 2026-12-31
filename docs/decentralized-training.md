@@ -136,12 +136,14 @@ pushes.
 
 ## Smaller pushes
 
-`PF_SPARSE_PUSH=F` in every island's environment makes each push send only the fraction `F`
-of each tensor's values: the ones largest in magnitude, as int8 with their positions, 5 bytes
-a value. The island keeps what a push leaves out, and what int8 rounds off, and adds it to
-that fragment's next push, so nothing is lost but what is still kept when training ends. A
-push at `F=0.01` is about a twentieth of an int8 one; above `F=0.2` it is bigger. It is off
-by default, and pulls are unchanged.
+`PF_SPARSE_PUSH=F` in every island's environment makes each push send only about the fraction
+`F` of each tensor's values: the ones largest in magnitude, as int8 with their positions, 5
+bytes a value. The island keeps what a push leaves out, and what int8 rounds off, and adds it
+to that fragment's next push, so nothing is lost but what is still kept when training ends. A
+push at `F=0.01` is about a twentieth of an int8 one. `F` must be below 0.2, since from there
+up a push is no smaller than an int8 one; the island refuses to start otherwise. It also
+refuses a model with a tensor of more than 2**31 values, whose positions do not fit in 32
+bits. It is off by default, and pulls are unchanged.
 
 - What a push sent is what counts everywhere else: the server applies it exactly, a push sent
   again after a lost reply is the same bytes, and after a server restart an island sends again
@@ -150,20 +152,34 @@ by default, and pulls are unchanged.
 - On a clean stop, what an island still owes after a server restart goes whole, with what
   that fragment had kept. Anything else it kept is dropped when it stops.
 - It costs the island lead one more float32 copy of the model in memory, and CPU time to pick
-  the largest values: 6.5 s for a whole push of a Qwen3-0.6B-sized model on 8 CPU threads,
-  against 0.8 s for int8. With fragments this runs behind training.
+  the largest values: 0.8 s for a whole push of a Qwen3-0.6B-sized model on 8 CPU threads,
+  about what int8 takes. Each tensor's threshold comes from a sample of 65,536 of its values,
+  so a push sends about the fraction, not exactly it. With fragments this runs behind training.
 - An older parameter server takes no sparse pushes: the island sends it whole ones, carrying
   what it kept, and says so in its log at startup. The server needs no setting.
 - The `comm/bytes_up` metric counts what each push put on the wire.
 
+With HeLoCo, block correction compares a sparse push with the outer momentum only where the
+push sent values. Compared with the whole momentum, a push that sends 1% of a tensor is
+nearly orthogonal to it even where the two agree, so almost every block was bent toward the
+momentum, and about half of each push was lost. Whole pushes are corrected as before.
+
 Measured on one CPU machine: two islands, a 3.3M-parameter byte-level GPT on a C4 sample,
-2,000 steps each with `H=50`, so 40 pushes per island. With the server's default HeLoCo outer
-step, an int8 push was 3.32 MB and the held-out loss 1.72; at `F=0.05` a push was 0.83 MB and
-the loss 2.20; at `F=0.01`, 0.17 MB and 2.70. With a plain outer step (SGD, lr 0.7, no
-momentum) the same three gave 1.59, 1.69 and 1.90. So at equal steps sparse pushes cost
-quality, far more under the HeLoCo outer step. Pulls stayed 3.66 MB an exchange in every run,
-so they are now most of the traffic. A run this short and small is not the comparison that
-decides a default.
+2,000 steps each with `H=50`, so 40 pushes per island, with the server's default HeLoCo
+outer step. Held-out loss, lower is better:
+
+| Push | Bytes a push | Before the correction fix | With it |
+|------|-------------:|--------------------------:|--------:|
+| int8 | 3.32 MB | 1.72 to 1.74 | 1.67 |
+| `F=0.05` | 0.83 MB | 2.20 | 1.74 |
+| `F=0.01` | 0.17 MB | 2.70 to 2.81 | 1.95 |
+
+The int8 runs differ by about 0.07 from one run to the next. So most of what sparse pushes
+cost under HeLoCo was the correction. What is left is the cost of sending less at equal
+steps: under 0.1 at `F=0.05`, near that run-to-run spread, and about 0.3 at `F=0.01`. A
+plain outer step (SGD, lr 0.7, no momentum) shows about the same gap: 1.59, 1.69 and 1.90. Pulls stayed 3.66 MB an exchange in
+every run, so they are now most of the traffic. Sparse pushes stay off by default: a run
+this short and small is not the convergence comparison a default needs.
 
 ## Choosing at launch, not in the recipe
 

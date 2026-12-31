@@ -33,11 +33,15 @@
 
 import asyncio
 import dataclasses
+import functools
 import json
 import logging
 import math
+import os
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.rl.actors.monarch import system as _monarch_system
@@ -52,6 +56,34 @@ from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.rewards import REWARD_FAILURE
 
 logger = logging.getLogger(__name__)
+
+
+#: Where Linux lists RDMA devices (InfiniBand, RoCE, EFA), which UCX uses when it has any.
+_RDMA_DEVICES = Path("/sys/class/infiniband")
+
+
+def hand_off_transport(
+    config, *, rdma_devices: Path = _RDMA_DEVICES, env: Mapping[str, str] = os.environ
+) -> str:
+    """What carries a weight hand-off from the trainer to the generators, for its
+    log line: the ``model_state_dict_transport`` backend (NIXL reads over UCX by
+    default) and the RDMA devices on this host (the controller's, which on a
+    multi-node island is not every node), or TorchStore.
+
+    Only what is known is said: UCX does not report which of its transports a
+    read took. It can take RDMA when the reading host has a device (and
+    ``UCX_TLS`` allows it), and otherwise TCP, or shared memory between
+    processes on one host. ``UCX_PROTO_INFO=y`` in the run's environment makes
+    each process print its choice."""
+    if config is None:
+        return "TorchStore"
+    names = sorted(p.name for p in rdma_devices.iterdir()) if rdma_devices.is_dir() else []
+    tls = env.get("UCX_TLS")
+    return (
+        f"{config.backend} (RDMA devices present on this host: {', '.join(names) or 'none'}"
+        + (f"; UCX_TLS={tls}" if tls else "")
+        + "; the transport UCX picked is not reported)"
+    )
 
 
 #: So many rollouts in a row, over so many seconds, without a computed reward end the run.
@@ -252,10 +284,31 @@ class RLTrainer(Controller):
             self._rollouter.commit_training_sample_ids(packed.group_ids)
         return await self._optim_step(), loss
 
-    async def _pull_and_release(self, version: int) -> None:
+    @functools.cached_property
+    def _hand_off_transport(self) -> str:
+        return hand_off_transport(getattr(self.config, "model_state_dict_transport", None))
+
+    async def _push_weights(self) -> float:
+        """Stage the trainer's weights for this replica's generators; the
+        seconds it took."""
+        t0 = time.perf_counter()
+        await self.trainer.all_ranks.push_model_state_dict.call()
+        return time.perf_counter() - t0
+
+    async def _pull_weights(self, version: int, push_s: float) -> None:
+        """Load ``version`` into every generator and log the whole hand-off: the
+        trainer's staging (``push_s``) and the generators' read and load."""
+        t0 = time.perf_counter()
+        await self.generator_router.pull_model_state_dict.call_one(version)
+        logger.info(
+            "weight hand-off v%d: trainer stage %.2fs, generator read+load %.2fs, over %s",
+            version, push_s, time.perf_counter() - t0, self._hand_off_transport,
+        )
+
+    async def _pull_and_release(self, version: int, push_s: float) -> None:
         """Load ``version`` into every generator, then admit the next rollout
         groups: a new rollout starts on the current policy (born-fresh)."""
-        await self.generator_router.pull_model_state_dict.call_one(version)
+        await self._pull_weights(version, push_s)
         await self._group_buffer.release_active_groups(
             self.config.async_loop.num_prompts_per_train_step, reason="trained"
         )
@@ -272,8 +325,8 @@ class RLTrainer(Controller):
         push overwrites what it reads; the push is awaited; the pull and the
         slot release then overlap the next step's forward/backward."""
         await self._settle_weight_sync()
-        await self.trainer.all_ranks.push_model_state_dict.call()
-        self._pull_task = asyncio.create_task(self._pull_and_release(version))
+        push_s = await self._push_weights()
+        self._pull_task = asyncio.create_task(self._pull_and_release(version, push_s))
 
     async def _sync_log_step(self, step: int) -> None:
         """Tell every actor which step its logs belong to."""

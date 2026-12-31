@@ -368,6 +368,7 @@ class TestAsyncDiLoCoServer(TestCase):
         ad._quantize = False
         ad._wire_bf16 = False       # _session_roundtrip reads both bf16 flags
         ad._server_bf16 = False
+        ad._connections = 1
         ad._baseline_revision = 0
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             ad._session_roundtrip(1.0, 1.0, torch.zeros(_total_numel(worker)))

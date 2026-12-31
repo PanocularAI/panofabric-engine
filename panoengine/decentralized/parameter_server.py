@@ -55,6 +55,7 @@ from panoengine.decentralized.async_diloco import (
     AsyncDiLoCo,
     AsyncDiLoCoServer,
     DelayedNesterovOptimizer,
+    hub_connections,
 )
 from panoengine.decentralized.heloco import HeLoCoOptimizer, HeLoCoServer
 
@@ -426,6 +427,8 @@ class HeLoCoRLClient(AsyncDiLoCo):
         transient_retries: Times to send a push again when its reply does not
             come (see ``AsyncDiLoCo``). A push still without a reply raises; it
             is kept and sent again first thing at the next :meth:`push`.
+        connections: Parallel connections per exchange (AsyncDiLoCo's);
+            ``None`` reads ``$PF_HUB_CONNECTIONS``.
     """
 
     def __init__(
@@ -443,6 +446,7 @@ class HeLoCoRLClient(AsyncDiLoCo):
         busy_retries: int = 10,
         wire_bf16: bool = True,
         transient_retries: int = 2,
+        connections: int | None = None,
     ) -> None:
         # Intentionally do NOT call super().__init__: it requires an nn.Module
         # and an inner optimizer, neither of which exists here. The parent
@@ -458,6 +462,8 @@ class HeLoCoRLClient(AsyncDiLoCo):
         # negotiated per response, default on. See async_diloco.py.
         self._wire_bf16 = wire_bf16
         self._server_bf16 = False
+        # Parallel connections per exchange, as AsyncDiLoCo (None: the env's).
+        self._connections = hub_connections() if connections is None else connections
         # Delta-download state, mirroring AsyncDiLoCo (same _session_roundtrip).
         self._have_baseline = False
         self._delta_refresh_every = 8
@@ -483,7 +489,7 @@ class HeLoCoRLClient(AsyncDiLoCo):
         self._owed: dict[int, torch.Tensor] = {}
         # Unique per instance: every replica must register under a distinct
         # id, hostname-prefixed for readable server logs. It also names this
-        # replica's pushes (push ids).
+        # replica's pushes (push ids) and staged exchanges.
         self._worker_id: str = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
 
         self._param_names: list[str] = list(param_names)

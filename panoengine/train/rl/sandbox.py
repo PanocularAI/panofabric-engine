@@ -84,7 +84,11 @@ class SandboxBackend(RuntimeBackend):
     async def write(self, runtime: Runtime, path: str, data: bytes) -> None:
         script = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"'
         process = await self._spawn(runtime, ["sh", "-c", script, "sh", path], {})
-        _, err = await process.communicate(data)
+        try:
+            _, err = await process.communicate(data)
+        except BaseException:
+            signal_process(process, signal.SIGKILL)  # cancelled: the box goes with it
+            raise
         if process.returncode:
             raise SandboxError(f"write {path!r}: {err.decode(errors='replace').strip()[-500:]}")
 

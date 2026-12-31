@@ -242,12 +242,17 @@ def _init(libc: ctypes.CDLL, spec: dict, command: list[str]):
         listener = socket.create_server(("127.0.0.1", PROXY_PORT)) if proxy is not None else None
         for fd in kept.values():
             os.close(fd)
+        # A process that ends wakes _watch at once.
+        ended, ending = socket.socketpair()
+        ending.setblocking(False)
+        signal.set_wakeup_fd(ending.fileno())
+        signal.signal(signal.SIGCHLD, lambda *_: None)
     except OSError as error:
         _fail(error)
     command_pid = os.fork()
     if command_pid == 0:
         _start(libc, command, spec)
-    os._exit(_watch(command_pid, spec["limits"], listener, proxy))
+    os._exit(_watch(command_pid, spec["limits"], ended, listener, proxy))
 
 
 def _mounts(libc: ctypes.CDLL, spec: dict, kept: dict) -> None:
@@ -301,12 +306,14 @@ def _start(libc: ctypes.CDLL, command: list[str], spec: dict) -> None:
     os._exit(127)
 
 
-def _watch(command_pid: int, limits: dict, listener: socket.socket | None, proxy: int | None):
+def _watch(command_pid: int, limits: dict, ended: socket.socket,
+           listener: socket.socket | None, proxy: int | None):
     """Reap what ends (this is the box's init), carry the proxy's connections, and stop
     the box when a limit is broken. Returns the exit code the box ends with."""
     me = int(os.readlink("/proc/self"))  # 1, unless the box keeps the machine's /proc
     deadline = time.monotonic() + limits["timeout_s"]
     with selectors.DefaultSelector() as selector:
+        selector.register(ended, selectors.EVENT_READ)
         if listener is not None:
             selector.register(listener, selectors.EVENT_READ)
         while True:
@@ -321,7 +328,10 @@ def _watch(command_pid: int, limits: dict, listener: socket.socket | None, proxy
                 os.kill(-1, signal.SIGKILL)  # every process in the box but this one
                 print(f"the box stopped the command: {reason}", file=sys.stderr, flush=True)
                 return STOPPED
-            for _ in selector.select(_TICK_S):
+            for key, _ in selector.select(_TICK_S):
+                if key.fileobj is ended:
+                    ended.recv(4096)
+                    continue
                 conn, _ = listener.accept()
                 threading.Thread(target=_carry, args=(conn, proxy), daemon=True).start()
 

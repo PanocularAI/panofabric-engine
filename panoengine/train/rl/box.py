@@ -134,9 +134,10 @@ class SandboxSettings:
     episode. (Not "off": YAML reads that as false.)"""
 
     allow: list[str] = field(default_factory=list)
-    """Hosts the commands may reach, e.g. ``["pypi.org", "*.pythonhosted.org"]``. They get
-    there through a proxy, so only programs that use HTTP_PROXY and HTTPS_PROXY can, such
-    as curl, pip, uv, git and Python's urllib, requests and httpx. Empty: no network."""
+    """Hosts the commands may reach over HTTPS, e.g. ``["pypi.org", "*.pythonhosted.org"]``:
+    on port 443 unless one names another (``example.org:8443``), and only at public
+    addresses. They get there through a proxy, so only programs that use HTTPS_PROXY can,
+    such as curl, pip, uv, git and Python's urllib, requests and httpx. Empty: no network."""
 
 
 class BoxError(RuntimeError):

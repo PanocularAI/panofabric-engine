@@ -113,38 +113,49 @@ When a tool runs a command the model asked for, run it through the episode's run
 its own, made with Linux user namespaces (no root, no Docker):
 
 - **Files.** It sees the file system read only. It can write to the episode's work folder,
-  where it starts and which the episode's commands share, and to its own `/tmp`. The home
-  folder, `/run` and `/var/tmp` are empty. It runs as the job's user, or as `nobody` when
-  the job runs as root, without any privileges.
-- **Processes and devices.** It has a `/proc` of its own, so it can't see the run's other
-  processes, and a `/dev` with only `null`, `zero`, `full`, `random` and `urandom`: no GPU.
+  where it starts and which the episode's commands share, to its own `/tmp`, and to a
+  `/dev/shm` of 64 MB. The home folder, `/run` and `/var/tmp` are empty. It runs as the
+  job's user, or as `nobody` when the job runs as root, without any privileges.
+- **Processes and devices.** It has a `/proc` of its own, read only, so it can't see the
+  run's other processes, and a `/dev` with only `null`, `zero`, `full`, `random` and
+  `urandom`: no GPU. It can't make user namespaces of its own.
 - **Environment.** It gets the run's ordinary variables, such as `PATH`, as rewards do; no
   secrets. The box sets them only once it is made. From a command's own variables it drops
   those that make a program load code: `LD_*`, `GCONV_PATH`, `BASH_ENV`, `ENV`,
   `BASH_FUNC_*`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`,
   `PYTHONBREAKPOINT`, `PERL5LIB`, `PERLLIB`, `PERL5OPT`, `RUBYLIB`, `RUBYOPT`,
-  `NODE_OPTIONS`, `NODE_PATH`, `JAVA_TOOL_OPTIONS` and `_JAVA_OPTIONS` (the log names
-  them). A command can still set them for itself, in its shell.
+  `NODE_OPTIONS`, `NODE_PATH`, `JAVA_TOOL_OPTIONS`, `JAVA_OPTIONS` and `_JAVA_OPTIONS` (the
+  log names them). A command can still set them for itself, in its shell.
 - **Network.** None. It can reach the hosts in `sandbox.allow` over HTTPS, through a proxy,
   with programs that use `HTTPS_PROXY`: curl, pip, uv, git, and Python's urllib, requests
-  and httpx. Plain HTTP (`http://` addresses) is refused. Others reach nothing. The proxy
-  checks the host a program names when it opens its encrypted tunnel, not what it sends
-  inside: a host behind a CDN can still serve it another site of the same CDN (domain
-  fronting). A box holds at most 32 connections to the proxy at once.
+  and httpx. Only port 443, unless the host in `sandbox.allow` names another
+  (`example.org:8443`), and only at public addresses: the proxy refuses a host that has a
+  loopback, private or link-local address (where a cloud machine's metadata is). Plain HTTP
+  (`http://` addresses) is refused. Others reach nothing. The proxy checks the host a
+  program names when it opens its encrypted tunnel, not what it sends inside: a host behind
+  a CDN can still serve it another site of the same CDN (domain fronting). A box holds at
+  most 32 connections to the proxy at once, fewer when its share of processes is small.
 - **Limits.** The box stops a command, and every process it started, after 10 minutes, at
-  8 GB of memory for all of them (files in `/dev/shm` count), at its share of processes,
-  or when the drive of the work folder has less than 5% or 10 GB free, whichever is less.
-  Then the command exits with 137 and `stderr` says why; the episode goes on. One process
-  can't reserve more than the 8 GB, nor use more than 10 minutes of CPU time. Memory that
-  no process holds as its own (`memfd_create`, SysV shared memory and message queues)
-  can't be made in a box: those calls fail as on an old kernel. If the machine runs out of
-  memory anyway, the kernel ends the box's processes first. The runtime keeps 16 MB of a
-  command's output. When a command ends, what it left running ends with it.
+  8 GB of memory for all of them, at its share of processes, or when the drive of the work
+  folder has less than 5% or 10 GB free, whichever is less. Then the command exits with 137
+  and `stderr` says why; the episode goes on. One process can't reserve more than the 8 GB,
+  use more than 10 minutes of CPU time, or have more than 4096 files open. The runtime keeps
+  16 MB of a command's output. When a command ends, what it left running ends with it.
+- **Memory the kernel holds.** Files in `/dev/shm` and the data waiting in the box's TCP and
+  UDP connections count toward the 8 GB. Memory that no process holds as its own
+  (`memfd_create`, SysV shared memory and message queues) can't be made in a box: those
+  calls fail as on an old kernel. What the kernel holds for a command's pipes and local
+  (unix) sockets is not counted: the 4096 open files bound it, to about 0.5 GB per process.
+  If the machine runs out of memory anyway, the kernel ends the box's processes first; a
+  command can't lower their place in that order.
 - **Shares.** Of what all the job's processes count against together, the boxes get half,
   split between the run's episodes in flight (its training rollouts and one validation's);
   the trainer keeps the other half. That is the processes the job may start (its cgroup's
-  `pids.max`, or its user's process limit), at most 1024 per box, and its user's file
-  watches and namespaces. Validations that pile up
+  `pids.max`, or its user's process limit less what it runs already), at most 1024 per box,
+  and its user's file watches and namespaces. A box needs room for at least 32 processes
+  (a shell, the program it runs and a few helpers or threads; the kernel counts each thread
+  as a process); where its share is smaller, the run fails at start and says so. Have fewer
+  episodes in flight, or raise the job's process limit. Validations that pile up
   (`validation.defer_new_if_not_finished: false`) come on top.
 
 The box does not protect against a bug in the Linux kernel, nor stop a command from reading
@@ -153,12 +164,13 @@ own, only the drive's free space. A command started another way, for example wit
 `subprocess`, gets no box, and neither do the commands of `panoengine.eval` runs yet.
 
 In a container that hides parts of `/proc`, as Docker does by default, the box keeps the
-machine's `/proc`. There, commands see every process of the container: their command lines
-(a secret passed as an argument, such as `--api-key=...`, can be read), mounts and network
-connections, other episodes' commands too; not their environment or memory. There is no
-cheap way to hide them, so keep secrets out of command lines on such machines. The box
-can't lower its share of file watches and namespaces there either: it refuses to make file
-watches, and its namespaces count against the job's user. The run's log says so at start.
+machine's `/proc`, read only. There, commands see every process of the container: their
+command lines (a secret passed as an argument, such as `--api-key=...`, can be read), mounts
+and network connections, other episodes' commands too; not their environment or memory.
+There is no cheap way to hide them, so keep secrets out of command lines on such machines.
+The box can't lower its share of file watches and namespaces there either: it refuses to
+make file watches, and its namespaces count against the job's user. The run's log says so
+at start.
 
 Your agent loop runs in the rollout worker, on an event loop of its own that the worker's
 episodes share. An episode fails after 30 minutes unless its task sets `timeout.agent`.
@@ -170,78 +182,7 @@ whole rollout worker, this watch too, until it returns: the engine can't stop it
 
 | Setting | Default | |
 |---|---|---|
-| `rewards.timeout_s` | 120 | Longest one reward may take. The log shows where a stopped one was. A Verifiers task that sets a scoring limit is held to that one. |
-| `rewards.memory_gb` | 16 | Most memory for all rewards of one rollout worker and the programs they start. |
-| `rewards.env` | none | Environment variables your rewards need. |
-| `rewards.in_process` | off | Run rewards inside the rollout worker, without limits, as earlier versions did. |
-
-Set them as flags (`--rewards.timeout_s=30`) or in your preset (`cfg.rewards.timeout_s = 30`).
-
-- **Secrets.** Rewards do not get the run's environment variables, only ordinary ones such
-  as `PATH`. Name what a judge needs: `cfg.rewards.env = ["JUDGE_API_KEY"]`. Code that
-  reads a variable with a default (`os.environ.get("X", "...")`) gets the default, without
-  an error.
-- **Waiting.** Time a reward waits in a queue of its own counts against its limit: for a
-  semaphore, or for a free thread of `asyncio.to_thread`.
-- **GPU.** Rewards see none. For a reward model, name one that neither the trainer nor a
-  generator uses: `cfg.rewards.env = ["CUDA_VISIBLE_DEVICES=7"]`.
-- **State.** What a reward keeps between calls stays, until the process is replaced: after a
-  crash, a limit that it cannot be freed from, or three rewards in a row that took too long.
-  A reward must be able to start again, and may run twice for one rollout.
-- **Changes to the rollout.** A reward can add log entries and metrics (`Mean`, `Max`,
-  `Min`, `Sum`, `Std`, `SummaryStats`, `NoReduce`); a Verifiers reward `trace.info`,
-  metrics and `trace.drop`. Other changes, and objects shared with your agent
-  loop through a module, stay on their side.
-- **What is not contained.** Your agent loop, tools, environments and datasets run in the
-  run's own processes (the commands your tools run go into boxes, below). So do Verifiers
-  rewards that take the episode's `runtime` when that is a box, Docker or another sandbox
-  (the log says so once): they run on your agent loop's event loop, with `rewards.timeout_s`
-  but no memory limit, and the commands they run stay in the box. Rewards run as the same user: they
-  can use the network and read that user's files, so keep credentials files off the machine
-  if a reward runs code the model wrote. `sudo`, and a sandbox that mounts file systems
-  (bubblewrap), need `rewards.in_process`. If the rollout worker itself is killed, programs
-  that a reward had started can go on running.
-
-## How the commands of an episode run
-
-When a tool runs a command the model asked for, run it through the episode's runtime: give
-`run_agent` a `runtime` parameter, then `result = await runtime.run(["sh", "-c", command],
-{})`. The result has `exit_code`, `stdout` and `stderr`. Each such command runs in a box of
-its own, made with Linux user namespaces (no root, no Docker):
-
-- **Files.** It sees the file system read only. It can write to the episode's work folder,
-  where it starts and which the episode's commands share, and to its own `/tmp`. The home
-  folder, `/run` and `/var/tmp` are empty. It runs as the job's user, or as `nobody` when
-  the job runs as root, without any privileges.
-- **Processes and devices.** It has a `/proc` of its own, so it can't see the run's other
-  processes, and a `/dev` with only `null`, `zero`, `full`, `random` and `urandom`: no GPU.
-- **Environment.** It gets the run's ordinary variables, such as `PATH`, as rewards do; no
-  secrets.
-- **Network.** None. It can reach the hosts in `sandbox.allow` through a proxy, with
-  programs that use `HTTP_PROXY` and `HTTPS_PROXY`: curl, pip, uv, git, and Python's
-  urllib, requests and httpx. Others reach nothing.
-- **Limits.** The box stops a command, and every process it started, after 10 minutes, at
-  8 GB of memory for all of them, or at 1024 processes. Then the command exits with 137 and
-  `stderr` says why; the episode goes on. One process may use 10 minutes of CPU time. The
-  runtime keeps 16 MB of a command's output. When a command ends, what it left running ends
-  with it.
-
-The box does not protect against a bug in the Linux kernel, nor stop a command from reading
-other folders (datasets, checkpoints: read only) or filling the disk from the work folder.
-A command started another way, for example with `subprocess`, gets no box. In a container
-that hides parts of `/proc`, as Docker does by default, the box keeps the machine's `/proc`:
-commands see the run's processes there, but not their environment or memory.
-
-Your agent loop runs in the rollout worker, on an event loop of its own that the worker's
-episodes share. An episode fails after 30 minutes unless its task sets `timeout.agent`.
-Code that holds the loop for a minute without awaiting (`time.sleep`, a busy loop, a request
-without a timeout) gets an exception, which fails its episode. If the loop is still held a
-minute later, as by a call that blocks in C, the episodes on it fail and the next ones run on
-a new loop.
-
-| Setting | Default | |
-|---|---|---|
-| `sandbox.allow` | none | Hosts commands may reach, e.g. `pypi.org,*.pythonhosted.org`. |
+| `sandbox.allow` | none | Hosts commands may reach over HTTPS, e.g. `pypi.org,*.pythonhosted.org`. Port 443 unless one names another (`example.org:8443`). |
 | `sandbox.mode` | `box` | `none` runs commands without a box, as the run's user: they can read its files and secrets, write where it can, reach any host and outlive their episode. |
 
 Set them in the spec's `overrides` (`sandbox.allow: "pypi.org,*.pythonhosted.org"`) or in

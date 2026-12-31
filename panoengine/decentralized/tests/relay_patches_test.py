@@ -199,8 +199,9 @@ def test_a_site_cache_shares_patches_too(tmp_path, monkeypatch):
             await server.close()
 
     asyncio.run(scenario())
-    # A patch's dir is not one a fetcher from before patches would join.
-    assert sorted(d.name[:3] for d in tmp_path.glob("*/*")) == ["p2-", "p3-"]
+    # A patch's dir is not one a fetcher from before patches would join, and the
+    # full copy the patches apply to stays.
+    assert sorted(d.name[:3] for d in tmp_path.glob("*/*")) == ["p2-", "p3-", "v1-"]
 
 
 def _counting_shards(relay, monkeypatch):
@@ -214,6 +215,73 @@ def _counting_shards(relay, monkeypatch):
 
     monkeypatch.setattr(relay, "shard_path", recording)
     return served
+
+
+def test_a_site_keeps_the_chain_a_slower_fetcher_still_walks(tmp_path, monkeypatch):
+    """Two fetchers on one site walk the full copy v1 and the patches after it; the
+    first gets ahead while the second still reads v1. The first one's pruning
+    leaves v1 in place, so the second assembles v4 from the cache alone."""
+    monkeypatch.setattr(relay_mod, "_SITE_POLL_S", 0.01)
+
+    async def scenario():
+        relay, server, url = await _start_relay()
+        versions, pub = _versions(4), BackgroundPublisher()
+        try:
+            for v, state in enumerate(versions, 1):
+                await _publish(pub, v, state, [url], full_copy_every=10)
+            served = _counting_shards(relay, monkeypatch)
+            a, b = (RelayClient([url], site_cache_dir=str(tmp_path)) for _ in range(2))
+            a_done = asyncio.Event()
+            real = RelayClient._read_cached_shard
+
+            async def slow_read(path, idx, manifest):
+                if path.parent.name.startswith("v1-") and idx == 1:
+                    await a_done.wait()   # b reads v1 slowly
+                return await real(path, idx, manifest)
+
+            b._read_cached_shard = slow_read
+            ta = asyncio.create_task(a.fetch_latest())
+            ta.add_done_callback(lambda _: a_done.set())
+            results = await asyncio.gather(ta, b.fetch_latest())
+        finally:
+            await server.close()
+        for version, got in results:
+            assert version == 4
+            _assert_is(got, versions[-1])
+        assert sorted(served) == sorted(set(served))   # each shard crossed once
+
+    asyncio.run(scenario())
+
+
+def test_a_site_cache_drops_what_no_chain_needs(tmp_path, monkeypatch):
+    """A site keeps the newest full copy and the patches after it, plus one older
+    dir. At the next full-copy version (here the patch sent with it) the older
+    chain goes, and so does a dir another run left behind."""
+    import os
+    import time
+
+    async def scenario():
+        relay, server, url = await _start_relay()
+        versions, pub = _versions(7), BackgroundPublisher()
+        client = RelayClient([url], site_cache_dir=str(tmp_path))
+        seen = {}
+        try:
+            for v, state in enumerate(versions, 1):
+                await _publish(pub, v, state, [url])
+                assert (await client.fetch_latest(min_version=v - 1))[0] == v
+                if v == 1:   # another run's newer version number, in an older dir
+                    other = next(tmp_path.iterdir()) / "v9-0123456789ab"
+                    other.mkdir()
+                    os.utime(other, (1, 1))
+                seen[v] = sorted(d.name.split("-")[0] for d in tmp_path.glob("*/*"))
+                time.sleep(0.01)   # distinct mtimes
+        finally:
+            await server.close()
+        assert seen[3] == ["p2", "p3", "v1", "v9"]
+        assert seen[6] == ["p3", "p4", "p5", "p6"]
+        assert seen[7] == ["p6", "p7"]
+
+    asyncio.run(scenario())
 
 
 def test_a_fetcher_carries_on_when_its_site_dir_is_pruned(tmp_path, monkeypatch):

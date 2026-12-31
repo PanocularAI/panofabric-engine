@@ -75,6 +75,8 @@ _UPLOAD_CHUNK = 4 << 20
 _SITE_POLL_S = 2.0
 _SITE_HEARTBEAT_S = 10.0
 _SITE_CLAIM_STALE_S = 120.0
+# A site cache dir: "v" for a full copy, "p" for a patch, the version, a content tag.
+_SITE_DIR = re.compile(r"[vp](\d+)-[0-9a-f]{12}")
 
 
 # --------------------------------------------------------------------- #
@@ -1033,7 +1035,7 @@ class RelayClient:
         except OSError:
             return None
         found = sorted(((int(m[1]), n) for n in names
-                        if (m := re.fullmatch(r"[vp](\d+)-[0-9a-f]{12}", n))
+                        if (m := _SITE_DIR.fullmatch(n))
                         and int(m[1]) > min_version), reverse=True)
         for version, name in found:
             try:
@@ -1058,12 +1060,24 @@ class RelayClient:
 
     @staticmethod
     def _prune_site_cache(current: Path) -> None:
-        """Keep this version and the newest other one (a slower fetcher may still
-        be reading it); drop the rest, including other runs' versions."""
-        others = sorted((d for d in current.parent.iterdir()
-                         if d.is_dir() and d != current),
-                        key=lambda d: d.stat().st_mtime, reverse=True)
-        for old in others[1:]:
+        """Called once ``current`` holds a full-copy version (as the full copy or as
+        the patch sent with it), from which every new chain starts. Like the relay,
+        keep that version and every newer one: other fetchers may still walk the
+        patches after it. Of the older dirs keep the newest (a slower fetcher may
+        still be reading it) and drop the rest. Versions restart at 1 every run,
+        so a newer version in a dir older than ``current`` is another run's."""
+
+        def version(d: Path) -> int:
+            m = _SITE_DIR.fullmatch(d.name)
+            return int(m[1]) if m else -1
+
+        newest = version(current)
+        since = current.stat().st_mtime
+        older = sorted((d for d in current.parent.iterdir()
+                        if d.is_dir() and version(d) != newest
+                        and not (version(d) > newest and d.stat().st_mtime >= since)),
+                       key=lambda d: d.stat().st_mtime, reverse=True)
+        for old in older[1:]:
             shutil.rmtree(old, ignore_errors=True)
 
     async def _fetch_shards_via_site(
@@ -1114,10 +1128,12 @@ class RelayClient:
             _label(manifest), downloaded, url, downloaded_bytes / 1e9,
             manifest.num_shards - len(downloaded), total / 1e9, dt,
         )
-        try:
-            self._prune_site_cache(vdir)
-        except OSError:
-            pass
+        # Not after a patch: the newest full copy and every dir after it stay anyway.
+        if manifest.base is None or manifest.first_shard:
+            try:
+                self._prune_site_cache(vdir)
+            except OSError:
+                pass
         return [shards[i] for i in range(manifest.num_shards)]
 
     async def latest_version(self) -> int:

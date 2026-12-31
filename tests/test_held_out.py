@@ -266,3 +266,149 @@ def test_a_pass_logs_one_pfmetrics_number_under_its_models_name(caplog, semi_syn
     line = next(r.getMessage() for r in caplog.records if "PFMETRICS" in r.getMessage())
     assert json.loads(line.split("PFMETRICS ", 1)[1]) == {metric: 2.5, "step": 20}
 
+
+# Two gloo CPU ranks, every parameter a DTensor sharded over both: the multi-rank paths
+# (sharded swaps, the lead's broadcast, the score added up over the ranks). The harness
+# is the decentralized tests' own.
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+
+from panoengine.decentralized.tests.async_diloco_test import (
+    _drive_windows,
+    _init_replica_dist,
+    _replica_base_model,
+    _shard_params_,
+)
+
+
+def _spawn(fn, *args) -> None:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    torch.multiprocessing.spawn(fn, args=(port, *args), nprocs=2, join=True)
+
+
+def _locals(model: nn.Module) -> list[torch.Tensor]:
+    return [p.to_local().clone() for p in model.parameters()]
+
+
+def _assert_sharded_swap(model, sync, global_values) -> None:
+    own = _locals(model)
+    with global_model(sync):
+        for p, value in zip(model.parameters(), global_values):
+            assert torch.equal(p.to_local(), value)
+    assert all(torch.equal(a, b) for a, b in zip(_locals(model), own))
+
+
+def _diloco_child(rank: int, port: int) -> None:
+    _init_replica_dist(rank, port)
+    try:
+        model = _model()
+        _shard_params_(model)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        fragments = [model[0], model[2]]
+        outer = [torch.optim.SGD(f.parameters(), lr=0.7) for f in fragments]
+        manager = _manager()
+        manager.current_step.return_value = 0
+        with DiLoCo(manager, fragments, opt, outer, sync_every=4) as diloco:
+            _drive_windows(model, opt, windows=1, sync_every=3)  # fragment 0 syncs at 2
+            assert manager.should_commit.call_count == 1
+            global_values = [
+                f.original_parameters[name]
+                for f in diloco._fragments
+                for name, _ in f._model_fragment.named_parameters()
+            ]
+            assert any(not torch.equal(a, b) for a, b in zip(_locals(model), global_values))
+            _assert_sharded_swap(model, diloco, global_values)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_diloco_swaps_each_ranks_shard_of_the_global_model():
+    _spawn(_diloco_child)
+
+
+def _heloco_child(rank: int, port: int, address: str) -> None:
+    _init_replica_dist(rank, port)
+    try:
+        model = _replica_base_model()  # 5 rows over 2 ranks: uneven shards
+        _shard_params_(model)
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        with AsyncDiLoCo(address, model, opt, sync_every=100, replica_pg=dist.group.WORLD) as client:
+            pulled = _locals(model)
+            assert _holds_global(client)  # just adopted: no broadcast needed
+            _drive_windows(model, opt, windows=1, sync_every=1)  # a local step
+            assert not _holds_global(client)
+            _assert_sharded_swap(model, client, pulled)  # the lead's copy, broadcast
+    finally:
+        dist.destroy_process_group()
+
+
+def test_heloco_broadcasts_the_leads_global_model_to_every_ranks_shard():
+    server_model = _replica_base_model()
+    server = AsyncDiLoCoServer(
+        server_model, torch.optim.SGD(server_model.parameters(), lr=0.5), port=0
+    )
+    try:
+        _spawn(_heloco_child, server.address())
+    finally:
+        server.shutdown()
+
+
+class _Tiny(nn.Module):
+    """A language model small enough to score on a CPU."""
+
+    def __init__(self):
+        super().__init__()
+        torch.manual_seed(0)
+        self.embed, self.out = nn.Embedding(1024, 8), nn.Linear(8, 1024)
+
+    def preprocess_inputs(self, input_dict, **kwargs):
+        return input_dict["input"], input_dict["labels"], {}, None
+
+    def forward(self, inputs):
+        return self.out(self.embed(inputs))
+
+
+def _summed_loss(predictions, labels):
+    loss = nn.functional.cross_entropy(
+        predictions.flatten(0, 1), labels.flatten(), reduction="sum", ignore_index=IGNORE_INDEX
+    )
+    return loss, {}
+
+
+def _score(context, rank: int = 0) -> float:
+    logged: list[dict] = []
+    validator = HeldOutValidator(
+        HeldOutValidator.Config(freq=10, dataloader=_Loader(5)),
+        parallelism=SimpleNamespace(num_pp_microbatches=1), parallelism_context=context,
+        dp_world_size=2, dp_rank=rank, tokenizer=None, loss_fn=_summed_loss,
+        metrics_processor=SimpleNamespace(
+            loggers=[SimpleNamespace(log=lambda metrics, step: logged.append(metrics))]
+        ),
+        seq_len=4, num_tokens_per_microbatch=8,
+    )
+    validator.validate([_Tiny()], step=10)
+    (metrics,) = logged
+    return metrics["held_out_loss"]
+
+
+def _split_score_child(rank: int, port: int) -> None:
+    from torchtitan.tools import utils
+
+    utils.device_type = "cpu"
+    _init_replica_dist(rank, port)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        two = SimpleNamespace(
+            pp_enabled=False, dp_enabled=True, get_mesh=lambda name: mesh,
+            get_optional_mesh=lambda name: mesh, activate_spmd=contextlib.nullcontext,
+        )
+        # 5 sequences: 3 on rank 0, 2 and a blank on rank 1, one sum over both.
+        torch.testing.assert_close(_score(two, rank), _score(_context()))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_ranks_split_the_sequences_and_score_what_one_rank_scores():
+    _spawn(_split_score_child)

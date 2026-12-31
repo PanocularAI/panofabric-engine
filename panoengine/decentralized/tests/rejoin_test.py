@@ -743,6 +743,77 @@ def test_the_training_loop_worker_through_a_restart(num_fragments, tmp_path):
         server.shutdown()
 
 
+def _owing_at_the_end(tmp_path):
+    """Two fragment workers whose pushes after the save the restart rolled
+    back; one boundary after it, each still owes its other fragment's."""
+    path = str(tmp_path / "s.pt")
+    server = _server(path, num_fragments=2)
+    trainers, trained, v = _trainers(server, 2), [0.0, 0.0], 0.0
+    for t in trainers:
+        t.__enter__()
+    for step in range(8):
+        if step == 3:
+            server.save_checkpoint(path)
+        for t in trainers:
+            v += 1.0
+            _train_step(t, v, trained)
+    for t in trainers:
+        t._inflight.thread.join()  # landed before the server died
+    server = _restart(server, path, "sgd", *trainers, num_fragments=2)
+    for t in trainers:
+        v += 1.0
+        _train_step(t, v, trained)  # refused: sends that fragment's own again
+        t._inflight.thread.join()
+        assert len(t._owed) == 1  # the other fragment's wait for its next push
+    return server, trainers, trained
+
+
+def test_what_a_worker_still_owes_is_sent_at_its_end(tmp_path):
+    """With fragments, a fragment's next push may not come before the end:
+    on a clean exit the worker sends what it owes once more, exactly once."""
+    server, trainers, trained = _owing_at_the_end(tmp_path)
+    for t in trainers:
+        t.__exit__(None, None, None)
+    try:
+        assert all(not t._owed and t._unacked is None for t in trainers)
+        _assert_trained(server, trainers, trained)
+    finally:
+        server.shutdown()
+
+
+def test_what_a_worker_cannot_send_at_its_end_is_named(tmp_path, caplog):
+    """The server is gone when the worker stops: one short try, then a
+    warning that names the windows that never reached it."""
+    server, trainers, _ = _owing_at_the_end(tmp_path)
+    server.shutdown()
+    owed = [next(iter(t._owed)) for t in trainers]
+    with caplog.at_level("WARNING", logger=async_diloco.__name__):
+        for t in trainers:
+            t.__exit__(None, None, None)
+    said = [r.getMessage() for r in caplog.records if "never have reached" in r.message]
+    assert len(said) == 2
+    for t, f, line in zip(trainers, owed, said):
+        assert f"push {t._unacked.push_id} (fragment {f})" in line
+
+
+def test_a_push_that_failed_last_is_sent_at_the_end(tmp_path):
+    """The worker's last push never reached the server: sent at exit, once."""
+    server = _server(str(tmp_path / "s.pt"))
+    [t], trained = _trainers(server, 1, count=1), [0.0]
+    t.__enter__()
+    _train_step(t, 1.0, trained), _train_step(t, 2.0, trained)
+    gone = urllib.error.URLError(ConnectionRefusedError(111, "refused"))
+    with patch("urllib.request.urlopen", side_effect=gone):
+        _train_step(t, 4.0, trained), _train_step(t, 8.0, trained)
+    assert t._unacked is not None
+    t.__exit__(None, None, None)
+    try:
+        assert t._unacked is None
+        _assert_trained(server, [t], trained)
+    finally:
+        server.shutdown()
+
+
 def test_a_copy_sent_again_that_fails_on_the_server_is_kept():
     """The first copy landed and its reply was lost; the copy sent again
     fails on the server (HTTP 500), which may have applied it: it is kept and

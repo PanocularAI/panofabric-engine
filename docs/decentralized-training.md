@@ -64,6 +64,12 @@ What holds:
 
 - Every window an island pushed is applied exactly once, across any number of restarts, as
   long as the island's process lives. An island that joined after the last save is covered.
+- With fragments, a fragment's lost pushes wait for its next push, which may not come before
+  the island stops. On a clean stop the island makes one short try to send what it still
+  owes (and a push whose reply never came). What does not get through is named in a warning
+  and lost.
+- This is for pretraining islands. An RL trainer does not train on through a long outage: it
+  stops once its pushes keep failing, so a server restart does not save its run.
 - An island restarted under a new id has lost that memory: its windows since the server's
   last save are lost. None is applied twice.
 - A server restored from an older copy than its last local save (say, from the bucket after

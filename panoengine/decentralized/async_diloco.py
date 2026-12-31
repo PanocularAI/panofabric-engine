@@ -51,6 +51,8 @@ _MAX_HEADER_BYTES: int = 1 << 16
 # Newest committed push id per worker, kept for this many workers (see
 # AsyncDiLoCoServer: exactly-once pushes).
 _PUSH_IDS_KEPT: int = 1024
+# How long a worker on its way out waits on each push it still owes the server.
+_EXIT_FLUSH_TIMEOUT_S: float = 30.0
 
 
 class _BoundHTTPServer(_IPv6HTTPServer):
@@ -525,9 +527,11 @@ class AsyncDiLoCoServer:
     ``restored`` (and the refused one, if its id is above ``applied_id``) as
     one fresh push, applied once through the outer optimizer like any other.
     What holds: a window this worker pushed is applied exactly once, across
-    any number of restarts, as long as the worker process lives. A worker
-    restarted under a new id loses its windows since the last finished save;
-    none is applied twice.
+    any number of restarts, as long as the worker process lives. With
+    fragments, a fragment's lost pushes ride on its next push; on a clean exit
+    the worker makes one short try to send what it still owes, and names in a
+    warning what does not land. A worker restarted under a new id loses its
+    windows since the last finished save; none is applied twice.
 
     **Transport**: each sync is a single worker-initiated HTTP ``POST /sync``
     carrying length-prefixed, coalesced buffers — no per-tensor round trips
@@ -2509,6 +2513,19 @@ class AsyncDiLoCo:
         exc_value: Optional[BaseException],
         traceback: Optional[TracebackType],
     ) -> bool:
+        # Fragment mode: drain (never adopt) an in-flight exchange — the
+        # process is shutting down and replica followers couldn't join the
+        # adopt broadcast anyway.
+        inflight, self._inflight = self._inflight, None
+        thread = inflight.thread if inflight is not None else None
+        if thread is not None:
+            # Capped independently of _sync_timeout: that bounds a stall
+            # mid-transfer (minutes), this is a discard on the way out.
+            thread.join(timeout=min(self._sync_timeout, 60.0))
+        if exc_type is None and thread is not None and thread.is_alive():
+            self._warn_dropped("its last push got no answer in time")
+        elif exc_type is None:
+            self._flush_owed()
         # Announce completion BEFORE the heartbeat stops: a peer still training reads
         # the cohort from /status, and a worker that simply goes quiet is
         # indistinguishable from one that crashed. Only on a clean exit -- an
@@ -2516,19 +2533,47 @@ class AsyncDiLoCo:
         if exc_type is None:
             self._announce_done()
         self._stop_heartbeat()
-        # Fragment mode: drain (never adopt) an in-flight exchange — the
-        # process is shutting down and replica followers couldn't join the
-        # adopt broadcast anyway; losing the final fragment window is the
-        # same cost as any dropped push.
-        inflight, self._inflight = self._inflight, None
-        if inflight is not None and inflight.thread is not None:
-            # Capped independently of _sync_timeout: that bounds a stall
-            # mid-transfer (minutes), this is a discard on the way out.
-            inflight.thread.join(timeout=min(self._sync_timeout, 60.0))
         for hook in self._hooks:
             hook.remove()
         self._hooks.clear()
         return False
+
+    def _flush_owed(self) -> None:
+        """On a clean exit: one short try to land what this worker still owes
+        the server, exactly once as ever: the push whose reply never came, and
+        the pushes a restart lost that no later push of their fragment carried
+        (with fragments, that push may not come before the end). What does
+        not land is named in a warning. Lead only; a no-op on an older server."""
+        if not self._server_rejoin or (self._unacked is None and not self._owed):
+            return
+        # The worker is done: no later exchange needs the usual patience.
+        self._transient_retries = 0
+        self._sync_timeout = min(self._sync_timeout, _EXIT_FLUSH_TIMEOUT_S)
+        try:
+            if self._unacked is not None:
+                self._resend_unacked()
+            while self._owed:  # each push takes its fragment's sum out
+                key = min(self._owed)
+                self._push_roundtrip(0.0, None, key if self._num_fragments > 1 else None)
+        except Exception as exc:  # noqa: BLE001 - never fail a finished run on this
+            self._warn_dropped(f"the parameter server could not be reached ({exc})")
+            return
+        logger.info("AsyncDiLoCo sent the server what this worker still owed it")
+
+    def _warn_dropped(self, why: str) -> None:
+        """On the way out: name what this worker trained that may not have
+        reached the server."""
+        dropped = [f"fragment {f}'s pushes a restart lost" for f in sorted(self._owed)]
+        if self._unacked is not None:
+            u = self._unacked
+            dropped.insert(0, f"push {u.push_id} (fragment {u.fragment or 0})")
+        if dropped:
+            logger.warning(
+                "AsyncDiLoCo is stopping and %s; these windows of its training "
+                "may never have reached the server: %s",
+                why,
+                "; ".join(dropped),
+            )
 
     def _announce_done(self) -> None:
         """Tell the parameter server this worker finished its planned steps.

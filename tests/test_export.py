@@ -807,6 +807,7 @@ def test_cli_export_lands_in_place_whole(tmp_path, tiny_run):
 def ps_run(tmp_path, monkeypatch):
     """A HeLoCo run's parameter server (a tiny model) that merged one push and saved,
     as the real server does; returns its arguments and its save."""
+    pytest.importorskip("torchft")  # the server is built on it; the CPU job has none
     from panoengine.decentralized import parameter_server as ps
     from panoengine.decentralized.tests.async_diloco_test import push_pull
 
@@ -870,6 +871,7 @@ def test_cli_refuses_a_parameter_server_save_of_another_model(tmp_path, ps_run):
 
 
 def test_cli_from_a_server_without_a_save_fails_on_stderr(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("torchft")  # the export reads the server's command line from its module
     monkeypatch.chdir(tmp_path)
     lines = Lines()
     server_args = ["--config", "tiny", "--checkpoint_path=checkpoint/r1/ps/server.pt"]

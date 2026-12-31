@@ -229,6 +229,14 @@ def test_rewards_that_need_the_rollout_worker_run_there(tmp_path, monkeypatch, c
     assert len(warnings) == 1 and "ScoredTask.runs takes the episode's runtime" in warnings[0]
 
 
+class _Tidy:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        await asyncio.sleep(0.05)
+
+
 class _Agent(harness_mod.AgentHarness):
     """An agent loop that does what its task's prompt says."""
 
@@ -240,7 +248,8 @@ class _Agent(harness_mod.AgentHarness):
         if data.prompt == "sleep":
             time.sleep(4)  # a call that blocks in C, without a timeout
         if data.prompt == "doze":
-            time.sleep(1.5)
+            async with _Tidy():  # its cleanup awaits, while the exception passes
+                time.sleep(1.5)
         if data.prompt == "nap":
             for _ in range(30):
                 await asyncio.sleep(0.1)

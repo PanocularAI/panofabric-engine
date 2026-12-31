@@ -28,12 +28,14 @@ import ctypes
 import importlib
 import inspect
 import logging
+import sys
 import threading
 import time
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 import verifiers.v1 as vf
@@ -131,16 +133,18 @@ class _AgentLoop:
     """The event loop the worker's agent code runs on, in a thread of its own: code that
     holds it without awaiting (time.sleep, a busy loop, a call without a timeout) stops
     the episodes on it, not the rollout worker. Code that holds it for BLOCKED_S gets an
-    exception, which fails its episode. A loop still held BLOCKED_S later (code blocked
-    in C does not see the exception until it returns) is given up: its episodes fail,
-    and the next ones run on a new loop."""
+    exception, which fails its episode. A loop that the same callback still holds
+    BLOCKED_S later (code blocked in C does not see the exception until it returns) is
+    given up: its episodes fail, and the next ones run on a new loop."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._beat = 0.0
-        self._interrupted: float | None = None
+        # The callback whose code got the exception (its frame), and when.
+        self._held: FrameType | None = None
+        self._interrupted = 0.0
 
     async def run(self, episode: Callable[[], Coroutine], limit_s: float | None) -> None:
         """Run ``episode()`` there; fail it after ``limit_s`` (None: no limit of ours)."""
@@ -149,11 +153,7 @@ class _AgentLoop:
             try:
                 await episode()
             except _Held:
-                with self._lock:  # it let go of the loop, which runs on
-                    current = asyncio.get_running_loop() is self._loop
-                    if current:
-                        self._beat, self._interrupted = time.monotonic(), None
-                if current:  # else nobody waits for it
+                if asyncio.get_running_loop() is self._loop:  # else nobody waits for it
                     raise vf.HarnessError(
                         f"the agent loop held its event loop for more than {BLOCKED_S:g} s "
                         "without awaiting (time.sleep, a busy loop or a call without a timeout)"
@@ -202,7 +202,7 @@ class _AgentLoop:
         with self._lock:
             current = loop is self._loop
             if current:
-                self._beat, self._interrupted = time.monotonic(), None
+                self._beat, self._held = time.monotonic(), None
         if not current and not asyncio.all_tasks(loop):  # given up, and its episodes ended
             loop.stop()
             return
@@ -217,13 +217,18 @@ class _AgentLoop:
             now = time.monotonic()
             if now - self._beat < BLOCKED_S:
                 return False
-            if self._interrupted is None:
-                self._interrupted = now
+            callback = _callback(self._thread)
+            if self._held is not None and callback is not self._held:
+                # The code that got the exception let go; the next one gets its full time.
+                self._beat, self._held = now, None
+                return False
+            if self._held is None:
+                self._held, self._interrupted = callback, now
                 thread = self._thread
             elif now - self._interrupted < BLOCKED_S:
                 return False
             else:
-                self._loop = self._interrupted = None
+                self._loop = self._held = None
                 thread = None
         if thread is None:
             logger.warning(
@@ -244,6 +249,17 @@ class _AgentLoop:
 
 class _Held(Exception):
     """Raised in agent code that held its event loop for too long."""
+
+
+_HANDLE_RUN = asyncio.events.Handle._run.__code__
+
+
+def _callback(thread: threading.Thread) -> FrameType | None:
+    """The frame of the event loop callback that ``thread`` runs now (a task's step)."""
+    frame = sys._current_frames().get(thread.ident)
+    while frame is not None and frame.f_code is not _HANDLE_RUN:
+        frame = frame.f_back
+    return frame
 
 
 _AGENT_LOOP = _AgentLoop()

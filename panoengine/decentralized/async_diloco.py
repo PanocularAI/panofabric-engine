@@ -2840,13 +2840,16 @@ class AsyncDiLoCo:
         """On a clean exit: one short try to land what this worker still owes
         the server, exactly once as ever: the push whose reply never came, and
         the pushes a restart lost that no later push of their fragment carried
-        (with fragments, that push may not come before the end). What does
-        not land is named in a warning. Lead only; a no-op on an older server."""
+        (with fragments, that push may not come before the end), sent whole
+        with what that fragment's sparse pushes left out. What does not land
+        is named in a warning. Lead only; a no-op on an older server."""
         if not self._server_rejoin or (self._unacked is None and not self._owed):
             return
-        # The worker is done: no later exchange needs the usual patience.
+        # The worker is done: no later exchange needs the usual patience, and
+        # no later push would carry what a sparse one left out.
         self._transient_retries = 0
         self._sync_timeout = min(self._sync_timeout, _EXIT_FLUSH_TIMEOUT_S)
+        self._sparse_push = 0.0
         try:
             if self._unacked is not None:
                 self._resend_unacked()

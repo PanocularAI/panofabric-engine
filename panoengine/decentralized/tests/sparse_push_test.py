@@ -411,6 +411,46 @@ def test_sparse_pushes_are_weighted_once_by_their_tokens():
         server.shutdown()
 
 
+def _trainers(server, num_fragments):
+    """rejoin_test's training-loop workers, a window of two steps, sparse."""
+    models = [_model() for _ in range(2)]
+    return [
+        async_diloco.AsyncDiLoCo(
+            server.address(), m, torch.optim.SGD(m.parameters(), lr=1.0), sync_every=2,
+            wire_bf16=False, num_fragments=num_fragments, sparse_push=0.5,
+        )
+        for m in models
+    ]
+
+
+def _loop_step(trainer, v, big, small) -> None:
+    """One inner step: ``_pattern(127 * v)`` on every fragment but the one in
+    flight (its adopt overwrites what is trained on it meanwhile). ``big[f]``
+    and ``small[f]`` sum what fragment f's halves moved: the oracle."""
+    busy = trainer._inflight.fragment if trainer._inflight is not None else None
+    frags = trainer._num_fragments
+    trainer._inner_optimizer.zero_grad()
+    for f in range(frags):
+        on = f != busy
+        for name in trainer._scope_names(f if frags > 1 else None):
+            p = trainer._params_by_name[name]
+            p.grad = _pattern(p, 127.0 * v * on, float(on))
+        big[f] += 127.0 * v * on
+        small[f] += on
+    trainer._inner_optimizer.step()
+
+
+def _assert_trained(server, trainers, big, small) -> None:
+    """First halves: every step exactly once. Second halves: on the server
+    (sent whole at the end) or still kept, each step once."""
+    frags = trainers[0]._num_fragments
+    for f in range(frags):
+        frag = f if frags > 1 else None
+        first, second = _halves(server, trainers[0], frag)
+        assert first == -big[f], f
+        assert -second + sum(_kept(t, frag) for t in trainers) == small[f], f
+
+
 @pytest.mark.parametrize("num_fragments", [1, 2])
 def test_the_training_loop_worker_sends_sparse_through_a_restart(num_fragments, tmp_path):
     """rejoin_test's training-loop worker (whole model and fragments) with
@@ -418,16 +458,8 @@ def test_the_training_loop_worker_sends_sparse_through_a_restart(num_fragments, 
     restart, and the residuals hold every second half trained."""
     path = str(tmp_path / "s.pt")
     server = _server(path, num_fragments=num_fragments)
-    models = [_model() for _ in range(2)]
-    trainers = [
-        async_diloco.AsyncDiLoCo(
-            server.address(), m, torch.optim.SGD(m.parameters(), lr=1.0), sync_every=2,
-            wire_bf16=False, num_fragments=num_fragments, sparse_push=0.5,
-        )
-        for m in models
-    ]
-    big, small = [0.0] * num_fragments, [0.0] * num_fragments
-    v = 0.0
+    trainers = _trainers(server, num_fragments)
+    big, small, v = [0.0] * num_fragments, [0.0] * num_fragments, 0.0
     try:
         for t in trainers:
             t.__enter__()
@@ -439,24 +471,46 @@ def test_the_training_loop_worker_sends_sparse_through_a_restart(num_fragments, 
             for t in trainers:
                 for _ in range(2):  # one window
                     v += 1.0
-                    # The fragment in flight trains nothing: its adopt overwrites it.
-                    busy = t._inflight.fragment if t._inflight is not None else None
-                    t._inner_optimizer.zero_grad()
-                    for f in range(num_fragments):
-                        on = f != busy
-                        for name in t._scope_names(f if num_fragments > 1 else None):
-                            p = t._params_by_name[name]
-                            p.grad = _pattern(p, 127.0 * v * on, float(on))
-                        big[f] += 127.0 * v * on
-                        small[f] += on
-                    t._inner_optimizer.step()
+                    _loop_step(t, v, big, small)
     finally:
         for t in trainers:
             t.__exit__(None, None, None)
     try:
-        for f in range(num_fragments):
-            frag = f if num_fragments > 1 else None
-            assert _halves(server, trainers[0], frag) == (-big[f], 0.0), f
-            assert sum(_kept(t, frag) for t in trainers) == small[f], f
+        _assert_trained(server, trainers, big, small)
+    finally:
+        server.shutdown()
+
+
+def test_what_a_sparse_worker_still_owes_is_sent_whole_at_its_end(tmp_path):
+    """rejoin_test's worker that still owes a fragment's lost pushes when it
+    stops: on a clean exit it sends them whole, with what that fragment's
+    sparse pushes left out, since no later push would carry the rest."""
+    path = str(tmp_path / "s.pt")
+    server = _server(path, num_fragments=2)
+    trainers = _trainers(server, 2)
+    big, small, v = [0.0, 0.0], [0.0, 0.0], 0.0
+    for t in trainers:
+        t.__enter__()
+    for step in range(8):
+        if step == 3:
+            server.save_checkpoint(path)
+        for t in trainers:
+            v += 1.0
+            _loop_step(t, v, big, small)
+    for t in trainers:
+        t._inflight.thread.join()  # landed before the server died
+    server = _restart(server, path, "sgd", *trainers, num_fragments=2)
+    for t in trainers:
+        v += 1.0
+        _loop_step(t, v, big, small)  # refused: sends that fragment's own again
+        t._inflight.thread.join()
+        assert len(t._owed) == 1  # the other fragment's wait for its next push
+    owed = [next(iter(t._owed)) for t in trainers]
+    for t in trainers:
+        t.__exit__(None, None, None)
+    try:
+        assert all(not t._owed and t._unacked is None for t in trainers)
+        assert all(f not in t._residual for t, f in zip(trainers, owed))
+        _assert_trained(server, trainers, big, small)
     finally:
         server.shutdown()

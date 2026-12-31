@@ -113,3 +113,21 @@ def test_every_fragment_is_weighted_by_its_tokens():
     finally:
         _leave(a, b)
         server.shutdown()
+
+
+def test_a_window_shorter_than_the_delay_is_said_once(caplog):
+    """The server's window advice (DyLU) can make a fragment's window shorter
+    than the delay; the fragment then comes back at the next send. Said once."""
+    server = _server(num_fragments=2)
+    worker = _worker(server, sync_every=8, num_fragments=2, fragment_sync_delay=3)
+    try:
+        with caplog.at_level(logging.WARNING, "panoengine.decentralized.async_diloco"):
+            worker._apply_dylu(6)  # a window of 3: still fits
+            worker._apply_dylu(4)
+            worker._apply_dylu(8)
+            worker._apply_dylu(2)
+        said = [r.getMessage() for r in caplog.records if "fragment_sync_delay" in r.getMessage()]
+        assert len(said) == 1 and "2 steps per fragment" in said[0]
+    finally:
+        _leave(worker)
+        server.shutdown()

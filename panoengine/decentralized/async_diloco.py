@@ -2609,6 +2609,7 @@ class AsyncDiLoCo:
         self._reset_inner_state = reset_inner_state
         self._sync_timeout = sync_timeout
         self._local_step = 0
+        self._inner_steps = 0  # every inner step trained: the comm metrics' step
         # Communication accounting for the metrics sink (see _emit_comm_metrics):
         # per-exchange bytes and wall time, plus running totals, so a run reports
         # what it actually moved rather than an estimate.
@@ -2652,6 +2653,7 @@ class AsyncDiLoCo:
         self._sync_delay = _fragment_sync_delay(
             fragment_sync_delay, sync_every, num_fragments
         )
+        self._said_delay_too_long = False  # see _apply_dylu
         self._params_by_name: Dict[str, torch.Tensor] = dict(
             model.named_parameters()
         )
@@ -3016,6 +3018,7 @@ class AsyncDiLoCo:
         _kwargs: Dict[str, Any],
     ) -> None:
         self._local_step += 1
+        self._inner_steps += 1
         # Fragment mode shortens the boundary cadence: one fragment syncs per
         # sync_every/P window, so a full rotation still moves the whole model
         # every sync_every steps (P=1: the legacy whole-model boundary).
@@ -3144,6 +3147,16 @@ class AsyncDiLoCo:
                 f"{self._sync_every} → {new_steps}"
             )
             self._sync_every = new_steps
+            window = new_steps // self._num_fragments
+            if window < self._sync_delay and not self._said_delay_too_long:
+                self._said_delay_too_long = True
+                logger.warning(
+                    "AsyncDiLoCo: the parameter server shortened the window to "
+                    "%d steps per fragment, fewer than fragment_sync_delay (%d). "
+                    "Each fragment now comes back at the next send. Said once.",
+                    window,
+                    self._sync_delay,
+                )
 
     def _fragment_pseudo_grad(self, fragment: int) -> torch.Tensor:
         """Δ = θ_baseline − θ_local over ONE fragment's parameters, flat fp32
@@ -3685,11 +3698,11 @@ class AsyncDiLoCo:
         self._comm_bytes_up_total += bytes_up
         self._comm_bytes_down_total += bytes_down
         total = bytes_up + bytes_down
-        # With fragments an exchange comes every sync_every / P steps, not every
-        # sync_every (getattr: some drivers build the client through __new__).
-        every = self._sync_every // getattr(self, "_num_fragments", 1)
         payload = {
-            "step": every * self._exchange_count,
+            # The inner steps trained when the exchange ended (0: the first
+            # pull). A driver without inner steps (HeLoCoRLClient) counts
+            # exchanges.
+            "step": getattr(self, "_inner_steps", self._exchange_count),
             "comm/exchange": self._exchange_count,
             "comm/seconds": round(seconds, 4),
             "comm/bytes_up": bytes_up,

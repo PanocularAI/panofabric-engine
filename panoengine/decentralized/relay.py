@@ -404,20 +404,45 @@ _IN_USE_S = 300.0
 
 def _ram_room() -> int:
     """Bytes a RAM-backed spool may take: the least of the tmpfs's free space,
-    the host's available memory, and this cgroup's memory headroom (tmpfs
-    pages count against the cgroup limit). 0 when there is no /dev/shm."""
+    the host's available memory, and the headroom under every memory limit on
+    this process's cgroup (tmpfs pages count against them). 0 when there is no
+    /dev/shm or those limits can't be read, so the spool goes to disk."""
     try:
         room = [shutil.disk_usage(_RAM_SPOOL).free]
         with open("/proc/meminfo") as f:
             room += [int(line.split()[1]) * 1024 for line in f
                      if line.startswith("MemAvailable:")]
-        limit = Path("/sys/fs/cgroup/memory.max")
-        if limit.exists() and (cap := limit.read_text().strip()) != "max":
-            used = Path("/sys/fs/cgroup/memory.current").read_text()
-            room.append(int(cap) - int(used))
+        room += _cgroup_headroom()
     except (OSError, ValueError):
         return 0
     return min(room)
+
+
+def _cgroup_headroom(proc_cgroup: Path = Path("/proc/self/cgroup"),
+                     root: Path = Path("/sys/fs/cgroup")) -> list[int]:
+    """The headroom under each memory limit on this process's cgroup and the ones
+    above it (none without a limit), from cgroup v2 or v1's memory controller. A
+    Slurm job sees the host's tree, where its limit sits deep below the root.
+    Raises ValueError when the process has no memory cgroup to read."""
+    for line in proc_cgroup.read_text().splitlines():
+        _, controllers, path = line.split(":", 2)
+        if controllers == "":
+            base, cap_file, used_file = root, "memory.max", "memory.current"
+        elif "memory" in controllers.split(","):  # listed before v2's line on a hybrid
+            base, cap_file, used_file = (
+                root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes")
+        else:
+            continue
+        own = Path(path.lstrip("/"))
+        if not (base / own).is_dir():
+            # A container without a cgroup namespace of its own: its cgroup is the root.
+            own = Path(".")
+        room = []
+        for d in (base / p for p in (own, *own.parents)):
+            if (d / cap_file).exists() and (cap := (d / cap_file).read_text().strip()) != "max":
+                room.append(int(cap) - int((d / used_file).read_text()))
+        return room
+    raise ValueError("no memory cgroup for this process")
 
 
 def _sweep_dead_spools(base: Path) -> None:

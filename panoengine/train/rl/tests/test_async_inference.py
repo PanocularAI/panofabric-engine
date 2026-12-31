@@ -315,6 +315,39 @@ def test_relay_spools_in_ram_only_when_it_fits(tmp_path, monkeypatch):
     assert not list(ram.glob("pf-relay-*/1"))  # v1 evicted from RAM
 
 
+@pytest.mark.parametrize(
+    ("cgroup", "files", "room"),
+    [
+        # A Slurm job under cgroup v2 sees the host's tree: its limit sits deep in it.
+        ("0::/slurm/job_7/step_0\n",
+         {"slurm/job_7/memory.max": "1000", "slurm/job_7/memory.current": "300",
+          "slurm/job_7/step_0/memory.max": "max"}, [700]),
+        # v1's memory controller, listed before a hybrid host's v2 line.
+        ("4:memory:/slurm/job_7\n0::/user.slice\n",
+         {"memory/slurm/job_7/memory.limit_in_bytes": "1000",
+          "memory/slurm/job_7/memory.usage_in_bytes": "100"}, [900]),
+        # A container without a cgroup namespace of its own: its cgroup is the root.
+        ("0::/docker/abc\n", {"memory.max": "500", "memory.current": "200"}, [300]),
+        ("0::/user.slice\n", {"user.slice/memory.max": "max"}, []),
+    ],
+)
+def test_relay_ram_room_reads_the_limits_on_its_own_cgroup(tmp_path, cgroup, files, room):
+    (tmp_path / "cgroup").write_text(cgroup)
+    for rel, text in files.items():
+        (tmp_path / "fs" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "fs" / rel).write_text(text)
+    assert relay_mod._cgroup_headroom(tmp_path / "cgroup", tmp_path / "fs") == room
+
+
+def test_relay_spools_on_disk_when_its_memory_limits_cannot_be_read(tmp_path, monkeypatch):
+    (tmp_path / "cgroup").write_text("3:cpu,cpuacct:/job_7\n")  # no memory controller
+    real = relay_mod._cgroup_headroom
+    with pytest.raises(ValueError, match="no memory cgroup"):
+        real(tmp_path / "cgroup", tmp_path)
+    monkeypatch.setattr(relay_mod, "_cgroup_headroom", lambda: real(tmp_path / "cgroup", tmp_path))
+    assert relay_mod._ram_room() == 0
+
+
 def _site_sd():
     return {f"w{i}": torch.full((64,), float(i)) for i in range(4)}
 

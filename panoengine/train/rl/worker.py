@@ -58,6 +58,7 @@ from torchtitan.tools.utils import get_visible_devices_env_var
 
 from panoengine.decentralized.relay import RelayClient
 from panoengine.decentralized.rollout_queue import RolloutQueuePushClient
+from panoengine.train.rl.effort import follow_max_tokens
 from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.train import (
     _ensure_cuda_toolchain,
@@ -184,6 +185,7 @@ class AsyncInferenceWorker(Configurable):
         self._version = 0
         self.generator_router = None
         self._meshes = []
+        follow_max_tokens(config.rollouter, config.generator.sampling.max_tokens)
         self._rollouter = config.rollouter.build(
             max_rollouts_in_flight=config.groups_per_round * config.group_size
         )

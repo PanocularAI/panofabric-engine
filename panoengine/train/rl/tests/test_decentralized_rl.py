@@ -717,6 +717,63 @@ def test_train_counts_the_rollouts_without_a_reward_of_each_window(caplog):
     assert first.endswith("| 3 without a reward") and "without" not in second
 
 
+class _EffortLoopHost(_LoopHost):
+    """_LoopHost whose windows train for real, on stubbed trainer calls, on one group a
+    step whose rollouts carry per-level effort metrics."""
+
+    _run_window = RLControllerMixin._run_window
+
+    async def _collect_and_build(self, step):
+        from torchtitan.rl.observability import metrics as m
+        from torchtitan.rl.rollout.types import Rollout, RolloutGroup, RolloutStatus
+
+        def rollout(*metrics):
+            turn = SimpleNamespace(metrics=[m.Metric(k, m.Mean(v)) for k, v in metrics])
+            return Rollout(
+                group_id=step, rollout_id=0, turns=[turn], status=RolloutStatus.COMPLETED,
+                reward=1.0,
+            )
+
+        rollouts = [
+            rollout(("effort/low/length", 100), ("effort/low/accuracy", 1)),
+            rollout(("effort/low/length", 300 + step), ("effort/low/accuracy", 0)),
+            rollout(("effort/high/length", 2000), ("generator/queue_time_ms", 5)),
+        ]
+        packed = SimpleNamespace(min_policy_versions=[0])
+        return packed, [RolloutGroup(group_id=step, rollouts=rollouts)]
+
+    async def _apply_training_batch(self, packed):
+        return SimpleNamespace(policy_version=self._policy_version + 1), 0.1
+
+    async def _refresh_generators(self, version):
+        pass
+
+    def _aggregate_validation(self, metrics):
+        return {
+            "validation_reward/_mean": 0.25,
+            "validation_effort/low/length/mean": 90.0,
+            "validation_response_length/mean": 500.0,
+        }
+
+
+def test_train_reports_each_window_s_metrics_per_effort_level(caplog):
+    host = _EffortLoopHost(num_outer_steps=2, sync_every=2)
+    with caplog.at_level(logging.INFO):
+        asyncio.run(host.train())
+    windows = [json.loads(r.getMessage().removeprefix("PFMETRICS "))
+               for r in caplog.records if r.getMessage().startswith("PFMETRICS ")]
+    first, second = windows
+    # Steps 1 and 2: low lengths 100, 301, 100, 302; steps 3 and 4: 100, 303, 100, 304.
+    assert first["effort/low/length/mean"] == pytest.approx(200.75)
+    assert first["effort/low/accuracy/mean"] == pytest.approx(0.5)
+    assert first["effort/high/length/mean"] == 2000
+    assert second["effort/low/length/mean"] == pytest.approx(201.75)  # its own steps only
+    assert not any(key.startswith("generator/") for key in first)
+    # The window's validation pass, per level, too; none of its other numbers.
+    assert first["validation_effort/low/length/mean"] == 90.0
+    assert "validation_response_length/mean" not in first
+
+
 def test_train_survives_transient_outer_sync_failures():
     """A dropped push must not end the run -- the hub still holds good weights
     and the next window boundary retries. Regression for run 947642665102,

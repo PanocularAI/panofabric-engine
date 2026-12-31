@@ -1,0 +1,353 @@
+# Copyright (c) Panocular AI.
+#
+# On-policy distillation: the student learns from a teacher model served behind an
+# OpenAI-compatible API, on the student's own answers.
+#
+# The student samples answers as in RL. The teacher, a bigger model served somewhere
+# else, then scores the student's own tokens: one /v1/completions call per turn
+# (the prompt and the answer as token ids, echo on, max_tokens 0, logprobs 0, as
+# vLLM's OpenAI server takes them) gives its log-probability of every sampled token.
+# Each answer token t then trains with the advantage
+#
+#     A_t = (log p_teacher(x_t) - log p_student(x_t)) + reward_weight * A_reward
+#
+# The first term is the per-token reverse KL to the teacher, with no discount over
+# later tokens, as in published on-policy distillation (Agarwal et al. 2024; Thinking
+# Machines, "On-Policy Distillation", 2025). The second is the task's own group-relative
+# reward advantage, off by default. The policy loss is the preset's own, unchanged.
+#
+#   Teacher               the run's settings (--teacher.url, --teacher.model, ...). The
+#                         key comes from $PANOFABRIC_TEACHER_API_KEY, never a flag, so
+#                         no command line or saved config shows it.
+#   TeacherClient         the calls: bounded time, a few tries, then TeacherError
+#   TeacherRubric         in the rollout workers: scores a group with the task's own
+#                         rubric while the teacher scores each rollout's tokens
+#   DistillSampleBuilder  in the training batch builder: puts the per-token term in
+#   use_teacher           load_config's switch: puts both in place when a URL is set
+#   check_teacher         ends the run when the teacher stays down
+#   teacher_metrics       a step's teacher numbers, for the PFMETRICS line
+#
+# The teacher must take token-id prompts and use the student's tokenizer (one model
+# family, e.g. Qwen3-1.7B teaching Qwen3-0.6B), and the student samples at temperature
+# 1 over the full vocabulary, the distribution the teacher's log-probabilities are in.
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+import numpy as np
+from torchtitan.rl.rollout.rubric import Rubric, RubricOutput
+from torchtitan.rl.rollout.types import Rollout, RolloutGroup
+from torchtitan.rl.trainer.training_sample_builder import (
+    TrainingSample,
+    TrainingSampleBuilder,
+)
+
+logger = logging.getLogger(__name__)
+
+#: The environment variable that holds the teacher's key (none: no Authorization).
+KEY_ENV = "PANOFABRIC_TEACHER_API_KEY"
+#: Entries of ``Rollout.logs``: the teacher's log-probability of each answer token, one
+#: list per turn; why the teacher did not score the rollout; and its call's cost.
+TEACHER_LOGPROBS = "teacher_logprobs"
+TEACHER_FAILURE = "teacher_failure"
+TEACHER_CALL = "teacher_call"
+
+# One try may take this long in all, so a teacher that trickles bytes cannot hold a
+# rollout. A busy teacher scoring a long answer still has room.
+_TRY_S = 120.0
+_TRIES = 3
+_BACKOFF_S = 2.0
+# Answers that retrying cannot change: a malformed request, an unknown model or route.
+_REFUSED = frozenset({400, 404, 422})
+# So many rollouts in a row, over so many seconds, without a teacher score end the run.
+_MAX_UNSCORED = 10
+_MAX_UNSCORED_S = 600.0
+
+
+@dataclass(kw_only=True, slots=True)
+class Teacher:
+    """The model the student learns from (module comment)."""
+
+    url: str = ""
+    """Base URL of the teacher's OpenAI-compatible API, up to and including /v1.
+    Empty: no teacher, plain RL."""
+    model: str = ""
+    """The model name the teacher serves."""
+    reward_weight: float = 0.0
+    """How much of the task's reward advantage each token gets on top of its reverse
+    KL to the teacher. 0: distillation alone (the reward is still logged)."""
+
+
+class TeacherError(RuntimeError):
+    """The teacher did not score a turn; the message says why, in plain words."""
+
+
+class TeacherClient:
+    """Asks the teacher for its log-probability of each answer token.
+
+    Each try is bounded in time; a try that fails for a reason a retry can change
+    (no answer, a timeout, a 5xx, a refused key that may not have reached the
+    endpoint yet) is retried after a pause, and after the last one TeacherError says
+    what happened. ``transport`` and ``sleep`` are for tests."""
+
+    def __init__(
+        self,
+        teacher: Teacher,
+        *,
+        key: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        sleep=asyncio.sleep,
+    ) -> None:
+        self._url = teacher.url.rstrip("/")
+        self._model = teacher.model
+        self._key = os.environ.get(KEY_ENV) if key is None else key
+        self._transport = transport
+        self._sleep = sleep
+        self._client: httpx.AsyncClient | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        # Made on first use, on the event loop that uses it.
+        if self._client is None:
+            headers = {"Authorization": f"Bearer {self._key}"} if self._key else {}
+            self._client = httpx.AsyncClient(
+                base_url=self._url,
+                headers=headers,
+                timeout=httpx.Timeout(_TRY_S, connect=10.0),
+                transport=self._transport,
+            )
+        return self._client
+
+    async def logprobs(self, prompt: list[int], answer: list[int]) -> tuple[np.ndarray, int]:
+        """The teacher's log-probability of each token of ``answer`` after ``prompt``,
+        and the tokens it read. Raises TeacherError."""
+        body = {
+            "model": self._model,
+            "prompt": [*prompt, *answer],
+            "max_tokens": 0,
+            "echo": True,
+            "logprobs": 0,
+        }
+        problem = ""
+        for attempt in range(_TRIES):
+            if attempt:
+                await self._sleep(_BACKOFF_S * 2 ** (attempt - 1))
+            try:
+                async with asyncio.timeout(_TRY_S):
+                    response = await self._http().post("/completions", json=body)
+            except (httpx.HTTPError, TimeoutError) as e:
+                problem = f"no answer ({type(e).__name__}: {e})" if str(e) else type(e).__name__
+                continue
+            if response.status_code == 200:
+                return _answer_logprobs(response, len(prompt), len(answer))
+            problem = f"HTTP {response.status_code}: {response.text[:300]}"
+            if response.status_code in _REFUSED:
+                raise TeacherError(f"the teacher at {self._url} refused the request, {problem}")
+        raise TeacherError(f"the teacher at {self._url} did not answer in {_TRIES} tries: {problem}")
+
+
+def _answer_logprobs(response: httpx.Response, prompt: int, answer: int) -> tuple[np.ndarray, int]:
+    try:
+        data = response.json()
+        echoed = data["choices"][0]["logprobs"]["token_logprobs"]
+        read = int(data.get("usage", {}).get("prompt_tokens", prompt + answer))
+    except (ValueError, KeyError, IndexError, TypeError) as e:
+        raise TeacherError(
+            f"the teacher's answer has no token log-probabilities ({e!r}): it must be an "
+            "OpenAI-compatible completions API that echoes the prompt with logprobs"
+        ) from None
+    scores = echoed[prompt : prompt + answer]
+    if len(echoed) < prompt + answer or any(s is None for s in scores):
+        raise TeacherError(
+            f"the teacher gave {len(echoed)} log-probabilities for {prompt + answer} tokens: "
+            "it must take token-id prompts and use the student's tokenizer"
+        )
+    return np.asarray(scores, dtype=np.float32), read
+
+
+def turn_tokens(rollout: Rollout) -> list[tuple[list[int], list[int]]]:
+    """Each turn's whole prompt and its answer, as token ids (a turn stores its prompt
+    as a change to the previous turn's prompt and answer)."""
+    turns, before = [], np.empty(0, dtype=np.int64)
+    for turn in rollout.turns:
+        if turn.prompt_delta_images:
+            raise TeacherError("distillation takes text prompts only, and this one has images")
+        prompt = np.concatenate([before[: turn.prompt_prefix_len], turn.prompt_delta_token_ids])
+        turns.append((prompt.tolist(), turn.completion_token_ids.tolist()))
+        before = np.concatenate([prompt, turn.completion_token_ids])
+    return turns
+
+
+class TeacherRubric(Rubric):
+    """The task's rubric, with the teacher scoring every token of each training
+    rollout at the same time. Validation rollouts get the task's reward alone.
+
+    The scores go in ``rollout.logs`` (TEACHER_LOGPROBS, and TEACHER_CALL for the
+    call's time and tokens), for DistillSampleBuilder. A rollout the teacher did not
+    score gets TEACHER_FAILURE, keeps its reward, and trains on it alone."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(Rubric.Config):
+        rubric: Rubric.Config
+        """The task's own rubric."""
+        teacher: Teacher = field(default_factory=Teacher)
+
+    def __init__(self, config: Config) -> None:
+        # Not super().__init__, which builds reward functions: the task's rubric has them.
+        self._rubric = config.rubric.build()
+        self._client = TeacherClient(config.teacher)
+
+    async def score_group(self, rollouts: list[Rollout], env_input: object) -> list[RubricOutput]:
+        if not rollouts or rollouts[0].group_id < 0:  # validation groups have negative ids
+            return await self._rubric.score_group(rollouts, env_input)
+        outputs, _ = await asyncio.gather(
+            self._rubric.score_group(rollouts, env_input),
+            asyncio.gather(*(self._teacher_scores(rollout) for rollout in rollouts)),
+        )
+        return outputs
+
+    async def _teacher_scores(self, rollout: Rollout) -> None:
+        start, tokens, scores = time.monotonic(), 0, []
+        try:
+            for prompt, answer in turn_tokens(rollout):
+                turn_scores, read = await self._client.logprobs(prompt, answer)
+                scores.append(turn_scores.tolist())  # lists: the rollout recorder writes JSON
+                tokens += read
+        except TeacherError as e:
+            rollout.logs[TEACHER_FAILURE] = str(e)
+            logger.warning(
+                "no teacher score for rollout group=%d/rollout=%d: %s",
+                rollout.group_id, rollout.rollout_id, e,
+            )
+            return
+        rollout.logs[TEACHER_LOGPROBS] = scores
+        rollout.logs[TEACHER_CALL] = {"seconds": time.monotonic() - start, "tokens": tokens}
+
+
+class DistillSampleBuilder(TrainingSampleBuilder):
+    """Training samples whose answer tokens carry the reverse KL to the teacher
+    (module comment): ``reward_weight`` times the reward advantage, plus the teacher's
+    log-probability of the token minus the student's. A group whose rewards all match
+    still trains, on the teacher's signal."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(TrainingSampleBuilder.Config):
+        drop_zero_std_reward_groups: bool = False
+        reward_weight: float = 0.0
+
+    def __init__(self, config: Config) -> None:
+        super().__init__(config)
+        self._reward_weight = config.reward_weight
+
+    def rollout_to_training_samples(self, rollout: Rollout) -> list[TrainingSample]:
+        samples = super().rollout_to_training_samples(rollout)
+        for sample in samples:
+            sample.advantage *= self._reward_weight
+        scores = rollout.logs.get(TEACHER_LOGPROBS)
+        if scores is None:
+            return samples
+        # Each turn's answer is in one sample, in turn order: the samples' answer
+        # tokens, in order, are the turns' answers one after another.
+        teacher = np.concatenate([np.asarray(s, dtype=np.float32) for s in scores])
+        start = 0
+        for sample in samples:
+            mask = sample.loss_mask
+            student = sample.logprobs[mask]
+            end = start + len(student)
+            # A token without a finite generator logprob is dropped by the loss: no term.
+            kl = np.where(np.isfinite(student), teacher[start:end] - student, 0.0)
+            sample.advantage[mask] += kl.astype(np.float32)
+            start = end
+        if start != len(teacher):
+            raise ValueError(
+                f"rollout {rollout.group_id}/rollout={rollout.rollout_id} has {len(teacher)} "
+                f"teacher scores for {start} answer tokens"
+            )
+        return samples
+
+
+def use_teacher(config: Any) -> None:
+    """Distill from ``config.teacher`` when it names a URL: score training rollouts with
+    it where this process scores rollouts, and put the per-token term into the training
+    batches where it trains. Call it after contain_rewards, so the task's own rewards
+    keep their reward process. Raises ValueError for settings that cannot distill."""
+    teacher: Teacher | None = getattr(config, "teacher", None)
+    if teacher is None or not teacher.url:
+        return
+    if not teacher.model:
+        raise ValueError("--teacher.url needs --teacher.model, the model the teacher serves")
+    sampling = config.generator.sampling
+    if sampling.temperature != 1.0 or sampling.filters_vocab:
+        raise ValueError(
+            "the teacher's log-probabilities are over the whole vocabulary at temperature "
+            "1, so the student must sample the same way: set "
+            "--generator.sampling.temperature=1.0 and --generator.sampling.top_p=1.0, "
+            "without top_k"
+        )
+    if getattr(config, "num_generators", 1) > 0 and config.rollouter is not None:
+        worker = config.rollouter.worker
+        worker.rubric = TeacherRubric.Config(rubric=worker.rubric, teacher=teacher)
+    loop = getattr(config, "async_loop", None)
+    if loop is not None:  # a trainer: it packs the training batches
+        loop.training_batch_builder.training_sample_builder = DistillSampleBuilder.Config(
+            reward_weight=teacher.reward_weight
+        )
+
+
+def check_teacher(
+    group: RolloutGroup, unscored: tuple[int, int, float], now: float
+) -> tuple[int, int, float]:
+    """Count the training rollouts in a row that the teacher did not score, as
+    (rollouts, groups, since when), and end the run (TeacherError) when it scored none
+    of the last ones for minutes: a teacher that stays down trains nothing. Two groups
+    at least, so one prompt the teacher refuses (too long for it) is not enough."""
+    tried = [r for r in group.rollouts if TEACHER_LOGPROBS in r.logs or TEACHER_FAILURE in r.logs]
+    failures = [r.logs[TEACHER_FAILURE] for r in tried if TEACHER_FAILURE in r.logs]
+    if not tried:
+        return unscored  # validation, a failed generation, or no teacher
+    if len(failures) < len(tried):
+        return (0, 0, 0.0)
+    rollouts, groups, since = unscored
+    rollouts, groups, since = rollouts + len(failures), groups + 1, since or now
+    if groups > 1 and rollouts >= _MAX_UNSCORED and now - since >= _MAX_UNSCORED_S:
+        raise TeacherError(
+            f"the teacher scored none of the last {rollouts} rollouts, over "
+            f"{(now - since) / 60:.0f} minutes. The last error: {failures[-1]}. Check that "
+            "the teacher is serving and that the run may call it"
+        )
+    return rollouts, groups, since
+
+
+def teacher_metrics(groups: list[RolloutGroup]) -> dict[str, float]:
+    """One step's teacher numbers, for the PFMETRICS line (none without a teacher):
+
+    teacher_kl         the student's mean reverse KL to the teacher per answer token
+                       (its log-probability minus the teacher's); falls as it learns
+    teacher_s          mean seconds the teacher took per rollout
+    teacher_tokens     tokens the teacher read (prompts and answers)
+    teacher_unscored   rollouts the teacher did not score
+    """
+    calls, gaps, unscored = [], [], 0
+    for rollout in (r for g in groups for r in g.rollouts):
+        unscored += TEACHER_FAILURE in rollout.logs
+        scores = rollout.logs.get(TEACHER_LOGPROBS)
+        if scores is None:
+            continue
+        calls.append(rollout.logs[TEACHER_CALL])
+        for turn, teacher in zip(rollout.turns, scores, strict=True):
+            gap = turn.completion_logprobs - np.asarray(teacher, dtype=np.float32)
+            gaps.append(gap[np.isfinite(gap)])
+    if not calls and not unscored:
+        return {}
+    out = {"teacher_unscored": float(unscored)}
+    if calls:
+        out["teacher_kl"] = float(np.concatenate(gaps).mean()) if gaps else float("nan")
+        out["teacher_s"] = sum(c["seconds"] for c in calls) / len(calls)
+        out["teacher_tokens"] = float(sum(c["tokens"] for c in calls))
+    return out

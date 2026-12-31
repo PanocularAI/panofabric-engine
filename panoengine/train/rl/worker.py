@@ -59,6 +59,7 @@ from torchtitan.tools.utils import get_visible_devices_env_var
 from panoengine.decentralized.relay import RelayClient
 from panoengine.decentralized.rollout_queue import RolloutQueuePushClient
 from panoengine.train.rl.reward_process import RewardLimits
+from panoengine.train.rl.teacher import Teacher
 from panoengine.train.rl.train import (
     _ensure_cuda_toolchain,
     load_config,
@@ -153,6 +154,8 @@ class AsyncInferenceWorker(Configurable):
         dump_folder: str = "outputs/rl_worker"
         rewards: RewardLimits = field(default_factory=RewardLimits)
         """Time and memory limits, and the environment, of the run's own reward code."""
+        teacher: Teacher = field(default_factory=Teacher)
+        """A model to distill from, which scores this worker's rollouts (teacher.py)."""
 
         def __post_init__(self):
             if self.group_size < 1:

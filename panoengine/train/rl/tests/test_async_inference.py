@@ -858,7 +858,7 @@ def make_worker(
     )
     w._version = 0
     w._pace_speed = w._pace_seconds = 0.0
-    w._paced = 0
+    w._pace_in_flight = w._paced = 0
     w._relay_client = _FakeRelayClient(results)
     w._rollout_queue_client = _FakeRolloutQueueClient()
     w.generator_router = SimpleNamespace(
@@ -904,29 +904,52 @@ def test_worker_free_runs_without_a_newer_checkpoint(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("work_split, last_load", [("speed", 2), ("even", 4)])
-def test_worker_keeps_the_share_the_queue_gives_it(monkeypatch, work_split, last_load):
+@pytest.mark.parametrize(
+    "work_split, share, last_load", [("speed", 2, 2), ("even", 2, 4), ("speed", 10**6, 8)]
+)
+def test_worker_keeps_the_share_the_queue_gives_it(monkeypatch, work_split, share, last_load):
     """A worker reports its pace once a round of its groups has finished, and from
     then on keeps as many groups in flight as the queue answers (which keeps a
-    worker set to "even" at its own groups_per_round)."""
+    worker set to "even" at its own groups_per_round), but never more than twice
+    its own. A new number of groups in flight is measured afresh before the worker
+    reports its pace again."""
     w, _, _ = make_worker(
         monkeypatch, [(1, {"w": torch.zeros(1)})], num_rounds=6, groups_per_round=4,
         work_split=work_split,
     )
     w._rollouter = _TimedRollouter()
-    w._rollout_queue_client = _SharingQueueClient(share=2)
+    w._rollout_queue_client = _SharingQueueClient(share=share)
 
     asyncio.run(w.run())
 
     paces = w._rollout_queue_client.paces
-    assert len(paces) == 24  # 6 rounds of 4 groups, each sent whole
+    # 6 rounds of 4 groups, each sent whole; the last finished groups go out together.
+    assert len(paces) >= 24
     assert paces[:3] == [None] * 3
+    measured = [p for p in paces if p is not None]
     assert all(
         (p.groups, p.split) == (4, work_split) and p.speed > 0 and p.seconds > 0
-        for p in paces[3:]
+        for p in measured
     )
+    assert measured[0] == paces[3] and measured[0].in_flight == 4
+    assert {p.in_flight for p in measured[1:]} == {last_load}
     assert w._rollouter.load_at_start[:4] == [1, 2, 3, 4]
     assert max(w._rollouter.load_at_start[-8:]) == last_load
+
+
+def test_worker_seeds_its_pace_with_the_first_rounds_mean(monkeypatch):
+    w, _, _ = make_worker(monkeypatch, [], groups_per_round=4)
+    turn = SimpleNamespace(completion_token_ids=[0] * 3)
+    group = SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn])])
+
+    paces = [w._measure(group, 4, seconds) for seconds in (1.0, 2.0, 3.0, 6.0, 8.0)]
+
+    assert paces[:3] == [None] * 3
+    assert paces[3].seconds == 3.0  # the first round's mean
+    assert paces[4].seconds == pytest.approx(3.0 + 0.2 * (8.0 - 3.0))
+    # A new number of groups in flight starts a new measurement.
+    assert w._measure(group, 2, 10.0) is None
+    assert w._measure(group, 2, 20.0).seconds == 15.0
 
 
 def _group(num_tokens=4, reward=0.5):

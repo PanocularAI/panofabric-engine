@@ -24,9 +24,12 @@
 #
 # The one thing it decides: how the pool's groups in flight are split between
 # the workers (split_groups). Each push may carry the worker's pace (its own
-# groups_per_round, the tokens it generates per second, and how long a group
-# takes); the answer says how many groups that worker should keep in flight, in
-# proportion to its speed, so a slow GPU's groups finish with a fast one's.
+# groups_per_round, the groups it ran while it measured, how long a group takes
+# and the tokens it generates per second); the answer says how many groups that
+# worker should keep in flight. One group at a time moves from the worker whose
+# groups take longest to the quickest, so a slow GPU's groups finish with a fast
+# one's. The pace is self-reported and the queue has no auth, as for the rest of
+# the rollout traffic: it bounds each value, nothing more (see Pace).
 #
 # Run as:
 #   python -m panoengine.decentralized.rollout_queue \
@@ -54,20 +57,31 @@ VERSION_HEADER = "X-Rollout-Version"
 #: A worker's pace, on a push (optional: see Pace), and the queue's answer to it: the
 #: groups that worker should keep in flight.
 GROUPS_HEADER = "X-Rollout-Groups"
+IN_FLIGHT_HEADER = "X-Rollout-In-Flight"
 SPEED_HEADER = "X-Rollout-Tokens-Per-S"
 SECONDS_HEADER = "X-Rollout-Seconds"
 SPLIT_HEADER = "X-Rollout-Split"
 SHARE_HEADER = "X-Rollout-Share"
 
-#: The pool's groups are split by speed once the fastest worker is this many times as
-#: fast as the slowest. Closer than that they finish together already, and the noise
-#: in a measured speed must not move work around.
+#: A group moves once the slowest worker's groups take this many times as long as the
+#: quickest's. Closer than that they finish together already, and the noise in a
+#: measured time must not move work around.
 _UNEVEN = 1.25
 
-#: A worker that has not pushed for this many of its own group times, and at least
-#: _GONE_MIN_S, has left the pool: its groups leave the split with it.
-_GONE_GROUP_TIMES = 4
-_GONE_MIN_S = 60.0
+#: A worker keeps at most this many times its own groups_per_round in flight, whatever
+#: the queue answers.
+SHARE_CAP = 2
+
+#: Ceilings on a reported pace. A value past one is a bug or a lie, and is cut to it.
+_MAX_GROUPS = 1024
+_MAX_SPEED = 1e9
+_MAX_SECONDS = 3600.0
+
+#: A worker that has not pushed for this many times the longest it went between two
+#: pushes, as the queue's own clock saw it, and at least _GONE_MIN_S, has left the pool:
+#: its groups leave the split with it. Long enough for a slow worker's first gap.
+_GONE_GAPS = 4
+_GONE_MIN_S = 300.0
 
 #: The one body format the queue takes and a trainer reads. Change the number with
 #: any change panoengine.train.rl.rollout_format's older readers can't read.
@@ -76,65 +90,75 @@ ROLLOUT_FORMAT = "panoengine-rollouts/1"
 
 @dataclass(frozen=True)
 class Pace:
-    """How fast a worker generates, as it reports with each batch."""
+    """How fast a worker generates, as it reports with each batch. Self-reported: the
+    queue only cuts each value to its ceiling, so a worker that lies within them can
+    still push every other worker down to one group."""
 
     groups: int
     """Its own groups_per_round: what it adds to the pool's total."""
     speed: float
-    """Tokens it generates per second, smoothed: per token, so that long and short
-    groups count alike."""
+    """Tokens it generates per second, smoothed: for the stats only."""
     seconds: float
-    """Seconds a group takes from its start to its end, smoothed."""
+    """Seconds a group takes from its start to its end, smoothed: what the split
+    steers on."""
+    in_flight: int
+    """The groups it kept in flight while it measured ``seconds``."""
     split: Literal["speed", "even"] = "speed"
     """Its work_split: "even" keeps it at its own groups, out of the split."""
 
 
-def split_groups(paces: dict[int, Pace]) -> dict[int, int]:
-    """Each worker's groups in flight: the pool's total, the sum of the workers' own
-    groups_per_round, split in proportion to their speeds. With work in proportion to
-    speed, every worker takes about as long per group, so groups started together
-    finish together -- where a group's time grows with the groups its worker runs. A
-    worker slow even with one group in flight gets one, and its groups still take
-    longer: only a shorter length budget would fix that, and that changes what is
-    learned. Whole groups (all samples of a prompt come from one worker), at
-    least one each. Every worker keeps its own number while the fastest is less than
-    _UNEVEN times as fast as the slowest, and a worker set to "even" always does."""
-    shares = {w: p.groups for w, p in paces.items()}
-    speeds = {w: p.speed for w, p in paces.items() if p.split == "speed"}
-    if not speeds or max(speeds.values()) < _UNEVEN * min(speeds.values()):
-        return shares
-    total = sum(shares[w] for w in speeds)
-    exact = {w: total * s / sum(speeds.values()) for w, s in speeds.items()}
-    shares |= {w: max(1, math.floor(x)) for w, x in exact.items()}
-    # Round to the total: one group at a time to whoever is furthest under (or over,
-    # among those above one) its exact share.
-    while (left := total - sum(shares[w] for w in exact)) != 0:
-        if left > 0:
-            w = max(exact, key=lambda w: exact[w] - shares[w])
-        else:
-            w = min((w for w in exact if shares[w] > 1), key=lambda w: exact[w] - shares[w])
-        shares[w] += 1 if left > 0 else -1
-    return shares
+def split_groups(paces: dict[int, Pace], shares: dict[int, int]) -> dict[int, int]:
+    """Each worker's groups in flight: the queue's last split, ``shares``, moved by one
+    group at most. The pool's total is the sum of the workers' own groups_per_round. A
+    worker that joins starts at its own number, and one set to "even" always keeps
+    it; when one leaves or changes its number, every worker goes back to its own.
+
+    Once every worker has measured its current share (Pace.in_flight), one whole group
+    moves from the worker whose groups take longest to the one whose groups are
+    quickest, while the first takes _UNEVEN times as long or more; closer than that the
+    split stays. A group takes longer the more groups its worker runs, so this settles
+    where groups finish together. Tokens per second would not: a worker given fewer
+    groups measures slower and would lose even more. A worker slow even with one group
+    in flight keeps one, and its groups still take longer: only a shorter length
+    budget would fix that, and that changes what is learned. At most SHARE_CAP times a
+    worker's own number."""
+    new = {w: shares.get(w, p.groups) if p.split == "speed" else p.groups
+           for w, p in paces.items()}
+    if sum(new.values()) != sum(p.groups for p in paces.values()):
+        new = {w: p.groups for w, p in paces.items()}
+    steered = [w for w, p in paces.items() if p.split == "speed"]
+    if any(paces[w].in_flight != new[w] for w in steered):
+        return new
+    givers = [w for w in steered if new[w] > 1]
+    takers = [w for w in steered if new[w] < SHARE_CAP * paces[w].groups]
+    if givers and takers:
+        slow = max(givers, key=lambda w: paces[w].seconds)
+        fast = min(takers, key=lambda w: paces[w].seconds)
+        if paces[slow].seconds >= _UNEVEN * paces[fast].seconds:
+            new[slow] -= 1
+            new[fast] += 1
+    return new
 
 
 def _read_pace(headers) -> Pace | None:
-    """The pace a push reports, or None: an older worker, or one still measuring."""
+    """The pace a push reports, each value cut to its ceiling, or None: an older
+    worker, one still measuring, or a value that is not a positive finite number."""
     try:
-        pace = Pace(
-            int(headers[GROUPS_HEADER]),
-            float(headers[SPEED_HEADER]),
-            float(headers[SECONDS_HEADER]),
-            headers.get(SPLIT_HEADER, "speed"),
-        )
+        groups, in_flight = int(headers[GROUPS_HEADER]), int(headers[IN_FLIGHT_HEADER])
+        speed, seconds = float(headers[SPEED_HEADER]), float(headers[SECONDS_HEADER])
+        split = headers.get(SPLIT_HEADER, "speed")
     except (KeyError, ValueError):
         return None
-    sane = (
-        pace.groups >= 1
-        and 0 < pace.speed < math.inf
-        and 0 < pace.seconds < math.inf
-        and pace.split in ("speed", "even")
-    )
-    return pace if sane else None
+    if (
+        min(groups, in_flight) < 1
+        or not 0 < speed < math.inf
+        or not 0 < seconds < math.inf
+        or split not in ("speed", "even")
+    ):
+        return None
+    groups = min(groups, _MAX_GROUPS)
+    return Pace(groups, min(speed, _MAX_SPEED), min(seconds, _MAX_SECONDS),
+                min(in_flight, SHARE_CAP * groups), split)
 
 
 class RolloutQueueServer:
@@ -167,8 +191,10 @@ class RolloutQueueServer:
         self.num_received = 0
         self.num_rejected = 0
         self.num_popped = 0
-        # worker id -> (its latest pace, when it last pushed: time.monotonic).
-        self._paces: dict[int, tuple[Pace, float]] = {}
+        # worker id -> (its latest pace, when it last pushed, the longest it went
+        # between two pushes), by time.monotonic; and the split the queue answers.
+        self._paces: dict[int, tuple[Pace, float, float]] = {}
+        self._shares: dict[int, int] = {}
 
     def qsize(self) -> int:
         return self.queue.qsize()
@@ -202,10 +228,12 @@ class RolloutQueueServer:
             if not self.queue.full():
                 self.queue.put_nowait((worker_id, version, refusal))
             return web.Response(status=415, text=refusal)
-        # Before the full check: a worker waiting on a full queue is still in the pool.
-        pace = _read_pace(request.headers)
-        if pace is not None:
-            self._paces[worker_id] = (pace, time.monotonic())
+        # Before the full check: a worker waiting on a full queue is still in the pool,
+        # and so is one whose push carries no pace (it is measuring a new share).
+        now, pace = time.monotonic(), _read_pace(request.headers)
+        if pace is not None or worker_id in self._paces:
+            last, seen, gap = self._paces.get(worker_id, (pace, now, 0.0))
+            self._paces[worker_id] = (pace or last, now, max(gap, now - seen))
         try:
             self.queue.put_nowait((worker_id, version, payload))
         except asyncio.QueueFull:
@@ -218,14 +246,18 @@ class RolloutQueueServer:
 
     def shares(self) -> dict[int, int]:
         """The groups each worker that reports its pace should keep in flight
-        (split_groups), after forgetting the workers that left."""
+        (split_groups), after forgetting the workers that left. Safe to call at any
+        time: a group moves only once every worker has measured its current share."""
         now = time.monotonic()
         self._paces = {
-            w: (pace, seen)
-            for w, (pace, seen) in self._paces.items()
-            if now - seen <= max(_GONE_MIN_S, _GONE_GROUP_TIMES * pace.seconds)
+            w: (pace, seen, gap)
+            for w, (pace, seen, gap) in self._paces.items()
+            if now - seen <= max(_GONE_MIN_S, _GONE_GAPS * gap)
         }
-        return split_groups({w: pace for w, (pace, _) in self._paces.items()})
+        self._shares = split_groups(
+            {w: pace for w, (pace, _, _) in self._paces.items()}, self._shares
+        )
+        return self._shares
 
     def stats(self) -> dict:
         """Depth and lifetime counters. ``rejected`` rising while ``qsize`` sits
@@ -246,7 +278,7 @@ class RolloutQueueServer:
                     "seconds": round(pace.seconds, 3),
                     "tokens_per_s": round(pace.speed, 1),
                 }
-                for w, (pace, _) in self._paces.items()
+                for w, (pace, _, _) in self._paces.items()
             },
         }
 
@@ -293,7 +325,7 @@ class RolloutQueuePushClient:
         self._full_retry_s = full_retry_s
         self.share: int | None = None
         """The groups the queue last asked this worker to keep in flight, in answer to
-        its pace; None until it does (no pace sent, or an older queue)."""
+        its pace; None until it does (no pace sent yet, or an older queue)."""
 
     async def send(
         self, worker_id: int, version: int, groups: list, pace: Pace | None = None
@@ -311,6 +343,7 @@ class RolloutQueuePushClient:
         if pace is not None:
             headers |= {
                 GROUPS_HEADER: str(pace.groups),
+                IN_FLIGHT_HEADER: str(pace.in_flight),
                 SPEED_HEADER: f"{pace.speed:.3f}",
                 SECONDS_HEADER: f"{pace.seconds:.3f}",
                 SPLIT_HEADER: pace.split,
@@ -330,7 +363,8 @@ class RolloutQueuePushClient:
                         break
                     await asyncio.sleep(self._full_retry_s)
                 if status == 204:
-                    self.share = int(share) if share is not None else None
+                    if share is not None:  # a push without a pace gets no answer
+                        self.share = int(share)
                     return True
                 if status == 415:
                     raise WireFormatError(reason)

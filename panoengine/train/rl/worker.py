@@ -58,7 +58,11 @@ from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.tools.utils import get_visible_devices_env_var
 
 from panoengine.decentralized.relay import RelayClient
-from panoengine.decentralized.rollout_queue import Pace, RolloutQueuePushClient
+from panoengine.decentralized.rollout_queue import (
+    SHARE_CAP,
+    Pace,
+    RolloutQueuePushClient,
+)
 from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.train import (
     _ensure_cuda_toolchain,
@@ -156,10 +160,12 @@ class AsyncInferenceWorker(Configurable):
         trainer never waits on them. 1.0 = no slowdown."""
         work_split: Literal["speed", "even"] = "speed"
         """How the pool's groups in flight are split between its workers. "speed":
-        in proportion to each worker's measured speed, so a slow GPU's groups finish
+        by each worker's measured seconds per group, so a slow GPU's groups finish
         with a fast one's instead of arriving later and staler. The rollout queue
-        sets the split once the fastest worker is a quarter faster than the slowest;
-        the pool's total stays the sum of the workers' groups_per_round. "even":
+        moves one group at a time from the worker whose groups take longest to the
+        quickest, while the first takes a quarter longer or more; the pool's total
+        stays the sum of the workers' groups_per_round, and no worker takes more
+        than twice its own. "even":
         this worker keeps groups_per_round in flight (it still reports its pace,
         so the trainer's metrics show how far apart the workers finish)."""
         dump_folder: str = "outputs/rl_worker"
@@ -195,9 +201,10 @@ class AsyncInferenceWorker(Configurable):
         )
         self._version = 0
         # This worker's pace (rollout_queue.Pace): tokens per second and seconds per
-        # group, smoothed, and how many groups it has measured.
+        # group, smoothed, at _pace_in_flight groups in flight, and how many groups it
+        # has measured at that number.
         self._pace_speed = self._pace_seconds = 0.0
-        self._paced = 0
+        self._pace_in_flight = self._paced = 0
         self.generator_router = None
         self._meshes = []
         self._rollouter = config.rollouter.build(
@@ -333,21 +340,25 @@ class AsyncInferenceWorker(Configurable):
 
     def _measure(self, group, in_flight: int, seconds: float) -> Pace | None:
         """Fold one finished group, which took ``seconds`` with ``in_flight``
-        groups running, into this worker's smoothed pace. Returns the pace to
-        send the queue with the group, or None until a round of groups has
-        finished (till then the worker keeps its own groups_per_round, the
-        pool's mean)."""
+        groups kept in flight, into this worker's smoothed pace at that number.
+        A new number starts a new measurement, seeded with the mean of its first
+        round (that many groups). Returns the pace to send the queue with the
+        group, or None until that round has finished: the queue moves no group
+        until every worker has measured its share."""
+        if in_flight != self._pace_in_flight:
+            self._pace_in_flight, self._paced = in_flight, 0
         tokens = sum(len(t.completion_token_ids) for r in group.rollouts for t in r.turns)
-        weight = _PACE_SMOOTHING if self._paced else 1.0
+        weight = 1 / (self._paced + 1) if self._paced < in_flight else _PACE_SMOOTHING
         self._pace_speed += weight * (in_flight * tokens / seconds - self._pace_speed)
         self._pace_seconds += weight * (seconds - self._pace_seconds)
         self._paced += 1
-        if self._paced < self.config.groups_per_round:
+        if self._paced < in_flight:
             return None
         return Pace(
             self.config.groups_per_round,
             self._pace_speed,
             self._pace_seconds,
+            in_flight,
             self.config.work_split,
         )
 
@@ -371,7 +382,8 @@ class AsyncInferenceWorker(Configurable):
         config.num_rounds rounds (0 = run until cancelled).
 
         How many groups it keeps in flight is the rollout queue's answer to its
-        pace (work_split): groups_per_round until the queue says otherwise.
+        pace (work_split): groups_per_round until the queue says otherwise, and
+        never more than SHARE_CAP times that.
 
         The mean reward of the rollouts generated here is the benchmark's
         learning-curve signal: the trainer logs it per window as it consumes
@@ -403,7 +415,8 @@ class AsyncInferenceWorker(Configurable):
                     # No weights loaded yet -- nothing to generate from.
                     await asyncio.sleep(self.config.poll_interval_s)
                     continue
-                share = self._rollout_queue_client.share or self.config.groups_per_round
+                own = self.config.groups_per_round
+                share = max(1, min(self._rollout_queue_client.share or own, SHARE_CAP * own))
                 if share != target:
                     target = share
                     logger.info(
@@ -425,9 +438,11 @@ class AsyncInferenceWorker(Configurable):
                 )
                 for task in done:
                     group, version, seconds = task.result()
+                    # A group started under an older share says nothing about this one.
+                    load = loads.pop(task)
+                    pace = self._measure(group, load, seconds) if load == target else None
                     accepted = await self._rollout_queue_client.send(
-                        self.config.worker_id, version, [group],
-                        self._measure(group, loads.pop(task), seconds),
+                        self.config.worker_id, version, [group], pace
                     )
                     if not accepted:
                         logger.warning(

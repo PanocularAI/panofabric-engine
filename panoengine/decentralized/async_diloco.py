@@ -3351,11 +3351,39 @@ class AsyncDiLoCo:
 
     def _boundary_fragment_replica(self) -> None:
         """One fragment boundary in replica mode. Phase 1 joins and adopts
-        the previous fragment's exchange (every branch keys off broadcast
-        words — per-rank decisions would diverge and deadlock the next
-        collective). Phase 2 gathers this fragment's pseudo-gradient with
-        collectives on the MAIN thread, then only the lead's HTTP roundtrip
-        runs in the background."""
+        the previous fragment's exchange. Phase 2 gathers this fragment's
+        pseudo-gradient with collectives on the MAIN thread, then only the
+        lead's HTTP roundtrip runs in the background."""
+        if not self._join_replica_fragment():
+            return  # the resync path takes over at the next boundary
+
+        fragment = self._frag_idx
+        self._frag_idx = (fragment + 1) % self._num_fragments
+        a, b = self._frag_bounds[fragment]
+        grad_chunks: List[torch.Tensor] = []
+        with torch.no_grad():
+            for name in self._param_names[a:b]:
+                # Collective for sharded params — every rank participates in
+                # the same order, only the lead consumes the value.
+                full = _full_value(self._params_by_name[name])
+                if self._is_lead:
+                    grad_chunks.append(
+                        (self._global_params[name] - full.detach().cpu())
+                        .reshape(-1)
+                        .float()
+                    )
+                del full
+        if self._is_lead:
+            self._launch_push(
+                fragment, self._window_speed(), torch.cat(grad_chunks)
+            )
+
+    def _join_replica_fragment(self) -> bool:
+        """Replica-mode :meth:`_join_and_adopt_inflight`: the lead joins the
+        outstanding fragment exchange and every rank adopts its result (every
+        branch keys off broadcast words — per-rank decisions would diverge and
+        deadlock the next collective). Returns False when the exchange failed
+        or was rejected (whole-model resync)."""
         out, new_steps, frag_prev = self._OUT_NONE, 0, 0
         revision = 0
         flat_params: Optional[torch.Tensor] = None
@@ -3397,29 +3425,7 @@ class AsyncDiLoCo:
             self._adopt_replica_fragment(
                 frag_prev, flat_params, revision, new_steps
             )
-        elif out == self._OUT_FAIL:
-            return  # the resync path takes over at the next boundary
-
-        fragment = self._frag_idx
-        self._frag_idx = (fragment + 1) % self._num_fragments
-        a, b = self._frag_bounds[fragment]
-        grad_chunks: List[torch.Tensor] = []
-        with torch.no_grad():
-            for name in self._param_names[a:b]:
-                # Collective for sharded params — every rank participates in
-                # the same order, only the lead consumes the value.
-                full = _full_value(self._params_by_name[name])
-                if self._is_lead:
-                    grad_chunks.append(
-                        (self._global_params[name] - full.detach().cpu())
-                        .reshape(-1)
-                        .float()
-                    )
-                del full
-        if self._is_lead:
-            self._launch_push(
-                fragment, self._window_speed(), torch.cat(grad_chunks)
-            )
+        return out != self._OUT_FAIL
 
     def _adopt_replica_fragment(
         self,

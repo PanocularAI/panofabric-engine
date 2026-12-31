@@ -96,12 +96,58 @@ Set them as flags (`--rewards.timeout_s=30`) or in your preset (`cfg.rewards.tim
   metrics and `trace.drop`. Other changes, and objects shared with your agent
   loop through a module, stay on their side.
 - **What is not contained.** Your agent loop, tools, environments and datasets run in the
-  run's own processes. So do Verifiers rewards that take the episode's `runtime` when that
-  is Docker or another sandbox (the log says so once). Rewards run as the same user: they
+  run's own processes (the commands your tools run go into boxes, below). So do Verifiers
+  rewards that take the episode's `runtime` when that is a box, Docker or another sandbox
+  (the log says so once); the commands they run stay in the box. Rewards run as the same user: they
   can use the network and read that user's files, so keep credentials files off the machine
   if a reward runs code the model wrote. `sudo`, and a sandbox that mounts file systems
   (bubblewrap), need `rewards.in_process`. If the rollout worker itself is killed, programs
   that a reward had started can go on running.
+
+## How the commands of an episode run
+
+When a tool runs a command the model asked for, run it through the episode's runtime: give
+`run_agent` a `runtime` parameter, then `result = await runtime.run(["sh", "-c", command],
+{})`. The result has `exit_code`, `stdout` and `stderr`. Each such command runs in a box of
+its own, made with Linux user namespaces (no root, no Docker):
+
+- **Files.** It sees the file system read only. It can write to the episode's work folder,
+  where it starts and which the episode's commands share, and to its own `/tmp`. The home
+  folder, `/run` and `/var/tmp` are empty.
+- **Processes and devices.** It has a `/proc` of its own, so it can't see the run's other
+  processes, and a `/dev` with only `null`, `zero`, `full`, `random` and `urandom`: no GPU.
+- **Environment.** It gets the run's ordinary variables, such as `PATH`, as rewards do; no
+  secrets.
+- **Network.** None. It can reach the hosts in `sandbox.allow` through a proxy, with
+  programs that use `HTTP_PROXY` and `HTTPS_PROXY`: curl, pip, uv, git, and Python's
+  urllib, requests and httpx. Others reach nothing.
+- **Limits.** The box stops a command, and every process it started, after 10 minutes, at
+  8 GB of memory for all of them, or at 1024 processes. Then the command exits with 137 and
+  `stderr` says why; the episode goes on. One process may use 10 minutes of CPU time. The
+  runtime keeps 16 MB of a command's output. When a command ends, what it left running ends
+  with it.
+
+The box does not protect against a bug in the Linux kernel, nor stop a command from reading
+other folders (datasets, checkpoints: read only) or filling the disk from the work folder.
+A command started another way, for example with `subprocess`, gets no box. In a container
+that hides parts of `/proc`, as Docker does by default, the box keeps the machine's `/proc`:
+commands see the run's processes there, but not their environment or memory.
+
+Your agent loop runs in the rollout worker, on an event loop of its own that the worker's
+episodes share. An episode fails after 30 minutes unless its task sets `timeout.agent`.
+Code that holds the loop for a minute without awaiting (`time.sleep`, a busy loop, a request
+without a timeout) fails the episodes on it, and the next ones run on a new loop.
+
+| Setting | Default | |
+|---|---|---|
+| `sandbox.allow` | none | Hosts commands may reach, e.g. `pypi.org,*.pythonhosted.org`. |
+| `sandbox.mode` | `box` | `none` runs commands without a box, as the run's user: they can read its files and secrets, write where it can, reach any host and outlive their episode. |
+
+Set them in the spec's `overrides` (`sandbox.allow: "pypi.org,*.pythonhosted.org"`) or in
+your preset (`cfg.sandbox.allow = ["pypi.org"]`). A run checks at start that its machine can
+make a box. Where it can't (some clusters turn unprivileged user namespaces off; Ubuntu 23.10
+and newer restrict them), the run fails and says what the machine's admin must allow, unless
+it sets `sandbox.mode: none`.
 
 ## Strategies
 

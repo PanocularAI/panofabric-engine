@@ -15,7 +15,7 @@
 #
 #   command_line(command, ...)   what runs ``command`` in a box
 #   environment(env, ...)        the environment to start it with
-#   probe()                      makes one box; says what the admin must allow when it can't
+#   probe(hide)                  makes one box; says what the admin must allow when it can't
 #
 # The box's first processes run this module, so it imports the standard library only.
 
@@ -138,8 +138,9 @@ def hidden(*more: str) -> list[str]:
     return [home, "/run", "/var/tmp", *more]
 
 
-def probe() -> bool:
-    """Make one box. Returns whether it has a /proc of its own: a container that hides
+def probe(hide: list[str]) -> bool:
+    """Make one box, with the folders ``hide`` empty. Returns whether it has a /proc of
+    its own: a container that hides
     parts of its /proc (as Docker does by default) only lets it keep the machine's, where
     it sees the job's processes, but not their environment or memory. Raises BoxError,
     saying what the machine's admin must allow, when no box can be made here."""
@@ -151,7 +152,7 @@ def probe() -> bool:
         work.mkdir()
         tmp.mkdir()
         command = command_line(
-            ["cat", "/proc/1/comm"], workdir=str(work), tmp=str(tmp), hide=hidden(), proxy=None
+            ["cat", "/proc/1/comm"], workdir=str(work), tmp=str(tmp), hide=hide, proxy=None
         )
         try:
             done = subprocess.run(
@@ -253,7 +254,8 @@ def _mounts(libc: ctypes.CDLL, spec: dict, kept: dict) -> None:
     _mount(libc, None, "/", None, _MS_REC | _MS_PRIVATE)
     hidden = [path for path in spec["hide"] if path != "/" and os.path.isdir(path)]
     for path in hidden:
-        _mount(libc, "tmpfs", path, "tmpfs", _MS_NOSUID | _MS_NODEV, "size=1m,mode=755")
+        if os.path.isdir(path):  # else in a folder hidden already
+            _mount(libc, "tmpfs", path, "tmpfs", _MS_NOSUID | _MS_NODEV, "size=1m,mode=755")
     _mount(libc, "tmpfs", "/dev", "tmpfs", _MS_NOSUID | _MS_NOEXEC, "size=1m,mode=755")
     for name in _DEVICES:
         if f"/dev/{name}" in kept:

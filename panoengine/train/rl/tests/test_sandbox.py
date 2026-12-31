@@ -26,7 +26,7 @@ from panoengine.train.rl import box, sandbox  # noqa: E402
 
 
 try:
-    _OWN_PROC, _NO_BOX = box.probe(), None
+    _OWN_PROC, _NO_BOX = box.probe(sandbox._hidden()), None
 except box.BoxError as error:
     _OWN_PROC, _NO_BOX = False, str(error)
 needs_box = pytest.mark.skipif(_NO_BOX is not None, reason=f"no box here: {_NO_BOX}")
@@ -40,7 +40,9 @@ def home(tmp_path, monkeypatch):
     (home / ".ssh" / "id_test").write_text("PRIVATE KEY\n")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PF_TEST_JOB_TOKEN", "hunter2")
-    monkeypatch.setattr(sandbox, "_ROOT", tmp_path / "runtimes")
+    # The work folders are in a cache in the home folder, both hidden, as on a node.
+    monkeypatch.setattr(sandbox, "CACHE_DIR", home / ".cache" / "verifiers")
+    monkeypatch.setattr(sandbox, "_ROOT", sandbox.CACHE_DIR / "runtimes" / "sandbox")
     return home
 
 
@@ -96,8 +98,9 @@ def test_writes_stay_in_the_work_folder(home, tmp_path):
         f"touch {escape}; touch $HOME/x; touch /x; echo here > ./inside; echo tmp > /tmp/t; "
         "cat /tmp/t"
     ))
+    # $HOME/x went to the box's /tmp here, as this test's home is in /tmp; not home.
     assert not escape.exists() and not (home / "x").exists()
-    assert result.stderr.count("cannot touch") == 3
+    assert result.stderr.count("cannot touch") >= 2
     assert "cannot touch '/x': Read-only file system" in result.stderr
     assert result.stdout == "tmp\n"
 
@@ -250,7 +253,7 @@ def _config(**settings):
 
 
 def test_an_agent_run_gets_boxes_with_its_allow_list(monkeypatch):
-    monkeypatch.setattr(box, "probe", lambda: True)
+    monkeypatch.setattr(box, "probe", lambda hide: True)
     config = _config(allow=["pypi.org"])
     sandbox.box_commands(config)
     runtime = config.rollouter.worker.environment.agent.runtime
@@ -261,7 +264,7 @@ def test_an_agent_run_gets_boxes_with_its_allow_list(monkeypatch):
 
 
 def test_a_run_that_opts_out_keeps_plain_processes(monkeypatch):
-    def probe():
+    def probe(hide):
         raise AssertionError("no probe for a run without boxes")
 
     monkeypatch.setattr(box, "probe", probe)
@@ -271,7 +274,7 @@ def test_a_run_that_opts_out_keeps_plain_processes(monkeypatch):
 
 
 def test_a_run_that_wants_boxes_fails_at_start_where_none_can_be_made(monkeypatch):
-    def probe():
+    def probe(hide):
         raise box.BoxError(box._cannot("unshare: Operation not permitted"))
 
     monkeypatch.setattr(box, "probe", probe)

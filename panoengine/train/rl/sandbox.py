@@ -10,8 +10,10 @@ import asyncio
 import contextlib
 import functools
 import logging
+import os
 import shutil
 import signal
+import socket
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -67,8 +69,14 @@ class SandboxBackend(RuntimeBackend):
         self.workdir = root / "work"
         self.info.id = str(self.workdir)
         if self.config.allow:
+            sock = socket.socket(socket.AF_UNIX)
+            folder = os.open(root, os.O_PATH)
+            try:  # a socket's path has at most 107 bytes; this one stays short
+                sock.bind(f"/proc/self/fd/{folder}/proxy.sock")
+            finally:
+                os.close(folder)
             serve = functools.partial(_proxy, self.config.allow)
-            self._proxy = await asyncio.start_unix_server(serve, root / "proxy.sock")
+            self._proxy = await asyncio.start_unix_server(serve, sock=sock)
 
     async def exec(self, runtime: Runtime, argv: list[str], env: dict[str, str]) -> RuntimeProcess:
         return _Boxed(await self._spawn(runtime, argv, env))
@@ -88,8 +96,7 @@ class SandboxBackend(RuntimeBackend):
         root = self.workdir.parent
         proxy = str(root / "proxy.sock") if self._proxy is not None else None
         command = box.command_line(
-            argv, workdir=str(self.workdir), tmp=str(root / "tmp"),
-            hide=box.hidden(str(CACHE_DIR)), proxy=proxy,
+            argv, workdir=str(self.workdir), tmp=str(root / "tmp"), hide=_hidden(), proxy=proxy
         )
         return await asyncio.create_subprocess_exec(
             *command,
@@ -108,6 +115,12 @@ class SandboxBackend(RuntimeBackend):
     def cleanup(self) -> None:
         if self.workdir is not None:
             shutil.rmtree(self.workdir.parent, ignore_errors=True)
+
+
+def _hidden() -> list[str]:
+    """What a box shows empty: box.hidden, and the runtimes' cache with other episodes'
+    work folders in it."""
+    return box.hidden(str(CACHE_DIR))
 
 
 class _Boxed(SubprocessProcess):
@@ -201,7 +214,7 @@ def box_commands(config: Any) -> None:
             "outlive their episode"
         )
         return
-    if not box.probe():
+    if not box.probe(_hidden()):
         logger.warning(
             "this machine hides parts of /proc (as a container does by default), so the "
             "commands' boxes show the job's processes, but not their environment or memory"

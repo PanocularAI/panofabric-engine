@@ -237,6 +237,7 @@ def test_a_sparse_push_counts_the_bytes_it_sent(built, caplog):
     try:
         client = _client(server, sparse_push=0.5)
         client.pull()
+        caplog.clear()  # the pull's own row, kept where an earlier test left INFO on
         posts = []
         with caplog.at_level(logging.INFO, logger=async_diloco.__name__):
             with patch("urllib.request.urlopen", side_effect=_posted(urllib.request.urlopen, posts)):

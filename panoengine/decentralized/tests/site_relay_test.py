@@ -30,6 +30,7 @@ from panoengine.decentralized.tests.relay_patches_test import (
 )
 
 TOKEN = "t0ken"
+_AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
 async def _serve(app):
@@ -39,7 +40,7 @@ async def _serve(app):
 
 
 async def _hub():
-    relay = RelayServer()
+    relay = RelayServer(token=TOKEN)
     server, url = await _serve(relay.app())
     return relay, server, url
 
@@ -251,13 +252,14 @@ def test_a_site_relay_drops_a_version_published_again():
 
     async def scenario():
         hub, hub_server, hub_url = await _hub()
-        async with site_relay(hub_url, "site-a", "127.0.0.1"):
+        async with site_relay(hub_url, "site-a", "127.0.0.1", TOKEN):
             try:
                 await _publish_raw(hub, 1, _state(4))
-                await RelayClient([hub_url], site="site-a").fetch_latest()
+                await RelayClient([hub_url], site="site-a", token=TOKEN).fetch_latest()
                 again = _state(5)
                 await _publish_raw(hub, 1, again)
-                version, got = await RelayClient([hub_url], site="site-a").fetch_latest()
+                version, got = await RelayClient(
+                    [hub_url], site="site-a", token=TOKEN).fetch_latest()
                 assert version == 1 and all(torch.equal(got[k], again[k]) for k in again)
             finally:
                 await hub_server.close()
@@ -301,7 +303,7 @@ def test_a_relay_refuses_a_site_relay_address_that_is_not_a_url():
     async def scenario():
         hub, hub_server, hub_url = await _hub()
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(headers=_AUTH) as session:
                 for body in ({"site": "a", "url": "10.0.0.7:4100"}, {"site": "a"},
                              {"site": "", "url": "http://10.0.0.7:4100"}):
                     async with session.post(f"{hub_url}/site_relay", json=body) as resp:
@@ -418,6 +420,41 @@ def test_a_fetcher_with_more_connections_than_shards_keeps_a_slow_site_relay():
         finally:
             for s in (server, trickle_server, hub_server):
                 await s.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_site_relay_will_not_start_without_its_runs_token():
+    async def scenario():
+        with pytest.raises(ValueError, match="token"):
+            async with site_relay("http://127.0.0.1:9", "site-a", "127.0.0.1", ""):
+                pass
+
+    asyncio.run(scenario())
+
+
+def test_a_relay_takes_a_site_relay_address_only_with_the_runs_token():
+    async def scenario():
+        hub, hub_server, hub_url = await _hub()
+        tokenless = RelayServer()
+        tokenless_server, tokenless_url = await _serve(tokenless.app())
+        body = {"site": "a", "url": "http://10.0.0.7:4100"}
+        try:
+            async with aiohttp.ClientSession() as session:
+                for url, headers, status in (
+                    (hub_url, None, 401),
+                    (hub_url, {"Authorization": "Bearer nope"}, 401),
+                    (tokenless_url, _AUTH, 401),  # a relay without one takes none
+                    (hub_url, _AUTH, 204),
+                ):
+                    async with session.post(f"{url}/site_relay", json=body,
+                                            headers=headers) as resp:
+                        assert resp.status == status
+            assert hub.site_relay("a") == "http://10.0.0.7:4100"
+            assert tokenless.site_relay("a") is None
+        finally:
+            await tokenless_server.close()
+            await hub_server.close()
 
     asyncio.run(scenario())
 

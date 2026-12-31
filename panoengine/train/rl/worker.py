@@ -216,7 +216,7 @@ class AsyncInferenceWorker(Configurable):
                 await self._site_relay.enter_async_context(site_relay(
                     self._relay_client.relay_urls[0], cfg.site, cfg.site_relay_host,
                     os.environ.get(RELAY_TOKEN_ENV, "")))
-            except OSError:
+            except (OSError, ValueError):  # no free port, no token
                 # Its site fetches from the hub relay instead: slower, never fatal.
                 logger.exception("the site relay could not start")
         world_size = compute_generator_world_size(cfg.generator.parallelism)

@@ -485,10 +485,11 @@ class RelayServer:
     With ``upstream`` it is a site relay: it takes no publishes and holds what
     its fetchers asked for, each shard pulled from ``upstream`` once and streamed
     to every request for it while it lands (_Pull), checked against the
-    upstream's checksum before it is kept. ``token``: every request must carry
-    it as a bearer token.
+    upstream's checksum before it is kept.
 
-    Any relay also tells fetchers where their site's relay is (/site_relay).
+    Any relay also tells fetchers where their site's relay is (/site_relay), once
+    that relay registered with the run's ``token``. A site relay asks it of every
+    request; the hub relay only of a site relay registering.
 
     Not thread-safe by locking (aiohttp's default single-threaded event loop
     serializes handler bodies between awaits, which is enough here since
@@ -642,7 +643,8 @@ class RelayServer:
         # trusted (no TOPLOC-style admission check), so an unbounded body
         # size adds no new trust assumption.
         app = web.Application(
-            client_max_size=0, middlewares=[_check_token] if self.token else [])
+            client_max_size=0,
+            middlewares=[_check_token] if self.upstream is not None and self.token else [])
         app[_RELAY_KEY] = self
         sites = [web.post("/site_relay", _handle_register_site),
                  web.get("/site_relay", _handle_site_relay)]
@@ -975,18 +977,25 @@ async def _handle_get_shard(request: web.Request) -> web.Response:
     return web.FileResponse(path)
 
 
+def _carries(request: web.Request, token: str) -> bool:
+    """Whether ``request`` carries ``token`` as its bearer; never an empty one."""
+    given = request.headers.get("Authorization", "").encode()
+    return bool(token) and hmac.compare_digest(given, f"Bearer {token}".encode())
+
+
 @web.middleware
 async def _check_token(request: web.Request, handler) -> web.StreamResponse:
-    relay: RelayServer = request.app[_RELAY_KEY]
-    given = request.headers.get("Authorization", "").encode()
-    if not hmac.compare_digest(given, f"Bearer {relay.token}".encode()):
+    if not _carries(request, request.app[_RELAY_KEY].token):
         return web.Response(status=401, text="this relay takes requests from its run only")
     return await handler(request)
 
 
 async def _handle_register_site(request: web.Request) -> web.Response:
-    """A site relay says where it is (RelayServer.keep_registered)."""
+    """A site relay says where it is (RelayServer.keep_registered), with its run's
+    token: fetchers are sent where it says."""
     relay: RelayServer = request.app[_RELAY_KEY]
+    if not _carries(request, relay.token):
+        return web.Response(status=401, text="a site relay registers with its run's token")
     try:
         body = await request.json()
         site, url = str(body["site"]), str(body["url"])
@@ -1038,11 +1047,12 @@ async def _handle_mirror_shard(request: web.Request) -> web.StreamResponse:
 
 async def run_relay_server(
     host: str = "0.0.0.0", port: int = 8765, retain_last: int = 5,
-    spool_dir: str | None = None,
+    spool_dir: str | None = None, token: str = "",
 ):
     """Start a relay server; returns the ``web.AppRunner`` (caller keeps it
-    alive and calls ``.cleanup()`` to stop)."""
-    relay = RelayServer(retain_last=retain_last, spool_dir=spool_dir)
+    alive and calls ``.cleanup()`` to stop). ``token``: the one its run's site
+    relays register with; none takes no site relays."""
+    relay = RelayServer(retain_last=retain_last, spool_dir=spool_dir, token=token)
     runner = web.AppRunner(relay.app())
     await runner.setup()
     await web.TCPSite(runner, host, port).start()
@@ -1055,10 +1065,14 @@ async def run_relay_server(
 
 
 @contextlib.asynccontextmanager
-async def site_relay(upstream: str, site: str, host: str, token: str = ""):
+async def site_relay(upstream: str, site: str, host: str, token: str):
     """Run a relay for ``site`` that pulls from ``upstream`` while the context lasts,
     listening on every interface on a free port and registered with ``upstream``,
-    which tells the site's fetchers to reach it at ``host``. Yields its URL."""
+    which tells the site's fetchers to reach it at ``host``. Yields its URL. Raises
+    ValueError without the run's ``token``, which it asks of every request."""
+    if not token:
+        raise ValueError("a site relay listens where anyone on its network can reach it: "
+                         "it needs its run's token")
     relay = RelayServer(upstream=upstream, token=token)
     runner = web.AppRunner(relay.app())
     await runner.setup()
@@ -1842,7 +1856,8 @@ class BackgroundPublisher:
 async def _serve(host: str, port: int, retain_last: int,
                  spool_dir: str | None) -> None:
     runner = await run_relay_server(host=host, port=port, retain_last=retain_last,
-                                    spool_dir=spool_dir)
+                                    spool_dir=spool_dir,
+                                    token=os.environ.get(RELAY_TOKEN_ENV, ""))
     print(f"ASYNC_INFERENCE_RELAY_ADDR=http://{host}:{port}", flush=True)
     # A job cancel SIGTERMs us; die through the normal exit so the spool's
     # finalizers run (default SIGTERM skips them and leaked a 34 GB spool).

@@ -47,6 +47,44 @@ Streaming DiLoCo). Two rules:
 Fragments also cut the parameter server's peak memory, since it holds one fragment in flight
 rather than a whole model.
 
+### Many small fragments with HeLoCo
+
+With HeLoCo, an island splits the model into `num_fragments` (P) contiguous pieces of about
+equal size, in parameter order (so a piece is a group of layers). It sends one piece every
+`sync_steps / P` steps, in turn, and trains on while the exchange runs. The bytes per window
+stay the same; each send is P times smaller, so the stream on the link is steadier.
+
+An island takes a piece back `d` steps after it sent it. By default `d = sync_steps / P`,
+the next send. Set `PF_FRAGMENT_SYNC_DELAY=d` in the island's environment (or
+`fragment_sync_delay=d` on `AsyncDiLoCo`) to take it back sooner, from 1 to `sync_steps / P`.
+What the island trains on a piece while it is away is overwritten when it comes back (unless
+`fragment_update_alpha` blends it), so it keeps `d / sync_steps` less of its training: half at
+P=2 with the default `d`, an eighth at P=8. A smaller `d` keeps more, but gives the link less
+time.
+
+The link speed at which a sync never makes training wait, for a model of N values:
+
+    link = 8 * N * (up + 2) / P / (d * step time)   bits per second
+
+`up` is 2 bytes a value (bf16 pushes) or 1 (int8, `should_quantize`); the pull is bf16. At the
+default `d` this equals the run's mean rate. With P=1 every sync stops training, whatever the
+link. A whole-model sync pulls int8 differences instead, so P=1 moves fewer bytes than P≥2.
+
+Measured on CPU: two islands, HeLoCo, a 3.3M-value byte-level model, `sync_steps=48`, 1,200
+steps, bf16 wire; two seeds for P=2 and P=8. Peak is the most bytes in any one second.
+
+| P | Bytes per send | Bytes per island | Peak, one island | Peak, both | Held-out loss |
+|---|---|---|---|---|---|
+| 1 | 10.2 MB | 256 MB | 13.3 MB/s | 23.3 MB/s | 1.95 |
+| 2 | 6.65 MB | 332 MB | 6.71 MB/s | 13.4 MB/s | 2.09, 2.07 |
+| 8 | 1.66 MB | 332 MB | 3.95 MB/s | 7.90 MB/s | 1.94, 1.97 |
+| 8, `d=1` | 1.66 MB | 332 MB | 3.95 MB/s | 7.90 MB/s | 1.97 |
+
+Going from 2 to 8 pieces cut the peak by 41% at the same total. P=2 lost about 0.1 of held-out
+loss to P=8, as expected from it discarding half of each piece's training. A short CPU run
+over loopback says nothing about a slow link, GPU islands or long training, so this is not
+the convergence comparison a new default needs.
+
 ## When the parameter server restarts
 
 A push whose reply never arrives is sent again under the same push id, and the server applies
@@ -200,7 +238,7 @@ Useful knobs on the same config node:
 |---|---|
 | `--fault_tolerance.sync_steps` | Window length `H`: local steps between exchanges. Larger = less traffic, more drift. |
 | `--fault_tolerance.num_fragments` | How many pieces to stagger (see above). |
-| `--fault_tolerance.fragment_sync_delay` | Inner steps to wait before blocking on a fragment's sync (the "tau" of the Streaming DiLoCo paper). Improves overlap, costs quality. |
+| `--fault_tolerance.fragment_sync_delay` | Inner steps to wait before blocking on a fragment's sync (the "tau" of the Streaming DiLoCo paper). Improves overlap, costs quality. DiLoCo only: HeLoCo islands read `PF_FRAGMENT_SYNC_DELAY` (see above). |
 | `--fault_tolerance.fragment_update_alpha` | Mixes local and global parameters after a sync. 0.0 = take the global parameters, keeping replicas identical. |
 | `--fault_tolerance.rank0_synchronization_only` | Only rank 0 of a replica joins the exchange. Required for islands of differing size. |
 

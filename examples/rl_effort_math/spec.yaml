@@ -22,13 +22,14 @@ training:
 metrics:
   log_freq: 10          # steps per window: the validation and logging cadence
 # The levels and their token budgets (the preset's own are low 512, medium 2048,
-# high 8192), for training and for validation, and what an answer of twice its budget
-# loses (below 1). Leave these out to keep the preset's.
+# high 6144: keep each below the 8192-token responses), for training and for validation,
+# and what an answer of 8192 tokens loses (below 1). Validation asks each of its 30
+# problems at every level: 90 prompts. Leave these out to keep the preset's.
 overrides:
   rollouter.training_dataloader.dataset.levels: "low,medium,high"
-  rollouter.training_dataloader.dataset.budgets: "512,2048,8192"
+  rollouter.training_dataloader.dataset.budgets: "512,2048,6144"
   rollouter.validation_dataset.levels: "low,medium,high"
-  rollouter.validation_dataset.budgets: "512,2048,8192"
+  rollouter.validation_dataset.budgets: "512,2048,6144"
   rollouter.worker.rubric.length_penalty: 0.5
 fabric:
   islands:

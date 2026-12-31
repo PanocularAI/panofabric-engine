@@ -359,7 +359,7 @@ def patch_state_dict(
         patch.update(_decode_patch(data))
     try:
         weight_patch.apply(state, patch)
-    except ValueError as exc:
+    except (ValueError, IndexError) as exc:
         raise ShardIntegrityError(f"version {manifest.version}: {exc}") from exc
     if weight_patch.digest(state) != manifest.digest:
         raise ShardIntegrityError(
@@ -1187,7 +1187,10 @@ class RelayClient:
                 state_dict = reassemble_state_dict(shard_bytes, manifest, consume=True)
             else:
                 self._held = None  # held again once the patched weights check out
+                t0 = time.monotonic()
                 await asyncio.to_thread(patch_state_dict, state_dict, shard_bytes, manifest)
+                logger.info("applied and checked %s in %.1fs",
+                            _label(manifest), time.monotonic() - t0)
             # No digest: its publisher sends no patches, so holding it only costs memory.
             self._held = (manifest.version, state_dict) if manifest.digest else None
         return state_dict

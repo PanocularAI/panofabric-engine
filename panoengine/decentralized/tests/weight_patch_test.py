@@ -98,6 +98,12 @@ def test_a_patch_that_does_not_fit_is_refused(bad):
         weight_patch.apply({"a": torch.zeros(4)}, bad)
 
 
+def test_a_position_past_the_end_is_refused():
+    with pytest.raises(IndexError):
+        weight_patch.apply({"a": torch.zeros(4)},
+                           {"a": (torch.tensor([4], dtype=torch.int32), torch.zeros(1))})
+
+
 def test_digest_sees_one_flipped_bit_and_not_dict_order():
     state = {"a": torch.randn(100).to(torch.bfloat16), "b": torch.randn(3)}
     same = {"b": state["b"].clone(), "a": state["a"].clone()}

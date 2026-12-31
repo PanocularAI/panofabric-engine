@@ -61,20 +61,21 @@ def apply(state: dict[str, torch.Tensor], patch: Patch) -> None:
         t = state.get(name)
         if t is None or values.dtype != t.dtype or values.dim() != 1:
             raise ValueError(f"the patch for {name!r} does not fit the weights it patches")
-        flat = _bits(t)
+        # numpy, on one thread: torch's many short parallel ops took 2.0 s on a
+        # busy 48-core host for a Qwen3-0.6B patch, against 0.2 s this way.
+        flat = _bits(t).numpy()
         if where.dtype == torch.uint8:
-            if where.numel() != (flat.numel() + 7) // 8:
+            if where.numel() != (flat.size + 7) // 8:
                 raise ValueError(f"the patch's bitmap for {name!r} has the wrong length")
-            index = torch.from_numpy(
-                np.unpackbits(where.numpy(), count=flat.numel()).nonzero()[0])
+            index = np.unpackbits(where.numpy(), count=flat.size).nonzero()[0]
         elif where.dtype in (torch.int32, torch.int64) and where.dim() == 1:
-            index = where.long()
+            index = where.numpy()
         else:
             raise ValueError(f"the patch's positions for {name!r} are {where.dtype}")
-        if index.numel() != values.numel():
-            raise ValueError(f"the patch for {name!r} has {index.numel()} positions "
+        if index.size != values.numel():
+            raise ValueError(f"the patch for {name!r} has {index.size} positions "
                              f"and {values.numel()} values")
-        flat[index] = _bits(values)
+        flat[index] = _bits(values).numpy()
 
 
 def nbytes(patch: Patch) -> int:

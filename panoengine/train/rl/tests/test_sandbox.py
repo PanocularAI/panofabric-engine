@@ -271,6 +271,51 @@ def test_one_process_cannot_take_more_than_the_cap(home, monkeypatch):
 
 
 @needs_box
+def test_the_kernels_memory_for_sockets_is_bounded(home, monkeypatch):
+    """Buffers queued in socket pairs count against no process: one queued 4 GB."""
+    monkeypatch.setattr(box, "OPEN_FILES", 64)
+    queue = (
+        "import resource, socket\n"
+        "hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]\n"
+        "resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))\n"
+        "held, total = [], 0\n"
+        "try:\n"
+        "    while total < 2**30:\n"
+        "        a, b = socket.socketpair(); a.setblocking(False); held.append((a, b))\n"
+        "        try:\n"
+        "            while True: total += a.send(bytes(2**16))\n"
+        "        except BlockingIOError: pass\n"
+        "except OSError as error: print(error.strerror)\n"
+        "print(total >> 20)"
+    )
+    result, _ = asyncio.run(_run(f"python3 -c '{queue}'"))
+    said, queued_mb = result.stdout.splitlines()
+    assert said == "Too many open files" and int(queued_mb) < 64, result
+
+
+@needs_box
+def test_a_command_cannot_lower_its_oom_score(home):
+    """Else the kernel, short of memory, ends the trainer before the box."""
+    result, _ = asyncio.run(_run(
+        "echo 0 > /proc/self/oom_score_adj; cat /proc/self/oom_score_adj"
+    ))
+    assert result.stdout == "1000\n" and "Read-only file system" in result.stderr
+
+
+@needs_box
+def test_a_command_cannot_hold_memory_in_a_namespace_of_its_own(home):
+    """A tmpfs mounted in a user namespace of its own would count against no process."""
+    if shutil.which("unshare") is None:
+        pytest.skip("no unshare here")
+    result, _ = asyncio.run(_run(
+        "mkdir /tmp/x; unshare -Urm sh -c 'mount -t tmpfs none /tmp/x && echo f > /tmp/x/f "
+        "&& echo held'; unshare -Upmf --mount-proc sh -c 'echo 0 > /proc/self/oom_score_adj "
+        "&& echo lowered'"
+    ))
+    assert "held" not in result.stdout and "lowered" not in result.stdout, result
+
+
+@needs_box
 def test_a_command_that_spins_and_ignores_sigterm_is_stopped(home, monkeypatch):
     monkeypatch.setattr(box, "TIMEOUT_S", 2.0)
     start = time.monotonic()

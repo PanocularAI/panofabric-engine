@@ -8,13 +8,16 @@
 #     job's user (nobody for a root job), without privileges;
 #   - the file system read only, but for the episode's work folder and its own /tmp. The
 #     home folder, /run, /var/tmp and the runtimes' cache are empty folders in it;
-#   - a /proc of its own, and a /dev with only null, zero, full, random and urandom;
+#   - a /proc of its own, read only, and a /dev with only null, zero, full, random and
+#     urandom; no user namespaces of its own;
 #   - no network: only hosts on an allow list, through a proxy outside the box;
 #   - an environment from an allow list, set only once the box is made;
 #   - limits on wall time, CPU time, memory, processes and the free space of the work
 #     folder's drive. When one is broken, or the command ends, every process in the box is
 #     killed. Memory that no process's own pages show (memfd_create, SysV shared memory)
-#     can't be made in a box at all;
+#     can't be made in a box at all; what the kernel holds for its sockets and pipes is
+#     bounded by the files a process may open. Short of memory, the kernel ends the box's
+#     processes first;
 #   - its share of what the job's processes count against together: the processes its
 #     cgroup may start, and its user's file watches and namespaces.
 #
@@ -59,6 +62,9 @@ TIMEOUT_S = 600.0
 CPU_S = 600
 #: Memory all processes of one command may use together.
 MEMORY_GB = 8.0
+#: Files one process of a command may have open. The memory the kernel holds for its
+#: sockets and pipes counts against no process; this bounds it (about 0.5 GB).
+OPEN_FILES = 4096
 #: Processes and threads one command may have at a time, at most (see limits).
 PROCESSES = 1024
 #: Connections to the proxy one box may hold at once. Its init carries each with two
@@ -201,7 +207,8 @@ def limits(episodes: int) -> dict:
         processes = max(1, min(PROCESSES, left // parts - _OWN - 2 * CONNECTIONS))
     return {
         "timeout_s": TIMEOUT_S, "cpu_s": CPU_S, "memory_gb": MEMORY_GB,
-        "disk_free": [DISK_FREE_SHARE, DISK_FREE_GB], "processes": processes,
+        "open_files": OPEN_FILES, "disk_free": [DISK_FREE_SHARE, DISK_FREE_GB],
+        "processes": processes,
         "user": {name: most // parts for name, most in user.items()},
     }
 
@@ -350,6 +357,10 @@ def _main(spec: dict, command: list[str]) -> None:
     """The box's first process, outside its pid namespace: makes the namespaces, starts
     the box's init in them and ends as it does."""
     libc = ctypes.CDLL(None, use_errno=True)
+    # Should the machine run short of memory, the kernel ends the box's processes first.
+    # They inherit it, and can't lower it: their /proc is read only (_init).
+    with contextlib.suppress(OSError):
+        Path("/proc/self/oom_score_adj").write_text("1000")
     try:
         uid, gid = os.getuid(), os.getgid()
         # Root ignores the kernel's process limit and owns every root file, so a root
@@ -414,6 +425,9 @@ def _init(libc: ctypes.CDLL, spec: dict, command: list[str]):
         _mounts(libc, spec, kept)
         arch, memory, watches = _SYSCALLS[os.uname().machine]  # probe() checks the machine
         refused = memory if _lower(spec["limits"]["user"]) else memory + watches
+        # Its own /proc too (the machine's is read only already): no command can lower its
+        # OOM score there, or map users into a namespace of its own.
+        _read_only(libc, "/proc", 0, _MOUNT_ATTR_RDONLY, 0)
         with socket.socket() as sock:  # SIOCSIFFLAGS lo: IFF_UP | IFF_LOOPBACK | IFF_RUNNING
             fcntl.ioctl(sock, 0x8914, struct.pack("16sH", b"lo", 0x1 | 0x8 | 0x40))
         listener = socket.create_server(("127.0.0.1", PROXY_PORT)) if proxy is not None else None
@@ -469,9 +483,10 @@ def _mounts(libc: ctypes.CDLL, spec: dict, kept: dict) -> None:
 def _lower(user: dict[str, int]) -> bool:
     """Lower the limits of the box's user namespace (/proc/sys/user: file watches and
     namespaces) to ``user``: what the box holds of them counts against the job's user
-    too. Returns whether it could: not under the machine's /proc, which is read only."""
+    too. No user namespace at all: in one, a command could mount a /proc it may write to.
+    Returns whether it could: not under the machine's /proc, which is read only."""
     try:
-        for name, value in user.items():
+        for name, value in (user | {"max_user_namespaces": 0}).items():
             Path("/proc/sys/user", name).write_text(str(value))
     except OSError:
         return False
@@ -487,13 +502,11 @@ def _start(libc: ctypes.CDLL, command: list[str], spec: dict, arch: int,
         # A few more for the box's own processes: _broken stops the box at the limit.
         for kind, value in ((resource.RLIMIT_NPROC, limits["processes"] + _OWN),
                             (resource.RLIMIT_CPU, limits["cpu_s"]),
-                            (resource.RLIMIT_DATA, int(limits["memory_gb"] * 2**30))):
+                            (resource.RLIMIT_DATA, int(limits["memory_gb"] * 2**30)),
+                            (resource.RLIMIT_NOFILE, limits["open_files"])):
             hard = resource.getrlimit(kind)[1]
             if hard == resource.RLIM_INFINITY or value < hard:
                 resource.setrlimit(kind, (value, value))
-        # Should the machine run short of memory anyway, the kernel ends these first.
-        with contextlib.suppress(OSError):
-            Path("/proc/self/oom_score_adj").write_text("1000")
         if os.getuid() == 0:  # a root job's: as nobody, with no rights left
             os.setgroups([])
             os.setresgid(_INSIDE, _INSIDE, _INSIDE)

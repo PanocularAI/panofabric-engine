@@ -522,7 +522,7 @@ def _build(strategy: str, model: str, flavor: str, task: str | None, **kwargs):
     if task in _DAPO_MATH_TASKS:
         _apply_dapo_math(base, colocated=role == "colocated")
     if task == "dapo_math_effort":
-        apply_effort(base.rollouter)
+        apply_effort(base)
     if role == "worker":
         # A worker emits whole GRPO groups; a trainer expecting N siblings
         # cannot use groups of any other size.

@@ -49,7 +49,7 @@ from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.trainer.losses import GRPOLoss  # noqa: F401
 
 from panoengine.train.rl.actors import ServingExportTrainer
-from panoengine.train.rl.effort import EFFORT_METRICS
+from panoengine.train.rl.effort import EFFORT_METRICS, follow_max_tokens
 from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.rewards import REWARD_FAILURE
 
@@ -118,6 +118,7 @@ class RLTrainer(Controller):
 
     def __init__(self, config: "RLTrainer.Config"):
         apply_lr(config)
+        follow_max_tokens(config.rollouter, config.generator.sampling.max_tokens)
         super().__init__(config)
         # Whether the rollout producers run, and the previous step's weight
         # pull into the generators (None before the first step).

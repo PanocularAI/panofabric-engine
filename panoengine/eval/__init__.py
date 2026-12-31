@@ -18,7 +18,9 @@ The model calls go to ``--base-url`` only, with the key read from ``--api-key-en
 the taskset's own in-process harness, the local subprocess runtime and no Verifiers
 retries are pinned, and every request carries ``X-PanoFabric-Capture: off``. What the
 taskset's own code contacts is up to it; a Verifiers judge it configures keeps the
-endpoint configured for that judge.
+endpoint configured for that judge. The commands its tools run are plain processes of
+the container's user: they get no box, as an agent run's do (``panoengine.train.rl.box``),
+so the container is all that holds them.
 
 ``--out`` (default ``./eval-out``) holds:
 

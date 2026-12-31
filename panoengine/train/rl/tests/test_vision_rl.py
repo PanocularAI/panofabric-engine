@@ -139,3 +139,16 @@ def test_the_preset_rewards_an_answer_about_a_tiny_diagram(tmp_path):
     ]
     scores = asyncio.run(task.rubric.build().score_group(rollouts, sample))
     assert [s.reward for s in scores] == [1.0, 0.0]
+
+
+@pytest.mark.parametrize("size", [(640, 480), (1280, 720), (1280, 960), (1920, 1080), (4032, 3024)])
+def test_a_camera_photo_leaves_room_for_the_problem_and_the_answer(size):
+    """A large image is scaled down to at most 784 image tokens. Unscaled, a 1080p photo
+    took more than the whole 2048-token context, so no problem about it was ever asked."""
+    cfg = reg.rl_solo_geometry3k_qwen3_5_0_8b()
+    processor = cfg.vision_processor.build()
+    width, height = size
+    tokens = processor.num_placeholder_tokens(processor.grid_thw(height, width))
+    assert tokens <= 784
+    answer = cfg.generator.sampling.max_tokens
+    assert cfg.trainer.model.max_context_length - answer - tokens >= 200  # the problem

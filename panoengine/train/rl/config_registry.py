@@ -511,6 +511,10 @@ def _apply_dapo_math(cfg: RLTrainer.Config, *, colocated: bool) -> None:
 #: Geometry3K's responses: upstream's recipe budget. A diagram takes 64-700 image
 #: tokens (median 96) of the 2048-token context.
 _GEOMETRY3K_MAX_RESPONSE_TOKENS = 1024
+#: The largest image the preset feeds the model, in pixels (896 x 896): 784 image tokens,
+#: which leaves room for the problem and a 1024-token answer in the 2048-token context.
+#: A larger image is scaled down to it. Geometry3K's diagrams all fit as they are.
+_MAX_IMAGE_PIXELS = 802_816
 #: Where the dataset writes the diagrams it reads from the Hugging Face release, on each
 #: machine that renders prompts. The prompt carries the image's bytes from there on.
 _GEOMETRY3K_IMAGE_DIR = "./assets/datasets/geometry3k/images"
@@ -577,8 +581,17 @@ def _build(strategy: str, model: str, flavor: str, task: str | None, **kwargs):
         key = (kwargs["model"], kwargs["flavor"])
         kwargs.setdefault("hf_assets_path", _DEFAULT_HF_ASSETS_PATH.get(key))
         kwargs["flavor"] += "_mm"
+        # One processor for the renderer, the generator and the trainer: they must agree
+        # on every image's size.
+        resize = QWEN3_5_VISION_PROCESSOR_KWARGS["resize"]
         kwargs.setdefault(
-            "vision_processor", VisionProcessor.Config(**QWEN3_5_VISION_PROCESSOR_KWARGS)
+            "vision_processor",
+            VisionProcessor.Config(
+                **{
+                    **QWEN3_5_VISION_PROCESSOR_KWARGS,
+                    "resize": dataclasses.replace(resize, max_pixels=_MAX_IMAGE_PIXELS),
+                }
+            ),
         )
     if role != "colocated":
         kwargs.pop("num_generators", None)  # no local generators in this role

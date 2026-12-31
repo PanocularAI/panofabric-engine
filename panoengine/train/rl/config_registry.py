@@ -520,7 +520,8 @@ def _apply_geometry3k(cfg: RLTrainer.Config) -> None:
     """Overlay upstream's Geometry3K task (torchtitan_recipes/rl/geometry3k.py) onto a
     base_rl_config of a model with a vision tower, in place: a geometry diagram and its
     problem, the final answer graded by Math-Verify, and the renderer that reads images.
-    The vision processor comes with the model (``_build``): Config checks the two match.
+    The vision processor comes with the model (``_build``): the Config refuses a model
+    with a vision tower and no vision processor.
 
     Images stay inline once a prompt is rendered: the rollout worker reads each diagram
     from its own copy of the dataset and the prompt carries the file's bytes, through the

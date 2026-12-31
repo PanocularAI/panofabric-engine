@@ -9,9 +9,9 @@ A preference file is JSON Lines, one pair per line::
 ``{"role": ..., "content": "..."}``, that does not end with an assistant message.
 ``chosen`` and ``rejected`` are the two answers to it, as plain strings, and must
 differ. Other keys are ignored. ``--dataset_path`` names the file, or a folder
-whose ``*.jsonl`` files are read in name order. The whole file is read and checked
-when the dataloader is built, before the model is, and a bad line stops the run
-with its file and line number. A pair whose prompt and either answer do not fit
+whose ``*.jsonl`` files are read in name order (not those in its subfolders). The
+whole file is read and checked when the dataloader is built, before the starting
+weights load, and a bad line stops the run with its file and line number. A pair whose prompt and either answer do not fit
 ``seq_len`` tokens is left out, with one warning counting them; a file with no pair
 that fits stops the run.
 

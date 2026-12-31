@@ -87,6 +87,13 @@ def test_a_reexported_builtin_harness_is_not_taken(tmp_path, monkeypatch):
     assert config.rollouter.worker.environment.agent.harness.id == CHAT
 
 
+def test_a_name_verifiers_has_a_taskset_of_is_refused(tmp_path, monkeypatch):
+    """Verifiers would load its own openenv taskset, not the package installed by the run."""
+    _package(tmp_path, monkeypatch, "openenv")
+    with pytest.raises(ValueError, match="ships with Verifiers"):
+        use_environment(_config("openenv"))
+
+
 def test_no_environment_keeps_the_preset_s_task():
     config = _config()
     use_environment(config)

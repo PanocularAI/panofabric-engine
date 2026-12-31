@@ -39,7 +39,7 @@ def use_environment(config: Any) -> None:
     if not env.name:
         return
     # Lazy: only a run that names an environment needs Verifiers.
-    from verifiers.v1.utils.loaders import taskset_config_type
+    from verifiers.v1.utils.loaders import taskset_class, taskset_config_type
 
     from panoengine.train.rl.harness import verifiers_rollouter
 
@@ -49,6 +49,13 @@ def use_environment(config: Any) -> None:
         raise ValueError(f"--environment.args is not JSON: {e}") from None
     if not isinstance(args, dict):
         raise ValueError(f"--environment.args must be a JSON object, got {env.args!r}")
+    # Verifiers loads a taskset of its own by that name before any installed package.
+    if taskset_class(env.name).__module__.startswith("verifiers."):
+        raise ValueError(
+            f"--environment.name={env.name} is also the name of a taskset that ships with "
+            "Verifiers, which loads in place of the installed package: that package can't "
+            "be used by this name"
+        )
     taskset = taskset_config_type(env.name).model_validate({**args, "id": env.name})
     harness = _harness(env.name)
     if harness.id != env.name and config.rewards.in_process:

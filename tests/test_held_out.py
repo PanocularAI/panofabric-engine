@@ -106,12 +106,13 @@ def _validator(*, pp: bool, metric: str = "held_out_loss_global"):
     )
 
 
-@pytest.mark.parametrize("pp, steps", [(False, 16), (True, 4)])
+@pytest.mark.parametrize("pp, steps", [(False, 128), (True, 32)])
 def test_every_rank_reads_the_same_tokens_once(pp, steps):
-    """2^18 tokens over this rank's microbatches, the whole set on every rank, and a
-    shorter set read once rather than again."""
+    """2^18 tokens one sequence at a time, whatever the run's own microbatch: the whole
+    set on every rank, and a shorter set read once rather than again."""
     v = _validator(pp=pp)
-    assert (v.dp_world_size, v.dp_rank, v.config.steps) == (1, 0, steps)
+    assert (v.dp_world_size, v.dp_rank, v.num_tokens_per_microbatch) == (1, 0, 2048)
+    assert v.config.steps == steps
     assert v.dl_config.repeat is False
 
 

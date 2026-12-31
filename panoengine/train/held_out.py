@@ -3,8 +3,10 @@
 ``--held_out_every=<steps>`` turns it on (``panoengine.train.config`` builds the
 validator below from it). Each score is torchtitan's validator over the first
 ``HELD_OUT_TOKENS`` tokens of the held-out set, read whole on every rank of every
-island: the same tokens for every island and every run, whatever its batch or its
-parallel shape, so runs compare on one set.
+island, one sequence per microbatch: the same tokens for every island and every run,
+whatever its batch or its parallel shape (its sequence length aside), so runs compare
+on one set. A microbatch of the run's own size would leave out a different partial
+last batch, and fit a different number of batches in the budget.
 
 A run that synchronizes scores its GLOBAL model, under ``held_out_loss_global``. The
 global copy each semi-sync algorithm keeps beside the island's own weights (torchft
@@ -61,20 +63,20 @@ class HeldOutValidator(Validator):
         self,
         config: Config,
         *,
-        num_tokens_per_microbatch: int,
+        seq_len: int,
         metrics_processor: Any,
         parallelism: Any,
         parallelism_context: Any,
         **kwargs: Any,
     ):
         microbatches = parallelism.num_pp_microbatches if parallelism_context.pp_enabled else 1
-        kwargs.update(dp_world_size=1, dp_rank=0)  # every rank reads the whole set
+        # Every rank reads the whole set, one sequence per microbatch.
+        kwargs.update(dp_world_size=1, dp_rank=0, num_tokens_per_microbatch=seq_len)
         super().__init__(
             dataclasses.replace(
-                config,
-                steps=max(1, HELD_OUT_TOKENS // (num_tokens_per_microbatch * microbatches)),
+                config, steps=max(1, HELD_OUT_TOKENS // (seq_len * microbatches))
             ),
-            num_tokens_per_microbatch=num_tokens_per_microbatch,
+            seq_len=seq_len,
             metrics_processor=_HeldOutSink(metrics_processor, config.metric),
             parallelism=parallelism,
             parallelism_context=parallelism_context,

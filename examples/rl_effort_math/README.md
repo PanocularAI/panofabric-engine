@@ -133,6 +133,20 @@ with a partial-credit reward, `length_penalty` is the most length can cost an an
 
 ## What a short run shows, and what it does not
 
-A few dozen steps are enough to see the low level's answers get shorter than the high
-level's, since the penalty acts from the first step. They do not show whether accuracy at
-low effort holds up: that takes a full run, judged on the validation set.
+We ran Qwen3-0.6B for 40 steps (about 35 minutes on one GPU): 4 prompts a step with 16
+answers each, a learning rate of 3e-6, responses capped at 4096 tokens, and budgets of
+1024, 2048 and 3072 tokens. On the 30 validation problems, each asked at every level:
+
+| Level | Mean length before | after | Right before | after |
+|---|---|---|---|---|
+| low | 4095 | 3374 | 0 of 30 | 2 of 30 |
+| medium | 3868 | 3691 | 2 of 30 | 3 of 30 |
+| high | 3979 | 3566 | 2 of 30 | 4 of 30 |
+
+Every level got shorter: the share of answers cut off at 4096 tokens fell from 92% to
+64%. Low fell the most. But the levels did not pull apart. Medium ended longer than high,
+and on the training answers the three levels stayed within 50 tokens of each other.
+
+So a run this short shows the reward at work: answers get shorter and finish more often.
+It does not show the model keeping to the level it is asked for, or whether accuracy at
+low effort holds up. That takes a longer run, judged on the validation set.

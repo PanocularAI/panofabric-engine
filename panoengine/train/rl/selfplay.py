@@ -49,7 +49,8 @@ from torchtitan.rl.rollout.rubric import RewardFn, Rubric
 from torchtitan.rl.rollout.token_env import TokenEnv
 from torchtitan.rl.rollout.types import Rollout, RolloutGroup, RolloutStatus
 
-#: The start of every per-role metric's name. The window's metrics line carries them.
+#: The start of every per-role metric's name. The window's metrics line carries them
+#: (controller.WINDOW_METRICS).
 SELFPLAY_METRICS = "selfplay/"
 
 #: What the proposer writes about, one topic per group.

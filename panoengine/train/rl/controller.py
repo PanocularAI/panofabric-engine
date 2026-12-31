@@ -51,9 +51,12 @@ from torchtitan.rl.trainer.losses import GRPOLoss  # noqa: F401
 from panoengine.train.rl.actors import ServingExportTrainer
 from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.rewards import REWARD_FAILURE
-from panoengine.train.rl.selfplay import SELFPLAY_METRICS
 
 logger = logging.getLogger(__name__)
+
+#: The turn metrics each window's metrics line carries, by the start of their name: the
+#: ones a task adds, such as self-play's per role. A new task adds its prefix here.
+WINDOW_METRICS = ("selfplay/",)
 
 
 #: So many rollouts in a row, over so many seconds, without a computed reward end the run.
@@ -369,14 +372,14 @@ class RLControllerMixin:
             r.reward for g in rollout_groups for r in g.rollouts if r.reward is not None
         ]
         reward_mean = sum(rewards) / len(rewards) if rewards else float("nan")
-        # Self-play's per-role metrics, for the window's metrics line.
+        # A task's own metrics, for the window's metrics line.
         self._window_metrics.extend(
             metric
             for g in rollout_groups
             for r in g.rollouts
             for turn in r.turns
             for metric in turn.metrics
-            if metric.key.startswith(SELFPLAY_METRICS)
+            if metric.key.startswith(WINDOW_METRICS)
         )
         staleness = self._batch_staleness(
             pre_optim_policy_version, packed.min_policy_versions

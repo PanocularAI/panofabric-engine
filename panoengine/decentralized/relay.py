@@ -735,7 +735,8 @@ class RelayClient:
     ) -> list[bytearray] | None:
         """Every shard of ``manifest``, ``connections`` requests at a time: whole
         shards, or byte ranges of each when there are fewer shards than
-        connections. The manifest's checksums vouch for the reassembled bytes."""
+        connections. The manifest's checksums vouch for the reassembled bytes.
+        Bytes land straight in their shard; the first failure cancels the rest."""
         shards = [bytearray(n) for n in manifest.shard_sizes]
         per_shard = -(-self._connections // max(1, manifest.num_shards))
         gate = asyncio.Semaphore(self._connections)
@@ -749,22 +750,32 @@ class RelayClient:
                 if resp.status != (200 if whole else 206):
                     raise aiohttp.ClientResponseError(
                         resp.request_info, resp.history, status=resp.status)
-                data = await resp.read()
-            if len(data) != end - start:
+                view, got = memoryview(shards[idx])[start:end], 0
+                async for chunk in resp.content.iter_any():
+                    if got + len(chunk) <= view.nbytes:
+                        view[got : got + len(chunk)] = chunk
+                    got += len(chunk)
+            if got != view.nbytes:
                 raise aiohttp.ClientPayloadError(
-                    f"shard {idx}: {len(data)} of {end - start} bytes")
-            shards[idx][start:end] = data
+                    f"shard {idx}: {got} of {view.nbytes} bytes")
 
         t0 = time.monotonic()
+        tasks = [
+            asyncio.ensure_future(fetch(idx, start, end))
+            for idx, size in enumerate(manifest.shard_sizes)
+            for start, end in _byte_ranges(size, per_shard)
+        ]
         try:
-            await asyncio.gather(*(
-                fetch(idx, start, end)
-                for idx, size in enumerate(manifest.shard_sizes)
-                for start, end in _byte_ranges(size, per_shard)
-            ))
+            await asyncio.gather(*tasks)
         except (aiohttp.ClientError, asyncio.TimeoutError):
             self._record_failure(url)
             return None
+        finally:
+            # A failed range must not leave the others downloading behind the
+            # next relay's attempt.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         total_bytes = sum(manifest.shard_sizes)
         dt = time.monotonic() - t0
         self._record_success(url, total_bytes, dt)

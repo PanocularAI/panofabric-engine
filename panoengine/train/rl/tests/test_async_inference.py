@@ -214,6 +214,42 @@ def test_relay_fetch_splits_shards_over_its_connections(monkeypatch):
     assert len(ranges) == 8 and all(r and r.startswith("bytes=") for r in ranges)
 
 
+def test_a_failed_relay_fetch_stops_its_other_downloads():
+    """One shard failing ends the fetch: nothing keeps downloading that version
+    while the caller moves on to the next relay."""
+    shards = shard_state_dict(_state_dict(), num_shards=4)
+    manifest = build_manifest(1, shards)
+    started = []
+
+    async def shard(request):
+        idx = int(request.match_info["idx"])
+        started.append(idx)
+        if idx == 0:
+            return web.Response(status=500)
+        await asyncio.sleep(0.2)
+        return web.Response(body=bytes(shards[idx]))
+
+    async def scenario():
+        app = web.Application()
+        app.router.add_get("/shard/{version}/{idx}", shard)
+        server = TestServer(app)
+        await server.start_server()
+        url = str(server.make_url("")).rstrip("/")
+        try:
+            async with aiohttp.ClientSession() as session:
+                got = await RelayClient([url], connections=1)._fetch_shards(
+                    session, url, manifest)
+                at_return = len(started)
+                await asyncio.sleep(1.0)
+        finally:
+            await server.close()
+        return got, at_return
+
+    got, at_return = asyncio.run(scenario())
+    assert got is None
+    assert len(started) == at_return, started
+
+
 def test_relay_spools_shards_to_disk_and_evicts_them(tmp_path, monkeypatch):
     """Shards live on disk, not in the relay's memory: a 9B checkpoint is ~18 GB
     per version and the in-memory store OOM-killed a 16 GB hub mid-publish. A

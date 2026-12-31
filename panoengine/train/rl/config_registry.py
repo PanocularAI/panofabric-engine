@@ -329,7 +329,7 @@ def wrap_replica(cls, base: RLTrainer.Config, **kwargs):
 
 # === Presets =================================================================
 #
-# A preset is named ``<strategy>[_dapo_math]_<model>_<size>``, e.g.
+# A preset is named ``<strategy>[_dapo_math|_distill_math]_<model>_<size>``, e.g.
 # rl_heloco_qwen3_5_9b or rl_heloco_async_inference_worker_dapo_math_qwen3_4b.
 # The names are the API (specs pin them, controld getattr()s them, derives the
 # generator preset by inserting "_worker" after the strategy segment, and reads
@@ -499,6 +499,42 @@ def _apply_dapo_math(cfg: RLTrainer.Config, *, colocated: bool) -> None:
     cfg.generator_router.strategy = LeastLoadedRoutingStrategy.Config()
 
 
+#: Distillation's answer budget: GSM8K's worked answers take a few hundred tokens.
+_DISTILL_MATH_MAX_RESPONSE_TOKENS = 1024
+
+
+def _apply_distill_math(cfg: RLTrainer.Config) -> None:
+    """Overlay the distillation task onto a base_rl_config, in place: GSM8K's training
+    problems, scored by DAPO-Math's Math-Verify reward, with the first 200 of its test
+    problems held out for validation. The student samples at temperature 1 over the
+    whole vocabulary, as distilling from a teacher needs (teacher.py); the teacher
+    itself is the run's (--teacher.url and --teacher.model).
+
+    Needs math-verify on every island that scores rollouts (and the hub)."""
+    from torchtitan.rl.examples.dapo_math.env import DapoMathEnv
+    from torchtitan.rl.examples.dapo_math.rubric import RewardMathVerify
+
+    from panoengine.train.rl.gsm8k import Gsm8kDataset
+
+    cfg.rollouter = Rollouter.Config(
+        training_dataloader=IterableRolloutDataLoader.Config(dataset=Gsm8kDataset.Config()),
+        validation_dataset=Gsm8kDataset.Config(split="test[:200]", shuffle=False),
+        worker=MessageEnvRolloutWorker.Config(
+            rubric=Rubric.Config(
+                reward_fns=[RewardMathVerify.Config(weight=1.0)], error_reward=0.0
+            ),
+            message_env=DapoMathEnv.Config(),
+            token_env=TokenEnv.Config(
+                max_rollout_tokens=cfg.trainer.model.max_context_length, max_num_turns=1
+            ),
+        ),
+    )
+    cfg.generator.sampling.temperature = 1.0
+    cfg.generator.sampling.top_p = 1.0
+    cfg.generator.sampling.max_tokens = _DISTILL_MATH_MAX_RESPONSE_TOKENS
+    cfg.async_loop.validation.steps = 200
+
+
 _BASE_RL_CONFIG_ARGS = frozenset(inspect.signature(base_rl_config).parameters)
 
 
@@ -518,6 +554,8 @@ def _build(strategy: str, model: str, flavor: str, task: str | None, **kwargs):
     )
     if task == "dapo_math":
         _apply_dapo_math(base, colocated=role == "colocated")
+    if task == "distill_math":
+        _apply_distill_math(base)
     if role == "worker":
         # A worker emits whole GRPO groups; a trainer expecting N siblings
         # cannot use groups of any other size.
@@ -580,3 +618,6 @@ for _strategy in _STRATEGIES:
         if _model == "qwen3":  # the recipe pins the Qwen3 (thinking) renderer
             _build_dapo = functools.partial(_build, *_args, "dapo_math")
             _register(globals(), *_args, "dapo_math", _build_dapo)
+            # Qwen3 sizes share a tokenizer, so a bigger one can teach a smaller one.
+            _build_distill = functools.partial(_build, *_args, "distill_math")
+            _register(globals(), *_args, "distill_math", _build_distill)

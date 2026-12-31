@@ -2510,7 +2510,8 @@ class AsyncDiLoCo:
     _WIRE_ITEMSIZE = {"float32": 4, "bfloat16": 2, "delta_int8": 1, "int8": 1}
 
     def _emit_comm_metrics(self, seconds: float, bytes_up: int,
-                           bytes_down: int, fragment: Optional[int]) -> None:
+                           bytes_down: int, fragment: Optional[int],
+                           applied: bool = False) -> None:
         """One `PFMETRICS {json}` line per exchange.
 
         The control plane parses any PFMETRICS payload verbatim (numeric values,
@@ -2536,6 +2537,9 @@ class AsyncDiLoCo:
             "comm/seconds_cumulative": round(self._comm_seconds_total, 3),
             "comm/gb_cumulative": round(
                 (self._comm_bytes_up_total + self._comm_bytes_down_total) / 1e9, 4),
+            # 1 when the server merged this exchange's push; 0 for a pull and
+            # for a push it refused. A row alone does not say a window landed.
+            "comm/applied": int(applied),
         }
         if fragment is not None:
             payload["comm/fragment"] = fragment
@@ -2689,6 +2693,7 @@ class AsyncDiLoCo:
                         len(payload),
                         _down + len(json.dumps(resp_header)) + 1,   # + its header line
                         fragment,
+                        applied=bool(resp_header["applied"]),
                     )
                 break
             except urllib.error.HTTPError as exc:

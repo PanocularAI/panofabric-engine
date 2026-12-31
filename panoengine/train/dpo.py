@@ -37,6 +37,10 @@ form of it reads the trained weights:
 * Full fine-tuning: a frozen copy of the model, built and sharded like the trained
   one, its weights read from ``hf_assets_path`` (the starting checkpoint).
 
+Dropout is off in both, as TRL's ``disable_dropout`` turns it off: the reference
+scores in eval mode, and the tuned model trains without it. So the two score a pair
+alike before the first update, and the first step's loss is log 2.
+
 Each log line adds TRL's preference metrics, averaged over the pairs since the
 last one: ``dpo/reward_margin`` (``beta`` times the margin above), ``dpo/accuracy``
 (the share of pairs with a positive margin), ``dpo/chosen_reward`` and
@@ -475,6 +479,8 @@ class Preferences:
         self._loss: DPOLoss = engine.loss_fn
         model = engine.model_parts[0]
         self._adapters = [m for m in model.modules() if isinstance(m, _LoRAMixin)]
+        for part in engine.model_parts:
+            _without_dropout(part)
         self._reference = (
             None if self._adapters else _frozen_copy(engine, trainer.config.hf_assets_path)
         )
@@ -535,6 +541,16 @@ def _adapters_off(adapters: list[_LoRAMixin]) -> Iterator[None]:
             m._lora_scaling = scaling
 
 
+def _without_dropout(model: torch.nn.Module) -> None:
+    """Dropout off in ``model``, as TRL's ``disable_dropout`` does, and in Hugging Face
+    attention too, which applies its ``attention_dropout`` rate in training mode."""
+    for module in model.modules():
+        if isinstance(module, torch.nn.Dropout):
+            module.p = 0.0
+        if isinstance(getattr(module, "attention_dropout", None), float):
+            module.attention_dropout = 0.0
+
+
 def _frozen_copy(engine, hf_assets_path: str):
     """The model as it starts, frozen: built and sharded like the trained one, its
     weights read from the starting checkpoint rather than from the trained model, so
@@ -558,7 +574,7 @@ def _frozen_copy(engine, hf_assets_path: str):
         model.to_empty(device=engine.device.type)
         with torch.no_grad():
             model.init_weights(buffer_device=None)
-    model.requires_grad_(False)
+    model.requires_grad_(False).eval()  # eval: no dropout in the reference
     weights = ModelWrapper(model)
     adapter = engine.state_dict_adapter
     hf_state = adapter.to_hf(weights.state_dict())

@@ -2,14 +2,18 @@
 microbatch, the reference's adapters-off pass, and DPO's loss against TRL's
 formula."""
 
+import contextlib
 import json
 import math
+from types import SimpleNamespace
 
 import grain.python as grain
 import numpy as np
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 import torch.nn.functional as F
+from torchtitan.components.checkpointer.base import ModelWrapper
 from torchtitan.components.data.types import DatasetBuildContext, DatasetIterationPolicy
 from torchtitan.components.loss import IGNORE_INDEX
 
@@ -276,6 +280,92 @@ def test_adapters_off_leaves_the_base_projection():
     with dpo._adapters_off([layer]):
         torch.testing.assert_close(layer(x), x @ layer.weight.T)
     assert not torch.allclose(layer(x), x @ layer.weight.T)  # back on after
+
+
+class WithDropout(torch.nn.Module):
+    """A tiny Hugging Face model with dropout, as the trainer builds and calls it."""
+
+    def __init__(self, config):
+        super().__init__()
+        from transformers import AutoModelForCausalLM
+
+        self.config = config
+        with torch.device("cpu"):  # the reference is built on the meta device
+            self.hf = AutoModelForCausalLM.from_config(config)
+
+    def forward(self, inputs, **kwargs):
+        return self.hf(input_ids=inputs[None]).logits[0]
+
+    def preprocess_inputs(self, batch, **kwargs):
+        return batch["input"], batch["labels"], {}, None
+
+    def parallelize(self, **kwargs):
+        return self
+
+    def to_empty(self, **kwargs):  # its weights come from the starting checkpoint
+        return self
+
+    def init_weights(self, **kwargs):
+        pass
+
+
+def _trainer(policy, start):
+    """What Preferences reads of a trainer, the starting checkpoint at ``start``."""
+    dcp.save(ModelWrapper(policy).state_dict(), checkpoint_id=str(start))
+    engine = SimpleNamespace(
+        model_parts=[policy],
+        loss_fn=dpo.DPOLoss(dpo.DPOLoss.Config()),
+        parallelism_context=SimpleNamespace(
+            activate_spmd=contextlib.nullcontext, dp_enabled=False
+        ),
+        precision=SimpleNamespace(dtype="float32"),
+        model_config=SimpleNamespace(build=lambda: WithDropout(policy.config)),
+        config=SimpleNamespace(parallelism=None),
+        output_dir=str(start),
+        _parallelize_kwargs=dict,
+        device=torch.device("cpu"),
+        state_dict_adapter=SimpleNamespace(
+            to_hf=dict, from_hf=dict, get_hf_storage_reader=dcp.FileSystemReader
+        ),
+        max_num_documents=None,
+        preprocess_inputs_kwargs={},
+    )
+    return SimpleNamespace(
+        engine=engine,
+        config=SimpleNamespace(hf_assets_path=str(start)),
+        metrics_processor=SimpleNamespace(log_async=lambda *a, **k: None),
+    )
+
+
+def _with_dropout(kind):
+    from transformers import GPT2Config, Qwen3Config
+
+    if kind == "gpt2":  # dropout modules
+        return GPT2Config(
+            vocab_size=128, n_positions=256, n_embd=16, n_layer=1, n_head=2,
+            resid_pdrop=0.5, embd_pdrop=0.5, attn_pdrop=0.5, tie_word_embeddings=False,
+        )
+    return Qwen3Config(  # a rate the attention applies in training mode
+        vocab_size=128, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=2, head_dim=8, attention_dropout=0.5,
+    )
+
+
+@pytest.mark.parametrize("kind", ["gpt2", "qwen3"])
+def test_a_model_with_dropout_starts_at_log_2(tmp_path, kind):
+    """The reference scores in eval mode and the tuned model trains without dropout, so
+    the two agree before the first update."""
+    torch.manual_seed(0)
+    batch = _microbatch(tmp_path)
+    policy = WithDropout(_with_dropout(kind)).train()
+    assert not torch.equal(policy(batch.input), policy(batch.input))  # dropout is on
+    trainer = _trainer(policy, tmp_path / "start")
+    [batch] = dpo.Preferences(trainer).with_reference([batch])
+    loss, _ = trainer.engine.loss_fn(
+        policy(batch.input), batch.labels, batch.loss_token_counts,
+        **batch.model_kwargs["loss_kwargs"],
+    )
+    assert loss.item() == pytest.approx(math.log(2), abs=1e-6)
 
 
 def test_dpo_presets_read_pairs_from_the_dataset_path():

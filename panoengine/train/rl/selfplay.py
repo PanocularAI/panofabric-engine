@@ -111,7 +111,9 @@ def number_of(text: str) -> Fraction | None:
     in LaTeX), or None.
 
     Example: number_of(" **$\\frac{7}{3}$**.") == Fraction(7, 3)"""
-    text = text.replace(" ", "").strip("$`*").rstrip(".").strip("$`*")
+    # "- 7 / 3" is -7/3, but "2 1/2" and "5 6" are no number.
+    text = re.sub(r"-\s+", "-", re.sub(r"\s*/\s*", "/", text))
+    text = text.strip(" $`*").rstrip(".").strip(" $`*")
     text = re.sub(r"^\\boxed\{(.*)\}$", r"\1", text)
     text = re.sub(r"^(-?)\\d?frac\{(\d+)\}\{(\d+)\}$", r"\1\2/\3", text)
     text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)  # 1,234

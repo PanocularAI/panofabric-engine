@@ -79,6 +79,9 @@ def test_the_checker_refuses_any_other_problem(reply):
         ("Answer: 60/36 = 5/3", Fraction(5, 3)),
         ("so $$\\boxed{-7465}$$", Fraction(-7465)),  # no Answer line: the last box
         ("\\boxed{3}\nAnswer: 4", Fraction(4)),
+        ("Answer: - 7 / 3", Fraction(-7, 3)),
+        ("Answer: 2 1/2", None),  # never 21/2
+        ("Answer: 5 6", None),  # never 56
         ("Answer: 1/0", None),
         ("Answer: 1e999999999", None),  # never computed: no huge numbers
         ("Answer: about 5", None),

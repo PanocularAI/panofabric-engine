@@ -313,3 +313,26 @@ def test_a_relay_refuses_a_site_relay_address_that_is_not_a_url():
             await hub_server.close()
 
     asyncio.run(scenario())
+
+
+def test_a_site_cache_and_a_site_relay_work_together(tmp_path, monkeypatch):
+    """A Slurm site has both: its fetchers split the shards through the shared cache
+    and download their share from the site relay."""
+
+    async def scenario():
+        hub, hub_server, hub_url = await _hub()
+        from_hub = _count_shards(hub, monkeypatch)
+        state = _state(7)
+        await _publish_raw(hub, 1, state, num_shards=4)
+        async with site_relay(hub_url, "site-a", "127.0.0.1", TOKEN):
+            clients = [RelayClient([hub_url], site="site-a", token=TOKEN,
+                                   site_cache_dir=str(tmp_path)) for _ in range(2)]
+            try:
+                got = await asyncio.gather(*(c.fetch_latest() for c in clients))
+                for version, sd in got:
+                    assert version == 1 and all(torch.equal(sd[k], state[k]) for k in state)
+                assert from_hub == {(1, i): 1 for i in range(4)}
+            finally:
+                await hub_server.close()
+
+    asyncio.run(scenario())

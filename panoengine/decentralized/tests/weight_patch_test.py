@@ -77,6 +77,14 @@ def test_dense_changes_go_as_a_bitmap_and_odd_bits_survive():
     assert _bitwise_equal(base, new)
 
 
+def test_a_bitmap_ignores_its_padding_bits():
+    """A bitmap is padded to whole bytes: bits past the tensor's end change nothing."""
+    state = {"a": torch.zeros(4)}
+    weight_patch.apply(state, {"a": (torch.tensor([0b1000_1111], dtype=torch.uint8),
+                                     torch.ones(1))})
+    assert state["a"].tolist() == [1.0, 0.0, 0.0, 0.0]
+
+
 def test_diff_needs_the_same_tensors():
     base = {"a": torch.zeros(4), "b": torch.zeros(2)}
     assert weight_patch.diff(base, {"a": torch.zeros(4)}) is None

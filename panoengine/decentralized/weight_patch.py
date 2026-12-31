@@ -67,13 +67,17 @@ def apply(state: dict[str, torch.Tensor], patch: Patch) -> None:
         if where.dtype == torch.uint8:
             if where.numel() != (flat.size + 7) // 8:
                 raise ValueError(f"the patch's bitmap for {name!r} has the wrong length")
-            index = np.unpackbits(where.numpy(), count=flat.size).nonzero()[0]
+            # A mask, one byte per value, not 8-byte positions per change; count=
+            # drops the padding bits of the last byte.
+            index = np.unpackbits(where.numpy(), count=flat.size).view(bool)
+            count = np.count_nonzero(index)
         elif where.dtype in (torch.int32, torch.int64) and where.dim() == 1:
             index = where.numpy()
+            count = index.size
         else:
             raise ValueError(f"the patch's positions for {name!r} are {where.dtype}")
-        if index.size != values.numel():
-            raise ValueError(f"the patch for {name!r} has {index.size} positions "
+        if count != values.numel():
+            raise ValueError(f"the patch for {name!r} has {count} positions "
                              f"and {values.numel()} values")
         flat[index] = _bits(values).numpy()
 

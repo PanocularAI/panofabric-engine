@@ -301,12 +301,13 @@ def test_a_diloco_inner_loop_steps_muon_and_syncs(tmp_path):
         island = _llama(config, sharded=True)
         inner = config.optim.optimizer.build(model_parts=[island])
         # replica_pg as the fault-tolerant trainer passes it, at one rank too; the fp32
-        # wire, so the island holds the server's model to the bit
+        # wire, so the island holds the server's model to the bit. Two syncs: Muon steps
+        # on the weights the first one wrote, which it refuses if their storage moved.
         with AsyncDiLoCo(
             server.address(), island, inner, sync_every=2,
             replica_pg=dist.group.WORLD, wire_bf16=False,
         ):  # fmt: skip
-            for step in range(2):
+            for step in range(4):
                 _grads(island, seed=step)
                 inner.step()
                 inner.zero_grad()

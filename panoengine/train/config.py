@@ -27,7 +27,8 @@ A held-out loss, every so many steps, on a set named like the training set
 Unnamed, the held-out set is the training dataset's validation split when torchtitan
 has one (``c4`` -> ``c4_validation``), read from where the training set is (its Hub
 repo, or the local copy at ``--dataset_path``), else the last ``HELD_OUT_PERCENT``% of
-a dataset read by index, which training then leaves out.
+a dataset read by index, which training then leaves out. A held-out set that is the
+training set is refused.
 
 It also keeps the control plane's batch shape, in samples, which upstream replaced
 with token counts:
@@ -363,6 +364,11 @@ def _held_out(config: EngineTrainer.Config, train):
         # Token files leave no text dataset to swap: the held-out set takes the preset's.
         base = config.dataloader if config.token_dataset is not None else train
         held = _with_dataset(base, config.held_out_dataset, config.held_out_dataset_path)
+        if config.token_dataset is None and _source(held) == _source(train):
+            raise ValueError(
+                "the held-out set is the training set, so its loss says nothing about "
+                "data the run has not seen: name another one"
+            )
     elif config.token_dataset is not None:
         raise ValueError(
             "--token_dataset has no held-out split: name a held-out set with "
@@ -407,6 +413,11 @@ def _with_source(dataloader, source):
     packing = dataloader.dataset
     single = dataclasses.replace(packing.dataset, source=source)
     return dataclasses.replace(dataloader, dataset=dataclasses.replace(packing, dataset=single))
+
+
+def _source(dataloader):
+    """Where a dataloader's one dataset reads from, and which part of it."""
+    return dataloader.dataset.dataset.source
 
 
 def _check_document_cap(config: EngineTrainer.Config) -> None:

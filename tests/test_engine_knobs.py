@@ -286,6 +286,21 @@ def test_a_streamed_dataset_without_a_validation_split_needs_a_named_held_out_se
         ))
 
 
+@pytest.mark.parametrize("flags", [
+    ["--dataset=c4", "--held_out_dataset=c4"],
+    ["--dataset_path=/data/mine", "--held_out_dataset_path=/data/mine"],
+    ["--held_out_dataset=c4_test"],  # the debug preset trains on it
+])
+def test_a_held_out_set_that_is_the_training_set_is_refused(flags):
+    with pytest.raises(ValueError, match="the held-out set is the training set"):
+        _parse("--held_out_every=20", *flags)
+
+
+def test_held_out_follows_the_final_document_capacity():
+    cfg = apply_cli_knobs(_training("--held_out_every=5", "--local_batch_size=2", "--seq_len=1024"))
+    assert cfg.validator.dataloader.max_num_documents == cfg.dataloader.max_num_documents == 16
+
+
 @pytest.mark.parametrize("flags, match", [
     (["--token_dataset=d"], "--token_dataset has no held-out split"),
     (["--fault_tolerance.enable", "--fault_tolerance.semi_sync_method=local_sgd",

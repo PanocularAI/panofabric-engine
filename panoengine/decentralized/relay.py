@@ -927,7 +927,9 @@ class RelayClient:
         # at 1 every run, and a standing hub reuses its URL across runs.
         relay = hashlib.sha256(url.encode()).hexdigest()[:12]
         tag = hashlib.sha256("|".join(manifest.shard_checksums).encode()).hexdigest()[:12]
-        return self._site_cache / relay / f"v{manifest.version}-{tag}"
+        # "p" for a patch: a fetcher from before patches looks for "v" dirs only.
+        kind = "v" if manifest.base is None else "p"
+        return self._site_cache / relay / f"{kind}{manifest.version}-{tag}"
 
     @staticmethod
     async def _read_cached_shard(
@@ -1016,16 +1018,16 @@ class RelayClient:
             names = [d.name for d in root.iterdir()]
         except OSError:
             return None
-        found = sorted(((int(m[1]), m[2]) for n in names
-                        if (m := re.fullmatch(r"v(\d+)-([0-9a-f]{12})", n))
+        found = sorted(((int(m[1]), n) for n in names
+                        if (m := re.fullmatch(r"[vp](\d+)-[0-9a-f]{12}", n))
                         and int(m[1]) > min_version), reverse=True)
-        for version, tag in found:
+        for version, name in found:
             try:
                 manifest = await self._version_manifest(session, url, version)
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 return None
             parts = (manifest, manifest.patch) if manifest is not None else ()
-            if any(part and self._site_version_dir(url, part).name == f"v{version}-{tag}"
+            if any(part and self._site_version_dir(url, part).name == name
                    for part in parts):
                 return manifest
         return None

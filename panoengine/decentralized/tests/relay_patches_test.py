@@ -169,6 +169,7 @@ def test_a_fetcher_far_behind_takes_a_full_copy_when_that_costs_less(monkeypatch
 
 
 def test_a_site_cache_shares_patches_too(tmp_path, monkeypatch):
+    """Fetchers on one site download each patch shard once between them."""
     monkeypatch.setattr(relay_mod, "_SITE_POLL_S", 0.01)
 
     async def scenario():
@@ -198,6 +199,8 @@ def test_a_site_cache_shares_patches_too(tmp_path, monkeypatch):
             await server.close()
 
     asyncio.run(scenario())
+    # A patch's dir is not one a fetcher from before patches would join.
+    assert sorted(d.name[:3] for d in tmp_path.glob("*/*")) == ["p2-", "p3-"]
 
 
 def test_older_fetchers_get_full_copies(monkeypatch):

@@ -283,3 +283,14 @@ def test_held_out_refuses_what_it_cannot_score_honestly(flags, match):
 def test_token_files_take_a_named_held_out_set_from_the_presets_dataloader():
     cfg = _parse("--token_dataset=d", "--held_out_every=20", "--held_out_dataset_path=/data/val")
     assert cfg.validator.dataloader.dataset.dataset.source.path == "/data/val"
+
+
+def test_a_lora_run_scores_its_datasets_validation_split():
+    from torchtitan.components.data.text_datasets import DATASETS
+
+    from models.lora.config_registry import lora_qwen3_0_6b
+
+    cfg = lora_qwen3_0_6b()
+    cfg.held_out_every = 20
+    validator = apply_cli_knobs(cfg).validator
+    assert validator.dataloader.dataset.dataset is DATASETS["c4_validation"]

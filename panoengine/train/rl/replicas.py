@@ -320,8 +320,7 @@ class HeLoCoRLReplica(RLControllerMixin, RLTrainer):
         # Adopt the server's shared theta, then refresh the generators from it.
         global_sd = self.client.pull()
         await self.trainer.all_ranks.load_full_state_dict_cpu.call(global_sd)
-        await self.trainer.all_ranks.push_model_state_dict.call()
-        await self.generator_router.pull_model_state_dict.call_one(self.start_step)
+        await self._pull_weights(self.start_step, await self._push_weights())
         self._frag_t0 = time.perf_counter()
         logger.info(
             "[replica %d] connected to server; adopted global theta", cfg.replica_id
@@ -413,10 +412,7 @@ class HeLoCoRLReplica(RLControllerMixin, RLTrainer):
             )
         # The merged weights go to the generators before the next window's
         # rollouts are admitted (train() resumes the buffer after this).
-        await self.trainer.all_ranks.push_model_state_dict.call()
-        await self.generator_router.pull_model_state_dict.call_one(
-            self._policy_version
-        )
+        await self._pull_weights(self._policy_version, await self._push_weights())
         if self.client.last_dylu_steps > 0:
             steps = self.client.last_dylu_steps
             self._sync_every = max(

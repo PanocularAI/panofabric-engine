@@ -174,9 +174,7 @@ class EffortRubric(Rubric):
         super().__init__(config)
         self._length_penalty = config.length_penalty
 
-    async def _score_single_rollout(
-        self, rollout: Rollout, env_input: EffortInput
-    ) -> RubricOutput:
+    async def _score_single_rollout(self, rollout: Rollout, env_input: EffortInput) -> RubricOutput:
         # This hook, not score_group: siblings stay scored one by one in the reward process.
         scored = await super()._score_single_rollout(rollout, env_input.sample)
         length = sum(len(turn.completion_token_ids) for turn in rollout.turns)
@@ -206,9 +204,7 @@ def apply_effort(rollouter: Rollouter.Config) -> None:
         Rubric.Config
     )
     if not plain:
-        raise ValueError(
-            "effort levels need a task with a message environment and a plain Rubric"
-        )
+        raise ValueError("effort levels need a task with a message environment and a plain Rubric")
     loader = rollouter.training_dataloader
     loader.dataset = EffortDataset.Config(dataset=loader.dataset)
     rollouter.validation_dataset = EffortDataset.Config(dataset=rollouter.validation_dataset)

@@ -17,8 +17,6 @@ from torchtitan.rl.rollout.rubric import RewardFn
 from torchtitan.rl.rollout.types import Rollout, RolloutStatus, RolloutTurn, RolloutTurnID
 
 from panoengine.train import cli
-from panoengine.train.rl.reward_process import RewardLimits
-from panoengine.train.rl.rewards import ContainedRubric
 from panoengine.train.rl.effort import (
     EffortDataset,
     EffortEnv,
@@ -26,6 +24,8 @@ from panoengine.train.rl.effort import (
     EffortRubric,
     effort_note,
 )
+from panoengine.train.rl.reward_process import RewardLimits
+from panoengine.train.rl.rewards import ContainedRubric
 
 
 class Correct(RewardFn):
@@ -214,9 +214,7 @@ def test_env_states_the_level_at_the_end_of_the_user_message():
 
 def test_env_refuses_a_task_with_no_text_user_message_to_state_the_level_in():
     effort = EffortInput(sample=None, level="low", budget_tokens=512)
-    env = EffortEnv.Config(env=Question.Config(content=[{"type": "image"}])).build(
-        env_input=effort
-    )
+    env = EffortEnv.Config(env=Question.Config(content=[{"type": "image"}])).build(env_input=effort)
     with pytest.raises(ValueError, match="text user message"):
         asyncio.run(env.init())
 

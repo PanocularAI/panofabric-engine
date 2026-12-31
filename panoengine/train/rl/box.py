@@ -15,9 +15,9 @@
 #   - limits on wall time, CPU time, memory, processes and the free space of the work
 #     folder's drive. When one is broken, or the command ends, every process in the box is
 #     killed. Memory that no process's own pages show (memfd_create, SysV shared memory)
-#     can't be made in a box at all; what the kernel holds for its sockets and pipes is
-#     bounded by the files a process may open. Short of memory, the kernel ends the box's
-#     processes first;
+#     can't be made in a box at all; what its TCP and UDP sockets hold counts, and the
+#     files a process may open bound what its unix sockets and pipes hold. Short of
+#     memory, the kernel ends the box's processes first;
 #   - its share of what the job's processes count against together: the processes its
 #     cgroup may start, and its user's file watches and namespaces.
 #
@@ -63,7 +63,8 @@ CPU_S = 600
 #: Memory all processes of one command may use together.
 MEMORY_GB = 8.0
 #: Files one process of a command may have open. The memory the kernel holds for its
-#: sockets and pipes counts against no process; this bounds it (about 0.5 GB).
+#: unix sockets and pipes counts against no process; this bounds it (about 0.5 GB). What
+#: its TCP and UDP sockets hold counts against the box's memory (_queued).
 OPEN_FILES = 4096
 #: Processes and threads one command may have at a time, at most (see limits).
 PROCESSES = 1024
@@ -610,7 +611,7 @@ def _broken(me: int, deadline: float, limits: dict, workdir: str) -> str | None:
     if len(tree) - 1 > limits["processes"]:
         return f"it started more than {limits['processes']} processes"
     shm = os.statvfs("/dev/shm")  # its files are memory too, mapped or not
-    held = (shm.f_blocks - shm.f_bfree) * shm.f_frsize
+    held = (shm.f_blocks - shm.f_bfree) * shm.f_frsize + _queued()
     cap = limits["memory_gb"] * 2**30
     # Resident pages first, which are fast to read: a process's share is no more. The
     # share is slow to read of a big process, so it reads them all at once.
@@ -623,6 +624,17 @@ def _broken(me: int, deadline: float, limits: dict, workdir: str) -> str | None:
     if disk.f_bavail * disk.f_frsize < floor:
         return f"the drive of its work folder has less than {floor / 2**30:.1f} GB free"
     return None
+
+
+def _queued() -> int:
+    """Bytes queued in the box's TCP and UDP sockets (its network namespace's): memory of
+    the kernel's, which no process's pages show, and open files do not bound."""
+    queued = 0
+    for kind in ("tcp", "tcp6", "udp", "udp6"):
+        for line in _read(f"/proc/self/net/{kind}").splitlines()[1:]:
+            sent, received = line.split()[4].split(":")  # tx_queue:rx_queue, in hex
+            queued += int(sent, 16) + int(received, 16)
+    return queued
 
 
 def _resident(pid: int) -> int:

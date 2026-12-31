@@ -348,6 +348,27 @@ def test_the_kernels_memory_for_sockets_is_bounded(home, monkeypatch):
 
 
 @needs_box
+def test_what_tcp_sockets_hold_counts_as_memory(home, monkeypatch):
+    """Their buffers count against no process either, and open files bound them poorly:
+    one process queued 5 GB on 4096 files."""
+    monkeypatch.setattr(box, "MEMORY_GB", 0.1)
+    queue = (
+        "import socket, time\n"
+        "server = socket.create_server((\"127.0.0.1\", 0)); held, total = [], 0\n"
+        "while total < 2**29:\n"
+        "    a = socket.create_connection(server.getsockname()); a.setblocking(False)\n"
+        "    held.append((a, server.accept()[0]))\n"
+        "    try:\n"
+        "        while True: total += a.send(bytes(2**16))\n"
+        "    except BlockingIOError: pass\n"
+        "print(\"held\"); time.sleep(5)"
+    )
+    result, _ = asyncio.run(_run(f"python3 -c '{queue}'"))
+    assert result.exit_code == box.STOPPED and "held" not in result.stdout, result
+    assert "more than 0.1 GB of memory" in result.stderr
+
+
+@needs_box
 def test_a_command_cannot_lower_its_oom_score(home):
     """Else the kernel, short of memory, ends the trainer before the box."""
     result, _ = asyncio.run(_run(

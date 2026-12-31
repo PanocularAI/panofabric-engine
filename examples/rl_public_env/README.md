@@ -23,8 +23,9 @@ No `--code`: nothing of yours is uploaded.
    on any machine (`py3-none-any`) and pins its link and SHA-256 in the run's spec. A name
    or version the index does not have is refused right there.
 2. Before training, each island installs that file into the engine's Python
-   environment. Only wheels are installed, the hash is checked, and every package already
-   installed keeps its version.
+   environment. Only that wheel is installed: nothing it names is downloaded. The hash is
+   checked, and every package already installed keeps its version. Machines without an
+   engine image, whose Python environment every run shares, refuse it at submit.
 3. The engine gets `--environment.name` and `--environment.args`.
    `panoengine/train/rl/environment.py` loads the taskset through Verifiers' own loader
    and puts it in place of the preset's task, the way a code overlay's taskset runs
@@ -54,9 +55,11 @@ Name only environments you trust, at a version you have read.
 - It must be a Verifiers taskset: a package that exports a `vf.Taskset` subclass in
   `__all__`. Packages written for the older API (a `load_environment()` function) do not
   load.
-- What it needs must fit the engine's own packages. One that asks for another version of
-  a package the engine has (a newer `verifiers`, say) fails the install, and the run says
-  so.
+- It may use only packages the engine image already has, at versions it takes. One that
+  needs more fails the install, and the run names what is missing. `gsm8k` needs only
+  `datasets`, which the image has.
+- Its name can't be one of the tasksets that ship with Verifiers (`openenv`, `harbor`,
+  `nemo_gym`, `textarena`): Verifiers would load its own instead, so the run refuses it.
 - `args` are the fields of its taskset config. A field it does not have fails the run at
   start, naming the field.
 - Some download things while they run: `gsm8k` fetches its dataset from Hugging Face,

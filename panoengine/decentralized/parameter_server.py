@@ -505,12 +505,13 @@ class HeLoCoRLClient(AsyncDiLoCo):
         self.last_dylu_steps: int = 0
 
         self._heartbeat_interval = heartbeat_interval
+        # Unique per instance: every replica must register under a distinct
+        # id, hostname-prefixed for readable server logs. Staged exchanges
+        # name it too (as AsyncDiLoCo's).
+        self._worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         if heartbeat_address is not None:
-            # Unique per instance: every replica must register under a
-            # distinct id, hostname-prefixed for readable server logs.
-            worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
             self._heartbeat_url: str | None = (
-                f"{heartbeat_address}?worker_id={worker_id}"
+                f"{heartbeat_address}?worker_id={self._worker_id}"
             )
         else:
             self._heartbeat_url = None

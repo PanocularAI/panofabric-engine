@@ -73,8 +73,10 @@ Useful knobs on the same config node:
 One flow over a long link often carries only part of what the link can. Set
 `PF_HUB_CONNECTIONS=K` in an island's environment to split each parameter-server push and pull,
 and each relay fetch, over `K` connections. The bytes are the same; only the number of flows
-changes. The default is 1. The control plane sets it per island from the measured link to the
-hub.
+changes. The default is 1 and the most is 32. A parameter-server transfer under 16 MiB stays on
+one connection, since splitting it costs a round trip. An older parameter server that cannot
+split transfers is used over one connection, with one warning in the log. The control plane
+sets it per island from the measured link to the hub.
 
 ## Where the implementations live
 

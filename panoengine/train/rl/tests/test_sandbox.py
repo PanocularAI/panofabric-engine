@@ -474,12 +474,24 @@ def _config(**settings):
 def test_an_agent_run_gets_boxes_with_its_allow_list(monkeypatch):
     monkeypatch.setattr(box, "probe", lambda hide: True)
     config = _config(allow=["pypi.org"])
+    validation = SimpleNamespace(steps=20, num_samples_per_prompt=2)
+    config.async_loop = SimpleNamespace(max_rollouts_in_flight=64, validation=validation)
     sandbox.box_commands(config)
     runtime = config.rollouter.worker.environment.agent.runtime
     assert isinstance(runtime, sandbox.SandboxConfig) and runtime.allow == ["pypi.org"]
+    assert runtime.episodes == 64 + 20 * 2  # its training rollouts and one validation's
     # What the worker process reads back, as Verifiers does.
     again = vf.AgentConfig.model_validate(vf.AgentConfig(runtime=runtime).model_dump())
     assert isinstance(again.runtime, sandbox.SandboxConfig)
+
+
+def test_the_episodes_in_flight_of_each_kind_of_run():
+    whole = SimpleNamespace(steps=-1, num_samples_per_prompt=4)  # the whole held-out set
+    trainer = SimpleNamespace(async_loop=SimpleNamespace(max_rollouts_in_flight=64,
+                                                         validation=whole))
+    assert sandbox._in_flight(trainer) == 128
+    assert sandbox._in_flight(SimpleNamespace(groups_per_round=4, group_size=8)) == 32
+    assert sandbox._in_flight(SimpleNamespace()) == 1
 
 
 def test_a_run_that_opts_out_keeps_plain_processes(monkeypatch):

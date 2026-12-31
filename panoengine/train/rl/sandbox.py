@@ -224,9 +224,9 @@ def box_commands(config: Any) -> None:
             "this machine hides parts of /proc (as a container does by default), so the "
             "commands' boxes keep its /proc: they see the command line, mounts and network "
             "connections of every process of the container, the run's and other episodes' "
-            "commands too, but not their environment or memory, and their file watches and "
-            "namespaces count against the job's user without a share of their own. Keep "
-            "secrets out of command lines"
+            "commands too, but not their environment or memory. They can't make file watches, "
+            "and their namespaces count against the job's user without a share of their own. "
+            "Keep secrets out of command lines"
         )
     episodes = _in_flight(config)
     limits = box.limits(episodes)

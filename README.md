@@ -35,6 +35,7 @@ Every recipe in this repo is a `FaultTolerantTrainer.Config`, so a workload does
 | **LoRA fine-tuning**                     |  ✅  |   ✅   |   ✅   |  ✅   |
 | **SFT (instruction tuning)**             |  —   |   —    |   —    |  —    |
 | **RL (GRPO)** <sup>†</sup>               |  ✅  |   ✅   |   ✅   |  ✅   |
+| **on-policy distillation** <sup>§</sup>  |  ✅  |   —    |   —    |  —    |
 | **serving (spliced pipeline)**           |  ✅  |  n/a   |  n/a   |  n/a  |
 
 <sup>†</sup> `panoengine/train/rl/` holds the presets and the decentralized coordinators —
@@ -42,6 +43,11 @@ the Monarch trainer actors, the four replica strategies and their launch entry p
 `panoengine/decentralized/` holds the parameter server, relay and rollout queue. The RL
 implementation they all build on stays in the torchtitan fork and is imported from there, not
 copied. See [FORK-DELTA.md](FORK-DELTA.md) for exactly where that line falls.
+
+<sup>§</sup> `panoengine/train/rl/teacher.py`: an RL run whose answers a teacher model, served
+behind an OpenAI-compatible API, scores token by token; each token trains on its reverse KL
+to the teacher ([examples/rl_distill](examples/rl_distill)). Every RL strategy takes it, but
+only one island has run it so far.
 
 **On the SFT row:** the em-dashes are honest. What exists is LoRA fine-tuning
 (`models/lora`) and a full-parameter HF backend

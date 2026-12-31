@@ -950,6 +950,14 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
         self._win_yield = None
         return y
 
+    async def _after_validation(self) -> None:
+        """Add the generator pool's split to this window's metrics line: each
+        worker's share of the groups in flight and the finish spread
+        (RolloutQueuePopClient.generator_metrics; subclasses set _queue_client)."""
+        metrics = await self._queue_client.generator_metrics()
+        if metrics:
+            self._win_yield = {**(getattr(self, "_win_yield", None) or {}), **metrics}
+
     # Warn once per power-of-two so a long starvation escalates in the log
     # without flooding it.
     _STARVE_WARN_AT = 32

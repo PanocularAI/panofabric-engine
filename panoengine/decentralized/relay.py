@@ -113,23 +113,17 @@ class CheckpointManifest:
         return manifest
 
 
-def _partition_names(
-    state_dict: dict[str, torch.Tensor], num_shards: int
-) -> list[list[str]]:
-    """Greedy size-balanced bin-packing of parameter names into num_shards
-    groups: sort by tensor nbytes descending, always add to the currently
-    lightest bin. Deterministic given a deterministic dict iteration order."""
-    names = sorted(
-        state_dict,
-        key=lambda n: state_dict[n].numel() * state_dict[n].element_size(),
-        reverse=True,
-    )
+def _partition_names(sizes: dict[str, int], num_shards: int) -> list[list[str]]:
+    """Greedy size-balanced bin-packing of names into num_shards groups by their
+    byte ``sizes``: sort descending, always add to the currently lightest bin.
+    Deterministic given a deterministic dict iteration order."""
+    names = sorted(sizes, key=sizes.__getitem__, reverse=True)
     bins: list[list[str]] = [[] for _ in range(num_shards)]
     bin_bytes = [0] * num_shards
     for name in names:
         idx = min(range(num_shards), key=lambda i: bin_bytes[i])
         bins[idx].append(name)
-        bin_bytes[idx] += state_dict[name].numel() * state_dict[name].element_size()
+        bin_bytes[idx] += sizes[name]
     return bins
 
 
@@ -145,18 +139,20 @@ _SHARD_DTYPES = {
 }
 
 
-def _encode_shard(tensors: dict[str, torch.Tensor]) -> memoryview:
-    """One shard, each tensor copied once. Raises ValueError for a dtype a shard cannot
-    hold. torch copies without holding the interpreter
-    lock, so the trainer or server this runs beside goes on meanwhile."""
-    names = [[n, str(t.dtype).removeprefix("torch."), t.shape] for n, t in tensors.items()]
+def _encode_shard(
+    entries: list[tuple[str, torch.Tensor]], fmt: str = SHARD_FORMAT
+) -> memoryview:
+    """One shard of named tensors in format ``fmt``, each tensor copied once. Raises
+    ValueError for a dtype a shard cannot hold. torch copies without holding the
+    interpreter lock, so the trainer or server this runs beside goes on meanwhile."""
+    names = [[n, str(t.dtype).removeprefix("torch."), t.shape] for n, t in entries]
     if unknown := {dtype for _, dtype, _ in names} - _SHARD_DTYPES.keys():
         raise ValueError(f"a checkpoint shard cannot hold {', '.join(sorted(unknown))}")
-    head = (json.dumps({"format": SHARD_FORMAT, "tensors": names}) + "\n").encode()
-    shard = torch.empty(len(head) + sum(t.nbytes for t in tensors.values()), dtype=torch.uint8)
+    head = (json.dumps({"format": fmt, "tensors": names}) + "\n").encode()
+    shard = torch.empty(len(head) + sum(t.nbytes for _, t in entries), dtype=torch.uint8)
     shard[: len(head)] = torch.frombuffer(bytearray(head), dtype=torch.uint8)
     offset = len(head)
-    for t in tensors.values():
+    for _, t in entries:
         if t.nbytes:
             raw = t.detach().contiguous().view(-1).view(torch.uint8)
             shard[offset : offset + t.nbytes].copy_(raw)
@@ -165,15 +161,21 @@ def _encode_shard(tensors: dict[str, torch.Tensor]) -> memoryview:
 
 
 def _decode_shard(data: bytes) -> dict[str, torch.Tensor]:
-    """The tensors of a shard, each checked against the bytes that are there before it
-    is allocated. Raises WireFormatError for another format, ValueError for a shard
-    that does not hold what its first line says."""
-    check_format(data, SHARD_FORMAT)
+    """The tensors of a checkpoint shard, by name (see _decode_entries)."""
+    return dict(_decode_entries(data, SHARD_FORMAT))
+
+
+def _decode_entries(data: bytes, fmt: str) -> list[tuple[str, torch.Tensor]]:
+    """The named tensors of a shard in format ``fmt``, in order, each checked against
+    the bytes that are there before it is allocated. Raises WireFormatError for
+    another format, ValueError for a shard that does not hold what its first line
+    says."""
+    check_format(data, fmt)
     head = re.match(rb"[^\n]*\n", data)
     if head is None:
         raise ValueError("a shard that ends in its first line")
     offset = head.end()
-    tensors: dict[str, torch.Tensor] = {}
+    tensors: list[tuple[str, torch.Tensor]] = []
     try:
         specs = [
             (str(name), _SHARD_DTYPES[dtype], [int(n) for n in shape])
@@ -190,7 +192,7 @@ def _decode_shard(data: bytes) -> dict[str, torch.Tensor]:
                              f"{len(data) - offset} are left")
         raw = torch.empty(nbytes, dtype=torch.uint8)
         np.copyto(raw.numpy(), np.frombuffer(data, np.uint8, nbytes, offset))
-        tensors[name] = raw.view(dtype).view(shape)
+        tensors.append((name, raw.view(dtype).view(shape)))
         offset += nbytes
     if offset != len(data):
         raise ValueError(f"{len(data) - offset} bytes after the shard's last tensor")
@@ -205,9 +207,10 @@ def shard_state_dict(
     (fewer params than shards): valid, and reassembles to nothing."""
     if num_shards < 1:
         raise ValueError(f"num_shards must be >= 1, got {num_shards}")
+    sizes = {name: t.nbytes for name, t in state_dict.items()}
     return [
-        _encode_shard({name: state_dict[name] for name in names})
-        for names in _partition_names(state_dict, num_shards)
+        _encode_shard([(name, state_dict[name]) for name in names])
+        for names in _partition_names(sizes, num_shards)
     ]
 
 

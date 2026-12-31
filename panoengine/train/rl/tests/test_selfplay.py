@@ -269,6 +269,19 @@ def test_the_presets():
     assert len(names) == 7 * 3  # every strategy, every Qwen3 size
 
 
+def test_the_topics_and_the_answers_per_problem_are_flags():
+    from panoengine.train.cli import _build, apply_flags
+
+    flags = [
+        ("rollouter.training_dataloader.dataset.topics", "fractions,negative numbers"),
+        ("rollouter.worker.solver_attempts", "4"),
+    ]
+    cfg, rest = _build(config_registry.__name__, "rl_solo_selfplay_math_qwen3_0_6b", flags)
+    apply_flags(cfg, rest)
+    assert cfg.rollouter.training_dataloader.dataset.topics == ["fractions", "negative numbers"]
+    assert cfg.rollouter.worker.solver_attempts == 4
+
+
 # --- The window's metrics line ------------------------------------------------------
 
 

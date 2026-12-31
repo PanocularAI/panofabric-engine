@@ -741,3 +741,23 @@ def test_the_training_loop_worker_through_a_restart(num_fragments, tmp_path):
         _assert_trained(server, trainers, trained)
     finally:
         server.shutdown()
+
+
+def test_a_copy_sent_again_that_fails_on_the_server_is_kept():
+    """The first copy landed and its reply was lost; the copy sent again
+    fails on the server (HTTP 500), which may have applied it: it is kept and
+    sent again later, never dropped and trained again."""
+    server, w = _server(), _Windows()
+    try:
+        client = _client(server)
+        client.pull()
+        _unanswered_push(client, w)
+        failed = urllib.error.HTTPError(server.address(), 500, "failed", {}, None)
+        with patch("urllib.request.urlopen", side_effect=failed):
+            with pytest.raises(urllib.error.HTTPError):
+                w.push(client)
+        assert client._unacked is not None
+        w.push(client)
+        _assert_oracle(_value(server), w)
+    finally:
+        server.shutdown()

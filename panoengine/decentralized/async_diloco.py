@@ -3637,10 +3637,12 @@ class AsyncDiLoCo:
                 push_id=u.push_id, resend=True,
             )
         except urllib.error.HTTPError as exc:
-            if exc.code == 503:
+            if exc.code >= 500:
+                # Busy, or failing mid-way (the first copy may have landed):
+                # kept and sent again later, as on a dropped connection.
                 raise
-            # It answered, so it is up, and could not apply it: the push is
-            # dropped and its progress rides on the next one, which starts
+            # It answered, so it is up, and refused it as malformed: the push
+            # is dropped and its progress rides on the next one, which starts
             # from the same baseline.
             self._unacked = None
             if u.owed is not None:

@@ -28,6 +28,7 @@ from pathlib import Path
 import torch
 
 from panoengine.decentralized.relay import (
+    RELAY_TOKEN_ENV,
     RelayClient,
     build_manifest,
     shard_state_dict,
@@ -95,7 +96,7 @@ async def _wait_port(port: int) -> None:
 
 
 def _spawn(*args: str) -> subprocess.Popen:
-    env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", RELAY_TOKEN_ENV: TOKEN}
     return subprocess.Popen([sys.executable, *args], env=env, stdout=subprocess.PIPE, text=True)
 
 

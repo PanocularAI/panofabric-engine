@@ -25,8 +25,9 @@ A held-out loss, every so many steps, on a set named like the training set
                                 --held_out_dataset_path=<dir | HF repo>]
 
 Unnamed, the held-out set is the training dataset's validation split when torchtitan
-has one (``c4`` -> ``c4_validation``), else the last ``HELD_OUT_PERCENT``% of a local
-dataset, which training then leaves out.
+has one (``c4`` -> ``c4_validation``), read from where the training set is (its Hub
+repo, or the local copy at ``--dataset_path``), else the last ``HELD_OUT_PERCENT``% of
+a dataset read by index, which training then leaves out.
 
 It also keeps the control plane's batch shape, in samples, which upstream replaced
 with token counts:
@@ -368,7 +369,7 @@ def _held_out(config: EngineTrainer.Config, train):
             "--held_out_dataset or --held_out_dataset_path"
         )
     else:
-        train, held = _split_held_out(train)
+        train, held = _split_held_out(config, train)
     return train, HeldOutValidator.Config(
         freq=every,
         dataloader=dataclasses.replace(held, max_num_documents=train.max_num_documents),
@@ -376,36 +377,36 @@ def _held_out(config: EngineTrainer.Config, train):
     )
 
 
-def _split_held_out(dataloader):
+def _split_held_out(config: EngineTrainer.Config, dataloader):
     """(training, held-out) dataloaders over one dataset: its validation split when
-    torchtitan has one, else its last ``HELD_OUT_PERCENT``%, which training leaves out."""
-    single = getattr(getattr(dataloader, "dataset", None), "dataset", None)
-    name = next((key for key, value in DATASETS.items() if value is single), None)
+    torchtitan has one, where the training set is read from (a local copy keeps it
+    beside the training split), else its last ``HELD_OUT_PERCENT``%, which training
+    leaves out. That cut needs a dataset read by index: a stream has no end to cut
+    from, and reading a large local copy whole on every node is no default."""
+    preset = getattr(getattr(config.dataloader, "dataset", None), "dataset", None)
+    name = config.dataset or next((k for k, v in DATASETS.items() if v is preset), None)
     if name is not None and f"{name}_validation" in DATASETS:
-        return dataloader, _with_dataset(dataloader, f"{name}_validation", None)
+        return dataloader, _with_dataset(dataloader, f"{name}_validation", config.dataset_path)
+    single = getattr(getattr(dataloader, "dataset", None), "dataset", None)
     source = getattr(single, "source", None)
     if not isinstance(source, HuggingFaceRandomAccessSource.Config) or "[" in source.split:
         raise ValueError(
-            "this dataset has no held-out split the engine knows (a validation split, or "
-            "a local dataset to cut one from): name a held-out set with "
-            "--held_out_dataset or --held_out_dataset_path"
+            "this dataset has no validation split, and is not read by index to hold its "
+            "last part out of: name a held-out set with --held_out_dataset or "
+            "--held_out_dataset_path"
         )
     cut = 100 - HELD_OUT_PERCENT
     return (
-        _with_split(dataloader, f"{source.split}[:{cut}%]"),
-        _with_split(dataloader, f"{source.split}[{cut}%:]"),
+        _with_source(dataloader, dataclasses.replace(source, split=f"{source.split}[:{cut}%]")),
+        _with_source(dataloader, dataclasses.replace(source, split=f"{source.split}[{cut}%:]")),
     )
 
 
-def _with_split(dataloader, split: str):
-    """The dataloader reading ``split`` of its one dataset's source."""
+def _with_source(dataloader, source):
+    """The dataloader reading ``source`` in its one dataset."""
     packing = dataloader.dataset
-    single = packing.dataset
-    source = dataclasses.replace(single.source, split=split)
-    return dataclasses.replace(
-        dataloader,
-        dataset=dataclasses.replace(packing, dataset=dataclasses.replace(single, source=source)),
-    )
+    single = dataclasses.replace(packing.dataset, source=source)
+    return dataclasses.replace(dataloader, dataset=dataclasses.replace(packing, dataset=single))
 
 
 def _check_document_cap(config: EngineTrainer.Config) -> None:

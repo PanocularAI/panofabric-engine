@@ -264,14 +264,30 @@ def test_the_metric_names_the_model_it_scores(ft, metric):
     assert _held_out(ft)[1].metric == metric
 
 
-def test_held_out_follows_the_final_document_capacity():
-    cfg = apply_cli_knobs(_training("--held_out_every=5", "--local_batch_size=2", "--seq_len=1024"))
-    assert cfg.validator.dataloader.max_num_documents == cfg.dataloader.max_num_documents == 16
+@pytest.mark.parametrize("flags", [[], ["--dataset=c4"]])
+def test_a_real_preset_scores_the_validation_split_of_its_local_copy(flags):
+    """qwen3 streams c4: a local copy of it in its place keeps its validation split
+    beside the training one, and training keeps all of its own."""
+    cfg = apply_cli_knobs(_training(
+        "--dataset_path=/data/c4", "--held_out_every=20", *flags,
+        module="models.qwen3", config="qwen3_0_6b",
+    ))
+    train = cfg.dataloader.dataset.dataset.source
+    held = cfg.validator.dataloader.dataset.dataset.source
+    assert (train.path, train.name, train.split) == ("/data/c4", "en", "train")
+    assert (held.path, held.name, held.split) == ("/data/c4", "en", "validation")
+
+
+def test_a_streamed_dataset_without_a_validation_split_needs_a_named_held_out_set():
+    with pytest.raises(ValueError, match="not read by index to hold its last part out of"):
+        apply_cli_knobs(_training(
+            "--dataset=c4_validation", "--held_out_every=20",
+            module="models.qwen3", config="qwen3_0_6b",
+        ))
 
 
 @pytest.mark.parametrize("flags, match", [
     (["--token_dataset=d"], "--token_dataset has no held-out split"),
-    (["--dataset=c4", "--dataset_path=/data/c4"], "no held-out split the engine knows"),
     (["--fault_tolerance.enable", "--fault_tolerance.semi_sync_method=local_sgd",
       "--fault_tolerance.sync_steps=8"], "multiple of --fault_tolerance.sync_steps=8"),
 ])

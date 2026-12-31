@@ -114,8 +114,9 @@ def test_fragment_roundtrip_matches_whole_model():
 
 
 def test_push_rejected_by_server_rebaselines():
-    """applied=False (stale baseline, e.g. server checkpoint restore): the
-    push is dropped but the response is still adopted as a re-baseline."""
+    """applied=False (stale baseline, e.g. server checkpoint restore) from an
+    older server: the push is dropped but the response is still adopted as a
+    re-baseline."""
     client = HeLoCoRLClient(
         "http://fake/sync",
         ["w", "b"],
@@ -124,7 +125,7 @@ def test_push_rejected_by_server_rebaselines():
     )
     client._global_params["w"].copy_(torch.tensor([1.0, 2.0]))
     # Replace the parent's HTTP roundtrip with a canned rejection response.
-    client._session_roundtrip = lambda flag, speed, flat_grads, fragment=None: (
+    client._session_roundtrip = lambda flag, speed, flat_grads, fragment=None, **_: (
         torch.tensor([9.0, 9.0, 9.0]),
         0,
         42,

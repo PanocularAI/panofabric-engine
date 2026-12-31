@@ -254,7 +254,10 @@ class HeLoCoServer(AsyncDiLoCoServer):
 
     @torch.profiler.record_function("heloco.apply")
     def _apply_one(
-        self, pseudo_grads: Dict[str, torch.Tensor], fragment: int = 0
+        self,
+        pseudo_grads: Dict[str, torch.Tensor],
+        fragment: int = 0,
+        push: Optional[Tuple[str, int]] = None,
     ) -> None:
         """Block-correct one worker's pseudo-gradient, then commit the outer step.
 
@@ -291,7 +294,7 @@ class HeLoCoServer(AsyncDiLoCoServer):
         )
 
         with self._lock:
-            self._commit_step_locked(corrected, fragment)
+            self._commit_step_locked(corrected, fragment, push)
 
 
 # Workers are standard AsyncDiLoCo — all HeLoCo logic lives on the server.

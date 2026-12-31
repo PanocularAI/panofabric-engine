@@ -902,7 +902,11 @@ class TestWorkerResilience(TestCase):
             nn.CrossEntropyLoss()(worker_model(x), y).backward()
             inner_opt.step()
 
-        trainer = AsyncDiLoCo(server.address(), worker_model, inner_opt, sync_every=2)
+        trainer = AsyncDiLoCo(
+            server.address(), worker_model, inner_opt, sync_every=2,
+            wire_bf16=False, transient_retries=0,
+        )
+        theta0 = {k: v.clone() for k, v in global_model.state_dict().items()}
         with trainer:
             good_addr = trainer._server_address
             # Simulate a PS outage: nothing listens here.
@@ -911,6 +915,10 @@ class TestWorkerResilience(TestCase):
             for _ in range(2):
                 step()  # boundary sync fails — must NOT raise
             self.assertTrue(trainer._pending_resync)
+            self.assertIsNotNone(trainer._unacked)
+            local_at_push = {
+                n: p.detach().clone() for n, p in worker_model.named_parameters()
+            }
 
             for _ in range(2):
                 step()  # training continues while the server is down
@@ -920,10 +928,47 @@ class TestWorkerResilience(TestCase):
             trainer._server_address = good_addr
             trainer._resync_at = 0.0
             for _ in range(2):
-                step()  # boundary triggers the pull-only resync
+                step()  # boundary sends the failed push again
             self.assertFalse(trainer._pending_resync)
+            self.assertIsNone(trainer._unacked)
 
-            # Worker re-baselined to the server's authoritative params.
+            # The window landed once (SGD lr 0.1 on its delta), and the worker
+            # trains on from where the push left off.
+            self.assertEqual(server.status()["applied_pushes"], 1)
+            for name, p in global_model.named_parameters():
+                delta = theta0[name] - local_at_push[name]
+                once = theta0[name].clone().add_(delta, alpha=-0.1)  # SGD's op
+                self.assertTrue(torch.equal(p.data, once), name)
+                torch.testing.assert_close(
+                    trainer._global_params[name], local_at_push[name]
+                )
+        server.shutdown()
+
+    def test_older_server_outage_resyncs_pull_only(self) -> None:
+        """A server that takes no push ids never gets a failed push again: the
+        worker re-baselines to its params instead."""
+        d = 8
+        global_model = _make_model(d)
+        server = AsyncDiLoCoServer(
+            global_model, optim.SGD(global_model.parameters(), lr=0.1), port=0
+        )
+        self.addCleanup(server.shutdown)
+        worker_model = _make_model(d)
+        inner_opt = optim.SGD(worker_model.parameters(), lr=0.01)
+        trainer = AsyncDiLoCo(server.address(), worker_model, inner_opt, sync_every=2)
+        with trainer:
+            trainer._server_rejoin = False
+            good_addr = trainer._server_address
+            trainer._server_address = "http://127.0.0.1:9/sync"
+            _drive_windows(worker_model, inner_opt, windows=1, sync_every=2)
+            self.assertTrue(trainer._pending_resync)
+            trainer._server_address = good_addr
+            trainer._resync_at = 0.0
+            with patch.object(trainer, "_resend_unacked") as resend:
+                _drive_windows(worker_model, inner_opt, windows=1, sync_every=2)
+            resend.assert_not_called()
+            self.assertFalse(trainer._pending_resync)
+            self.assertEqual(server.status()["applied_pushes"], 0)
             for name, p in worker_model.named_parameters():
                 torch.testing.assert_close(
                     p.data.cpu(), global_model.state_dict()[name]
@@ -1782,11 +1827,11 @@ class TestFragmentSync(TestCase):
             order: list = []
             real = client._session_roundtrip
 
-            def slow_roundtrip(flag, speed, flat_grads, fragment=None):
+            def slow_roundtrip(flag, speed, flat_grads, fragment=None, **kw):
                 if flat_grads is not None:
                     order.append(fragment)
                     time.sleep(0.05)
-                return real(flag, speed, flat_grads, fragment=fragment)
+                return real(flag, speed, flat_grads, fragment=fragment, **kw)
 
             client._session_roundtrip = slow_roundtrip
             with client:
@@ -1809,6 +1854,8 @@ class TestFragmentSync(TestCase):
             server.shutdown()
 
     def test_join_failure_triggers_whole_model_resync(self) -> None:
+        """An older server (no push ids): a failed fragment push is dropped and
+        the whole model re-baselines."""
         torch.manual_seed(5)
         s_model = nn.Linear(4, 5)
         server = AsyncDiLoCoServer(
@@ -1824,10 +1871,12 @@ class TestFragmentSync(TestCase):
             )
             real = client._session_roundtrip
 
-            def flaky(flag, speed, flat_grads, fragment=None):
+            def flaky(flag, speed, flat_grads, fragment=None, **kw):
                 if flat_grads is not None:  # every push fails; pulls succeed
                     raise RuntimeError("boom")
-                return real(flag, speed, flat_grads, fragment=fragment)
+                out = real(flag, speed, flat_grads, fragment=fragment, **kw)
+                client._server_rejoin = False  # as an older server says
+                return out
 
             client._session_roundtrip = flaky
             with client:
@@ -1847,9 +1896,10 @@ class TestFragmentSync(TestCase):
             server.shutdown()
 
     def test_rejected_push_resyncs_whole_model(self) -> None:
-        """A stale-baseline rejection means EVERY fragment's baseline is
-        suspect (server checkpoint restore) — the client must skip the
-        fragment-sized response and re-baseline the whole model."""
+        """An older server: a stale-baseline rejection means EVERY
+        fragment's baseline is suspect (server checkpoint restore) — the client
+        must skip the fragment-sized response and re-baseline the whole
+        model."""
         torch.manual_seed(7)
         s_model = nn.Linear(4, 5)
         server = AsyncDiLoCoServer(
@@ -1863,6 +1913,14 @@ class TestFragmentSync(TestCase):
             client = _fp32_client(
                 server.address(), model, opt, sync_every=4, num_fragments=2
             )
+            real = client._session_roundtrip
+
+            def older(*args, **kw):
+                out = real(*args, **kw)
+                client._server_rejoin, client._gen = False, None  # an older server's
+                return out
+
+            client._session_roundtrip = older
             with client:
                 client._baseline_revision = 5  # ahead of server revision 0
                 _drive_windows(model, opt, windows=1, sync_every=2)  # launch

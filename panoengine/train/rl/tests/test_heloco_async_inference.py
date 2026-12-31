@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiohttp.test_utils import TestServer
+from torchtitan.rl.rollout.types import RolloutStatus
 
 from panoengine.decentralized.parameter_server import _watch_and_publish
 from panoengine.decentralized.relay import RelayClient, RelayServer
@@ -284,7 +285,10 @@ def _e2e_group(num_tokens=5, reward=0.5):
     turn = SimpleNamespace(
         prompt_token_ids=[0, 0], completion_token_ids=[0] * (num_tokens - 1)
     )
-    return SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn], reward=reward, logs={})])
+    rollout = SimpleNamespace(
+        turns=[turn], reward=reward, logs={}, status=RolloutStatus.COMPLETED
+    )
+    return SimpleNamespace(rollouts=[rollout])
 
 
 class _InfiniteQueueClient:

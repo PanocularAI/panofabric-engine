@@ -24,6 +24,7 @@ import pytest
 import torch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from torchtitan.rl.rollout.types import RolloutStatus
 
 import panoengine.decentralized.relay as relay_mod
 import panoengine.train.rl.worker as worker_mod
@@ -865,7 +866,10 @@ def _group(num_tokens=4, reward=0.5):
     turn = SimpleNamespace(
         prompt_token_ids=[0] * 2, completion_token_ids=[0] * (num_tokens - 1)
     )
-    return SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn], reward=reward, logs={})])
+    rollout = SimpleNamespace(
+        turns=[turn], reward=reward, logs={}, status=RolloutStatus.COMPLETED
+    )
+    return SimpleNamespace(rollouts=[rollout])
 
 
 def _packed(min_policy_versions):

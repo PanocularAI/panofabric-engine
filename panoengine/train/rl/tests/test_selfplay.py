@@ -33,27 +33,31 @@ CHECKER = ArithmeticChecker.Config().build()
 @pytest.mark.parametrize(
     "reply, problem",
     [
-        ("Problem: (17 * 23) - 45 = 346", Problem("(17 * 23) - 45", Fraction(346))),
+        ("Problem: (17 * 23) - 45 = 346", Problem("(17 * 23) - 45", Fraction(346), Fraction(346))),
         # Work first, a chain of steps, bold, LaTeX operators, a fraction.
         (
             "Let me see.\n**Problem:** $7 \\div 2 + 1$ = 3.5 + 1 = \\frac{9}{2}.",
-            Problem("7 / 2 + 1", Fraction(9, 2)),
+            Problem("7 / 2 + 1", Fraction(9, 2), Fraction(9, 2)),
         ),
-        ("Problem: -3 × (2 − 5) = 9", Problem("-3 * (2 - 5)", Fraction(9))),
+        ("Problem: -3 × (2 − 5) = 9", Problem("-3 * (2 - 5)", Fraction(9), Fraction(9))),
         # The last line counts; it may start below its label.
-        ("Problem: 1 + 1 = 3\nNo, wait:\nProblem:\n1 + 2 = 3", Problem("1 + 2", Fraction(3))),
+        (
+            "Problem: 1 + 1 = 3\nNo, wait:\nProblem:\n1 + 2 = 3",
+            Problem("1 + 2", Fraction(3), Fraction(3)),
+        ),
+        # The checker works the value out: a wrong or missing claim is only noted.
+        ("Problem: 17 * 23 = 392", Problem("17 * 23", Fraction(391), Fraction(392))),
+        ("Problem: 17 * 23", Problem("17 * 23", Fraction(391))),
+        ("Problem: 17 * 23 = ?\nAnswer: 391", Problem("17 * 23", Fraction(391))),
     ],
 )
-def test_the_checker_takes_a_problem_whose_answer_it_works_out_too(reply, problem):
+def test_the_checker_works_out_the_value_of_a_problem(reply, problem):
     assert CHECKER.problem(reply) == problem
 
 
 @pytest.mark.parametrize(
     "reply",
     [
-        "Problem: 17 * 23 = 392",  # the proposer's answer is wrong
-        "Problem: 17 * 23",  # no answer
-        "Problem: 17 * 23 = ?\nAnswer: 391",  # the answer is not on its line
         "17 * 23 = 391",  # no problem
         "Problem: 2 ** 10 = 1024",  # not + - * /
         "Problem: __import__('os') = 0",
@@ -112,9 +116,9 @@ def test_the_held_out_problems_are_fixed_and_checked():
 
 # The proposals, by rollout id, and how the solver answers each problem.
 PROPOSALS = [
-    "Problem: 2 + 3 = 6",  # invalid: its answer is wrong
+    "Problem: 2 ** 3 = 8",  # invalid: not + - * /
     "Problem: 1 + 1 = 2",  # always solved
-    "Problem: 7 * 8 = 56",  # never solved
+    "Problem: 7 * 8 = 54",  # never solved; its claimed value is wrong
     "Problem: 12 * 12 = 144",  # solved half the time
 ]
 SOLVER = {
@@ -221,12 +225,15 @@ def test_each_role_has_its_own_metrics():
     metrics = m.MetricsProcessor._aggregate_metrics(
         metric for r in group.rollouts for turn in r.turns for metric in turn.metrics
     )
-    assert metrics == {
-        "selfplay/proposer/reward/mean": 0.125,
-        "selfplay/proposer/valid_rate/mean": 0.75,
-        "selfplay/solver/reward/mean": 0.5,  # 4 + 0 + 2 right of 12
-        "selfplay/solver/solve_rate/mean": 0.5,
-    }
+    assert metrics == pytest.approx(
+        {
+            "selfplay/proposer/reward/mean": 0.125,
+            "selfplay/proposer/valid_rate/mean": 0.75,
+            "selfplay/proposer/claim_matches/mean": 2 / 3,  # of the 3 valid problems
+            "selfplay/solver/reward/mean": 0.5,  # 4 + 0 + 2 right of 12
+            "selfplay/solver/solve_rate/mean": 0.5,
+        }
+    )
     # The standard reward breakdown splits the roles too.
     proposers, _ = _by_problem(group)
     assert {key for r in group.rollouts for key in r.reward_breakdown} == {"learnability", "Solved"}

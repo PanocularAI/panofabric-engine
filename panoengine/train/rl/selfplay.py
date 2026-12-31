@@ -5,9 +5,10 @@
 #
 # A training sample is a seed topic. For each one the model, prompted as the proposer,
 # writes `group_size` arithmetic problems on it, each with the answer it worked out. The
-# checker works every answer out again: a problem it cannot read, or whose answer is
-# wrong, is invalid. The same model, prompted as the solver, then answers each valid
-# problem `solver_attempts` times.
+# checker works out each problem's value itself, as Absolute Zero runs a proposed program
+# to get its output: a problem it cannot read, too long, or with a division by zero, is
+# invalid. The proposer's own answer only feeds a metric. The same model, prompted as the
+# solver, then answers each valid problem `solver_attempts` times.
 #
 # Rewards:
 #   solver    1 for the checker's answer, else 0.
@@ -144,10 +145,12 @@ def reply_of(rollout: Rollout) -> str:
 @dataclass(frozen=True, slots=True)
 class Problem:
     """A checked problem: the expression the solver is shown, and its value as the checker
-    worked it out (never the proposer's word for it)."""
+    worked it out (never the proposer's word for it). ``claimed`` is the value the
+    proposer gave, None if it gave none; it only feeds a metric."""
 
     expression: str
     answer: Fraction
+    claimed: Fraction | None = None
 
     def prompt(self) -> str:
         """What the solver is asked."""
@@ -184,20 +187,21 @@ class ArithmeticChecker(Configurable):
             "parentheses. Make it hard enough that it is solved only some of the time. You "
             "may work out its value first. End your reply with one line that starts with "
             '"Problem:", then the expression, an equals sign and its exact value (a whole '
-            "number or a fraction)."
+            "number or a fraction). The problem counts even if your value is wrong: the "
+            "exact value is worked out for you."
         )
 
     def problem(self, reply: str) -> Problem | None:
         """The problem on a proposer's last ``Problem:`` line, if it is valid: an expression
-        the checker can work out, no longer than ``max_chars``, followed by ``=`` and its
-        value. None for any other reply.
+        the checker can work out (no division by zero), no longer than ``max_chars``. What
+        follows its last ``=`` is the proposer's claimed value. None for any other reply.
 
         Example: problem("Problem: 98 * 57 + 13 = 5586 + 13 = 5599") is
-        Problem("98 * 57 + 13", Fraction(5599))"""
+        Problem("98 * 57 + 13", Fraction(5599), claimed=Fraction(5599))"""
         found = _PROBLEM.findall(reply)
-        if not found or "=" not in found[-1]:
+        if not found:
             return None
-        expression, *_, claimed = found[-1].split("=")  # in a = b = c, a is the problem
+        expression, *rest = found[-1].split("=")  # in a = b = c, a is the problem
         expression = expression.strip(" $`*")
         for symbol, plain in _SYMBOLS.items():
             expression = expression.replace(symbol, plain)
@@ -205,9 +209,9 @@ class ArithmeticChecker(Configurable):
         if len(expression) > self._config.max_chars:
             return None
         value = value_of(expression, self._config.max_digits)
-        if value is None or number_of(claimed) != value:
+        if value is None:
             return None
-        return Problem(expression, value)
+        return Problem(expression, value, number_of(rest[-1]) if rest else None)
 
 
 def learnability(solve_rate: float) -> float:
@@ -432,6 +436,8 @@ class SelfPlayWorker(MessageEnvRolloutWorker):
             proposer.reward = reward
             proposer.reward_breakdown = {"learnability": reward}
             _note(proposer, "proposer", reward=reward, valid_rate=float(problem is not None))
+            if problem is not None:  # the share of valid problems whose claimed value is right
+                _note(proposer, "proposer", claim_matches=float(problem.claimed == problem.answer))
             scored.append(proposer)
         if scored:
             advantages = self.advantage_estimator(RolloutGroup(group_id=group_id, rollouts=scored))

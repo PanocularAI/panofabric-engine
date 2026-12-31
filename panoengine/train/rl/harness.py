@@ -110,6 +110,8 @@ class ContainedVerifiersWorker(VerifiersRolloutWorker):
         limits: RewardLimits = field(default_factory=RewardLimits)
 
     def __init__(self, config: Config) -> None:
+        # A public environment's ChatHarness, under the plain id Verifiers imports it by.
+        register_local_taskset_alias("panoengine.train.rl.chat_harness")
         super().__init__(config)
         task_type = self._verifiers_env.taskset.task_type()
         self._process = RewardProcess(config.limits, _TaskScorer, task_type)
@@ -239,7 +241,10 @@ def local_taskset_id(module_name: str) -> str:
 
 
 def _local(taskset: vf.TasksetConfig) -> vf.TasksetConfig:
-    """``taskset`` with its id set to the importable alias of its module."""
+    """``taskset`` with its id set to the importable alias of its module. One that
+    names its id already is an installed package's, which Verifiers imports by it."""
+    if taskset.id:
+        return taskset
     return taskset.model_copy(
         update={"id": local_taskset_id(type(taskset).__module__)}
     )
@@ -252,16 +257,19 @@ def verifiers_rollouter(
     validation_taskset: vf.TasksetConfig | None = None,
     max_turns: int | None = None,
     error_reward: float = 0.0,
+    harness: vf.HarnessConfig | None = None,
 ) -> Rollouter.Config:
     """A rollouter whose episodes run in your taskset's harness.
 
     ``taskset`` is your ``vf.TasksetConfig`` subclass instance; its module must
-    export the Taskset and the AgentHarness. ``max_rollout_tokens`` bounds a
-    prompt (the whole conversation so far) -- keep it within the preset's
+    export the Taskset and the AgentHarness (environment.py names an installed
+    package's instead). ``max_rollout_tokens`` bounds a prompt (the whole
+    conversation so far) -- keep it within the preset's
     ``seq_len``. ``validation_taskset`` defaults to ``taskset`` in fixed order;
     it must share the training taskset's task class and config, because each
     rollout worker loads one environment, built from ``taskset``. Episodes run
-    concurrently inside the rollout worker processes.
+    concurrently inside the rollout worker processes. ``harness`` names the agent's
+    harness by its Verifiers id; None is the one the taskset's module exports.
     """
     train = _local(taskset)
     validation = _local(validation_taskset or taskset)
@@ -285,7 +293,7 @@ def verifiers_rollouter(
                     runtime=vf.SubprocessConfig(),
                     max_turns=max_turns,
                     # None = the taskset module's own harness.
-                    harness=None,
+                    harness=harness,
                 ),
             ),
             generation_server=GenerationServer.Config(

@@ -726,7 +726,11 @@ class RelayServer:
         if self.shard_path(version, idx) is not None:
             return None
         if (pull := self._pulls.get((version, idx))) is None:
-            pull = _Pull(self.new_shard_file(version, idx), spec[0])
+            # Split as a fetcher splits its download from the hub (RelayClient._fetch_shards),
+            # so a long path to the hub is no slower through the site relay.
+            shards = manifest.num_shards if idx < manifest.num_shards else manifest.patch.num_shards
+            pull = _Pull(self.new_shard_file(version, idx), spec[0],
+                         _byte_ranges(spec[0], -(-hub_connections() // shards)))
             self._pulls[version, idx] = pull
             pull.task = asyncio.ensure_future(self._fill(version, idx, manifest, spec[1], pull))
         return pull
@@ -734,20 +738,22 @@ class RelayServer:
     async def _fill(
         self, version: int, idx: int, manifest: CheckpointManifest, checksum: str, pull: "_Pull"
     ) -> None:
-        """Download ``pull`` from the upstream relay, and keep it once it checks out."""
-        digest = hashlib.sha256()
+        """Download ``pull`` from the upstream relay, all its ranges at once, and keep
+        it once it checks out."""
         try:
-            with open(pull.path, "wb") as f:
-                async with self._client().get(
-                        f"{self.upstream}/shard/{version}/{idx}") as resp:
-                    resp.raise_for_status()
-                    async for chunk in resp.content.iter_chunked(_UPLOAD_CHUNK):
-                        if pull.got + len(chunk) > pull.size:
-                            raise ShardIntegrityError("more bytes than its manifest says")
-                        # A thread, as uploads do: a slow disk must not stall the loop.
-                        await asyncio.to_thread(_append, f, digest, chunk)
-                        await pull.grew(len(chunk))
-            if pull.got != pull.size or digest.hexdigest() != checksum:
+            fd = os.open(pull.path, os.O_WRONLY)
+            try:
+                # No cancelling the rest when one range fails: a write of theirs may be
+                # in a thread, which the fd must outlive. They fail soon too, or end.
+                ends = await asyncio.gather(
+                    *(self._pull_range(version, idx, pull, part, fd)
+                      for part in range(len(pull.ranges))),
+                    return_exceptions=True)
+            finally:
+                os.close(fd)
+            if failed := [e for e in ends if e is not None]:
+                raise failed[0]
+            if pull.got != pull.size or await asyncio.to_thread(_sha256_of, pull.path) != checksum:
                 raise ShardIntegrityError(f"{pull.got} bytes that fail its checksum")
             if self._manifests.get(version) is not manifest:
                 raise KeyError("its version was dropped or published again meanwhile")
@@ -763,6 +769,26 @@ class RelayServer:
         if self._pulls.get((version, idx)) is pull:
             del self._pulls[version, idx]
         await pull.end(state)
+
+    async def _pull_range(
+        self, version: int, idx: int, pull: "_Pull", part: int, fd: int
+    ) -> None:
+        start, end = pull.ranges[part]
+        whole = (start, end) == (0, pull.size)
+        headers = None if whole else {"Range": f"bytes={start}-{end - 1}"}
+        async with self._client().get(
+                f"{self.upstream}/shard/{version}/{idx}", headers=headers) as resp:
+            if resp.status != (200 if whole else 206):
+                raise aiohttp.ClientResponseError(
+                    resp.request_info, resp.history, status=resp.status, message=resp.reason)
+            pos = start
+            async for chunk in resp.content.iter_chunked(_UPLOAD_CHUNK):
+                if pos + len(chunk) > end:
+                    raise ShardIntegrityError("more bytes than its manifest says")
+                # A thread, as uploads do: a slow disk must not stall the loop.
+                await asyncio.to_thread(os.pwrite, fd, chunk, pos)
+                pos += len(chunk)
+                await pull.grew(part, len(chunk))
 
     async def keep_registered(self, site: str, url: str) -> None:
         """Tell the upstream relay, again and again, that this relay serves ``site``
@@ -786,28 +812,31 @@ def _shard_spec(manifest: CheckpointManifest, idx: int) -> tuple[int, str] | Non
     return (sizes[idx], checksums[idx]) if 0 <= idx < len(sizes) else None
 
 
-def _append(f, digest, chunk: bytes) -> None:
-    f.write(chunk)
-    f.flush()  # what a request streams from the file is there to read
-    digest.update(chunk)
+def _sha256_of(path: Path) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 class _Pull:
-    """A shard a site relay is downloading from its upstream. Every request for it
-    streams from the file as it grows, so a fetcher has the bytes moments after
-    the relay does, not after the whole shard."""
+    """A shard a site relay is downloading from its upstream, in ``ranges`` at once.
+    Every request for it streams from the file as it grows from the start, so a
+    fetcher has the bytes moments after the relay does, not after the whole shard."""
 
-    def __init__(self, path: Path, size: int):
+    def __init__(self, path: Path, size: int, ranges: list[tuple[int, int]]):
         self.path = path
         self.size = size
-        self.got = 0
+        self.ranges = ranges
+        self._landed = [0] * len(ranges)  # bytes written of each range
+        self.got = 0  # bytes written from the start with no gap
         self.state = "pulling"  # then "landed" or "failed"
         self.task: asyncio.Future | None = None
         self._moved = asyncio.Condition()
 
-    async def grew(self, nbytes: int) -> None:
+    async def grew(self, part: int, nbytes: int) -> None:
         async with self._moved:
-            self.got += nbytes
+            self._landed[part] += nbytes
+            self.got = next((a + n for (a, b), n in zip(self.ranges, self._landed)
+                             if a + n < b), self.size)
             self._moved.notify_all()
 
     async def end(self, state: str) -> None:
@@ -1231,9 +1260,13 @@ class RelayClient:
         """Every shard of ``manifest``, ``connections`` requests at a time: whole
         shards, or byte ranges of each when there are fewer shards than
         connections. The manifest's checksums vouch for the reassembled bytes.
-        Bytes land straight in their shard; the first failure cancels the rest."""
+        Bytes land straight in their shard; the first failure cancels the rest.
+        A site relay gets whole shards only: it streams a shard from its start as
+        it lands, so a range further in would wait with no bytes until then. It
+        splits its own download from the hub instead (RelayServer.pull)."""
         shards = [bytearray(n) for n in manifest.shard_sizes]
-        per_shard = -(-self._connections // max(1, manifest.num_shards))
+        per_shard = (-(-self._connections // max(1, manifest.num_shards))
+                     if url in self.relay_urls else 1)
         gate = asyncio.Semaphore(self._connections)
 
         async def fetch(idx: int, start: int, end: int) -> None:

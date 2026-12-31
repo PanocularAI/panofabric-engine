@@ -111,10 +111,11 @@ def test_a_site_relay_streams_a_shard_while_it_still_arrives():
                     assert resp.status == 200
                     first = await resp.content.readexactly(len(data) // 2)
                     assert relay.shard_path(1, 0) is None  # still landing
+                    pull = relay._pulls[1, 0]
                     upstream.release.set()
                     rest = await resp.content.read()
             assert first + rest == data
-            await asyncio.sleep(0)  # the pull lands once its last write returns
+            await pull.task  # lands once it checks out
             assert relay.get_shard(1, 0) == data
         finally:
             await server.close()
@@ -206,13 +207,12 @@ def test_a_site_relay_keeps_no_shard_that_fails_its_checksum():
         upstream.release.set()
         up_server, up_url = await _serve(upstream.app)
         relay = RelayServer(upstream=up_url)
-        server, url = await _serve(relay.app())
+        server, _ = await _serve(relay.app())
         try:
-            async with aiohttp.ClientSession() as session:
-                with pytest.raises(aiohttp.ClientPayloadError):
-                    async with session.get(f"{url}/shard/1/0") as resp:
-                        await resp.read()
-            assert relay.shard_path(1, 0) is None
+            # What it streamed meanwhile, its fetchers check against the hub's checksums.
+            pull = await relay.pull(1, 0)
+            await pull.task
+            assert pull.state == "failed" and relay.shard_path(1, 0) is None
         finally:
             await server.close()
             await up_server.close()
@@ -231,10 +231,8 @@ def test_a_fetcher_leaves_a_site_relay_whose_bytes_fail_the_hubs_checksum(monkey
         hub.register_site("site-a", url)
         client = RelayClient([hub_url], site="site-a")
         try:
-            async with aiohttp.ClientSession() as session:  # the site relay lands v1
-                for idx in (0, 1):
-                    async with session.get(f"{url}/shard/1/{idx}") as resp:
-                        await resp.read()
+            for idx in (0, 1):  # the site relay lands v1
+                await (await relay.pull(1, idx)).task
             relay.shard_path(1, 0).write_bytes(b"\x00" * len(relay.get_shard(1, 0)))
             assert await client.fetch_latest() is None  # its bytes, refused
             version, got = await client.fetch_latest()  # the hub's, from now on
@@ -336,3 +334,90 @@ def test_a_site_cache_and_a_site_relay_work_together(tmp_path, monkeypatch):
                 await hub_server.close()
 
     asyncio.run(scenario())
+
+
+def test_a_pull_streams_only_the_bytes_landed_from_the_start(tmp_path):
+    """Its ranges land in any order; a request streams up to the first gap."""
+
+    async def scenario():
+        pull = relay_mod._Pull(tmp_path / "s", 30, [(0, 10), (10, 20), (20, 30)])
+        got = []
+        for part, nbytes in ((1, 10), (0, 4), (2, 10), (0, 6)):
+            await pull.grew(part, nbytes)
+            got.append(pull.got)
+        return got
+
+    assert asyncio.run(scenario()) == [0, 4, 4, 30]
+
+
+def test_a_site_relay_splits_its_pull_as_a_fetcher_splits_its_download(monkeypatch):
+    monkeypatch.setenv("PF_HUB_CONNECTIONS", "4")
+
+    async def scenario():
+        hub, hub_server, hub_url = await _hub()
+        from_hub = _count_shards(hub, monkeypatch)
+        shards = await _publish_raw(hub, 1, _state(8))
+        relay = RelayServer(upstream=hub_url)
+        server, url = await _serve(relay.app())
+        try:
+            async with aiohttp.ClientSession() as session:
+                for idx in (0, 1):
+                    async with session.get(f"{url}/shard/1/{idx}") as resp:
+                        assert await resp.read() == shards[idx]
+            assert from_hub == {(1, 0): 2, (1, 1): 2}  # 4 connections over 2 shards
+        finally:
+            await server.close()
+            await hub_server.close()
+
+    asyncio.run(scenario())
+
+
+def _trickle(hub_url):
+    """The hub behind a slow but steady path: shards arrive 64 KiB every 50 ms."""
+
+    async def manifest(request):
+        async with aiohttp.ClientSession() as s, s.get(
+                f"{hub_url}/manifest/{request.match_info['v']}", params=request.query) as r:
+            return web.json_response(await r.json(), status=r.status)
+
+    async def shard(request):
+        async with aiohttp.ClientSession() as s, s.get(
+                f"{hub_url}/shard/{request.match_info['v']}/{request.match_info['i']}") as r:
+            data = await r.read()
+        resp = web.StreamResponse()
+        resp.content_length = len(data)
+        await resp.prepare(request)
+        for i in range(0, len(data), 64 << 10):
+            await resp.write(data[i:i + (64 << 10)])
+            await asyncio.sleep(0.05)
+        await resp.write_eof()
+        return resp
+
+    app = web.Application()
+    app.add_routes([web.get("/manifest/{v}", manifest), web.get("/shard/{v}/{i}", shard)])
+    return app
+
+
+def test_a_fetcher_with_more_connections_than_shards_keeps_a_slow_site_relay():
+    """A range further into a shard would wait for the site relay's pull to get
+    there with no bytes, and the fetcher would drop the site relay as stalled."""
+
+    async def scenario():
+        hub, hub_server, hub_url = await _hub()
+        data = bytes(shard_state_dict({"w": torch.randn(256, 1024)}, 1)[0])  # 1 MiB
+        hub.publish_manifest(1, build_manifest(1, [data]))
+        hub.publish_shard(1, 0, data)
+        trickle_server, trickle_url = await _serve(_trickle(hub_url))
+        relay = RelayServer(upstream=trickle_url)
+        server, url = await _serve(relay.app())
+        hub.register_site("site-a", url)
+        client = RelayClient([hub_url], site="site-a", connections=4, stall_timeout_s=0.3)
+        try:
+            assert (await client.fetch_latest())[0] == 1
+            assert client._site_relay_after == 0.0  # never dropped
+        finally:
+            for s in (server, trickle_server, hub_server):
+                await s.close()
+
+    asyncio.run(scenario())
+

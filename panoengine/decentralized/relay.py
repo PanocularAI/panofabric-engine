@@ -32,6 +32,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -959,6 +960,11 @@ class RelayClient:
             fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
             return False
+        except FileNotFoundError:
+            # A fetcher (an older one, say) pruned the version's dir mid-walk: bring
+            # it back; the next pass claims the shard in it.
+            claim.parent.mkdir(parents=True, exist_ok=True)
+            return False
         os.write(fd, f"{os.uname().nodename}:{os.getpid()}".encode())
         os.close(fd)
         return True
@@ -985,19 +991,24 @@ class RelayClient:
         buf = bytearray()
         beat = time.monotonic()
         try:
-            async with session.get(
-                    f"{url}/shard/{manifest.version}/{manifest.first_shard + idx}") as resp:
-                if resp.status != 200:
-                    return None
-                with open(tmp, "wb") as f:
+            # Opened right after the claim, while its dir is sure to be there.
+            with open(tmp, "wb") as f:
+                async with session.get(
+                        f"{url}/shard/{manifest.version}/{manifest.first_shard + idx}") as resp:
+                    if resp.status != 200:
+                        return None
                     async for chunk in resp.content.iter_chunked(_UPLOAD_CHUNK):
                         buf += chunk
                         await asyncio.to_thread(f.write, chunk)
                         if time.monotonic() - beat > _SITE_HEARTBEAT_S:
-                            os.utime(claim, None)
+                            with contextlib.suppress(FileNotFoundError):  # dir pruned
+                                os.utime(claim, None)
                             beat = time.monotonic()
             await asyncio.to_thread(verify_shard, idx, buf, manifest)
-            os.replace(tmp, final)
+            # The dir can be pruned meanwhile: the shard is then not cached, but
+            # its bytes are verified and still good for this fetch.
+            with contextlib.suppress(FileNotFoundError):
+                os.replace(tmp, final)
             return buf
         except (aiohttp.ClientError, asyncio.TimeoutError, ShardIntegrityError, OSError):
             return None

@@ -203,6 +203,53 @@ def test_a_site_cache_shares_patches_too(tmp_path, monkeypatch):
     assert sorted(d.name[:3] for d in tmp_path.glob("*/*")) == ["p2-", "p3-"]
 
 
+def _counting_shards(relay, monkeypatch):
+    """Every (version, shard) the relay serves, repeats included."""
+    served = []
+    real = relay.shard_path
+
+    def recording(version, idx):
+        served.append((version, idx))
+        return real(version, idx)
+
+    monkeypatch.setattr(relay, "shard_path", recording)
+    return served
+
+
+def test_a_fetcher_carries_on_when_its_site_dir_is_pruned(tmp_path, monkeypatch):
+    """Another fetcher (an older one, say) removes the version's dir mid-download:
+    the shard just downloaded is still used, the dir comes back, and only the
+    shards the site lost cross the link again, not the whole copy."""
+    monkeypatch.setattr(relay_mod, "_SITE_POLL_S", 0.01)
+
+    async def scenario():
+        relay, server, url = await _start_relay()
+        versions, pub = _versions(1), BackgroundPublisher()
+        try:
+            await _publish(pub, 1, versions[0], [url])
+            served = _counting_shards(relay, monkeypatch)
+            client = RelayClient([url], site_cache_dir=str(tmp_path))
+            real, pruned = relay_mod.verify_shard, []
+
+            def prune_once(idx, data, manifest):
+                if not pruned:   # shard 0 is downloaded; its dir vanishes
+                    vdir = next(tmp_path.glob("*/v1-*"))
+                    pruned.append(vdir)
+                    relay_mod.shutil.rmtree(vdir)
+                return real(idx, data, manifest)
+
+            monkeypatch.setattr(relay_mod, "verify_shard", prune_once)
+            version, got = await client.fetch_latest()
+        finally:
+            await server.close()
+        assert version == 1
+        _assert_is(got, versions[0])
+        assert sorted(served) == [(1, 0), (1, 1)]
+        assert sorted(p.name for p in pruned[0].iterdir()) == ["1"]   # back, with shard 1
+
+    asyncio.run(scenario())
+
+
 def test_older_fetchers_get_full_copies():
     """A fetcher from before patches asks for the newest version with no query:
     the relay offers it the newest full copy. It reads only the keys it knows,

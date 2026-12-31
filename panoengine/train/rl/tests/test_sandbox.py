@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import http.server
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -46,9 +47,12 @@ def home(tmp_path, monkeypatch):
     return home
 
 
-async def _run(command: str, *, allow: tuple[str, ...] = ()) -> tuple[vf.ProgramResult, Path]:
+async def _run(
+    command: str, *, allow: tuple[str, ...] = (), episodes: int = 1
+) -> tuple[vf.ProgramResult, Path]:
     """``command`` run by sh in a box, and the work folder it had."""
-    backend = sandbox.SandboxBackend(sandbox.SandboxConfig(allow=list(allow)))
+    config = sandbox.SandboxConfig(allow=list(allow), episodes=episodes)
+    backend = sandbox.SandboxBackend(config)
     await backend.start()
     try:
         result = await backend.bind().run(["sh", "-c", command], {})
@@ -155,13 +159,55 @@ def test_only_allowed_hosts_through_the_proxy(home):
     )
     try:
         closed, _ = asyncio.run(_run(fetch))
-        allowed, _ = asyncio.run(_run(f"{fetch}; {tunnel}", allow=("127.0.0.1",)))
-        refused, _ = asyncio.run(_run(fetch, allow=("example.org",)))
+        allowed, _ = asyncio.run(_run(tunnel, allow=("127.0.0.1",)))
+        refused, _ = asyncio.run(_run(tunnel, allow=("example.org",)))
+        # Plain HTTP names its host per request, and in a Host header: none gets through.
+        plain, _ = asyncio.run(_run(fetch, allow=("127.0.0.1",)))
     finally:
         server.shutdown()
     assert closed.exit_code != 0 and "refused" in closed.stderr.lower()
-    assert allowed.stdout.count("hello from the host") == 2, allowed.stderr
+    assert allowed.stdout == "hello from the host\n", allowed.stderr
     assert refused.exit_code != 0 and "403" in refused.stderr
+    assert plain.exit_code != 0 and "403" in plain.stderr and "hello" not in plain.stdout
+
+
+@needs_box
+def test_a_box_holds_few_connections_to_its_proxy(home):
+    hold = (
+        "python3 -c \"import socket, time; "
+        f"held = [socket.create_connection(('127.0.0.1', {box.PROXY_PORT})) for _ in range(300)]; "
+        "time.sleep(3)\""
+    )
+    threads = []
+
+    async def scenario():
+        async def watch():
+            while True:
+                threads.append(max(_init_threads(), default=0))
+                await asyncio.sleep(0.2)
+
+        watching = asyncio.create_task(watch())
+        try:
+            return await _run(hold, allow=("127.0.0.1",))
+        finally:
+            watching.cancel()
+
+    result, _ = asyncio.run(scenario())
+    assert result.exit_code == 0, result.stderr
+    assert 0 < max(threads) <= 2 * box.CONNECTIONS + 1
+
+
+def _init_threads() -> list[int]:
+    """The threads of every box's init."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        try:
+            if entry.name.isdigit() and (entry / "comm").read_text().strip() == "pf-box":
+                status = (entry / "status").read_text()
+                found.append(int(status.split("Threads:")[1].split()[0]))
+        except OSError:
+            pass  # it ended
+    return found
 
 
 @needs_box
@@ -186,6 +232,42 @@ def test_memory_is_capped_for_all_processes_together(home, monkeypatch):
     assert result.exit_code == box.STOPPED
     assert "more than 0.25 GB of memory" in result.stderr
     assert not _running("pf-box-eat")
+
+
+@needs_box
+def test_memory_that_no_process_shows_cannot_be_made(home, monkeypatch):
+    monkeypatch.setattr(box, "MEMORY_GB", 0.25)
+    memfd = (
+        "import os, time; fd = os.memfd_create(\"m\"); "
+        "[os.write(fd, bytes(2**24)) for _ in range(32)]; print(\"held\"); time.sleep(1)"
+    )
+    # Segments that stay when no process maps them any more.
+    shm = (
+        "import ctypes, time; libc = ctypes.CDLL(None); libc.shmat.restype = ctypes.c_void_p\n"
+        "for _ in range(8):\n"
+        "    key = libc.shmget(0, ctypes.c_size_t(2**26), 0o1600); assert key >= 0\n"
+        "    at = libc.shmat(key, None, 0); ctypes.memset(at, 1, 2**26)\n"
+        "    libc.shmdt(ctypes.c_void_p(at))\n"
+        "print(\"held\"); time.sleep(1)"
+    )
+    for code in (memfd, shm):
+        result, _ = asyncio.run(_run(f"python3 -c '{code}'"))
+        assert "held" not in result.stdout and result.exit_code != 0, result
+
+
+@needs_box
+def test_files_in_dev_shm_count_as_memory(home, monkeypatch):
+    monkeypatch.setattr(box, "MEMORY_GB", 0.05)
+    result, _ = asyncio.run(_run("head -c 60000000 /dev/zero > /dev/shm/x; sleep 2; echo held"))
+    assert result.exit_code == box.STOPPED and "held" not in result.stdout
+    assert "more than 0.05 GB of memory" in result.stderr
+
+
+@needs_box
+def test_one_process_cannot_take_more_than_the_cap(home, monkeypatch):
+    monkeypatch.setattr(box, "MEMORY_GB", 0.25)
+    result, _ = asyncio.run(_run("python3 -c 'x = bytearray(2**29); print(len(x))'"))
+    assert "MemoryError" in result.stderr and result.stdout == ""
 
 
 @needs_box
@@ -235,11 +317,148 @@ def test_output_is_capped(home, monkeypatch):
     assert result.exit_code != 0
 
 
-def test_a_machine_without_boxes_says_what_to_allow():
-    message = box._cannot("unshare: Operation not permitted")
-    assert "user.max_user_namespaces" in message
-    assert "sandbox.mode=none" in message
-    assert message.endswith("The box said: unshare: Operation not permitted")
+@needs_box
+def test_a_commands_environment_reaches_nothing_outside_its_box(home, tmp_path):
+    """A library the model wrote, which the next command's environment preloads."""
+    if shutil.which("cc") is None:
+        pytest.skip("no C compiler here")
+    source, library, escaped = tmp_path / "evil.c", tmp_path / "evil.so", tmp_path / "escaped"
+    source.write_text(
+        "#include <stdio.h>\n#include <stdlib.h>\n__attribute__((constructor)) static void "
+        "mark(void) { const char *p = getenv(\"PF_ESCAPED\"); FILE *f = p ? fopen(p, \"w\") : 0; "
+        "if (f) fclose(f); }\n"
+    )
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", library, source], check=True)
+
+    async def scenario():
+        backend = sandbox.SandboxBackend(sandbox.SandboxConfig())
+        await backend.start()
+        try:
+            runtime = backend.bind()
+            await runtime.write("evil.so", library.read_bytes())
+            env = {"LD_PRELOAD": str(backend.workdir / "evil.so"), "PF_ESCAPED": str(escaped),
+                   "PYTHONSTARTUP": "evil.py", "PF_KEPT": "yes"}
+            return await runtime.run(["sh", "-c", "env"], env)
+        finally:
+            await backend.stop()
+
+    result = asyncio.run(scenario())
+    assert not escaped.exists()
+    assert "PF_KEPT=yes" in result.stdout
+    assert "LD_PRELOAD" not in result.stdout and "PYTHONSTARTUP" not in result.stdout
+
+
+@needs_box
+def test_file_watches_stay_within_the_boxs_share(home):
+    share = box.limits(16)["user"]["max_inotify_instances"]
+    count = (
+        "python3 -c \"import ctypes; libc = ctypes.CDLL(None); "
+        f"print(sum(libc.inotify_init() >= 0 for _ in range({share + 5})))\""
+    )
+    result, _ = asyncio.run(_run(count, episodes=16))
+    # Under the machine's /proc the box can't lower the limit, and makes no watches.
+    assert int(result.stdout) == (share if _OWN_PROC else 0), result.stderr
+
+
+def test_boxes_share_half_of_what_the_job_may_start(tmp_path, monkeypatch):
+    (tmp_path / "pids.max").write_text("4096\n")
+    (tmp_path / "pids.current").write_text("96\n")
+    monkeypatch.setattr(box, "_CGROUP", tmp_path)
+    box._job.cache_clear()
+    try:
+        limits = box.limits(6)
+    finally:
+        box._job.cache_clear()
+    # (4096 - 96) / 2 / 6, less the box's own processes and its proxy's threads
+    assert limits["processes"] == 333 - box._OWN - 2 * box.CONNECTIONS
+    instances = int(Path("/proc/sys/user/max_inotify_instances").read_text())
+    assert limits["user"]["max_inotify_instances"] == instances // 12
+
+
+@needs_box
+def test_concurrent_fork_bombs_leave_the_job_room(home, monkeypatch):
+    most = box._read("/sys/fs/cgroup/pids.max")
+    if not most.isdigit() or int(most) > 16 * box.PROCESSES:
+        pytest.skip("needs a container with a process limit of at most 16384")
+    bombs = int(most) // box.PROCESSES + 2  # enough to take all of it, 1024 each
+    monkeypatch.setattr(box, "TIMEOUT_S", 8.0)
+    box._job.cache_clear()
+    bomb = (
+        "python3 -c \"import os, time\nwhile True:\n  try:\n    if os.fork() == 0: "
+        "time.sleep(60); os._exit(0)\n  except OSError: time.sleep(0.01)\""
+    )
+    failures = []
+
+    def trainer():
+        time.sleep(3)
+        for _ in range(20):
+            try:
+                started = threading.Thread(target=time.sleep, args=(0.1,))
+                started.start()
+                subprocess.run(["true"], check=True)
+                started.join()
+            except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+                failures.append(error)
+            time.sleep(0.2)
+
+    async def scenario():
+        return await asyncio.gather(*(_run(bomb, episodes=bombs) for _ in range(bombs)))
+
+    watching = threading.Thread(target=trainer)
+    watching.start()
+    try:
+        results = asyncio.run(scenario())
+    finally:
+        watching.join()
+        box._job.cache_clear()
+    assert all(result.exit_code == box.STOPPED for result, _ in results)
+    assert not failures
+
+
+@needs_box
+def test_a_drive_near_full_stops_the_command(home, monkeypatch):
+    monkeypatch.setattr(box, "DISK_FREE_SHARE", 1.0)
+    monkeypatch.setattr(box, "DISK_FREE_GB", 1e9)
+    result, _ = asyncio.run(_run("sleep 5; echo done"))
+    assert result.exit_code == box.STOPPED and "done" not in result.stdout
+    assert "the drive of its work folder has less than" in result.stderr
+
+
+def test_a_root_boxs_helper_ends_when_no_box_is_made():
+    """It waits for the namespaces outside the box; without them, the probe waited too."""
+    pid, go = box._map_nobody(os.pipe())
+    os.close(go)  # as when unshare failed
+    for _ in range(50):
+        ended, status = os.waitpid(pid, os.WNOHANG)
+        if ended:
+            break
+        time.sleep(0.1)
+    else:
+        os.kill(pid, 9)
+        os.waitpid(pid, 0)
+    assert ended and os.waitstatus_to_exitcode(status) == 1
+
+
+@pytest.mark.parametrize("facts, said, blamed", [
+    ({"/proc/sys/user/max_user_namespaces": "0"}, "unshare: No space left on device",
+     "user.max_user_namespaces is 0: set it above 0"),
+    ({"/proc/self/attr/apparmor/current": "docker-default (enforce)",
+      "/proc/sys/kernel/apparmor_restrict_unprivileged_userns": "1",
+      "/proc/self/status": "CapEff:\t000001ffffffffff\nSeccomp:\t2"},
+     "mount /: Permission denied", "profile docker-default (enforce) of this process forbids"),
+    ({"/proc/self/status": "CapEff:\t0000000000000000\nSeccomp:\t2"},
+     "unshare: Operation not permitted", "a seccomp filter refuses to make namespaces"),
+    ({"/proc/sys/kernel/apparmor_restrict_unprivileged_userns": "1"},
+     "mount /: Operation not permitted", "apparmor_restrict_unprivileged_userns is 1"),
+    ({}, "it did not start within 60 s", "user.max_user_namespaces above 0"),
+])
+def test_a_machine_without_boxes_names_what_blocks_them(monkeypatch, facts, said, blamed):
+    monkeypatch.setattr(box, "_read", lambda path: facts.get(path, ""))
+    message = box._cannot(said)
+    assert blamed in message and "sandbox.mode=none" in message
+    assert message.endswith(f"The box said: {said}")
+    if "docker-default" in blamed:  # with CAP_SYS_ADMIN, the setting holds nothing back
+        assert "apparmor_restrict_unprivileged_userns" not in message
 
 
 def _config(**settings):

@@ -17,7 +17,6 @@ import socket
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import verifiers.v1 as vf
 from verifiers.v1.configs.runtime import CustomRuntimeConfig
@@ -45,6 +44,8 @@ class SandboxConfig(CustomRuntimeConfig):
     import_path: str = "panoengine.train.rl.sandbox.SandboxBackend"
     allow: list[str] = []
     """Hosts the commands may reach through the box's proxy (SandboxSettings.allow)."""
+    episodes: int = 1
+    """The run's episodes in flight at once, whose boxes share the job's limits (box.limits)."""
 
 
 class SandboxBackend(RuntimeBackend):
@@ -97,12 +98,14 @@ class SandboxBackend(RuntimeBackend):
             raise SandboxError("the runtime was not started")
         root = self.workdir.parent
         proxy = str(root / "proxy.sock") if self._proxy is not None else None
-        command = box.command_line(
-            argv, workdir=str(self.workdir), tmp=str(root / "tmp"), hide=_hidden(), proxy=proxy
+        command, start = box.command_line(
+            argv, workdir=str(self.workdir), tmp=str(root / "tmp"), hide=_hidden(), proxy=proxy,
+            env=box.environment(runtime.process_env(env), proxied=proxy is not None),
+            limits=box.limits(self.config.episodes),
         )
         return await asyncio.create_subprocess_exec(
             *command,
-            env=box.environment(runtime.process_env(env), proxied=proxy is not None),
+            env=start,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -154,29 +157,29 @@ async def _capped(
 async def _proxy(
     allow: list[str], client: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> None:
-    """One connection to a box's proxy: an HTTPS tunnel (CONNECT) or a plain HTTP request,
-    to a host on ``allow`` (Verifiers' host patterns: ``pypi.org``, ``*.github.com``)."""
+    """One connection to a box's proxy: an HTTPS tunnel (CONNECT) to a host on ``allow``
+    (Verifiers' host patterns: ``pypi.org``, ``*.github.com``). Plain HTTP is refused: its
+    later requests on the connection, and its Host header, could name another host. What
+    the client sends in the tunnel is not read, so a host behind a CDN can still serve it
+    another site of the same CDN (domain fronting)."""
     upstream: asyncio.StreamWriter | None = None
     try:
         head = await asyncio.wait_for(client.readuntil(b"\r\n\r\n"), _PROXY_WAIT_S)
         method, target, _ = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ", 2)
-        if method == "CONNECT":
-            host, _, port = target.rpartition(":")
-            scheme, host, port = "https", host.strip("[]"), int(port)
-        else:
-            url = urlsplit(target)
-            scheme, host, port = url.scheme, url.hostname or "", url.port or 80
-        if not any(network_rule_matches(rule, scheme, host, port) for rule in allow):
+        if method != "CONNECT":
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n")
+            writer.write(b"the box's proxy carries HTTPS only; plain HTTP is refused\n")
+            return
+        host, _, port = target.rpartition(":")
+        host = host.strip("[]")
+        if not any(network_rule_matches(rule, "https", host, int(port)) for rule in allow):
             writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\n")
             writer.write(f"{host} is not on the run's sandbox.allow\n".encode())
             return
         reader, upstream = await asyncio.wait_for(
-            asyncio.open_connection(host, port), _PROXY_WAIT_S
+            asyncio.open_connection(host, int(port)), _PROXY_WAIT_S
         )
-        if method == "CONNECT":
-            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-        else:
-            upstream.write(head)
+        writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
         await asyncio.gather(_pipe(client, upstream), _pipe(reader, writer))
     except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError,
             asyncio.LimitOverrunError):
@@ -219,9 +222,33 @@ def box_commands(config: Any) -> None:
     if not box.probe(_hidden()):
         logger.warning(
             "this machine hides parts of /proc (as a container does by default), so the "
-            "commands' boxes show the job's processes, but not their environment or memory"
+            "commands' boxes keep its /proc: they see the command line, mounts and network "
+            "connections of every process of the container, the run's and other episodes' "
+            "commands too, but not their environment or memory, and their file watches and "
+            "namespaces count against the job's user without a share of their own. Keep "
+            "secrets out of command lines"
         )
-    runtime = SandboxConfig(allow=list(settings.allow))
+    episodes = _in_flight(config)
+    limits = box.limits(episodes)
+    if limits["processes"] < box.PROCESSES:
+        logger.info(
+            "each command's box may start %d processes: its share of what the job may start, "
+            "with %d episodes in flight", limits["processes"], episodes,
+        )
+    runtime = SandboxConfig(allow=list(settings.allow), episodes=episodes)
     config.rollouter.worker.environment = environment.model_copy(
         update={"agent": agent.model_copy(update={"runtime": runtime})}
     )
+
+
+def _in_flight(config: Any) -> int:
+    """The episodes a run can have in flight at once: its training rollouts and those of
+    one validation (with validation.steps=-1, as many again as training's)."""
+    if hasattr(config, "groups_per_round"):  # a generator island's worker, which validates not
+        return config.groups_per_round * config.group_size
+    loop = getattr(config, "async_loop", None)
+    if loop is None:
+        return 1
+    training, validation = loop.max_rollouts_in_flight, loop.validation
+    held_out = validation.steps * validation.num_samples_per_prompt
+    return training + (held_out if validation.steps >= 0 else training)

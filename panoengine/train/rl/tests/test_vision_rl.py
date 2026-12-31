@@ -33,10 +33,28 @@ from panoengine.train.rl.rollout_format import decode, encode
 from panoengine.train.rl.worker import AsyncInferenceWorker
 
 
-def _png(size: tuple[int, int]) -> bytes:
+def _png(size: tuple[int, int], color: tuple[int, int, int] = (255, 0, 0)) -> bytes:
     buffer = io.BytesIO()
-    Image.new("RGB", size, color=(255, 0, 0)).save(buffer, format="PNG")
+    Image.new("RGB", size, color=color).save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def _release(root, image: bytes, answer: str) -> str:
+    """A one-problem dataset in the release's layout (``data/*.parquet``)."""
+    os.makedirs(root / "data")
+    features = datasets.Features(
+        {
+            "images": datasets.Sequence(datasets.Image()),
+            "problem": datasets.Value("string"),
+            "answer": datasets.Value("string"),
+        }
+    )
+    row = {"images": [{"bytes": image, "path": None}], "problem": "<image>Find x.",
+           "answer": answer}
+    datasets.Dataset.from_list([row], features=features).to_parquet(
+        str(root / "data" / "train-00000-of-00001.parquet")
+    )
+    return str(root)
 
 
 def _turn(completion: str = "", images: tuple = ()) -> RolloutTurn:
@@ -104,25 +122,11 @@ def test_an_image_arrives_byte_for_byte():
 def test_the_preset_rewards_an_answer_about_a_tiny_diagram(tmp_path):
     """The preset's own task on a one-problem copy of the dataset: the environment shows
     the diagram, and the reward grades the boxed answer."""
-    release = tmp_path / "release"
-    os.makedirs(release / "data")
-    features = datasets.Features(
-        {
-            "images": datasets.Sequence(datasets.Image()),
-            "problem": datasets.Value("string"),
-            "answer": datasets.Value("string"),
-        }
-    )
-    row = {"images": [{"bytes": _png((8, 8)), "path": None}], "problem": "<image>Find x.",
-           "answer": "3"}
-    datasets.Dataset.from_list([row], features=features).to_parquet(
-        str(release / "data" / "train-00000-of-00001.parquet")
-    )
     cfg = reg.rl_solo_geometry3k_qwen3_5_0_8b()
     task = cfg.rollouter.worker
     dataset = dataclasses.replace(
         cfg.rollouter.training_dataloader.dataset,
-        path=str(release),
+        path=_release(tmp_path / "release", _png((8, 8)), "3"),
         image_dir=str(tmp_path / "images"),
     ).build()
     sample = next(iter(dataset))
@@ -139,6 +143,22 @@ def test_the_preset_rewards_an_answer_about_a_tiny_diagram(tmp_path):
     ]
     scores = asyncio.run(task.rubric.build().score_group(rollouts, sample))
     assert [s.reward for s in scores] == [1.0, 0.0]
+
+
+def test_two_datasets_in_one_image_folder_show_their_own_images(tmp_path):
+    """A working folder reused for a second dataset: its problem shows its own image, not
+    the first dataset's image of the same problem number."""
+    config = reg.rl_solo_geometry3k_qwen3_5_0_8b().rollouter.training_dataloader.dataset
+    shown = []
+    for name, color in [("first", (255, 0, 0)), ("second", (0, 0, 255))]:
+        dataset = dataclasses.replace(
+            config,
+            path=_release(tmp_path / name, _png((8, 8), color), "3"),
+            image_dir=str(tmp_path / "images"),
+        ).build()
+        [path] = next(iter(dataset)).image_paths
+        shown.append(Image.open(path).convert("RGB").getpixel((0, 0)))
+    assert shown == [(255, 0, 0), (0, 0, 255)]
 
 
 @pytest.mark.parametrize("size", [(640, 480), (1280, 720), (1280, 960), (1920, 1080), (4032, 3024)])

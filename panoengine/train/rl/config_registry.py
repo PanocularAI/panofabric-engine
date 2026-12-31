@@ -26,6 +26,7 @@
 import copy
 import dataclasses
 import functools
+import hashlib
 import inspect
 import os
 
@@ -48,6 +49,7 @@ from torchtitan.models.llama3 import build_model_config as _build_llama3
 from torchtitan.models.qwen3 import build_model_config as _build_qwen3
 from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.controller.controller import AsyncLoopConfig, ValidationConfig
+from torchtitan.rl.examples.geometry3k import Geometry3kDataset
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
@@ -515,9 +517,29 @@ _GEOMETRY3K_MAX_RESPONSE_TOKENS = 1024
 #: which leaves room for the problem and a 1024-token answer in the 2048-token context.
 #: A larger image is scaled down to it. Geometry3K's diagrams all fit as they are.
 _MAX_IMAGE_PIXELS = 802_816
-#: Where the dataset writes the diagrams it reads from the Hugging Face release, on each
-#: machine that renders prompts. The prompt carries the image's bytes from there on.
+#: Where the dataset writes the images it reads from the Hugging Face release, on each
+#: machine that renders prompts: a folder per dataset under it. The prompt carries the
+#: image's bytes from there on.
 _GEOMETRY3K_IMAGE_DIR = "./assets/datasets/geometry3k/images"
+
+
+class Geometry3kDatasetOwnImageDir(Geometry3kDataset):
+    """Upstream's Geometry3K dataset, with the images of each dataset in a folder of
+    their own under ``image_dir``. Upstream skips an image file that is already there, so
+    two datasets in one folder would show the second one's problems with the first one's
+    images."""
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class Config(Geometry3kDataset.Config):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        # shortcut: keyed by the dataset's path, so a dataset changed in place under the
+        # same path keeps its old images; key by the images' bytes if that bites.
+        folder = hashlib.sha256(config.path.encode()).hexdigest()[:16]
+        super().__init__(
+            dataclasses.replace(config, image_dir=os.path.join(config.image_dir, folder))
+        )
 
 
 def _apply_geometry3k(cfg: RLTrainer.Config) -> None:
@@ -534,16 +556,16 @@ def _apply_geometry3k(cfg: RLTrainer.Config) -> None:
     # Lazy, like the dapo_math task: the reward imports math_verify at module level.
     from renderers import CustomRendererConfig
     from torchtitan.rl.examples.dapo_math import RewardMathVerify
-    from torchtitan.rl.examples.geometry3k import Geometry3kDataset, Geometry3kEnv
+    from torchtitan.rl.examples.geometry3k import Geometry3kEnv
 
     seq_len = cfg.trainer.model.max_context_length
     cfg.rollouter = Rollouter.Config(
         training_dataloader=IterableRolloutDataLoader.Config(
-            dataset=Geometry3kDataset.Config(
+            dataset=Geometry3kDatasetOwnImageDir.Config(
                 split="train", image_dir=_GEOMETRY3K_IMAGE_DIR, seed=42
             )
         ),
-        validation_dataset=Geometry3kDataset.Config(
+        validation_dataset=Geometry3kDatasetOwnImageDir.Config(
             split="test", image_dir=_GEOMETRY3K_IMAGE_DIR, seed=99
         ),
         worker=MessageEnvRolloutWorker.Config(

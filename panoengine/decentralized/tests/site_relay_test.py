@@ -7,6 +7,7 @@
 
 import asyncio
 import collections
+import threading
 
 import aiohttp
 import pytest
@@ -458,3 +459,35 @@ def test_a_relay_takes_a_site_relay_address_only_with_the_runs_token():
 
     asyncio.run(scenario())
 
+
+def test_a_site_relay_streams_on_while_its_host_checks_a_full_copy(monkeypatch):
+    """The site relay shares its generator's event loop: checking and decoding a
+    whole version there must not stop the streams it serves meanwhile."""
+    checking, streamed, released = threading.Event(), threading.Event(), []
+    real = relay_mod.reassemble_state_dict
+
+    def slow(*args, **kwargs):
+        checking.set()
+        released.append(streamed.wait(5))  # held until a peer's stream ends
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(relay_mod, "reassemble_state_dict", slow)
+
+    async def scenario():
+        hub, hub_server, hub_url = await _hub()
+        shards = await _publish_raw(hub, 1, _state(9))
+        try:
+            async with site_relay(hub_url, "site-a", "127.0.0.1", TOKEN) as url:
+                fetching = asyncio.ensure_future(
+                    RelayClient([hub_url], site="site-a", token=TOKEN).fetch_latest())
+                assert await asyncio.to_thread(checking.wait, 5)
+                async with aiohttp.ClientSession(headers=_AUTH) as session:
+                    async with session.get(f"{url}/shard/1/1") as resp:
+                        assert await resp.read() == shards[1]
+                streamed.set()
+                assert (await fetching)[0] == 1
+        finally:
+            await hub_server.close()
+
+    asyncio.run(scenario())
+    assert released == [True]

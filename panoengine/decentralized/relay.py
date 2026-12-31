@@ -1618,7 +1618,10 @@ class RelayClient:
                 return None
             try:
                 if manifest.base is None:
-                    state_dict = reassemble_state_dict(shard_bytes, manifest, consume=True)
+                    # A thread: a site relay may share this loop, and every stream it
+                    # serves would stop while a whole version is checked and decoded.
+                    state_dict = await asyncio.to_thread(
+                        reassemble_state_dict, shard_bytes, manifest, consume=True)
                 else:
                     self._held = None  # held again once the patched weights check out
                     t0 = time.monotonic()

@@ -97,6 +97,14 @@ class LoRAFTConfig(EngineTrainer.Config):
     single --lora_target_modules=a,b,c flag."""
 
     def build(self, **kwargs):
+        if self.optimizer == "muon":
+            # Muon makes each weight's update an orthogonal matrix. A LoRA update is
+            # the product of two thin adapter factors: orthogonal factors do not make
+            # an orthogonal product, and Muon has no tested settings for them.
+            raise ValueError(
+                "--optimizer=muon does not apply to LoRA: Muon updates whole weight "
+                "matrices, and LoRA trains two thin adapter matrices instead. Use AdamW."
+            )
         apply_lora(self)
         # Explicit super(): @dataclass(slots=True) replaces the class object,
         # so zero-arg super()'s __class__ cell points at the discarded

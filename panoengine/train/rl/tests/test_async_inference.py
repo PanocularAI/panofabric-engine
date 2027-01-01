@@ -725,14 +725,14 @@ def make_async_inference_replica():
     acts like SnapshotPolicyTrainer.publish_to_relay: it starts an upload when
     the previous one finished (``r.upload_done``) and reports finished ones."""
     r = object.__new__(AsyncInferenceReplica)
-    r.config = SimpleNamespace(replica_id=0, num_shards=2)
+    r.config = SimpleNamespace(replica_id=0, num_shards=2, full_copy_every=10)
     r._relay_urls = ["http://relay"]
     r._latest_published = r._window_published = 0
     r._policy_version = r._version_base = 0
     r.offered, r.started, r.upload_done = [], [], True
     pending = []
 
-    async def publish_to_relay(*, version, relay_urls, num_shards):
+    async def publish_to_relay(*, version, relay_urls, num_shards, full_copy_every):
         r.offered.append(version)
         reports = []
         if r.upload_done and pending:
@@ -790,7 +790,7 @@ def test_background_publisher_uploads_off_the_caller_and_reports(tmp_path):
             gate = threading.Event()
             real_upload = pub._upload
             pub._upload = lambda *a: (gate.wait(5), real_upload(*a))
-            pub.start(7, [base_url], 2)
+            pub.start(7, [base_url], 2, 1)  # full copies only: the buffers are reused
             assert pub.busy()
             with pytest.raises(RuntimeError, match="previous upload"):
                 pub.stage("layer.bias", sd["layer.bias"])
@@ -806,7 +806,7 @@ def test_background_publisher_uploads_off_the_caller_and_reports(tmp_path):
             pub.stage("layer.weight", sd["layer.weight"] + 1)  # reused, not regrown
             assert pub._buffers["layer.weight"] is buf
             pub._upload = real_upload
-            pub.start(8, ["http://127.0.0.1:9"], 1)  # nothing listens there
+            pub.start(8, ["http://127.0.0.1:9"], 1, 1)  # nothing listens there
             await asyncio.to_thread(pub.join)
             [report] = pub.take_reports()
             assert report["version"] == 8 and "error" in report
@@ -1131,6 +1131,7 @@ def test_train_end_to_end_pure_learner_on_fakes():
             queue_poll_interval_s=0,
             rollout_stall_timeout_s=0,
             num_shards=2,
+            full_copy_every=10,
         )
         r._policy_version = r._version_base = 0
         r._num_dropped = 0
@@ -1152,7 +1153,7 @@ def test_train_end_to_end_pure_learner_on_fakes():
         versions = itertools.count(1)
         offered = []
 
-        async def publish_to_relay(*, version, relay_urls, num_shards):
+        async def publish_to_relay(*, version, relay_urls, num_shards, full_copy_every):
             offered.append(version)
             return {"started": True, "reports": []}
 

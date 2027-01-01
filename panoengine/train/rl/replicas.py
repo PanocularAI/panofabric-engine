@@ -485,6 +485,10 @@ class AsyncInferenceReplica(PureLearnerReplica):
         num_shards: int = 4
         """Shards per published checkpoint (SHARDCAST-style checkpoint-
         transfer sharding; unrelated to model/optimizer sharding)."""
+        full_copy_every: int = 10
+        """Publish a full copy of the weights at least every this many versions,
+        and a lossless patch on the previous version in between (see
+        relay.BackgroundPublisher). 1 publishes full copies only."""
         max_staleness: int = 50
         """Oldest rollout the trainer still trains on, in TRAINER STEPS: one
         generated with the weights after step k is (current step - k) steps
@@ -500,6 +504,9 @@ class AsyncInferenceReplica(PureLearnerReplica):
             PureLearnerReplica.Config.__post_init__(self)
             if self.num_shards < 1:
                 raise ValueError(f"num_shards must be >= 1, got {self.num_shards}")
+            if self.full_copy_every < 1:
+                raise ValueError(
+                    f"full_copy_every must be >= 1, got {self.full_copy_every}")
 
     def __init__(self, config: "AsyncInferenceReplica.Config"):
         super().__init__(config)
@@ -591,6 +598,7 @@ class AsyncInferenceReplica(PureLearnerReplica):
                 version=self._weights_version(),
                 relay_urls=self._relay_urls,
                 num_shards=self.config.num_shards,
+                full_copy_every=self.config.full_copy_every,
             )
         )
         self._log_publishes(status["reports"])
@@ -606,9 +614,17 @@ class AsyncInferenceReplica(PureLearnerReplica):
                 continue
             self._latest_published = max(self._latest_published, r["version"])
             self._window_published += 1
+            patch = "" if "base" not in r else (
+                f"a patch on v{r['base']} of {r['patch_bytes'] / 1e9:.3f} of "
+                f"{r['full_bytes'] / 1e9:.2f} GB, {100 * r['changed']:.2f}% of values changed")
+            if r.get("kind") == "patch":
+                logger.info("[replica %d] relay: published v%d as %s (%d shards in %.1fs)",
+                            rid, r["version"], patch, r["num_shards"], r["seconds"])
+                continue
             logger.info(
-                "[replica %d] relay: published v%d (%d shards, %.2f GB in %.1fs)",
+                "[replica %d] relay: published v%d (%d shards, %.2f GB in %.1fs)%s",
                 rid, r["version"], r["num_shards"], r["bytes"] / 1e9, r["seconds"],
+                f", with {patch}" if patch else "",
             )
         return reports
 

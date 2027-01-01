@@ -78,6 +78,18 @@ one connection, since splitting it costs a round trip. An older parameter server
 split transfers is used over one connection, with one warning in the log. The control plane
 sets it per island from the measured link to the hub.
 
+Decoupled RL sends each new policy to its generators through the relay. After the first
+version, the trainer sends most versions as a patch on the one before: the positions whose
+bf16 bits changed and their new values. Most of an RL step's update rounds away in the cast,
+so a patch is a small part of the weights. A full copy still goes out at least every
+`--full_copy_every` versions (default 10; 1 sends full copies only), with the patch
+alongside, and whenever a patch would not be smaller. A generator that keeps up downloads
+only patches. One that falls behind or starts late takes whichever costs less: the patches
+since the version it holds, or the newest full copy and the patches after it. It checks
+the result against a sha256 of the weights the trainer published. The trainer and each generator keep one more copy of
+the weights in host memory for this. A generator or relay from before patches works on
+full copies only, so such a generator sees a new version once per full copy.
+
 ## Where the implementations live
 
 These algorithms are **not** in this repo. They subclass upstream internals, so they live in

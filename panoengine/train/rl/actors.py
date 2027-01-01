@@ -396,13 +396,13 @@ class SnapshotPolicyTrainer(ServingExportTrainer):
     forward_backward_steps/optimizer_step are reused unchanged (stock token-level
     GRPO loss); only the weight-exchange endpoints are added::
 
-        trainer.publish_to_relay(version, relay_urls, num_shards)
+        trainer.publish_to_relay(version, relay_urls, num_shards, full_copy_every)
         trainer.load_full_state_dict_cpu(theta)      # theta -> model
     """
 
     @concurrent_endpoint
     async def publish_to_relay(
-        self, version: int, relay_urls: list[str], num_shards: int
+        self, version: int, relay_urls: list[str], num_shards: int, full_copy_every: int
     ) -> dict | None:
         """Start publishing the current weights as relay checkpoint
         ``version``, unless this trainer's previous upload is still running.
@@ -451,7 +451,7 @@ class SnapshotPolicyTrainer(ServingExportTrainer):
                 publisher.stage(name, tensor)
         if not keep:
             return None
-        publisher.start(version, relay_urls, num_shards)
+        publisher.start(version, relay_urls, num_shards, full_copy_every)
         return {"started": True, "reports": publisher.take_reports()}
 
     @concurrent_endpoint

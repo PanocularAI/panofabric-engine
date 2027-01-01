@@ -35,4 +35,8 @@ so the container is all that holds them.
 Rerunning the same command with the same ``--out`` continues: a task is done once it has
 ``--tries`` tries that did not error (an unscored try counts as an error); every other
 task is run again, whole. Exit statuses: see ``panoengine/eval/__main__.py``.
+
+Two commands for an RL taskset run in the same image: ``python -m panoengine.eval.validate``
+checks its grader with no model (``validate.py``), and ``python -m panoengine.eval.filter``
+keeps the tasks worth training on, with this runner (``filter.py``).
 """

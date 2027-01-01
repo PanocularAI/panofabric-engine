@@ -70,6 +70,7 @@ RUN uv venv --python /usr/bin/python${PYTHON_VERSION} ${VIRTUAL_ENV}
 # pyarrow>=26.0.1 lifts torchtitan's cap (kept for its CI's NumPy 1.x runs; we run NumPy 2):
 # 26.0.1 fixes a critical vulnerability (CVE-2026-111497). The Makefile does the same.
 # The opentelemetry-sdk cap keeps torchft importable (the Makefile says why).
+# mlflow-skinny: torchtitan's MLflow logger, for a run that sends its metrics there.
 #
 # THIS repo's code is deliberately NOT in this venv: the venv becomes one ~6.6 GB layer,
 # and anything in it that changes forces a rebuild and re-upload of all of it. panoengine
@@ -81,7 +82,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && uv pip install "pyarrow>=26.0.1" \
     && uv pip install /src/torchtitan \
     && uv pip install /src/torchft "opentelemetry-sdk<1.46" \
-    && uv pip install transformers
+    && uv pip install transformers \
+    && uv pip install mlflow-skinny "opentelemetry-sdk<1.46"
 
 # install-torch LAST + --force-reinstall so the backend-matched torch NIGHTLY wins over
 # whatever stable torch the engine install pulled in (cf. Makefile `install-torch`).

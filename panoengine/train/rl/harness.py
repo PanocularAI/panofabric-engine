@@ -27,6 +27,7 @@ import asyncio
 import ctypes
 import importlib
 import inspect
+import json
 import logging
 import sys
 import threading
@@ -38,8 +39,9 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
+import grain.python as grain
 import verifiers.v1 as vf
-from torchtitan.rl.examples.verifiers.data import VerifiersTaskDataset
+from torchtitan.rl.examples.verifiers.data import VerifiersTaskDataset, VerifiersTaskSample
 from torchtitan.rl.examples.verifiers.generation_server import GenerationServer
 from torchtitan.rl.examples.verifiers.rollouter import (
     RewardFromVerifiers,
@@ -54,6 +56,7 @@ from verifiers.v1.errors import TaskError
 from verifiers.v1.runtimes.backends.subprocess import SubprocessBackend
 from verifiers.v1.runtimes.runtime import Runtime
 from verifiers.v1.trace import Reward, Usage
+from verifiers.v1.utils.loaders import load_taskset
 
 from panoengine.train.rl.reward_process import RewardFailure, RewardLimits, RewardProcess
 from panoengine.train.rl.rewards import changed, entries, note_failure
@@ -411,6 +414,50 @@ class _TaskScorer:
         }
 
 
+class KeptTaskDataset(VerifiersTaskDataset):
+    """The tasks of a Verifiers taskset that a task file names by ``task_key``, one JSON
+    object a line: the ``kept.jsonl`` that ``python -m panoengine.eval.filter`` writes."""
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(VerifiersTaskDataset.Config):
+        tasks_file: str
+        """The task file, on the machine that builds the dataset (e.g. in the overlay)."""
+
+        def to_dict(self) -> dict[str, Any]:
+            return {**VerifiersTaskDataset.Config.to_dict(self), "tasks_file": self.tasks_file}
+
+    def __init__(self, config: Config) -> None:
+        # Not super().__init__, which takes every task of the taskset.
+        text = Path(config.tasks_file).read_text()
+        keys = {json.loads(line)["task_key"] for line in text.splitlines() if line.strip()}
+        if not keys:
+            raise ValueError(
+                f"{config.tasks_file} names no task: the filter kept none. Filter again "
+                "with a higher --max-solve-rate or a lower --min-solves, or train on every "
+                "task (no tasks_file)"
+            )
+        taskset = load_taskset(config.verifiers_taskset.model_copy(
+            update={"id": register_local_taskset_alias(config.verifiers_taskset.id)}
+        )).include(keys=sorted(keys))
+        if config.shuffle:
+            taskset = taskset.shuffle(config.seed)
+        tasks = list(taskset)
+        if len(tasks) != len(keys):
+            raise ValueError(
+                f"{config.tasks_file} names {len(keys)} tasks, and the taskset "
+                f"{config.verifiers_taskset.id!r} has {len(tasks)} of them. A task's key "
+                "covers all of the task, its system prompt too, and the filter scores the "
+                "taskset with its default settings: train with the taskset config at its "
+                "defaults, or make this run's settings the defaults, then filter again "
+                "(python -m panoengine.eval.filter)"
+            )
+        samples = [
+            VerifiersTaskSample(verifiers_task_data=task.data.model_dump(mode="json"))
+            for task in tasks
+        ]
+        self._iterator = iter(grain.MapDataset.source(samples).repeat().to_iter_dataset())
+
+
 def local_taskset_id(module_name: str) -> str:
     """The Verifiers taskset id of the taskset module ``module_name``.
 
@@ -453,6 +500,7 @@ def verifiers_rollouter(
     validation_taskset: vf.TasksetConfig | None = None,
     max_turns: int | None = None,
     error_reward: float = 0.0,
+    tasks_file: Path | str | None = None,
 ) -> Rollouter.Config:
     """A rollouter whose episodes run in your taskset's harness.
 
@@ -462,14 +510,18 @@ def verifiers_rollouter(
     ``seq_len``. ``validation_taskset`` defaults to ``taskset`` in fixed order;
     it must share the training taskset's task class and config, because each
     rollout worker loads one environment, built from ``taskset``. Episodes run
-    concurrently inside the rollout worker processes.
+    concurrently inside the rollout worker processes. ``tasks_file`` trains on only the
+    tasks it names (see ``KeptTaskDataset``); validation keeps them all.
     """
     train = _local(taskset)
     validation = _local(validation_taskset or taskset)
+    dataset = (
+        VerifiersTaskDataset.Config(verifiers_taskset=train, seed=42)
+        if tasks_file is None
+        else KeptTaskDataset.Config(verifiers_taskset=train, seed=42, tasks_file=str(tasks_file))
+    )
     return Rollouter.Config(
-        training_dataloader=IterableRolloutDataLoader.Config(
-            dataset=VerifiersTaskDataset.Config(verifiers_taskset=train, seed=42)
-        ),
+        training_dataloader=IterableRolloutDataLoader.Config(dataset=dataset),
         validation_dataset=VerifiersTaskDataset.Config(
             verifiers_taskset=validation, seed=99, shuffle=False
         ),

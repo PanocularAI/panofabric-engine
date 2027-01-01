@@ -14,7 +14,7 @@ TORCHTITAN_DIR ?= $(FORKS_DIR)/torchtitan
 TORCHFT_DIR    ?= $(FORKS_DIR)/torchft
 TORCHTITAN_URL ?= https://github.com/PanocularAI/torchtitan.git
 TORCHFT_URL    ?= https://github.com/PanocularAI/torchft.git
-TORCHTITAN_REF ?= b8927b0d2145714d529bcf418d9969bce570d218
+TORCHTITAN_REF ?= 32aaa8f23c42eb681b05682a9d32977132168389
 TORCHFT_REF    ?= 716bff9584a9e0613dd07f1837a63a9f2e3583b4
 
 # The torch nightly of every env, so that two nodes set up weeks apart run the same one.
@@ -189,6 +189,10 @@ install-torchtt-ft: forks
 	# (Qwen3.5's GatedDeltaNet kernels now come from attn-gym, a declared torchtitan
 	# dependency, so flash-linear-attention is no longer installed here.)
 	$(UV_PIP_CMD) transformers
+	# torchtitan's MLflow logger, for a run that sends its metrics to MLflow (the
+	# engine turns it on from the env, panoengine/train/cli.py); torchtitan leaves
+	# it optional. The cap again, so its opentelemetry-sdk need can't lift torchft's.
+	$(UV_PIP_CMD) mlflow-skinny "opentelemetry-sdk<1.46"
 
 # ------------------------------------------------- RL runtime (PF_RL=1)
 # The decentralized-RL engine needs a stack the training-only env does NOT: vLLM (the

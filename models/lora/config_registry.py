@@ -36,6 +36,7 @@ from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.observability.profiler import Profiler
 
 from panoengine.train.config import EngineTrainer
+from panoengine.train.dpo import preference_preset
 from panoengine.train.strategies import adamw, semi_sync
 
 # All per-layer linears: attention wqkv/wo + MLP w13/w2 (upstream fuses q/k/v
@@ -265,3 +266,38 @@ def lora_llama3_8b(
         local_batch_size=1, seq_len=seq_len, parallelism=parallelism,
         warmup_steps=50, log_freq=10,
     )
+
+
+# Preference tuning (DPO, panoengine.train.dpo) of the Qwen3 presets above: pairs from
+# --dataset_path, against the same model with its adapters off. The control plane
+# lists these names too. DPO moves less than supervised tuning:
+# a lower learning rate than the presets above.
+_DPO_LR = 5e-6
+
+
+def lora_dpo_qwen3_0_6b(
+    seq_len: int = 2048, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
+    """DPO of Qwen/Qwen3-0.6B through LoRA adapters."""
+    return preference_preset(lora_qwen3_0_6b(seq_len, parallelism=parallelism), lr=_DPO_LR)
+
+
+def lora_dpo_qwen3_1_7b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
+    """DPO of Qwen/Qwen3-1.7B through LoRA adapters."""
+    return preference_preset(lora_qwen3_1_7b(seq_len, parallelism=parallelism), lr=_DPO_LR)
+
+
+def lora_dpo_qwen3_4b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
+    """DPO of Qwen/Qwen3-4B through LoRA adapters."""
+    return preference_preset(lora_qwen3_4b(seq_len, parallelism=parallelism), lr=_DPO_LR)
+
+
+def lora_dpo_qwen3_8b(
+    seq_len: int = 4096, *, parallelism: ParallelismConfig | None = None
+) -> LoRAFTConfig:
+    """DPO of Qwen/Qwen3-8B through LoRA adapters."""
+    return preference_preset(lora_qwen3_8b(seq_len, parallelism=parallelism), lr=_DPO_LR)

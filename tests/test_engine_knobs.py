@@ -1,9 +1,11 @@
 """The engine-owned CLI knobs (panoengine.train.config) through the engine's
 loader, i.e. exactly the argv the control plane builds."""
+from types import SimpleNamespace
+
 import pytest
 
 from panoengine.train.cli import EngineConfigLoader
-from panoengine.train.config import apply_cli_knobs
+from panoengine.train.config import apply_cli_knobs, tokens_per_step
 
 BASE = ["--module", "models.llama3", "--config", "llama3_debugmodel"]
 
@@ -217,3 +219,124 @@ def test_token_data_is_placed_at_the_step_with_the_islands_own_dp():
     ]
     trainer.dataloader = object()  # a raw-text loader keeps its own cursor
     _place_token_data(trainer)
+
+
+def _held_out(*flags):
+    cfg = _parse("--held_out_every=20", *flags)
+    return cfg.dataloader.dataset.dataset, cfg.validator
+
+
+def test_held_out_is_off_by_default():
+    assert _parse().validator is None
+
+
+def test_held_out_cuts_the_last_twentieth_of_a_local_dataset_from_training():
+    from panoengine.train.held_out import HeldOutValidator
+
+    train, validator = _held_out()
+    assert isinstance(validator, HeldOutValidator.Config) and validator.freq == 20
+    assert train.source.split == "train[:95%]"
+    held = validator.dataloader.dataset.dataset.source
+    assert held.split == "train[95%:]" and held.load_dataset_kwargs == train.source.load_dataset_kwargs
+
+
+def test_held_out_reads_a_built_in_datasets_validation_split():
+    from torchtitan.components.data.text_datasets import DATASETS
+
+    train, validator = _held_out("--dataset=c4")
+    assert train is DATASETS["c4"]  # training keeps all of it
+    assert validator.dataloader.dataset.dataset is DATASETS["c4_validation"]
+
+
+@pytest.mark.parametrize("flag, field, value", [
+    ("--held_out_dataset=c4_validation", "path", "allenai/c4"),
+    ("--held_out_dataset_path=/data/val", "path", "/data/val"),
+])
+def test_a_named_held_out_set_leaves_training_whole(flag, field, value):
+    train, validator = _held_out(flag)
+    assert train.source.split == "train"
+    assert getattr(validator.dataloader.dataset.dataset.source, field) == value
+
+
+@pytest.mark.parametrize("flags, semi_sync", [
+    (["--fault_tolerance.enable", "--fault_tolerance.semi_sync_method=heloco"], "heloco"),
+    (["--fault_tolerance.no_enable"], None),  # nothing synchronizes: its one model
+])
+def test_the_validator_knows_whose_global_model_it_scores(flags, semi_sync):
+    assert _held_out(*flags)[1].semi_sync == semi_sync
+
+
+@pytest.mark.parametrize("flags", [[], ["--dataset=c4"]])
+def test_a_real_preset_scores_the_validation_split_of_its_local_copy(flags):
+    """qwen3 streams c4: a local copy of it in its place keeps its validation split
+    beside the training one, and training keeps all of its own."""
+    cfg = apply_cli_knobs(_training(
+        "--dataset_path=/data/c4", "--held_out_every=20", *flags,
+        module="models.qwen3", config="qwen3_0_6b",
+    ))
+    train = cfg.dataloader.dataset.dataset.source
+    held = cfg.validator.dataloader.dataset.dataset.source
+    assert (train.path, train.name, train.split) == ("/data/c4", "en", "train")
+    assert (held.path, held.name, held.split) == ("/data/c4", "en", "validation")
+
+
+def test_a_streamed_dataset_without_a_validation_split_needs_a_named_held_out_set():
+    with pytest.raises(ValueError, match="not read by index to hold its last part out of"):
+        apply_cli_knobs(_training(
+            "--dataset=c4_validation", "--held_out_every=20",
+            module="models.qwen3", config="qwen3_0_6b",
+        ))
+
+
+@pytest.mark.parametrize("flags", [
+    ["--dataset=c4", "--held_out_dataset=c4"],
+    ["--dataset_path=/data/mine", "--held_out_dataset_path=/data/mine"],
+    ["--held_out_dataset=c4_test"],  # the debug preset trains on it
+])
+def test_a_held_out_set_that_is_the_training_set_is_refused(flags):
+    with pytest.raises(ValueError, match="the held-out set is the training set"):
+        _parse("--held_out_every=20", *flags)
+
+
+def test_held_out_follows_the_final_document_capacity():
+    cfg = apply_cli_knobs(_training("--held_out_every=5", "--local_batch_size=2", "--seq_len=1024"))
+    assert cfg.validator.dataloader.max_num_documents == cfg.dataloader.max_num_documents == 16
+
+
+@pytest.mark.parametrize("flags, match", [
+    (["--token_dataset=d"], "--token_dataset has no held-out split"),
+    (["--fault_tolerance.enable", "--fault_tolerance.semi_sync_method=local_sgd",
+      "--fault_tolerance.sync_steps=8"], "multiple of --fault_tolerance.sync_steps=8"),
+])
+def test_held_out_refuses_what_it_cannot_score_honestly(flags, match):
+    with pytest.raises(ValueError, match=match):
+        _parse("--held_out_every=20", *flags)
+
+
+def test_token_files_take_a_named_held_out_set_from_the_presets_dataloader():
+    cfg = _parse("--token_dataset=d", "--held_out_every=20", "--held_out_dataset_path=/data/val")
+    assert cfg.validator.dataloader.dataset.dataset.source.path == "/data/val"
+
+
+def test_a_lora_run_scores_its_datasets_validation_split():
+    from torchtitan.components.data.text_datasets import DATASETS
+
+    from models.lora.config_registry import lora_qwen3_0_6b
+
+    cfg = lora_qwen3_0_6b()
+    cfg.held_out_every = 20
+    validator = apply_cli_knobs(cfg).validator
+    assert validator.dataloader.dataset.dataset is DATASETS["c4_validation"]
+@pytest.mark.parametrize("dp_enabled,expected", [(False, 2 * 4096), (True, 2 * 4096 * 4)])
+def test_tokens_per_step_counts_this_islands_ranks(dp_enabled, expected):
+    """Accumulation x microbatch tokens x this island's DP ranks, not every island's."""
+    mesh = SimpleNamespace(size=lambda: 4)
+    trainer = SimpleNamespace(
+        engine=SimpleNamespace(parallelism_context=SimpleNamespace(
+            dp_enabled=dp_enabled, get_mesh=lambda name: mesh)),
+        gradient_accumulation_steps=2,
+        num_pp_microbatches=1,
+        config=SimpleNamespace(training=SimpleNamespace(
+            num_tokens_per_microbatch_per_dp_rank=4096)),
+    )
+    assert tokens_per_step(trainer) == expected

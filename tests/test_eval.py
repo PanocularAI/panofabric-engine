@@ -562,3 +562,220 @@ def test_the_bookkeeping_imports_neither_verifiers_nor_torchtitan():
             "print(sorted({m.split('.')[0] for m in sys.modules} & {'verifiers', 'torchtitan', 'torch'}))")
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]"
+
+
+# ------------------------------------------------------------------ task checks
+
+def checked(gold="valid", noop="valid", reward=0.0, error_type=None):
+    """One vf-validate row of mode ``all``."""
+    return {"gold": {"reason": gold, "error_type": error_type},
+            "noop": {"reason": noop, "reward": reward, "error_type": error_type}}
+
+
+@pytest.mark.parametrize(("runs", "status", "why"), [
+    ([checked()] * 3, "ok", None),
+    ([checked(gold="invalid")] * 3, "broken", "the reference answer does not pass"),
+    ([checked(noop="invalid", reward=1.0)] * 3, "broken", "an empty answer passes (reward 1)"),
+    ([checked(gold="error", error_type="KeyError")] * 2, "broken",
+     "the reference answer: the check raised KeyError"),
+    ([checked(noop="timeout", reward=None)] * 2, "broken", "an empty answer: the check timed out"),
+    ([checked(), checked(gold="invalid"), checked()], "flaky",
+     "the reference answer: valid x2, invalid x1"),
+    ([checked(reward=0.0), checked(reward=0.5)], "flaky",
+     "an empty answer: valid (reward 0) x1, valid (reward 0.5) x1"),
+    ([checked(reward=0.0), checked(reward=-0.0)], "ok", None),
+    ([checked(gold="unchecked")] * 3, "unchecked",
+     "no reference answer (the task has no validate())"),
+    ([checked(gold="unchecked", noop="invalid", reward=1.0)] * 3, "broken",
+     "an empty answer passes (reward 1)"),
+    ([checked(gold="invalid"), checked(gold="invalid", reward=0.5)], "broken",
+     "the reference answer does not pass"),
+    # A check that never passes is broken, even when it fails in different ways.
+    ([checked(gold="invalid"), checked(gold="error", error_type="KeyError")], "broken",
+     "the reference answer: no run passes the check (invalid x1, error x1)"),
+    ([checked(noop="invalid", reward=1.0), checked(noop="timeout", reward=None)], "broken",
+     "an empty answer: no run passes the check (invalid (reward 1) x1, timeout x1)"),
+])
+def test_a_tasks_check_status_comes_from_all_its_runs(runs, status, why):
+    assert core.check_status(runs) == (status, why)
+
+
+# ------------------------------------------------------------------ difficulty filter
+
+def scored(key, scores, errors=0):
+    return ([{"task_key": key, "task_hash": f"h-{key}", "status": "scored", "score": s}
+             for s in scores]
+            + [{"task_key": key, "task_hash": f"h-{key}", "status": "error", "score": None}]
+            * errors)
+
+
+def test_tasks_solved_only_some_of_the_time_are_kept():
+    rows = (scored("easy", [1.0] * 8) + scored("seven", [1.0] * 7 + [0.2])
+            + scored("six", [1.0] * 6 + [0.0, 0.5], errors=3) + scored("one", [1.0] + [0.0] * 7)
+            + scored("never", [0.9] * 8) + scored("partial", [0.5] * 6 + [0.0] * 2))
+    kept, counts = core.by_difficulty(rows, solved_score=1.0, max_rate=0.75, min_solves=1)
+    # "partial" is never solved, but its scores differ: its group still teaches something.
+    assert [k["task_key"] for k in kept] == ["six", "one", "partial"]
+    assert kept[0] == {"task_key": "six", "task_hash": "h-six", "solves": 6, "tries": 8,
+                       "mean_score": 6.5 / 8}
+    assert counts == {"kept": 3, "too_easy": 2, "too_hard": 1}
+    kept, counts = core.by_difficulty(rows, solved_score=0.9, max_rate=1.0, min_solves=0)
+    assert len(kept) == 6 and counts["kept"] == 6
+
+
+def test_the_filter_runs_the_eval_with_8_tries_then_writes_the_kept_tasks(tmp_path, monkeypatch):
+    import panoengine.eval.__main__ as runner
+    from panoengine.eval import filter as difficulty
+
+    solved = {"k0": 8, "k1": 3, "k2": 0}   # tries out of 8 that score 1
+
+    def vf_run(config, taskset_id):
+        tries = tomllib.loads(config.read_text())["num_rollouts"]
+        (config.parent / "traces.jsonl").write_bytes(b"".join(
+            line(episode(key, traces=[trace({"correct": (float(n < solved[key]), 1.0)})])) + b"\n"
+            for key in solved for n in range(tries)))
+        return 0
+
+    monkeypatch.setenv("PF_EVAL_API_KEY", "sk-test")
+    monkeypatch.setattr(runner, "_prepare",
+                        lambda args: ("models.x.tasks", plan(tries=args.tries)))
+    monkeypatch.setattr(runner, "_vf_run", vf_run)
+    argv = ["--taskset", "models.x.tasks", "--base-url", CONFIG["base_url"], "--model", "m",
+            "--out", str(tmp_path)]
+    assert difficulty.main(argv) == 0
+    kept = [json.loads(x) for x in (tmp_path / "kept.jsonl").read_text().splitlines()]
+    assert [(k["task_key"], k["solves"], k["tries"]) for k in kept] == [("k1", 3, 8)]
+    # A finished eval is only filtered again.
+    monkeypatch.setattr(runner, "_vf_run", lambda *a: pytest.fail("ran the eval again"))
+    assert difficulty.main([*argv, "--min-solves", "0"]) == 0
+    assert len((tmp_path / "kept.jsonl").read_text().splitlines()) == 2
+
+
+def test_the_filter_refuses_more_min_solves_than_tries(tmp_path, capsys):
+    from panoengine.eval import filter as difficulty
+
+    argv = ["--taskset", "models.x.tasks", "--base-url", CONFIG["base_url"], "--model", "m",
+            "--out", str(tmp_path), "--tries", "2", "--min-solves", "3"]
+    assert difficulty.main(argv) == 2
+    assert "no task could be kept" in capsys.readouterr().err
+    assert not any(tmp_path.iterdir())
+
+
+_CHECKED = '''
+import verifiers.v1 as vf
+from panoengine.train.rl.harness import AgentHarness
+
+CALLS = {}
+
+class CheckedTask(vf.Task[vf.TaskData]):
+    @vf.reward(weight=1.0)
+    async def correct(self, trace: vf.Trace) -> float:
+        return float(self.data.idx == 1 or bool(trace.info.get("answer")))  # 1: empty passes
+
+    async def validate(self, trace: vf.Trace) -> bool | None:
+        idx = self.data.idx
+        CALLS[idx] = CALLS.get(idx, 0) + 1
+        if idx == 4:
+            return None                        # no reference answer
+        if idx == 3 and CALLS[idx] > 1:
+            return False                       # passes on the first run only
+        trace.info["answer"] = idx != 2        # 2: a reference answer the grader fails
+        await self.score(trace)
+        return trace.reward >= 1.0
+
+class CheckedTaskset(vf.Taskset[CheckedTask, vf.TasksetConfig]):
+    def load(self):
+        return [CheckedTask(vf.TaskData(prompt=f"task {i}"), self.config.task) for i in range(5)]
+
+class CheckedHarness(AgentHarness):
+    pass
+
+__all__ = ["CheckedTaskset", "CheckedHarness"]
+'''
+
+
+def test_validate_finds_broken_and_flaky_graders_and_exits_1(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("verifiers")
+    from panoengine.eval import validate
+
+    (tmp_path / "pf_checked_tasks.py").write_text(_CHECKED)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    out = tmp_path / "out"
+    assert validate.main(["--taskset", "pf_checked_tasks", "--out", str(out)]) == 1
+    checks = [json.loads(x) for x in (out / "checks.jsonl").read_text().splitlines()]
+    assert [(c["index"], c["status"]) for c in checks] == [
+        (0, "ok"), (1, "broken"), (2, "broken"), (3, "flaky"), (4, "unchecked")]
+    assert checks[1]["why"] == "an empty answer passes (reward 1)"
+    assert checks[2]["why"] == "the reference answer does not pass"
+    printed = capsys.readouterr().out
+    assert "5 tasks, each check run 3 times: 1 ok, 2 broken, 1 flaky, 1 unchecked" in printed
+    assert sorted(p.name for p in out.iterdir()) == ["checks.jsonl", "run-1", "run-2", "run-3"]
+    # --tasks takes the first N, which all pass.
+    assert validate.main(["--taskset", "pf_checked_tasks", "--out", str(out), "--tasks", "1",
+                          "--tries", "1"]) == 0
+
+
+def test_validate_refuses_a_taskset_that_changes_between_runs(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("verifiers")
+    from panoengine.eval import validate
+    from panoengine.train.rl import harness
+
+    def rows(key):
+        return [{"task_position": 0, "task_key": key, "index": 0, "name": None,
+                 "gold": {"reason": "valid"}, "noop": {"reason": "valid", "reward": 0.0}}]
+
+    monkeypatch.setattr(harness, "local_taskset_id", lambda module: module)
+    monkeypatch.setattr(validate, "_check", lambda taskset_id, args: [rows("a"), rows("b")])
+    assert validate.main(["--taskset", "x", "--out", str(tmp_path)]) == 2
+    assert "task 0 changed between runs" in capsys.readouterr().err
+    assert not (tmp_path / "checks.jsonl").exists()
+
+
+_ENDLESS = """
+import itertools
+import verifiers.v1 as vf
+from panoengine.train.rl.harness import AgentHarness
+
+class EndlessTaskset(vf.Taskset[vf.Task[vf.TaskData], vf.TasksetConfig]):
+    INFINITE = True
+
+    def load(self):
+        return (vf.Task(vf.TaskData(prompt=f"task {i}")) for i in itertools.count())
+
+class EndlessHarness(AgentHarness):
+    pass
+
+__all__ = ["EndlessTaskset", "EndlessHarness"]
+"""
+
+_BOXED = """
+import verifiers.v1 as vf
+from panoengine.train.rl.harness import AgentHarness
+
+class BoxedTask(vf.Task[vf.TaskData]):
+    NEEDS_CONTAINER = True
+
+class BoxedTaskset(vf.Taskset[BoxedTask, vf.TasksetConfig]):
+    def load(self):
+        return [BoxedTask(vf.TaskData(prompt="task"), self.config.task)]
+
+class BoxedHarness(AgentHarness):
+    pass
+
+__all__ = ["BoxedTaskset", "BoxedHarness"]
+"""
+
+
+@pytest.mark.parametrize(("module", "source", "refusal"), [
+    ("pf_endless_tasks", _ENDLESS, "never runs out of tasks: pass --tasks N"),
+    ("pf_boxed_tasks", _BOXED, "needs a container; validate runs tasks only as local"),
+])
+def test_validate_refuses_in_its_own_words(tmp_path, monkeypatch, capsys, module, source, refusal):
+    pytest.importorskip("verifiers")
+    from panoengine.eval import validate
+
+    (tmp_path / f"{module}.py").write_text(source)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert validate.main(["--taskset", module, "--out", str(tmp_path / "out")]) == 2
+    err = capsys.readouterr().err
+    assert refusal in err and "--runtime.type" not in err and " -n" not in err

@@ -559,6 +559,14 @@ async def _forget_asked(request: web.Request, _response: web.StreamResponse) -> 
     request.pop(ASKED, None)
 
 
+def conversation_of(request: web.Request, req: object) -> str | None:
+    """The conversation a request whose parsed body is `req` belongs to, as names and
+    model routing take it: its session (sessions.py, every agent header read), else its
+    opening (prefix.py); None when it has neither."""
+    return (session_of(request.headers, AGENT_HEADERS)
+            or prefix_key(request.path, req, chars=PREFIX_CHARS))
+
+
 @dataclass(frozen=True)
 class _Upstream:
     """What one client request sends to whichever target serves it."""
@@ -1230,8 +1238,7 @@ class Gateway:
         targets by their shares (names.py). A body of `size` past _THREAD_BODY is read
         for the rules in a thread."""
         lead, req = self.names.names[name], request[ASKED]
-        conversation = (session_of(request.headers, AGENT_HEADERS)
-                        or prefix_key(request.path, req, chars=PREFIX_CHARS))
+        conversation = conversation_of(request, req)
         if not lead.rules:
             return self.names.order(lead, conversation)
         read = partial(read_body, [r.when for r in lead.rules], req)

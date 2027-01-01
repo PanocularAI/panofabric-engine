@@ -48,6 +48,7 @@ from torchtitan.rl.actors.monarch import system as _monarch_system
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.controller.controller import Controller
 from torchtitan.rl.observability.metrics import Metric, NoReduce
+from torchtitan.rl.rollout.types import RolloutStatus
 
 # Re-exported: presets and stored specs import the loss from here.
 from torchtitan.rl.trainer.losses import GRPOLoss  # noqa: F401
@@ -200,6 +201,15 @@ class RLTrainer(Controller):
     _unrewarded = (0, 0, 0.0)
     # Rollouts whose reward was not computed, in this window's log line.
     _without_reward = 0
+    # Groups whose prompt alone filled the context, in this window's log line.
+    _too_long = 0
+
+    def _check_prompt_length(self, group) -> None:
+        """Count a group whose prompt alone filled the context: the model never answered
+        it, so it trains nothing. ``train`` says so once a window; a dataset of such
+        prompts would otherwise train nothing without a word."""
+        if any(r.status == RolloutStatus.FIRST_PROMPT_TOO_LONG for r in group.rollouts):
+            self._too_long += 1
 
     def _check_rewards(self, group) -> None:
         """Count the rollouts without a computed reward, and end the run when its reward
@@ -251,6 +261,7 @@ class RLTrainer(Controller):
                     "was still being collected"
                 )
             self._check_rewards(group)
+            self._check_prompt_length(group)
             rollout_groups.append(group)
             packed, trainable = await self.training_batch_builder.add_group.call_one(
                 rollout_group=group
@@ -697,9 +708,21 @@ class RLControllerMixin:
                 # getattr: tests drive train() on bare fakes.
                 without_reward = getattr(self, "_without_reward", 0)
                 self._without_reward = 0
+                too_long = getattr(self, "_too_long", 0)
+                self._too_long = 0
+                if too_long:
+                    logger.warning(
+                        "[replica %d] window %d: %d prompt(s) skipped because the prompt "
+                        "alone filled the context, so the model never answered them and "
+                        "nothing was trained on them. Shorten the prompts, or make the "
+                        "images smaller with vision_processor.resize.max_pixels",
+                        rid,
+                        outer,
+                        too_long,
+                    )
                 logger.info(
                     "[replica %d] window %2d | loss %+.4f | reward %+.3f | "
-                    "val %+.3f | rollouts %d | sync_every=%d | staleness=%d | %.1fs%s",
+                    "val %+.3f | rollouts %d | sync_every=%d | staleness=%d | %.1fs%s%s",
                     rid,
                     outer,
                     last["loss"],
@@ -710,6 +733,7 @@ class RLControllerMixin:
                     last.get("staleness", 0),
                     time.perf_counter() - t0,
                     f" | {without_reward} without a reward" if without_reward else "",
+                    f" | {too_long} prompts too long" if too_long else "",
                 )
                 if extra:
                     logger.info("[replica %d] %s", rid, extra)
@@ -725,6 +749,7 @@ class RLControllerMixin:
                     "reward_mean": reward_mean,
                     "rollouts": last["num_rollouts"],
                     "rollouts_without_reward": without_reward,
+                    "groups_prompt_too_long": too_long,
                     "sync_every": self._sync_every,
                     "staleness": last.get("staleness", 0),
                     "window_s": round(time.perf_counter() - t0, 3),
@@ -1020,6 +1045,7 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
                 self._warn_if_starved(step, seen, stale, untrainable)
                 continue
             self._check_rewards(group)
+            self._check_prompt_length(group)
             rollout_groups.append(group)
             packed, trainable = await self.training_batch_builder.add_group.call_one(
                 rollout_group=group

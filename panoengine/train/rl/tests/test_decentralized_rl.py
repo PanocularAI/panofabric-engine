@@ -25,6 +25,7 @@ from torchtitan.rl.actors.monarch import system as _monarch_system
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.observability.metrics import MetricsProcessor
+from torchtitan.rl.rollout.types import Rollout, RolloutGroup, RolloutStatus
 
 from panoengine.train.metrics import StdoutJsonLogger
 from panoengine.train.rl.actors import (
@@ -51,7 +52,7 @@ from panoengine.train.rl.config_registry import (
     rl_heloco_qwen3_1_7b,
     wrap_replica,
 )
-from panoengine.train.rl.controller import EngineActorSystem, RLControllerMixin
+from panoengine.train.rl.controller import EngineActorSystem, RLControllerMixin, RLTrainer
 from panoengine.train.rl.replicas import (
     AsyncInferenceReplica,
     DiLoCoRLReplica,
@@ -889,6 +890,28 @@ def test_train_counts_the_rollouts_without_a_reward_of_each_window(caplog):
     assert first.endswith("| 3 without a reward") and "without" not in second
 
 
+def test_a_window_with_prompts_too_long_to_answer_says_so_once(caplog):
+    """A prompt that alone fills the context is never answered, so it trains nothing. A
+    dataset of such prompts trained nothing and logged nothing before."""
+    def group(status):
+        rollouts = [Rollout(group_id=1, rollout_id=i, turns=[], status=status) for i in range(2)]
+        return RolloutGroup(group_id=1, rollouts=rollouts)
+
+    host = _LoopHost(num_outer_steps=2, sync_every=2)
+    host._too_long = 0
+    too_long, answered = RolloutStatus.FIRST_PROMPT_TOO_LONG, RolloutStatus.COMPLETED
+    for status in (too_long, answered, too_long):
+        RLTrainer._check_prompt_length(host, group(status))
+    with caplog.at_level(logging.INFO):
+        asyncio.run(host.train())
+    lines = [r.getMessage() for r in caplog.records]
+    metrics = [json.loads(line.removeprefix("PFMETRICS "))
+               for line in lines if line.startswith("PFMETRICS ")]
+    assert [window["groups_prompt_too_long"] for window in metrics] == [2, 0]
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert "window 0: 2 prompt(s) skipped" in warning
+    first, second = [line for line in lines if "| rollouts " in line]
+    assert first.endswith("| 2 prompts too long") and "too long" not in second
 def test_train_on_keeps_the_reward_and_answer_length_of_each_scored_rollout():
     host = _WindowHost()
 

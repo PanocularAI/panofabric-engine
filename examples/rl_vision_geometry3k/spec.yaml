@@ -1,0 +1,38 @@
+# RL on images: Qwen3.5-0.8B, with its vision tower, learns geometry from the
+# diagrams of Geometry3K. One island with two GPUs, nothing synchronized.
+#
+# Submit with:
+#   panofabric run submit spec.yaml
+#
+# model.hf_model makes the scheduler fetch Qwen3.5-0.8B's tokenizer AND
+# safetensors (vision tower included) into the island's assets dir; the preset
+# starts from them.
+name: rl-vision-geometry3k
+workload:
+  kind: rl
+  sync:
+    # One island training by itself (rl_solo_*). `method: heloco` runs the same
+    # preset name as rl_heloco_* on several islands.
+    method: none
+model:
+  module: decentralized_rl
+  preset: rl_solo_geometry3k_qwen3_5_0_8b
+  hf_model: Qwen/Qwen3.5-0.8B
+training:
+  steps: 100
+metrics:
+  log_freq: 10          # steps per window: the validation and logging cadence
+# Your own images (see README.md): a dataset with the same three columns, on the
+# Hugging Face Hub or as a folder of data/*.parquet files on the island.
+# overrides:
+#   rollouter.training_dataloader.dataset.path: your-org/your-dataset
+#   rollouter.validation_dataset.path: your-org/your-dataset
+fabric:
+  islands:
+    - count: 1
+      resources:
+        accelerators: "H100:2"   # split: one trainer GPU + one generator GPU
+        # cloud ("nebius", "aws/us-east-1") or enrolled backend ("ssh/<pool>",
+        # "slurm/<cluster>[/<partition>]", "k8s/<ctx>"). `panofabric backend list`
+        # prints the exact strings; omit the field to let PanoFabric pick.
+        infra: "nebius"

@@ -37,6 +37,7 @@ from typing import Literal
 import torchstore as ts
 from monarch.actor import default_bootstrap_cmd, this_host
 from renderers import Qwen3RendererConfig
+from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.components.renderer import RendererConfig, from_renderers
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
 from torchtitan.config import Configurable, PrecisionConfig
@@ -134,6 +135,9 @@ class AsyncInferenceWorker(Configurable):
                 Qwen3RendererConfig(enable_thinking=False)
             )
         )
+        vision_processor: VisionProcessor.Config | None = None
+        """The trainer preset's image preprocessing, for a task with images: the
+        renderer, the generator and the trainer share it."""
         group_size: int = 8
         """Rollouts per group (mirrors the trainer configs' group_size)."""
         groups_per_round: int = 2
@@ -270,6 +274,7 @@ class AsyncInferenceWorker(Configurable):
             max_num_seqs=_max_num_seqs(cfg),
             max_num_topk_logprobs=k + 2 if k > 0 else 0,
             output_dir=cfg.dump_folder,
+            vision_processor=cfg.vision_processor,
         )
         router_mesh = spawn_cpu_procs(1)
         self._meshes.append(router_mesh)
@@ -293,12 +298,17 @@ class AsyncInferenceWorker(Configurable):
         await ts.initialize(mesh=generator_mesh, strategy=ts.LocalRankStrategy())
 
         tokenizer = cfg.tokenizer.build(tokenizer_path=cfg.hf_assets_path)
-        renderer = cfg.renderer.build(tokenizer=tokenizer)
+        vision = cfg.vision_processor
+        renderer = cfg.renderer.build(
+            tokenizer=tokenizer,
+            vision_processor=vision.build() if vision is not None else None,
+        )
         await self._rollouter.setup_async(
             actor_system=self._actor_system,
             tokenizer_config=cfg.tokenizer,
             renderer_config=cfg.renderer,
             hf_assets_path=cfg.hf_assets_path,
+            vision_processor_config=vision,
         )
         self._sampling = RequestSampling(
             **asdict(cfg.generator.sampling),

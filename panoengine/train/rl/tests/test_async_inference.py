@@ -870,16 +870,54 @@ class _FakeRollouter:
         self, *, generate_fn, release_session_fn, sample, group_id, group_size, sampling
     ):
         self.groups_run.append(group_id)
-        return group_id  # stands in for a real RolloutGroup
+        # Stands in for a real RolloutGroup: one rollout of 3 generated tokens.
+        turn = SimpleNamespace(completion_token_ids=[0] * 3)
+        return SimpleNamespace(group_id=group_id, rollouts=[SimpleNamespace(turns=[turn])])
 
 
 class _FakeRolloutQueueClient:
     def __init__(self):
         self.sent = []
+        self.paces = []
+        self.share = None
 
-    async def send(self, worker_id, version, groups):
+    async def send(self, worker_id, version, groups, pace=None):
         self.sent.append((worker_id, version, list(groups)))
+        self.paces.append(pace)
         return True
+
+
+class _SharingQueueClient(_FakeRolloutQueueClient):
+    """A queue that asks a worker for ``share`` groups in flight once it reports
+    its pace, unless the worker is set to keep its own (rollout_queue.split_groups)."""
+
+    def __init__(self, share):
+        super().__init__()
+        self._share = share
+
+    async def send(self, worker_id, version, groups, pace=None):
+        await super().send(worker_id, version, groups, pace)
+        if pace is not None:
+            self.share = self._share if pace.split == "speed" else pace.groups
+        return True
+
+
+class _TimedRollouter(_FakeRollouter):
+    """Each group takes a moment; notes how many run when one starts."""
+
+    def __init__(self):
+        super().__init__()
+        self.running = 0
+        self.load_at_start = []
+
+    async def run_group_rollouts(self, **kwargs):
+        self.running += 1
+        self.load_at_start.append(self.running)
+        try:
+            await asyncio.sleep(0.01)
+            return await super().run_group_rollouts(**kwargs)
+        finally:
+            self.running -= 1
 
 
 class _FakeTorchStore:
@@ -895,7 +933,9 @@ class _FakeTorchStore:
 
 
 
-def make_worker(monkeypatch, results, *, num_rounds=0, groups_per_round=1):
+def make_worker(
+    monkeypatch, results, *, num_rounds=0, groups_per_round=1, work_split="speed"
+):
     fake_ts = _FakeTorchStore()
     monkeypatch.setattr(worker_mod, "ts", fake_ts)
 
@@ -916,8 +956,11 @@ def make_worker(monkeypatch, results, *, num_rounds=0, groups_per_round=1):
         groups_per_round=groups_per_round,
         group_size=1,
         round_slowdown_factor=1.0,
+        work_split=work_split,
     )
     w._version = 0
+    w._pace_speed = w._pace_seconds = 0.0
+    w._pace_in_flight = w._paced = 0
     w._relay_client = _FakeRelayClient(results)
     w._rollout_queue_client = _FakeRolloutQueueClient()
     w.generator_router = SimpleNamespace(
@@ -961,6 +1004,54 @@ def test_worker_free_runs_without_a_newer_checkpoint(monkeypatch):
         (0, 1, 1),
         (0, 1, 1),
     ]
+
+
+@pytest.mark.parametrize(
+    "work_split, share, last_load", [("speed", 2, 2), ("even", 2, 4), ("speed", 10**6, 8)]
+)
+def test_worker_keeps_the_share_the_queue_gives_it(monkeypatch, work_split, share, last_load):
+    """A worker reports its pace once a round of its groups has finished, and from
+    then on keeps as many groups in flight as the queue answers (which keeps a
+    worker set to "even" at its own groups_per_round), but never more than twice
+    its own. A new number of groups in flight is measured afresh before the worker
+    reports its pace again."""
+    w, _, _ = make_worker(
+        monkeypatch, [(1, {"w": torch.zeros(1)})], num_rounds=6, groups_per_round=4,
+        work_split=work_split,
+    )
+    w._rollouter = _TimedRollouter()
+    w._rollout_queue_client = _SharingQueueClient(share=share)
+
+    asyncio.run(w.run())
+
+    paces = w._rollout_queue_client.paces
+    # 6 rounds of 4 groups, each sent whole; the last finished groups go out together.
+    assert len(paces) >= 24
+    assert paces[:3] == [None] * 3
+    measured = [p for p in paces if p is not None]
+    assert all(
+        (p.groups, p.split) == (4, work_split) and p.speed > 0 and p.seconds > 0
+        for p in measured
+    )
+    assert measured[0] == paces[3] and measured[0].in_flight == 4
+    assert {p.in_flight for p in measured[1:]} == {last_load}
+    assert w._rollouter.load_at_start[:4] == [1, 2, 3, 4]
+    assert max(w._rollouter.load_at_start[-8:]) == last_load
+
+
+def test_worker_seeds_its_pace_with_the_first_rounds_mean(monkeypatch):
+    w, _, _ = make_worker(monkeypatch, [], groups_per_round=4)
+    turn = SimpleNamespace(completion_token_ids=[0] * 3)
+    group = SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn])])
+
+    paces = [w._measure(group, 4, seconds) for seconds in (1.0, 2.0, 3.0, 6.0, 8.0)]
+
+    assert paces[:3] == [None] * 3
+    assert paces[3].seconds == 3.0  # the first round's mean
+    assert paces[4].seconds == pytest.approx(3.0 + 0.2 * (8.0 - 3.0))
+    # A new number of groups in flight starts a new measurement.
+    assert w._measure(group, 2, 10.0) is None
+    assert w._measure(group, 2, 20.0).seconds == 15.0
 
 
 def _group(num_tokens=4, reward=0.5):
@@ -1153,6 +1244,9 @@ class _InfiniteQueueClient:
             self.version,
             [_group(num_tokens=5) for _ in range(self.groups_per_batch)],
         )
+
+    async def generator_metrics(self):
+        return {}
 
 
 def test_train_end_to_end_pure_learner_on_fakes():

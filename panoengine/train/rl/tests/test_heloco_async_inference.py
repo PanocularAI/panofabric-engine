@@ -302,6 +302,10 @@ class _InfiniteQueueClient:
         self.pops += 1
         return (0, self.version, [_e2e_group() for _ in range(self.groups_per_batch)])
 
+    async def generator_metrics(self):
+        """Two workers, one three times as fast as the other (rollout_queue)."""
+        return {"generator_share/0": 0.75, "generator_share/1": 0.25, "finish_spread_s": 0.5}
+
 
 def test_train_end_to_end_pure_learner_on_fakes(caplog):
     async def scenario():
@@ -413,6 +417,9 @@ def test_train_end_to_end_pure_learner_on_fakes(caplog):
             assert payload["groups_consumed"] == 2
             assert payload["dropped_stale"] == 0
             assert payload["dropped_zero_std"] == 0
+            # The pool's split, as the rollout queue reports it.
+            assert payload["generator_share/1"] == 0.25
+            assert payload["finish_spread_s"] == 0.5
         # read-and-reset: nothing carries over past the last window
         assert r._window_yield_snapshot() is None
 

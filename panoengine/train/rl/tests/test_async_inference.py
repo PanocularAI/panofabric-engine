@@ -24,6 +24,7 @@ import pytest
 import torch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from torchtitan.rl.observability.metrics import MetricsProcessor
 
 import panoengine.decentralized.relay as relay_mod
 import panoengine.train.rl.worker as worker_mod
@@ -45,6 +46,7 @@ from panoengine.decentralized.rollout_queue import (
     RolloutQueueServer,
 )
 from panoengine.decentralized.wire_format import WireFormatError
+from panoengine.train.metrics import StdoutJsonLogger
 from panoengine.train.rl.replicas import AsyncInferenceReplica
 from panoengine.train.rl.rollout_format import encode
 from panoengine.train.rl.worker import AsyncInferenceWorker
@@ -1140,6 +1142,10 @@ def test_train_end_to_end_pure_learner_on_fakes():
         r._producers_started = False
         r._pull_task = None
         r._rollouter = SimpleNamespace(state_dict=dict)
+        # As the engine's loader leaves every run's metrics processor.
+        r.metrics_processor = MetricsProcessor.Config(
+            loggers=[StdoutJsonLogger.Config()]
+        ).build(log_dir="unused")
         # Rollouts arrive tagged v1 (the initial weights); 4 steps later they
         # are 4 steps stale, still within max_staleness=4 -> nothing dropped.
         r._queue_client = _InfiniteQueueClient(version=1)

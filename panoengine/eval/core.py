@@ -477,3 +477,82 @@ def write_atomic(path: Path, text: str) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+# ------------------------------------------------------------------ task checks
+
+# What each of Verifiers' checks (vf-validate) gives the grader, and why one could not run.
+CHECKED = {"gold": "the reference answer", "noop": "an empty answer"}
+NOT_CHECKED = {"gold": "no reference answer (the task has no validate())",
+               "noop": "no reward to check"}
+CHECK_STATUSES = ("ok", "broken", "flaky", "unchecked")
+
+
+def _outcome(result: dict) -> str:
+    reward = result.get("reward")
+    # + 0.0: a sum of rewards can be -0.0 one run and 0.0 the next.
+    return result["reason"] + ("" if reward is None else f" (reward {reward + 0.0:g})")
+
+
+def _failure(check: str, result: dict) -> str:
+    if result["reason"] == "invalid":
+        return ("the reference answer does not pass" if check == "gold"
+                else f"an empty answer passes (reward {result['reward']:g})")
+    if result["reason"] == "timeout":
+        return f"{CHECKED[check]}: the check timed out"
+    return f"{CHECKED[check]}: the check raised {result.get('error_type') or 'an error'}"
+
+
+def check_status(runs: list[dict]) -> tuple[str, str | None]:
+    """A task's status from its vf-validate rows (mode ``all``), one per run of the
+    checks: ``broken`` when a check passes in no run (the reference answer does not
+    pass, an empty answer passes, or the check raises or times out, the same way or
+    not), ``flaky`` when a check passes in some runs only or the empty answer's reward
+    differs between runs, ``unchecked`` when a check cannot run, else ``ok``; and why,
+    for all but ``ok``."""
+    why: dict[str, str] = {}
+    for check in CHECKED:
+        results = [run[check] for run in runs]
+        outcomes = Counter(_outcome(r) for r in results)
+        listed = ", ".join(f"{outcome} x{n}" for outcome, n in outcomes.items())
+        reasons = {r["reason"] for r in results}
+        if reasons == {"unchecked"}:
+            why.setdefault("unchecked", NOT_CHECKED[check])
+        elif "valid" not in reasons:
+            why.setdefault("broken", _failure(check, results[0]) if len(outcomes) == 1
+                           else f"{CHECKED[check]}: no run passes the check ({listed})")
+        elif len(outcomes) > 1:
+            why.setdefault("flaky", f"{CHECKED[check]}: {listed}")
+    for status in CHECK_STATUSES[1:]:
+        if status in why:
+            return status, why[status]
+    return "ok", None
+
+
+# ------------------------------------------------------------------ difficulty filter
+
+def by_difficulty(rows: Iterable[dict], *, solved_score: float, max_rate: float,
+                  min_solves: int) -> tuple[list[dict], Counter]:
+    """The tasks worth training on, from a complete eval's tries.jsonl rows: those solved
+    (a try scoring at least ``solved_score``) in at most ``max_rate`` of their tries, and
+    either solved at least ``min_solves`` times or scored unevenly (partial credit that
+    differs between tries). A group of answers that all score the same teaches nothing,
+    and training drops it. Errored tries do not count. Returns one row per kept
+    task (``task_key``, ``task_hash``, ``solves``, ``tries``, ``mean_score``) in the
+    eval's order, and how many tasks were ``kept``, ``too_easy`` and ``too_hard``."""
+    scores: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for row in rows:
+        if row["status"] != "error":
+            scores[row["task_key"], row["task_hash"]].append(row["score"])
+    kept, counts = [], Counter(kept=0, too_easy=0, too_hard=0)
+    for (key, task_hash), got in scores.items():
+        solves = sum(score >= solved_score for score in got)
+        if solves / len(got) > max_rate:
+            counts["too_easy"] += 1
+        elif solves < min_solves and len(set(got)) == 1:
+            counts["too_hard"] += 1
+        else:
+            counts["kept"] += 1
+            kept.append({"task_key": key, "task_hash": task_hash, "solves": solves,
+                         "tries": len(got), "mean_score": sum(got) / len(got)})
+    return kept, counts

@@ -20,9 +20,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiohttp.test_utils import TestServer
+from torchtitan.rl.observability.metrics import MetricsProcessor
 
 from panoengine.decentralized.parameter_server import _watch_and_publish
 from panoengine.decentralized.relay import RelayClient, RelayServer
+from panoengine.train.metrics import StdoutJsonLogger
 from panoengine.train.rl.config_registry import base_rl_config, wrap_replica
 from panoengine.train.rl.replicas import HeLoCoAsyncInferenceReplica
 
@@ -325,6 +327,10 @@ def test_train_end_to_end_pure_learner_on_fakes(caplog):
         r._producers_started = False
         r._pull_task = None
         r._rollouter = SimpleNamespace(state_dict=dict)
+        # As the engine's loader leaves every run's metrics processor.
+        r.metrics_processor = MetricsProcessor.Config(
+            loggers=[StdoutJsonLogger.Config()]
+        ).build(log_dir="unused")
         # Rollouts arrive tagged v1; the trainer's freshness reference is v1
         # too, so nothing is dropped for staleness.
         r._last_known_revision = 1

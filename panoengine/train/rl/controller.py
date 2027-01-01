@@ -53,6 +53,7 @@ from torchtitan.rl.observability.metrics import Metric, NoReduce
 from torchtitan.rl.trainer.losses import GRPOLoss  # noqa: F401
 
 from panoengine.train.rl.actors import ServingExportTrainer
+from panoengine.train.rl.box import SandboxSettings
 from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.rewards import REWARD_FAILURE
 
@@ -150,6 +151,8 @@ class RLTrainer(Controller):
         since a preset's optimizer list is no flag-settable field."""
         rewards: RewardLimits = dataclasses.field(default_factory=RewardLimits)
         """Time and memory limits, and the environment, of the run's own reward code."""
+        sandbox: SandboxSettings = dataclasses.field(default_factory=SandboxSettings)
+        """The boxes the commands of an agent run's episodes run in."""
         storage_saves: bool = False
         """Keep the trainer's saves on the run's storage destination, and start
         from the newest one there, as the PF_CKPT_* environment says (see

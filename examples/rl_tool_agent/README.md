@@ -96,12 +96,103 @@ Set them as flags (`--rewards.timeout_s=30`) or in your preset (`cfg.rewards.tim
   metrics and `trace.drop`. Other changes, and objects shared with your agent
   loop through a module, stay on their side.
 - **What is not contained.** Your agent loop, tools, environments and datasets run in the
-  run's own processes. So do Verifiers rewards that take the episode's `runtime` when that
-  is Docker or another sandbox (the log says so once). Rewards run as the same user: they
+  run's own processes (the commands your tools run go into boxes, below). So do Verifiers
+  rewards that take the episode's `runtime` when that is a box, Docker or another sandbox
+  (the log says so once): they run on your agent loop's event loop, with `rewards.timeout_s`
+  but no memory limit, and the commands they run stay in the box. Rewards run as the same user: they
   can use the network and read that user's files, so keep credentials files off the machine
   if a reward runs code the model wrote. `sudo`, and a sandbox that mounts file systems
   (bubblewrap), need `rewards.in_process`. If the rollout worker itself is killed, programs
   that a reward had started can go on running.
+
+## How the commands of an episode run
+
+When a tool runs a command the model asked for, run it through the episode's runtime: give
+`run_agent` a `runtime` parameter, then `result = await runtime.run(["sh", "-c", command],
+{})`. The result has `exit_code`, `stdout` and `stderr`. Each such command runs in a box of
+its own, made with Linux user namespaces (no root, no Docker):
+
+- **Files.** It sees the file system read only. It can write to the episode's work folder,
+  where it starts and which the episode's commands share, to its own `/tmp`, and to a
+  `/dev/shm` of 64 MB. The home folder, `/run` and `/var/tmp` are empty. It runs as the
+  job's user, or as `nobody` when the job runs as root, without any privileges.
+- **Processes and devices.** It has a `/proc` of its own, read only, so it can't see the
+  run's other processes, and a `/dev` with only `null`, `zero`, `full`, `random` and
+  `urandom`: no GPU. It can't make user namespaces of its own.
+- **Environment.** It gets the run's ordinary variables, such as `PATH`, as rewards do; no
+  secrets. The box sets them only once it is made. From a command's own variables it drops
+  those that make a program load code: `LD_*`, `GCONV_PATH`, `BASH_ENV`, `ENV`,
+  `BASH_FUNC_*`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`,
+  `PYTHONBREAKPOINT`, `PERL5LIB`, `PERLLIB`, `PERL5OPT`, `RUBYLIB`, `RUBYOPT`,
+  `NODE_OPTIONS`, `NODE_PATH`, `JAVA_TOOL_OPTIONS`, `JAVA_OPTIONS` and `_JAVA_OPTIONS` (the
+  log names them). A command can still set them for itself, in its shell.
+- **Network.** None. It can reach the hosts in `sandbox.allow` over HTTPS, through a proxy,
+  with programs that use `HTTPS_PROXY`: curl, pip, uv, git, and Python's urllib, requests
+  and httpx. Only port 443, unless the host in `sandbox.allow` names another
+  (`example.org:8443`), and only at public addresses: the proxy refuses a host that has a
+  loopback, private or link-local address (where a cloud machine's metadata is). Plain HTTP
+  (`http://` addresses) is refused. Others reach nothing. The proxy checks the host a
+  program names when it opens its encrypted tunnel, not what it sends inside: a host behind
+  a CDN can still serve it another site of the same CDN (domain fronting). A box holds at
+  most 32 connections to the proxy at once, fewer when its share of processes is small.
+- **Limits.** The box stops a command, and every process it started, after 10 minutes, at
+  8 GB of memory for all of them, at its share of processes, or when the drive of the work
+  folder has less than 5% or 10 GB free, whichever is less. Then the command exits with 137
+  and `stderr` says why; the episode goes on. One process can't reserve more than the 8 GB,
+  use more than 10 minutes of CPU time, or have more than 4096 files open. The runtime keeps
+  16 MB of a command's output. When a command ends, what it left running ends with it.
+- **Memory the kernel holds.** Files in `/dev/shm` and the data waiting in the box's TCP and
+  UDP connections count toward the 8 GB. Memory that no process holds as its own
+  (`memfd_create`, SysV shared memory and message queues) can't be made in a box: those
+  calls fail as on an old kernel. What the kernel holds for a command's pipes and local
+  (unix) sockets is not counted: the 4096 open files bound it, to about 0.5 GB per process.
+  If the machine runs out of memory anyway, the kernel ends the box's processes first; a
+  command can't lower their place in that order.
+- **Shares.** Of what all the job's processes count against together, the boxes get half,
+  split between the run's episodes in flight (its training rollouts and one validation's);
+  the trainer keeps the other half. That is the processes the job may start (its cgroup's
+  `pids.max`, or its user's process limit less what it runs already), at most 1024 per box,
+  and its user's file watches and namespaces. A box needs room for at least 32 processes
+  (a shell, the program it runs and a few helpers or threads; the kernel counts each thread
+  as a process); where its share is smaller, the run fails at start and says so. The rollout
+  worker reads what the job may start again at its first box, once the trainer runs. If
+  that leaves less, fewer boxes run at once, each with 32 processes or more, and the other
+  episodes' commands wait for one to end; the worker's log says so. Have fewer
+  episodes in flight, or raise the job's process limit. Validations that pile up
+  (`validation.defer_new_if_not_finished: false`) come on top.
+
+The box does not protect against a bug in the Linux kernel, nor stop a command from reading
+other folders (datasets, checkpoints: read only). The work folder has no size limit of its
+own, only the drive's free space. A command started another way, for example with
+`subprocess`, gets no box, and neither do the commands of `panoengine.eval` runs yet.
+
+In a container that hides parts of `/proc`, as Docker does by default, the box keeps the
+machine's `/proc`, read only. There, commands see every process of the container: their
+command lines (a secret passed as an argument, such as `--api-key=...`, can be read), mounts
+and network connections, other episodes' commands too; not their environment or memory.
+There is no cheap way to hide them, so keep secrets out of command lines on such machines.
+The box can't lower its share of file watches and namespaces there either: it refuses to
+make file watches, and its namespaces count against the job's user. The run's log says so
+at start.
+
+Your agent loop runs in the rollout worker, on an event loop of its own that the worker's
+episodes share. An episode fails after 30 minutes unless its task sets `timeout.agent`.
+Code that holds the loop for a minute without awaiting (`time.sleep`, a busy loop, a request
+without a timeout) gets an exception, which fails its episode. If the loop is still held a
+minute later, as by a call that blocks in C, the episodes on it fail and the next ones run on
+a new loop. Code that holds Python's GIL in C, such as a slow regular expression, stops the
+whole rollout worker, this watch too, until it returns: the engine can't stop it.
+
+| Setting | Default | |
+|---|---|---|
+| `sandbox.allow` | none | Hosts commands may reach over HTTPS, e.g. `pypi.org,*.pythonhosted.org`. Port 443 unless one names another (`example.org:8443`). |
+| `sandbox.mode` | `box` | `none` runs commands without a box, as the run's user: they can read its files and secrets, write where it can, reach any host and outlive their episode. |
+
+Set them in the spec's `overrides` (`sandbox.allow: "pypi.org,*.pythonhosted.org"`) or in
+your preset (`cfg.sandbox.allow = ["pypi.org"]`). A run checks at start that its machine can
+make a box. Where it can't (some clusters turn unprivileged user namespaces off; Ubuntu 23.10
+and newer restrict them), the run fails and says what the machine's admin must allow, unless
+it sets `sandbox.mode: none`.
 
 ## Before a run: check the grader, keep the tasks worth training on
 

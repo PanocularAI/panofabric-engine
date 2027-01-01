@@ -36,6 +36,7 @@ import dataclasses
 import json
 import logging
 import math
+import statistics
 import time
 from dataclasses import dataclass
 
@@ -75,17 +76,21 @@ class EngineActorSystem(MonarchActorSystem):
 
     ``MonarchActorSystem.spawn_trainer`` spawns its module's ``TrainerActor``;
     the strategies need their own subclass (export, DiLoCo and HeLoCo
-    endpoints), so the name is swapped for that one spawn."""
+    endpoints), so the name is swapped for that one spawn. The trainer is told
+    ``storage_saves`` (see ``RLTrainer.Config``)."""
 
-    def __init__(self, config, *, trainer_actor, host_meshes=None):
+    def __init__(self, config, *, trainer_actor, storage_saves=False, host_meshes=None):
         super().__init__(config, host_meshes=host_meshes)
         self._trainer_actor = trainer_actor
+        self._storage_saves = storage_saves
 
     async def spawn_trainer(self, config, *, dp_degree, **kwargs):
         upstream = _monarch_system.TrainerActor
         _monarch_system.TrainerActor = self._trainer_actor
         try:
-            return await super().spawn_trainer(config, dp_degree=dp_degree, **kwargs)
+            return await super().spawn_trainer(
+                config, dp_degree=dp_degree, storage_saves=self._storage_saves, **kwargs
+            )
         finally:
             _monarch_system.TrainerActor = upstream
 
@@ -113,6 +118,12 @@ class RLTrainer(Controller):
         since a preset's optimizer list is no flag-settable field."""
         rewards: RewardLimits = dataclasses.field(default_factory=RewardLimits)
         """Time and memory limits, and the environment, of the run's own reward code."""
+        storage_saves: bool = False
+        """Keep the trainer's saves on the run's storage destination, and start
+        from the newest one there, as the PF_CKPT_* environment says (see
+        panoengine.train.save_upload). Without it the trainer ignores that
+        environment. The control plane sets both, so an engine too old for this
+        refuses the run at its start instead of keeping no saves."""
 
     def __init__(self, config: "RLTrainer.Config"):
         apply_lr(config)
@@ -124,7 +135,9 @@ class RLTrainer(Controller):
 
     async def _build_actor_system(self):
         return EngineActorSystem(
-            self.config.actor_system, trainer_actor=self.trainer_actor
+            self.config.actor_system,
+            trainer_actor=self.trainer_actor,
+            storage_saves=self.config.storage_saves,
         )
 
     def _start_producers_if_local_generation(self) -> None:
@@ -333,6 +346,10 @@ class RLControllerMixin:
     override the `_window_sync` / `_train_*` hooks for their coordination work.
     """
 
+    # The reward and answer length (completion tokens) of each rollout trained on in this
+    # window, for its log line.
+    _window_answers: tuple[tuple[float, int], ...] = ()
+
     def __init__(self, config):
         super().__init__(config)
         self._policy_version = 0
@@ -363,9 +380,11 @@ class RLControllerMixin:
             self._policy_version = optim_output.policy_version
             await self._refresh_generators(self._policy_version)
 
-        rewards = [
-            r.reward for g in rollout_groups for r in g.rollouts if r.reward is not None
-        ]
+        scored = [r for g in rollout_groups for r in g.rollouts if r.reward is not None]
+        rewards = [r.reward for r in scored]
+        self._window_answers += tuple(
+            (r.reward, sum(len(t.completion_token_ids) for t in r.turns)) for r in scored
+        )
         reward_mean = sum(rewards) / len(rewards) if rewards else float("nan")
         staleness = self._batch_staleness(
             pre_optim_policy_version, packed.min_policy_versions
@@ -523,13 +542,20 @@ class RLControllerMixin:
     async def train(self):
         """Run windows until the step or time bound, validating and emitting
         the standard per-window log line (the format ___benchmark/analyze.py's
-        WINDOW_RE parses -- change them together) after each."""
+        WINDOW_RE parses -- change them together) after each.
+
+        A trainer that loaded a save goes on from its step (``start_step``):
+        its policy version and step count continue, and a step bound counts
+        the steps already trained, so the first window only finishes the one
+        the save fell in."""
         cfg = self.config
         rid = cfg.replica_id
         self._sync_every = cfg.sync_every
+        # getattr: the unit tests drive train() on bare fakes.
+        global_step = self._policy_version = getattr(self, "start_step", 0)
 
         logger.info("[replica %d] pre-training validation", rid)
-        pre_acc = self._aggregate_validation(await self._validate_fixed(0))
+        pre_acc = self._aggregate_validation(await self._validate_fixed(global_step))
 
         try:
             await self._train_setup()
@@ -544,8 +570,8 @@ class RLControllerMixin:
             if start_producers is not None:
                 start_producers()
 
-            global_step = 0
-            outer = 0
+            outer = global_step // self._sync_every
+            steps = self._sync_every - global_step % self._sync_every
             sync_failures = 0
             diverged = False
             deadline = (
@@ -558,7 +584,7 @@ class RLControllerMixin:
             ):
                 t0 = time.perf_counter()
                 window_rewards, last, global_step, diverged = await self._run_window(
-                    self._sync_every, global_step
+                    steps, global_step
                 )
                 if diverged:
                     # A supervisor greps for this line, as for "step: N" above.
@@ -645,6 +671,12 @@ class RLControllerMixin:
                 }
                 if not math.isnan(val_reward):
                     pf["val_reward"] = val_reward
+                answers, self._window_answers = self._window_answers, ()
+                if answers:
+                    # The spread of the window's rewards and the length of its answers:
+                    # a reward being gamed shows in them before it shows in the mean.
+                    pf["reward_std"] = statistics.pstdev(a for a, _ in answers)
+                    pf["answer_tokens"] = statistics.fmean(n for _, n in answers)
                 # getattr: tests drive train() with a stubbed _run_window.
                 pf["trainer_idle_frac"] = round(
                     getattr(self, "_window_wait_s", 0.0)
@@ -656,6 +688,7 @@ class RLControllerMixin:
                     pf.update(window_yield)
                 logger.info("PFMETRICS %s", json.dumps(pf, sort_keys=True))
                 outer += 1
+                steps = self._sync_every  # as the window sync may have retargeted it
 
             # Idle the engines before the held-out pass (mirrors run()'s
             # producers-then-validate teardown order); the finally's stop is
@@ -784,6 +817,10 @@ class PureLearnerReplica(RLControllerMixin, RLTrainer):
             max_num_documents=cfg.async_loop.training_batch_builder.max_num_documents,
             output_dir=cfg.dump_folder,
         )
+        # The step of the save the trainer loaded, if any, which train() goes on from;
+        # the weights a subclass publishes before then are that version's.
+        self.start_step = await self.trainer.rank0.get_policy_version.call_one()
+        self._policy_version = self.start_step
         self.training_batch_builder = (
             await self.actor_system.spawn_training_batch_builder(
                 cfg.async_loop.training_batch_builder,

@@ -50,6 +50,7 @@ from panoengine.train.rl.config_registry import (
 )
 from panoengine.train.rl.controller import EngineActorSystem, RLControllerMixin
 from panoengine.train.rl.replicas import (
+    AsyncInferenceReplica,
     DiLoCoRLReplica,
     HeLoCoRLReplica,
 )
@@ -639,6 +640,7 @@ def test_trainer_actor_s_export_endpoints_drive_its_exporter():
     actor = object.__new__(ServingExportTrainer)
     actor.engine = object()
     actor._serving_export = exporter = _Exporter()
+    actor._save_upload = None
 
     async def both():
         await _endpoint(ServingExportTrainer, "finish_export")(actor)
@@ -658,24 +660,43 @@ def test_trainer_actor_s_export_endpoints_drive_its_exporter():
 
 def test_trainer_actor_that_exports_nothing_has_no_exporter():
     actor = object.__new__(ServingExportTrainer)
-    actor._serving_export = None
+    actor._serving_export = actor._save_upload = None
     asyncio.run(_endpoint(ServingExportTrainer, "finish_export")(actor))  # no-op
+
+
+@pytest.mark.parametrize("endpoint", ["finish_export", "stop_export"])
+def test_trainer_actor_waits_for_its_save_uploads_at_the_end(endpoint):
+    """However training ends, its saves still go up, off the actor's event loop."""
+    drained = []
+    actor = object.__new__(ServingExportTrainer)
+    actor._serving_export = None
+    actor._save_upload = SimpleNamespace(drain=lambda: drained.append(threading.get_ident()))
+    args = ("why",) if endpoint == "stop_export" else ()
+
+    async def end():
+        await _endpoint(ServingExportTrainer, endpoint)(actor, *args)
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(end())
+    assert len(drained) == 1 and loop_thread not in drained
 
 
 def test_the_actor_system_spawns_the_strategy_s_trainer(monkeypatch):
     """Upstream spawns its module-global TrainerActor; EngineActorSystem swaps
-    in the strategy's class for exactly that call."""
+    in the strategy's class for exactly that call, and tells it whether to keep
+    its saves on the run's storage destination."""
     upstream = _monarch_system.TrainerActor
     spawned = []
 
     async def base_spawn(self, config, *, dp_degree, **kwargs):
-        spawned.append(_monarch_system.TrainerActor)
+        spawned.append((_monarch_system.TrainerActor, kwargs["storage_saves"]))
 
     monkeypatch.setattr(MonarchActorSystem, "spawn_trainer", base_spawn)
     system = object.__new__(EngineActorSystem)
     system._trainer_actor = HeLoCoPolicyTrainer
+    system._storage_saves = True
     asyncio.run(system.spawn_trainer(None, dp_degree=1))
-    assert spawned == [HeLoCoPolicyTrainer]
+    assert spawned == [(HeLoCoPolicyTrainer, True)]
     assert _monarch_system.TrainerActor is upstream  # scoped swap
 
 
@@ -739,6 +760,62 @@ def test_router_calls_name_public_endpoints_and_use_a_monarch_verb():
                 f"an ActorEndpoint needs one of {sorted(_MONARCH_VERBS)}"
             )
     assert checked, "regex matched nothing -- the scan silently covered zero calls"
+
+
+def test_train_goes_on_from_the_step_of_the_save_its_trainer_loaded(caplog):
+    """Resumed at step 5 of a 4 x 2-step run: the first window only finishes the one
+    the save fell in, and the step count and policy version go on from 5."""
+    host = _LoopHost(num_outer_steps=4, sync_every=2)
+    host.start_step = 5
+    with caplog.at_level(logging.INFO):
+        asyncio.run(host.train())
+    assert host.calls[0] == ("validate", 5)
+    assert [c for c in host.calls if c[0] == "window"] == [("window", 1, 5), ("window", 2, 6)]
+    steps = [json.loads(r.getMessage().removeprefix("PFMETRICS "))["step"]
+             for r in caplog.records if r.getMessage().startswith("PFMETRICS ")]
+    assert steps == [6, 8]
+    assert host._policy_version == 5  # train() reads it from the trainer's save
+
+
+def test_a_pure_learner_reads_the_step_its_trainer_loaded_before_it_publishes():
+    class Trainer:
+        rank0 = SimpleNamespace(get_policy_version=SimpleNamespace(call_one=_returns(7)))
+
+    class System:
+        async def provision(self, **kwargs):
+            pass
+
+        async def spawn_trainer(self, config, **kwargs):
+            return Trainer()
+
+        async def spawn_training_batch_builder(self, config, **kwargs):
+            return "builder"
+
+    host = object.__new__(AsyncInferenceReplica)
+    parallelism = ParallelismConfig(data_parallel_shard_degree=1)
+    host.config = SimpleNamespace(
+        trainer=SimpleNamespace(parallelism=parallelism),
+        generator=SimpleNamespace(parallelism=None),
+        precision=None,
+        hf_assets_path="",
+        dump_folder="",
+        async_loop=SimpleNamespace(
+            training_batch_builder=SimpleNamespace(max_num_documents=None)
+        ),
+    )
+    host._build_actor_system = _returns(System())
+    host._training_batch_builder_kwargs = dict
+    host._version_base = 0
+    asyncio.run(host._spawn_trainer_only())
+    assert (host.start_step, host._policy_version) == (7, 7)
+    assert host._weights_version() == 8  # the resumed weights, not step 0's
+
+
+def _returns(value):
+    async def call(*args, **kwargs):
+        return value
+
+    return call
 
 
 def test_train_emits_one_pfmetrics_line_per_window(caplog):

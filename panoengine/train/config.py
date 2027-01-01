@@ -137,6 +137,10 @@ class EngineTrainer(FaultTolerantTrainer):
         # skipped the run's save for one (PF_CKPT_PEER).
         ft = config.fault_tolerance
         self._first_sync = ft.sync_steps if ft.enable else None
+        if ft.enable:
+            # The parameter-server worker, built inside train(), weights each push
+            # by the tokens behind it and reads its settings from the env.
+            os.environ.setdefault("PF_TOKENS_PER_STEP", str(tokens_per_step(self)))
         self._peer_heals = os.environ.get("PF_CKPT_PEER") == "1"
         self._steps_run = 0
         # Saves kept on the run's storage destination (PF_CKPT_*). Installed first, so
@@ -211,6 +215,19 @@ class EngineTrainer(FaultTolerantTrainer):
             logger.exception("waiting for the uploads at the trainer's end failed")
         finally:
             _destroy(group)
+
+
+def tokens_per_step(trainer: FaultTolerantTrainer) -> int:
+    """Tokens one optimizer step of this island trains, over all its ranks (the
+    fault-tolerance manager's DP degree counts every island; this is the island's)."""
+    ctx = trainer.engine.parallelism_context
+    dp = ctx.get_mesh("dp").size() if ctx.dp_enabled else 1
+    return (
+        trainer.gradient_accumulation_steps
+        * trainer.num_pp_microbatches
+        * trainer.config.training.num_tokens_per_microbatch_per_dp_rank
+        * dp
+    )
 
 
 def _check_ranks_agree(engine) -> None:

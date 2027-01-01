@@ -121,9 +121,9 @@ def _run(exporter, engine, steps):
     exporter.publisher.wait()
 
 
-def _exporter(tmp_path, policy, *, hub=None, hub_repo=None, keep=2):
+def _exporter(tmp_path, policy, *, hub=None, hub_repo=None, keep=2, base_model=None):
     lines = Lines()
-    settings = ex.ExportSettings(policy, tmp_path / "exports", hub_repo, keep)
+    settings = ex.ExportSettings(policy, tmp_path / "exports", hub_repo, keep, base_model)
     publisher = ex.Publisher(settings, hf_assets=_base_repo(tmp_path), hub=hub, report=lines)
     return ex.ServingExport(settings, publisher), lines
 
@@ -149,6 +149,10 @@ def _upload_threads(exporter):
         (
             {"PF_EXPORT_POLICY": "final", "PF_EXPORT_DIR": "out", "PF_EXPORT_KEEP": "5"},
             ex.ExportSettings("final", Path("out"), None, 5),
+        ),
+        (
+            {"PF_EXPORT_POLICY": "final", "PF_EXPORT_DIR": "out", "PF_EXPORT_BASE_MODEL": "o/m"},
+            ex.ExportSettings("final", Path("out"), base_model="o/m"),
         ),
     ],
 )
@@ -335,13 +339,17 @@ def test_a_tied_repo_s_head_is_exported_untied_once_training_moved_it(tmp_path, 
         assert set(tensors) == {"model.embed_tokens.weight"}
 
 
-def test_an_export_from_a_save_keeps_a_moved_head(tmp_path):
-    step = tmp_path / "ckpt" / "step-2"
+@pytest.mark.parametrize("source", ["trainer", "parameter server"])
+def test_an_export_from_a_save_keeps_a_moved_head(tmp_path, source):
     model = TiedRepoModel(1.0)
-    dcp.save(ModelWrapper(model)._get_state_dict(), checkpoint_id=str(step))
     base, out = _tied_repo(tmp_path, index=True), tmp_path / "out"
     model_config = SimpleNamespace(build=TiedRepoModel)
-    ex.export_from_dcp(step, out, model_config, base)
+    if source == "trainer":
+        step = tmp_path / "ckpt" / "step-2"
+        dcp.save(ModelWrapper(model)._get_state_dict(), checkpoint_id=str(step))
+        ex.export_from_dcp(step, out, model_config, base)
+    else:
+        ex.export_from_ps(model.state_dict(), out, model_config, base)
     ex.finish_dir(out, base)
     config, tensors = _exported(out)
     assert config["tie_word_embeddings"] is False
@@ -866,3 +874,234 @@ def test_cli_export_lands_in_place_whole(tmp_path, tiny_run):
     }
     assert (out / "config.json").exists() and not (out / "sharded").exists()
     assert _on_disk(tmp_path) == ["step-6"]
+
+
+# ------------------------------------------------- from a parameter server's save
+
+
+@pytest.fixture
+def ps_run(tmp_path, monkeypatch):
+    """A HeLoCo run's parameter server (a tiny model) that merged one push and saved,
+    as the real server does; returns its arguments and its save."""
+    pytest.importorskip("torchft")  # the server is built on it; the CPU job has none
+    from panoengine.decentralized import parameter_server as ps
+    from panoengine.decentralized.tests.async_diloco_test import push_pull
+
+    (tmp_path / "tiny_export_registry.py").write_text(_TINY_REGISTRY)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    server_args = [
+        "--module", "tiny_export_registry", "--config", "tiny",
+        f"--hf_assets_path={_base_repo(tmp_path)}",
+        "--port=0", "--checkpoint_path=checkpoint/r1/ps/server.pt", "--checkpoint_every=1",
+    ]  # fmt: skip
+    args = ps.build_parser().parse_args(server_args)
+    cfg = ps.replica_config(args)
+    model = ps.build_global_model(ps.global_model_config(cfg), cfg.hf_assets_path)
+    server = ps.build_server(
+        model, checkpoint_path=args.checkpoint_path, checkpoint_every=args.checkpoint_every
+    )
+    try:
+        push_pull(server.address(), model, grad_value=0.01)
+        server.wait_for_checkpoint()
+    finally:
+        server.shutdown()
+    return server_args, torch.load(args.checkpoint_path, weights_only=True)
+
+
+def test_cli_exports_a_parameter_server_s_save_weight_for_weight(tmp_path, ps_run):
+    from panoengine.decentralized import parameter_server as ps
+
+    server_args, saved = ps_run
+    assert saved["revision"] == 1
+    lines = Lines()
+    assert ex.main(["--out_root", "exports", "--from_ps", "--", *server_args], report=lines) == 0
+    out = (tmp_path / "exports" / "step-1").resolve()
+    assert lines.statuses == [(1, "exporting"), (1, "ready")]
+    assert lines.rows[-1]["path"] == str(out)
+    assert (out / "config.json").exists()
+    exported = {}
+    for f in out.glob("*.safetensors"):
+        with safe_open(f, "pt") as st:
+            exported |= {k: st.get_tensor(k) for k in st.keys()}
+    cfg = ps.replica_config(ps.build_parser().parse_args(server_args))
+    model_config = ps.global_model_config(cfg)
+    with torch.device("meta"):
+        model = model_config.build()
+    adapter = type(model).state_dict_adapter_cls(model_config, cfg.hf_assets_path)
+    reloaded = adapter.from_hf(exported)
+    assert reloaded.keys() == saved["model"].keys()
+    for name, weight in saved["model"].items():
+        assert torch.equal(reloaded[name], weight.to(torch.bfloat16)), name
+
+
+def test_cli_refuses_a_parameter_server_save_of_another_model(tmp_path, ps_run):
+    server_args, saved = ps_run
+    saved["model"].pop("tok_embeddings.weight")
+    torch.save(saved, "checkpoint/r1/ps/server.pt")
+    lines = Lines()
+    assert ex.main(["--out_root", "exports", "--from_ps", "--", *server_args], report=lines) == 1
+    assert lines.statuses == [(1, "exporting"), (1, "failed")]
+    assert "tok_embeddings.weight" in lines.rows[-1]["error"]
+    assert _on_disk(tmp_path) == []
+
+
+def test_cli_from_a_server_without_a_save_fails_on_stderr(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("torchft")  # the export reads the server's command line from its module
+    monkeypatch.chdir(tmp_path)
+    lines = Lines()
+    server_args = ["--config", "tiny", "--checkpoint_path=checkpoint/r1/ps/server.pt"]
+    assert ex.main(["--out_root", "x", "--from_ps", "--", *server_args], report=lines) == 1
+    assert lines.rows == []
+    assert "no save at checkpoint/r1/ps/server.pt" in capsys.readouterr().err
+
+
+def test_cli_from_a_server_takes_no_step():
+    with pytest.raises(SystemExit):
+        ex.main(["--out_root", "x", "--from_ps", "--step", "3", "--", "--config", "c"])
+
+
+# ---------------------------------------------------------------- LoRA adapters
+
+_TARGETS = ["down_proj", "gate_proj", "k_proj", "o_proj", "q_proj", "up_proj", "v_proj"]
+
+
+def _lora_model(rank: int = 4, alpha: float = 8.0):
+    """A tiny Qwen3 (grouped-query attention) with LoRA on every per-layer projection, its
+    adapters moved off their zero start as training would; and the plain model's config."""
+    from torchtitan.config.transform import LoRATransform
+
+    def base():
+        return build_model_config("debugmodel", seq_len=64, parallelism=ParallelismConfig())
+
+    transform = LoRATransform(rank=rank, alpha=alpha, target_modules=["wqkv", "wo", "w13", "w2"])
+    cfg = transform.transform(base())
+    torch.manual_seed(0)
+    with torch.device("cpu"):
+        model = cfg.build()
+    model.init_weights()
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith(ex.LORA_B):
+                p.normal_(std=0.05)
+    return model, cfg, base()
+
+
+def _sd_adapter(model, cfg):
+    return type(model).state_dict_adapter_cls(cfg, None)
+
+
+def test_lora_adapter_on_the_base_model_is_the_lora_model():
+    model, cfg, plain_cfg = _lora_model()
+    state = model.state_dict()
+    lora = ex.adapter_state(state)
+    peft = ex.peft_adapter(lora, _sd_adapter(model, cfg))
+    base_hf = _sd_adapter(model, plain_cfg).to_hf({k: v for k, v in state.items() if k not in lora})
+    # What PEFT does with the adapter, written out: W += lora_alpha / r * B @ A.
+    scale = peft.config["lora_alpha"] / peft.config["r"]
+    merged = dict(base_hf)
+    for key, a in peft.tensors.items():
+        if key.endswith(".lora_A.weight"):
+            name = key.removesuffix(".lora_A.weight")
+            b = peft.tensors[f"{name}.lora_B.weight"]
+            hf_key = name.removeprefix(ex.PEFT_PREFIX) + ".weight"
+            merged[hf_key] = merged[hf_key] + scale * b @ a
+
+    def plain(hf):
+        with torch.device("cpu"):
+            m = plain_cfg.build()
+        m.load_state_dict(_sd_adapter(m, plain_cfg).from_hf(dict(hf)))
+        return dict(m.named_modules())
+
+    # Every adapted projection, fused ones included, against the plain model's.
+    adapted, base = plain(merged), plain(base_hf)
+    with torch.no_grad():
+        for name, lora_proj in model.named_modules():
+            if not hasattr(lora_proj, "lora_a"):
+                continue
+            x = torch.randn(2, 8, lora_proj.lora_a.weight.shape[1])
+            want = lora_proj(x)
+            assert torch.allclose(adapted[name](x), want, atol=1e-5, rtol=1e-5), name
+            assert not torch.allclose(base[name](x), want, atol=1e-4), name  # it adapts
+
+
+def test_lora_adapter_has_peft_names_and_config():
+    model, cfg, _ = _lora_model(rank=4, alpha=8.0)
+    peft = ex.peft_adapter(ex.adapter_state(model.state_dict()), _sd_adapter(model, cfg))
+    assert peft.config == {
+        "peft_type": "LORA", "task_type": "CAUSAL_LM", "r": 4, "lora_alpha": 8.0,
+        "target_modules": _TARGETS, "bias": "none",
+    }
+    layer0 = sorted(k for k in peft.tensors if ".layers.0." in k)
+    assert layer0 == sorted(
+        f"base_model.model.model.layers.0.{part}.{proj}.lora_{ab}.weight"
+        for part, proj in [("self_attn", p) for p in ("q_proj", "k_proj", "v_proj", "o_proj")]
+        + [("mlp", p) for p in ("gate_proj", "up_proj", "down_proj")]
+        for ab in "AB"
+    )
+
+
+def test_lora_model_is_exported_as_a_peft_adapter(tmp_path):
+    model, cfg, _ = _lora_model()
+    exporter, lines = _exporter(tmp_path, "final")
+    checkpointer = FakeCheckpointer(model, adapter=_sd_adapter(model, cfg))
+    exporter.install(engine := FakeEngine(checkpointer))
+    _train(engine, 2)
+    ready = lines.rows[-1]
+    assert (ready["status"], ready["kind"]) == ("ready", "adapter")
+    out = Path(ready["path"])
+    assert sorted(p.name for p in out.iterdir()) == [ex.ADAPTER_CONFIG, ex.ADAPTER_WEIGHTS]
+    config = json.loads((out / ex.ADAPTER_CONFIG).read_text())
+    assert config["r"] == 4
+    assert "base_model_name_or_path" not in config  # none was given
+    with safe_open(out / ex.ADAPTER_WEIGHTS, "pt") as f:
+        a = f.get_tensor("base_model.model.model.layers.1.self_attn.v_proj.lora_A.weight")
+    want = model.state_dict()["layers.1.attention.qkv_linear.wqkv.lora_a.weight"]
+    assert torch.equal(a, want.to(torch.bfloat16))
+
+
+def test_lora_adapter_names_its_base_model(tmp_path):
+    """So peft's AutoPeftModelForCausalLM loads it from its repo alone."""
+    model, cfg, _ = _lora_model()
+    exporter, lines = _exporter(tmp_path, "final", base_model="org/base")
+    exporter.install(engine := FakeEngine(FakeCheckpointer(model, adapter=_sd_adapter(model, cfg))))
+    _train(engine, 2)
+    config = json.loads((Path(lines.rows[-1]["path"]) / ex.ADAPTER_CONFIG).read_text())
+    assert (config["base_model_name_or_path"], config["r"]) == ("org/base", 4)
+
+
+def test_lora_adapter_with_nan_is_not_exported(tmp_path):
+    model, cfg, _ = _lora_model()
+    with torch.no_grad():
+        model.layers["0"].attention.wo.lora_b.weight[0, 0] = float("nan")
+    exporter, lines = _exporter(tmp_path, "final")
+    exporter.install(engine := FakeEngine(FakeCheckpointer(model, adapter=_sd_adapter(model, cfg))))
+    _train(engine, 2)
+    assert lines.statuses == [(2, "exporting"), (2, "failed")]
+    assert _on_disk(tmp_path) == []
+
+
+def test_published_adapter_is_reported_as_one(tmp_path):
+    model, cfg, _ = _lora_model()
+    exporter, lines = _exporter(tmp_path, "final", hub=FakeHub(), hub_repo="ws-r1")
+    exporter.install(engine := FakeEngine(FakeCheckpointer(model, adapter=_sd_adapter(model, cfg))))
+    _run(exporter, engine, 2)
+    assert (lines.rows[-1]["status"], lines.rows[-1]["kind"]) == ("ready", "adapter")
+
+
+def test_export_from_dcp_writes_a_lora_model_s_adapter(tmp_path):
+    model, cfg, _ = _lora_model()
+    state = ModelWrapper(model)._get_state_dict()
+    dcp.save(state, checkpoint_id=str(tmp_path / "ckpt" / "step-2"))
+    out = tmp_path / "out"
+    out.mkdir()
+    ex.export_from_dcp(tmp_path / "ckpt" / "step-2", out, cfg, _base_repo(tmp_path))
+    with safe_open(out / ex.ADAPTER_WEIGHTS, "pt") as f:
+        b = f.get_tensor("base_model.model.model.layers.0.mlp.up_proj.lora_B.weight")
+    want = state["layers.0.feed_forward.w13.lora_b.weight"][1]  # w13 = [gate, up]
+    assert torch.equal(b, want.to(torch.bfloat16))
+
+
+def test_cli_adapts_a_lora_preset_s_model():
+    cfg = ex.trainer_config(["--module", "models.lora", "--config", "lora_qwen3_0_6b"])
+    assert ex._lora_settings(cfg.model)["layers.0.attention.wo"] == (16, 32.0)

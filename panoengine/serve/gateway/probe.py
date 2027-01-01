@@ -9,7 +9,11 @@
 # The body is the chat request as sent to a backend (the gateway changes nothing in it),
 # without `stream`: each reply is read whole. The answer is
 #   {"replies": {<target>: {"status": <HTTP status, 0 if none>, "body": <its JSON>}
-#                          or {"status": ..., "error": "<why there is no body>"}}}
+#                          or {"status": ..., "error": "<why there is no body>"}},
+#    "small": {<target>: ...}}
+# `small` holds the small model's replicas' replies in the same form (model routing,
+# model_routing.py), and is there only with a small model: a reader that knows only
+# `replies` still gets the endpoint's own model's, never another model's answers.
 # A target that fails is one entry with an error, never a failed probe.
 
 from __future__ import annotations

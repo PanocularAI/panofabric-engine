@@ -91,7 +91,8 @@
 #
 # Model routing (model_routing.py; on with small targets): one served name over a small
 # model's fleet and the large one's, with a request escalated to the large model when the
-# small one's answer offered tools and called none.
+# small one's answer offered tools and called none. The small model's answers are metered
+# under a row of their own; an escalated conversation stays with the large model.
 #
 # Stored responses: the replicas keep none (vLLM stores Responses only when started
 # with VLLM_ENABLE_RESPONSES_API_STORE=1, which the engine never sets, and then in one
@@ -203,6 +204,7 @@ from panoengine.serve.gateway.latency import Kind, Slo, answer_kind
 from panoengine.serve.gateway.model_routing import (
     CHAT,
     ROUTE_HEADER,
+    SMALL_PREFIX,
     ModelRouting,
     Route,
     RouteCounts,
@@ -1377,11 +1379,6 @@ class Gateway:
         # a saturated fleet answering. Its playground chats are real load: capped.
         cap = 0 if meter_id is None else self.max_inflight
         self.num_requests += 1
-        if counts is not None:
-            counts.requests += 1
-            # Counted whatever routes (metering.py): all the agents' headers are read.
-            if (seen := session_of(request.headers, AGENT_HEADERS)) is not None:
-                self.meter.saw_session(meter_id, model, seen)
         prices = (self.prices.for_tier(entry.tier)
                   if self.prices is not None and counts is not None and aside is None else None)
         split = False
@@ -1402,7 +1399,11 @@ class Gateway:
                              models=self._names_for(entry) if request.path == _MODELS
                              and (entry.models is not None or self.names.names
                                   or self.companions) else None, aside=aside is not None)
-        route = None if aside is not None else self._model_route(request, req, held.size)
+        conversation = None if aside is not None else self._conversation(request, req)
+        route = None if aside is not None else self._model_route(request, req, held.size,
+                                                                  conversation)
+        if route is None:   # a routed request is counted under the model that answers it
+            self._count_request(request, meter_id, model)
         # Freed before the next big body is parsed (see _CHECKS), as nothing awaited since
         # this one was. A "checked" answer still needs the tools the request offered.
         req = ({k: req.get(k) for k in ("tools", "tool_choice")} if route == "checked"
@@ -1412,8 +1413,15 @@ class Gateway:
             if self.sleep is not None and self._asleep():
                 return self._no_slot(entry, counts, self.sleep.turn_away(request.path))
             if route is not None:
-                answered = await self._on_small(request, upstream, route, req,
-                                                session=session, cap=cap)
+                small = SMALL_PREFIX + model
+                try:
+                    answered = await self._on_small(request, upstream, route, req,
+                                                    session=session, cap=cap,
+                                                    conversation=conversation,
+                                                    row=partial(counts_for, small))
+                finally:   # under the model that answered, or was answering a client that left
+                    self._count_request(request, meter_id, small if request.get(
+                        "model_route") == "small" else model)
                 if answered is not None:
                     return answered
             if self._over_share(entry.key_id, cap, None if aside is None else model):
@@ -1452,25 +1460,37 @@ class Gateway:
         return [self.served_name, *self.companions,
                 *sorted(self.rewrites.adapters | self.names.names.keys())]
 
-    def _model_route(self, request: web.Request, req: object, size: int) -> Route | None:
-        """Where model routing sends a chat completion (model_routing.py): the large
-        model while the small one has no healthy replica. None when the request is not
-        routed: no small model, or another route."""
+    def _conversation(self, request: web.Request, req: object) -> str | None:
+        """The conversation of a chat completion model routing may send to the small
+        model (conversation_of); None for any other request."""
+        if self.small is None or request.path != CHAT:
+            return None
+        return conversation_of(request, req)
+
+    def _model_route(self, request: web.Request, req: object, size: int,
+                     conversation: str | None) -> Route | None:
+        """Where model routing sends a chat completion of `conversation`
+        (model_routing.py): the large model while the small one has no healthy
+        replica. None when the request is not routed: no small model, or another
+        route."""
         small = self.small
         if small is None or request.path != CHAT:
             return None
         if not any(small.healthy.get(t) for t in small.targets):
             return "large"
-        return self.model_routing.route(request.path, req, request.headers, size)
+        return self.model_routing.route(request.path, req, request.headers, size,
+                                        conversation)
 
     async def _on_small(self, request: web.Request, up: _Upstream, route: Route,
-                        req: object, *, session: str | None,
-                        cap: int) -> web.StreamResponse | None:
-        """The small model's answer, or None for the large model to answer: the rule
-        or no room on the small fleet sent it there, or the small model's answer was
-        not a 2xx (a replica that failed, a prompt past its context) or (`route`
-        "checked") called no offered tool, when it is escalated. The answer says which
-        in its X-Model-Route header."""
+                        req: object, *, session: str | None, cap: int,
+                        conversation: str | None,
+                        row: Callable[[], Counts | None]) -> web.StreamResponse | None:
+        """The small model's answer, metered on `row` (the small model's usage row), or
+        None for the large model to answer: the rule or no room on the small fleet sent
+        it there, or the small model's answer was not a 2xx (a replica that failed, a
+        prompt past its context) or (`route` "checked") called no offered tool, when it
+        is escalated, and `conversation` with it. The answer says which in its
+        X-Model-Route header."""
         small = self.small
         target = None if small is None or route == "large" else small.pick(
             session, cap=cap, size=up.body.size)
@@ -1479,7 +1499,7 @@ class Gateway:
             request["model_route"] = "large"
             return None
         request["model_route"] = "small"
-        up = replace(up, to_small=True)
+        up = replace(up, to_small=True, counts=row())
         if route == "checked" and isinstance(req, dict):
             up = replace(up, check=lambda body: calls_a_tool(req, body))
         up.body.keep = True   # the large model may need it after the small one had it
@@ -1488,9 +1508,20 @@ class Gateway:
         if isinstance(answer, _Failed):
             self.routes.escalated += 1
             request["model_route"] = "escalated"
+            self.model_routing.escalate(conversation)
             return None
         self.routes.small += 1
         return answer
+
+    def _count_request(self, request: web.Request, meter_id: str | None, model: str) -> None:
+        """Count a metered request (`meter_id` None: it is not), and the session it
+        names, under `model`."""
+        if meter_id is None:
+            return
+        self.meter.counts(meter_id, model).requests += 1
+        # Counted whatever routes (metering.py): all the agents' headers are read.
+        if (seen := session_of(request.headers, AGENT_HEADERS)) is not None:
+            self.meter.saw_session(meter_id, model, seen)
 
     def _prefix_key(self, path: str, req: object) -> str | None:
         """The prefix-routing key (prefix.py) of a request to `path` whose parsed body
@@ -2240,20 +2271,23 @@ class Gateway:
         return web.json_response({"capture": self.capture.status()})
 
     async def handle_probe(self, request: web.Request) -> web.Response:
-        """One chat request to every healthy target that is not draining, for the
-        control plane's own checks (probe.py): unmetered, outside admission."""
+        """One chat request to every healthy target that is not draining, the small
+        model's too, for the control plane's own checks (probe.py): unmetered, outside
+        admission."""
         if (denied := self._require_admin(request)) is not None:
             return denied
         try:
             body = await probe_body(request)
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        live = [t for t in self.fleet.targets
-                if self.fleet.healthy.get(t) and self.fleet.holds_key(t)]
         headers = ({"Authorization": f"Bearer {self.upstream_key}"}
                    if self.upstream_key else {})
-        replies = await probe_targets(self.probe_http(), live, body, headers)
-        return web.json_response({"replies": replies})
+        fleets = {"replies": self.fleet, **({"small": self.small} if self.small else {})}
+        live = {name: [t for t in f.targets if f.healthy.get(t) and f.holds_key(t)]
+                for name, f in fleets.items()}
+        replies = await asyncio.gather(*(probe_targets(self.probe_http(), targets, body,
+                                                       headers) for targets in live.values()))
+        return web.json_response(dict(zip(live, replies, strict=True)))
 
     async def handle_tls_chain(self, request: web.Request) -> web.Response:
         """The control plane's newer certificate chain for this gateway's key: served

@@ -2,6 +2,7 @@
 #
 # Model routing: one served name over a small and a large model's fake backends, over
 # real sockets, and the rule on its own. Needs only aiohttp (no torch).
+# Each fake records every body it gets in `seen["<name> bodies"]`.
 
 from __future__ import annotations
 
@@ -19,6 +20,8 @@ from panoengine.serve.gateway import Gateway
 from panoengine.serve.gateway.app import app_runner
 from panoengine.serve.gateway.cli import launch_from
 from panoengine.serve.gateway.model_routing import ModelRouting, calls_a_tool
+from panoengine.serve.gateway.rewrite import Rewrites
+from panoengine.serve.tests.test_gateway_probe import BODY as PROBE
 
 ADMIN = {"Authorization": "Bearer adm"}
 USAGE = {"prompt_tokens": 7, "completion_tokens": 3}
@@ -27,7 +30,7 @@ CALL = {"id": "c1", "type": "function",
         "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}}
 
 
-def _backend(name: str, seen: list[str]) -> web.Application:
+def _backend(name: str, seen: list[str], bodies: list[dict]) -> web.Application:
     """A fake vLLM that answers as `name` and records each request's last message.
     The small one answers what the message asks: `call` a tool call, `wrong-tool` a
     call to a tool not offered, `bad-args` arguments that are not an object, `fail` a
@@ -39,6 +42,7 @@ def _backend(name: str, seen: list[str]) -> web.Application:
 
     async def chat(request):
         body = await request.json()
+        bodies.append(body)
         ask = body["messages"][-1]["content"]
         seen.append(ask)
         if name == "small" and ask == "fail":
@@ -71,15 +75,17 @@ Scenario = Callable[[aiohttp.ClientSession, str, Gateway, dict[str, list[str]]],
                     Awaitable[None]]
 
 
-def _run(scenario: Scenario, *, small_up: bool = True) -> None:
+def _run(scenario: Scenario, *, small_up: bool = True, **gateway_kw) -> None:
     async def main() -> None:
-        seen: dict[str, list[str]] = {"small": [], "large": []}
-        servers = {n: TestServer(_backend(n, seen[n])) for n in seen}
+        seen: dict[str, list] = {"small": [], "large": [], "small bodies": [],
+                                 "large bodies": []}
+        servers = {n: TestServer(_backend(n, seen[n], seen[f"{n} bodies"]))
+                   for n in ("small", "large")}
         for server in servers.values():
             await server.start_server()
         url = {n: f"http://127.0.0.1:{s.port}" for n, s in servers.items()}
         gw = Gateway([url["large"]], admin_token="adm", served_name="served",
-                     small_targets=[url["small"]], small_max_bytes=400)
+                     small_targets=[url["small"]], small_max_bytes=400, **gateway_kw)
         gw.healthy[url["large"]] = True
         assert gw.small is not None
         gw.small.healthy[url["small"]] = small_up
@@ -210,6 +216,73 @@ def test_health_and_metrics_report_which_model_answered():
     _run(scenario)
 
 
+def test_each_models_answers_are_metered_under_a_row_of_its_own():
+    """The small model's under small/<served name>; an escalated request once, under
+    the large model's, with the answer the client got."""
+    async def scenario(s, base, gw, seen):
+        await _chat(s, base, "hi")
+        await _chat(s, base, "x" * 500)
+        await _chat(s, base, "prose", tools=TOOLS)
+        rows = {c["model"]: (c["requests"], c["input_tokens"], c["output_tokens"])
+                for c in gw.meter.snapshot()["counters"]}
+        assert rows == {"small/served": (1, 7, 3), "served": (2, 14, 6)}
+
+    _run(scenario)
+
+
+def test_an_escalated_conversation_stays_with_the_large_model():
+    async def scenario(s, base, gw, seen):
+        turn = [{"role": "system", "content": "be brief"}, {"role": "user", "content": "prose"}]
+        assert (await _chat(s, base, "prose", tools=TOOLS))[0] == "escalated"
+        later = [*turn, {"role": "assistant", "content": "ok"},
+                 {"role": "user", "content": "hi"}]
+        async with s.post(f"{base}/v1/chat/completions",
+                          json={"model": "served", "messages": later[1:]}) as r:
+            assert r.headers["X-Model-Route"] == "large"   # the same opening
+        assert (await _chat(s, base, "hello"))[0] == "small"   # another conversation
+        asked = {"X-Session-ID": "s1"}
+        assert (await _chat(s, base, "prose", tools=TOOLS, headers=asked))[0] == "escalated"
+        assert (await _chat(s, base, "new", headers=asked))[0] == "large"
+        assert (await _chat(s, base, "new", headers={**asked, "X-Model-Route": "small"}))[0] \
+            == "small"   # the client may still choose
+
+    _run(scenario)
+
+
+def test_a_probe_reaches_both_models_and_keeps_the_small_ones_apart():
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}/gateway/probe", json=PROBE, headers=ADMIN) as r:
+            got = await r.json()
+        assert {k: [rep["status"] for rep in v.values()] for k, v in got.items()} == {
+            "replies": [200], "small": [200]}
+        (large,), (small,) = got["replies"].values(), got["small"].values()
+        assert "from large" in json.dumps(large) and "from small" in json.dumps(small)
+        assert gw.meter.snapshot()["counters"] == []
+
+    _run(scenario)
+
+
+def test_a_probe_skips_an_unhealthy_small_model():
+    async def scenario(s, base, gw, seen):
+        async with s.post(f"{base}/gateway/probe", json=PROBE, headers=ADMIN) as r:
+            assert (await r.json())["small"] == {}
+
+    _run(scenario, small_up=False)
+
+
+def test_a_bare_request_reaches_both_models_with_the_same_settings():
+    maker = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
+
+    async def scenario(s, base, gw, seen):
+        assert (await _chat(s, base, "hi"))[0] == "small"
+        assert (await _chat(s, base, "x" * 500))[0] == "large"
+        sent = [{k: b.get(k) for k in maker} for b in (*seen["small bodies"],
+                                                       *seen["large bodies"])]
+        assert sent == [maker, maker]
+
+    _run(scenario, rewrites=Rewrites(sampling=maker))
+
+
 def test_a_gateway_without_a_small_model_reports_no_routing():
     gw = Gateway(["http://127.0.0.1:1"], served_name="served")
     assert (gw.small, "model-routing" in gw.capabilities) == (None, False)
@@ -236,6 +309,26 @@ _RULE = ModelRouting(max_bytes=100)
 )
 def test_the_rule(req, size, headers, route):
     assert _RULE.route("/v1/chat/completions", req, headers, size) == route
+
+
+def test_an_escalated_conversation_goes_to_the_large_model_whatever_its_size():
+    rule = ModelRouting(max_bytes=100)
+    rule.escalate("c1")
+    assert rule.route("/v1/chat/completions", {}, {}, 10, "c1") == "large"
+    assert rule.route("/v1/chat/completions", {}, {"X-Model-Route": "small"}, 10, "c1") \
+        == "small"
+    assert rule.route("/v1/chat/completions", {}, {}, 10, "c2") == "small"
+    assert rule.route("/v1/chat/completions", {}, {}, 10) == "small"   # no conversation
+
+
+def test_the_last_escalated_conversations_are_remembered():
+    rule = ModelRouting(max_bytes=100, max_escalated=2)
+    for conversation in ("c1", "c2"):
+        rule.escalate(conversation)
+    rule.route("/v1/chat/completions", {}, {}, 10, "c1")   # seen again: kept
+    rule.escalate("c3")
+    assert [rule.route("/v1/chat/completions", {}, {}, 10, c) for c in ("c1", "c2", "c3")] \
+        == ["large", "small", "large"]
 
 
 def test_only_chat_completions_are_routed():

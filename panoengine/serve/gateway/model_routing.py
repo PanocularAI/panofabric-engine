@@ -18,20 +18,34 @@
 # the size rule. A small fleet with no healthy replica, or no room, sends everything to
 # the large model.
 #
+# A conversation that was escalated stays with the large model: its later turns go there
+# whatever their size (unless the client asks for `small`). A conversation is what names
+# routing takes it to be (app.py): its session (sessions.py), else its opening
+# (prefix.py). The gateway remembers the last MAX_ESCALATED of them, each as a digest of
+# its key (a session id is the client's to choose, of any length).
+#
+# The small model's answers are metered under SMALL_PREFIX + the served name, its own row,
+# so each model's answer checks (answers.py) and tokens are counted apart.
+#
 # ponytail: a body-size rule, not a classifier; a small classifier on the prompt is the
 # upgrade once routed traffic shows where size misjudges.
 
 from __future__ import annotations
 
+import hashlib
 import json
+from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from panoengine.serve.metering import parse_json
 
 ROUTE_HEADER = "X-Model-Route"
 CHAT = "/v1/chat/completions"
+SMALL_PREFIX = "small/"
+# Escalated conversations remembered (see the module comment): some 15 MB.
+MAX_ESCALATED = 100_000
 # Where a request goes: the large model, the small one as it answers, or the small one
 # with its answer checked first (see the module comment).
 Route = Literal["large", "small", "checked"]
@@ -39,23 +53,51 @@ Route = Literal["large", "small", "checked"]
 
 @dataclass(frozen=True)
 class ModelRouting:
-    """The rule: chat completions of at most `max_bytes` go to the small model."""
+    """The rule: chat completions of at most `max_bytes` go to the small model, unless
+    their conversation was escalated (`escalated`: their digests, the last seen last)."""
 
     max_bytes: int
+    max_escalated: int = MAX_ESCALATED
+    escalated: OrderedDict[bytes, None] = field(default_factory=OrderedDict)
 
     def route(self, path: str, req: object, headers: Mapping[str, str],
-              size: int) -> Route:
-        """Where a request for `path` (its body parsed: `req`, `size` bytes) goes."""
+              size: int, conversation: str | None = None) -> Route:
+        """Where a request for `path` (its body parsed: `req`, `size` bytes) of
+        `conversation` (None: it has no key) goes."""
         if path != CHAT or not isinstance(req, dict):
             return "large"
         asked = headers.get(ROUTE_HEADER, "").strip().lower()
-        if asked == "large" or (asked != "small" and size > self.max_bytes):
+        if asked == "large" or (asked != "small" and (size > self.max_bytes
+                                                      or self._stays_large(conversation))):
             return "large"
         if not offered_tools(req):
             return "small"
         if req.get("stream"):
             return "small" if asked == "small" else "large"
         return "checked"
+
+    def escalate(self, conversation: str | None) -> None:
+        """Send `conversation`'s later turns to the large model."""
+        if conversation is None:
+            return
+        seen = _digest(conversation)
+        self.escalated[seen] = None
+        self.escalated.move_to_end(seen)
+        if len(self.escalated) > self.max_escalated:
+            self.escalated.popitem(last=False)
+
+    def _stays_large(self, conversation: str | None) -> bool:
+        seen = None if conversation is None else _digest(conversation)
+        if seen is None or seen not in self.escalated:
+            return False
+        self.escalated.move_to_end(seen)   # the last seen are kept
+        return True
+
+
+def _digest(conversation: str) -> bytes:
+    # surrogatepass: a key may carry a lone surrogate from the body's JSON (prefix.py)
+    return hashlib.blake2b(conversation.encode("utf-8", "surrogatepass"),
+                           digest_size=16).digest()
 
 
 @dataclass

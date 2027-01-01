@@ -13,6 +13,7 @@ import shutil
 import sys
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -266,6 +267,23 @@ def test_a_save_lands_in_the_bucket_with_its_manifest_last(tmp_path):
     assert lines.rows == [
         {"replica": 1, "step": 1, "status": "ready", "size_bytes": shard, "resumable": True}
     ]
+
+
+def test_a_background_save_goes_up_only_once_its_files_are_written(tmp_path):
+    """torchtitan's async mode returns from the save while its files are still being
+    written: the upload waits for that write (the checkpointer's ``save_future``)."""
+    rclone, lines = FakeRclone(), Lines()
+    keeper = _keeper(rclone=rclone, lines=lines)
+    written = Future()
+    keeper.saved(1, tmp_path / "step-1", written)
+    time.sleep(0.2)
+    assert rclone.puts == [] and lines.rows == []
+    _save(tmp_path, 1)
+    written.set_result(None)
+    keeper.drain()
+    assert rclone.puts[0] == ("__0_0.distcp", "step-1/__0_0.distcp")
+    assert rclone.puts[-1] == ("<bytes>", "step-1/manifest.json")
+    assert lines.statuses == [(1, "ready")]
 
 
 @needs_rclone

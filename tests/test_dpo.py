@@ -390,6 +390,7 @@ def test_dpo_presets_read_pairs_from_the_dataset_path():
         (lambda c: setattr(c.parallelism, "pipeline_parallel_degree", 2), "pipeline and context"),
         (lambda c: setattr(c.parallelism, "context_parallel_degree", 2), "pipeline and context"),
         (lambda c: setattr(c.training, "disable_accelerator_graphs", False), "accelerator_graphs"),
+        (lambda c: setattr(c, "held_out_every", 20), "drop --held_out_every"),
     ],
 )
 def test_what_a_preference_run_cannot_do_is_refused(change, why):

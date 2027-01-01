@@ -454,6 +454,11 @@ def check_config(config) -> None:
             "a preference preset reads pairs from --dataset_path; --dataset and "
             "--token_dataset name text to train on: drop them"
         )
+    if config.held_out_every is not None:
+        raise ValueError(
+            "the held-out loss scores next-token loss on text, which a preference run "
+            "does not train on: drop --held_out_every"
+        )
     parallelism = config.parallelism
     if parallelism.pipeline_parallel_degree > 1 or parallelism.context_parallel_degree > 1:
         raise ValueError(

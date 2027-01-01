@@ -28,8 +28,8 @@ def test_only_a_merged_push_reports_applied(caplog):
                              sync_every=100) as worker:      # the first pull
                 worker._session_roundtrip(1, 1.0, grads)     # merged
                 worker._session_roundtrip(0, 1.0, None)      # a pull-only resync
-                # A baseline ahead of the server (it restored an older save): refused.
-                worker._baseline_revision = server._revision + 5
+                # A push from before the server restarted (another gen): refused.
+                worker._gen = "another-gen"
                 worker._session_roundtrip(1, 1.0, grads)
     finally:
         server.shutdown()

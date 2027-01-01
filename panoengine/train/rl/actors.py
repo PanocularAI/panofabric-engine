@@ -37,7 +37,8 @@ from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.rl.actors.monarch.trainer import TrainerActor
 
 from panoengine.decentralized.relay import BackgroundPublisher
-from panoengine.train.export import install_from_env
+from panoengine.train import resume, save_upload
+from panoengine.train.export import _all, _destroy, export_group, install_from_env
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,13 @@ def _replies_with_full_copy() -> bool:
     return not dist.is_initialized() or dist.get_rank() == 0
 
 
+def _step_to_load(engine) -> int:
+    """The step of its checkpoint folder torchtitan's load takes (the one it was told,
+    else the newest), or -1 for none: then it loads the starting weights."""
+    step = engine.config.checkpointer.load_step
+    return step if step != -1 else engine.checkpointer._find_load_step()
+
+
 # How long an RL trainer waits at the end for its Hub uploads. The trainer AND every
 # generator still hold their GPUs while it waits, so it is far tighter than a pretrain
 # trainer's UPLOAD_WAIT_S; past it the upload is reported failed and the run ends.
@@ -62,20 +70,54 @@ FINAL_UPLOAD_WAIT_S = 600.0
 
 
 class ServingExportTrainer(TrainerActor):
-    """torchtitan's RL trainer actor plus the serving-format checkpoint export the
-    control plane asks for (PF_EXPORT_*, see panoengine.train.export).
+    """torchtitan's RL trainer actor plus what the control plane asks of its saves: the
+    serving-format checkpoint export (PF_EXPORT_*, see panoengine.train.export), and
+    the saves kept on the run's storage destination, which a restarted trainer goes on
+    from (PF_CKPT_*, see panoengine.train.save_upload and panoengine.train.resume).
 
     Every strategy's trainer actor derives from it -- SoloRLReplica spawns it in
     place of the base TrainerActor -- so every trainer has the endpoints train()
     calls. Only a trainer that syncs with no one (rl_solo, the async-inference
-    learner) is asked to export by the control plane: after the saves the policy
-    names (the preset's checkpointer interval) and, through ``finish_export`` at the
-    end of training, the state the run ended on (the RL loops never pass
-    ``last_step``). A synced trainer's own weights aren't the run's model."""
+    learner) is asked for either by the control plane: its saves are the run's. A
+    synced trainer's own weights aren't the run's model. Exports follow the saves
+    the policy names (the preset's checkpointer interval) and, through
+    ``finish_export`` at the end of training, the state the run ended on (the RL
+    loops never pass ``last_step``).
 
-    def __init__(self, *args, **kwargs):
+    A save holds everything the trainer goes on from: weights, optimizer, LR
+    schedule, the step (its policy version), and the controller's prompt stream
+    (``resume_state``, which the controller reads back at setup)."""
+
+    def __init__(self, *args, storage_saves: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
+        # Only when the controller says so (RLTrainer.Config.storage_saves).
+        self._save_upload = self._keep_saves() if storage_saves else None
+        # Installed after the saves' keeper, so an export (wrapped around it) never
+        # delays a save's upload.
         self._serving_export = install_from_env(self.engine, kwargs.get("hf_assets_path"))
+
+    def _keep_saves(self) -> save_upload.SaveUpload | None:
+        """Start from the run's newest save on its storage destination (PF_CKPT_RESUME),
+        or the one it was told to go on from, when this disk had none (or only an older
+        one) for the load the trainer just did. Every rank settles on the same step
+        (resume.seed_from_env), which may also set aside a newer one a rank loaded. The
+        load is a collective, so the ranks decide together: when the step changed on any
+        rank, or they still see different ones, every rank loads again, each the same
+        step; else none does. Then keep its saves there. Returns their keeper, if any."""
+        loaded = _step_to_load(self.engine)
+        resume.seed_from_env(self.engine)
+        group = export_group()
+        try:
+            seen = _all((loaded, _step_to_load(self.engine)), group)
+        finally:
+            _destroy(group)
+        steps = {now for _, now in seen}
+        if len(steps) > 1:
+            resume._load_exactly(self.engine, min(steps))
+        if len(steps) > 1 or any(before != now for before, now in seen):
+            self.engine.load_checkpoint()
+            self._mark_model_state_dict_ready_for_push()
+        return save_upload.install_from_env(self.engine)
 
     @property
     def model(self) -> torch.nn.Module:
@@ -95,23 +137,29 @@ class ServingExportTrainer(TrainerActor):
     @concurrent_endpoint
     async def finish_export(self) -> None:
         """Export the state training ended on (unless already exported) and wait for
-        its upload; a no-op when the run exports nothing. Every rank takes part."""
+        its upload and the saves' uploads; a no-op when the run asks for neither. Every
+        rank takes part."""
         if self._serving_export is not None:
             self._serving_export.finish(self.engine)
-            await self._wait_for_uploads()
+        await self._wait_for_uploads()
 
     @concurrent_endpoint
     async def stop_export(self, reason: str) -> None:
         """Training stopped early (``reason``): say its last state is not exported, and
-        wait for the uploads already started; a no-op when the run exports nothing."""
+        wait for the uploads already started; a no-op when the run asks for neither."""
         if self._serving_export is not None:
             self._serving_export.stop_early(self.engine, reason)
-            await self._wait_for_uploads()
+        await self._wait_for_uploads()
 
     async def _wait_for_uploads(self) -> None:
-        # A thread join of up to FINAL_UPLOAD_WAIT_S: off the event loop, which other
-        # endpoint calls share.
-        await asyncio.to_thread(self._serving_export.publisher.wait, FINAL_UPLOAD_WAIT_S)
+        """Thread joins, off the event loop, which other endpoint calls share: up to
+        FINAL_UPLOAD_WAIT_S for the export, and the saves' own limit (PF_CKPT_DRAIN_S).
+        A trainer that fails on the way never gets here, and keeps only the saves
+        already uploaded."""
+        if self._serving_export is not None:
+            await asyncio.to_thread(self._serving_export.publisher.wait, FINAL_UPLOAD_WAIT_S)
+        if self._save_upload is not None:
+            await asyncio.to_thread(self._save_upload.drain)
 
 
 class DiLoCoManagerTrainer(ServingExportTrainer):
@@ -146,6 +194,7 @@ class DiLoCoManagerTrainer(ServingExportTrainer):
         sync_every: int,
         outer_lr: float = 0.7,
         outer_momentum: float = 0.9,
+        max_retries: int | None = None,
     ) -> None:
         """Build the torchft Manager and enter the DiLoCo context.
 
@@ -153,6 +202,8 @@ class DiLoCoManagerTrainer(ServingExportTrainer):
         quorum a synchronous barrier over all workers. ``init_sync=False`` because
         every replica loads the SAME HF checkpoint deterministically, so weights
         already agree at step 0 (skips a fragile DTensor-over-HTTP broadcast).
+        ``max_retries`` is the Manager's: the syncs that may fail in a row before
+        it raises (None retries forever).
         """
         # Each replica owns a private TCPStore (single rank; the Manager needs one
         # even at world_size=1). port=0 -> OS-assigned free port.
@@ -180,6 +231,7 @@ class DiLoCoManagerTrainer(ServingExportTrainer):
             timeout=timedelta(seconds=900),
             checkpoint_transport=transport,
             init_sync=False,
+            max_retries=max_retries,
         )
 
         inner_optimizer = self.engine.optim.optimizers.optimizers[0]

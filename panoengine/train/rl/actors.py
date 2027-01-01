@@ -194,6 +194,7 @@ class DiLoCoManagerTrainer(ServingExportTrainer):
         sync_every: int,
         outer_lr: float = 0.7,
         outer_momentum: float = 0.9,
+        max_retries: int | None = None,
     ) -> None:
         """Build the torchft Manager and enter the DiLoCo context.
 
@@ -201,6 +202,8 @@ class DiLoCoManagerTrainer(ServingExportTrainer):
         quorum a synchronous barrier over all workers. ``init_sync=False`` because
         every replica loads the SAME HF checkpoint deterministically, so weights
         already agree at step 0 (skips a fragile DTensor-over-HTTP broadcast).
+        ``max_retries`` is the Manager's: the syncs that may fail in a row before
+        it raises (None retries forever).
         """
         # Each replica owns a private TCPStore (single rank; the Manager needs one
         # even at world_size=1). port=0 -> OS-assigned free port.
@@ -228,6 +231,7 @@ class DiLoCoManagerTrainer(ServingExportTrainer):
             timeout=timedelta(seconds=900),
             checkpoint_transport=transport,
             init_sync=False,
+            max_retries=max_retries,
         )
 
         inner_optimizer = self.engine.optim.optimizers.optimizers[0]

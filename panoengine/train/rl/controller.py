@@ -36,6 +36,7 @@ import dataclasses
 import json
 import logging
 import math
+import statistics
 import time
 from dataclasses import dataclass
 
@@ -345,6 +346,10 @@ class RLControllerMixin:
     override the `_window_sync` / `_train_*` hooks for their coordination work.
     """
 
+    # The reward and answer length (completion tokens) of each rollout trained on in this
+    # window, for its log line.
+    _window_answers: tuple[tuple[float, int], ...] = ()
+
     def __init__(self, config):
         super().__init__(config)
         self._policy_version = 0
@@ -375,9 +380,11 @@ class RLControllerMixin:
             self._policy_version = optim_output.policy_version
             await self._refresh_generators(self._policy_version)
 
-        rewards = [
-            r.reward for g in rollout_groups for r in g.rollouts if r.reward is not None
-        ]
+        scored = [r for g in rollout_groups for r in g.rollouts if r.reward is not None]
+        rewards = [r.reward for r in scored]
+        self._window_answers += tuple(
+            (r.reward, sum(len(t.completion_token_ids) for t in r.turns)) for r in scored
+        )
         reward_mean = sum(rewards) / len(rewards) if rewards else float("nan")
         staleness = self._batch_staleness(
             pre_optim_policy_version, packed.min_policy_versions
@@ -664,6 +671,12 @@ class RLControllerMixin:
                 }
                 if not math.isnan(val_reward):
                     pf["val_reward"] = val_reward
+                answers, self._window_answers = self._window_answers, ()
+                if answers:
+                    # The spread of the window's rewards and the length of its answers:
+                    # a reward being gamed shows in them before it shows in the mean.
+                    pf["reward_std"] = statistics.pstdev(a for a, _ in answers)
+                    pf["answer_tokens"] = statistics.fmean(n for _, n in answers)
                 # getattr: tests drive train() with a stubbed _run_window.
                 pf["trainer_idle_frac"] = round(
                     getattr(self, "_window_wait_s", 0.0)

@@ -854,6 +854,37 @@ def test_train_counts_the_rollouts_without_a_reward_of_each_window(caplog):
     assert first.endswith("| 3 without a reward") and "without" not in second
 
 
+def test_train_on_keeps_the_reward_and_answer_length_of_each_scored_rollout():
+    host = _WindowHost()
+
+    async def apply(packed):
+        return None, 0.1  # no optimizer step: nothing to refresh
+
+    host._apply_training_batch = apply
+
+    def rollout(reward, *turn_lengths):
+        turns = [SimpleNamespace(completion_token_ids=[0] * n) for n in turn_lengths]
+        return SimpleNamespace(reward=reward, turns=turns)
+
+    group = SimpleNamespace(rollouts=[rollout(1.0, 3, 2), rollout(None, 9), rollout(0.0, 4)])
+    packed = SimpleNamespace(min_policy_versions=[])
+    asyncio.run(RLControllerMixin._train_on(host, packed, [group]))
+    assert host._window_answers == ((1.0, 5), (0.0, 4))
+
+
+def test_train_emits_the_spread_of_rewards_and_answer_length_of_each_window(caplog):
+    host = _LoopHost(num_outer_steps=2, sync_every=2)
+    host._window_answers = ((1.0, 10), (0.0, 30))  # as the first window's steps left it
+    with caplog.at_level(logging.INFO):
+        asyncio.run(host.train())
+    first, second = [json.loads(r.getMessage().removeprefix("PFMETRICS "))
+                     for r in caplog.records if r.getMessage().startswith("PFMETRICS ")]
+    assert first["reward_std"] == pytest.approx(0.5)
+    assert first["answer_tokens"] == pytest.approx(20.0)
+    # A window that trained on no scored rollout has neither.
+    assert "reward_std" not in second and "answer_tokens" not in second
+
+
 def test_train_survives_transient_outer_sync_failures():
     """A dropped push must not end the run -- the hub still holds good weights
     and the next window boundary retries. Regression for run 947642665102,

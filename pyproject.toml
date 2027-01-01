@@ -47,13 +47,16 @@ decentralized = [
 
 train = [
   "panofabric-engine[decentralized]",
-  "torchtitan @ git+https://github.com/PanocularAI/torchtitan.git@b8927b0d2145714d529bcf418d9969bce570d218",
+  "torchtitan @ git+https://github.com/PanocularAI/torchtitan.git@32aaa8f23c42eb681b05682a9d32977132168389",
   # models.hf_transformers needs it, and torchtitan's
   # transformers_modeling_backend imports it without declaring it in either its
   # pyproject or requirements.txt — so without this line that recipe fails to
   # import on an otherwise-complete node. Unpinned deliberately: the backend's
   # own 4.57 pin predates the 5.x we run, matched to vLLM.
   "transformers",
+  # torchtitan's MLflow logger, which the engine turns on for a run that sends its
+  # metrics to MLflow (panoengine/train/cli.py); torchtitan leaves it optional.
+  "mlflow-skinny",
   # (No flash-linear-attention: Qwen3.5's GatedDeltaNet kernels come from
   # attn-gym[linear], which torchtitan now declares itself.)
 ]

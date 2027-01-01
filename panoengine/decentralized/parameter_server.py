@@ -51,6 +51,8 @@ from torch import nn
 
 from panoengine.decentralized.async_diloco import (
     _fragment_bounds,
+    _OwnPushes,
+    _sparse_push,
     AsyncDiLoCo,
     AsyncDiLoCoServer,
     DelayedNesterovOptimizer,
@@ -63,7 +65,7 @@ from panoengine.decentralized.relay import (
     RelayClient,
     shard_state_dict,
 )
-from panoengine.bucket import MANIFEST, Rclone, Report, SaveSettings, report_save
+from panoengine.bucket import DRAIN_S, MANIFEST, Rclone, Report, SaveSettings, report_save
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -423,8 +425,13 @@ class HeLoCoRLClient(AsyncDiLoCo):
             server's ``grace_period`` and any stall the server can hit
             mid-body; see ``AsyncDiLoCoServer.request_timeout``. Nothing in
             the RL path overrides this, so the default is the live value.
+        transient_retries: Times to send a push again when its reply does not
+            come (see ``AsyncDiLoCo``). A push still without a reply raises; it
+            is kept and sent again first thing at the next :meth:`push`.
         connections: Parallel connections per exchange (AsyncDiLoCo's);
             ``None`` reads ``$PF_HUB_CONNECTIONS``.
+        sparse_push: The fraction of each tensor a push sends (AsyncDiLoCo's);
+            ``None`` reads ``$PF_SPARSE_PUSH``.
     """
 
     def __init__(
@@ -441,7 +448,9 @@ class HeLoCoRLClient(AsyncDiLoCo):
         num_fragments: int = 1,
         busy_retries: int = 10,
         wire_bf16: bool = True,
+        transient_retries: int = 2,
         connections: int | None = None,
+        sparse_push: float | None = None,
     ) -> None:
         # Intentionally do NOT call super().__init__: it requires an nn.Module
         # and an inner optimizer, neither of which exists here. The parent
@@ -473,6 +482,19 @@ class HeLoCoRLClient(AsyncDiLoCo):
         # 503 (all max_sessions slots busy) re-sends the SAME push after
         # Retry-After — required by _session_roundtrip on every roundtrip.
         self._busy_retries: int = busy_retries
+        # Exactly-once pushes, as in AsyncDiLoCo.__init__.
+        self._transient_retries: int = transient_retries
+        self._push_seq: int = 0
+        self._unacked = None
+        self._server_rejoin: bool = False
+        self._gen: str | None = None
+        self._reply: dict = {}
+        self._own = _OwnPushes()
+        self._owed: dict[int, torch.Tensor] = {}
+        # Unique per instance: every replica must register under a distinct
+        # id, hostname-prefixed for readable server logs. It also names this
+        # replica's pushes (push ids) and staged exchanges.
+        self._worker_id: str = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
 
         self._param_names: list[str] = list(param_names)
         self._param_shapes: dict[str, torch.Size] = dict(param_shapes)
@@ -485,6 +507,10 @@ class HeLoCoRLClient(AsyncDiLoCo):
         self._param_numels: list[int] = [
             self._global_params[name].numel() for name in self._param_names
         ]
+        # Sparse pushes, as in AsyncDiLoCo.__init__.
+        self._sparse_push = _sparse_push(sparse_push, self._param_numels)
+        self._server_sparse = False
+        self._residual: dict[int, torch.Tensor] = {}
         self._total_numel: int = sum(self._param_numels)
         # Fragment-wise sync: the same deterministic partition the server
         # derives (must match the server's --num_fragments).
@@ -505,10 +531,6 @@ class HeLoCoRLClient(AsyncDiLoCo):
         self.last_dylu_steps: int = 0
 
         self._heartbeat_interval = heartbeat_interval
-        # Unique per instance: every replica must register under a distinct
-        # id, hostname-prefixed for readable server logs. Staged exchanges
-        # name it too (as AsyncDiLoCo's).
-        self._worker_id = f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
         if heartbeat_address is not None:
             self._heartbeat_url: str | None = (
                 f"{heartbeat_address}?worker_id={self._worker_id}"
@@ -559,11 +581,18 @@ class HeLoCoRLClient(AsyncDiLoCo):
         the updated parameters — the whole model, or with ``fragment`` set,
         ONLY that fragment's (the caller loads the partial dict).
 
-        If the server rejects the push (stale baseline revision, e.g. after
-        the server restored from a checkpoint), the window's pseudo-gradient
-        is dropped and the response is adopted as a pure re-baseline. Under
-        fragment rotation each fragment re-baselines the same way on its own
-        next push, so a restore self-heals within one full rotation.
+        A push whose reply never came is sent again (same id, applied at most
+        once) before this one; while the server stays out of reach that raises
+        and the push is kept for the next call.
+
+        If the server restarted since this replica's baseline, it refuses the
+        push and this replica sends its own pushes the restart lost (and this
+        one) again as one push, whose reply is adopted; under fragment
+        rotation the other fragments' lost pushes ride on their next push (see
+        ``AsyncDiLoCoServer``, "Surviving a restart"). An older server that
+        rejects a push (stale baseline revision) gets no such thing: the
+        window's pseudo-gradient is dropped and the response adopted as a pure
+        re-baseline.
 
         Args:
             local_state_dict: theta_local at the window end, keyed by server
@@ -573,6 +602,8 @@ class HeLoCoRLClient(AsyncDiLoCo):
             fragment: fragment index for fragment-wise sync (requires
                 matching ``num_fragments`` on client and server).
         """
+        if self._unacked is not None and self._server_rejoin:
+            self._resend_unacked()
         names = (
             self._param_names if fragment is None else self.frag_names(fragment)
         )
@@ -583,8 +614,8 @@ class HeLoCoRLClient(AsyncDiLoCo):
                 grad_chunks.append((self._global_params[name] - local).reshape(-1))
         flat_grads = torch.cat(grad_chunks)
 
-        flat_params, new_steps, revision, applied = self._session_roundtrip(
-            flag=1.0, speed=speed, flat_grads=flat_grads, fragment=fragment
+        flat_params, new_steps, revision, applied = self._push_roundtrip(
+            speed, flat_grads, fragment
         )
         if not applied:
             logger.warning(
@@ -738,8 +769,9 @@ def fetch_ps_from_env(path: str, env: Mapping[str, str] = os.environ) -> int | N
     return revision
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+def build_parser() -> argparse.ArgumentParser:
+    """The server's command line, also read by the export of its saves
+    (``python -m panoengine.train.export --from_ps``), which rebuilds its model from it."""
     parser = argparse.ArgumentParser(
         description="HeLoCo RL parameter server (with --relay_addr: the "
         "heloco_async_inference hub, publishing checkpoints to the relay)"
@@ -772,7 +804,14 @@ def main() -> None:
         "recommends 1/sqrt(num_workers))",
     )
     parser.add_argument("--dylu_H", type=int, default=0)
-    parser.add_argument("--grace_period", type=float, default=0.0)
+    parser.add_argument(
+        "--grace_period",
+        type=float,
+        default=0.0,
+        help="the longest seconds the server waits to apply near-simultaneous "
+        "pushes (of one fragment) as one batch; it stops waiting once every "
+        "worker still in the run has pushed or none is due (default 0: off)",
+    )
     parser.add_argument(
         "--heartbeat_timeout",
         type=float,
@@ -844,14 +883,24 @@ def main() -> None:
     parser.add_argument("--module", type=str, default="decentralized_rl")
     parser.add_argument("--config", type=str, required=True)
     parser.add_argument("--hf_assets_path", type=str, default=None)
-    args = parser.parse_args()
+    return parser
 
+
+def replica_config(args: argparse.Namespace):
+    """The config of the replicas the server (``args``: its parsed command line) serves,
+    which its global model is built from."""
     from panoengine.train.cli import EngineConfigLoader
 
     cfg_args = ["--module", args.module, "--config", args.config]
     if args.hf_assets_path:
         cfg_args.append(f"--hf_assets_path={args.hf_assets_path}")
-    replica_cfg = EngineConfigLoader().load(cfg_args)
+    return EngineConfigLoader().load(cfg_args)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    args = build_parser().parse_args()
+    replica_cfg = replica_config(args)
     model = build_global_model(
         global_model_config(replica_cfg), replica_cfg.hf_assets_path
     )
@@ -914,17 +963,19 @@ def main() -> None:
                 time.sleep(3600)
         except KeyboardInterrupt:
             logger.info("server shutting down")
-    if saves is not None:
+    if args.checkpoint_path:
         _drain(server, saves)
 
 
-def _drain(server, settings: SaveSettings) -> None:
-    """At shutdown, within ``drain_s`` in all: wait for the save being uploaded, then
-    save and upload the revisions since it (the run's last state: trainers keep no
-    full save under HeLoCo), then stop an upload still running, so no rclone outlives
-    the server."""
-    until = time.monotonic() + settings.drain_s
-    server.wait_for_checkpoint(settings.drain_s)
+def _drain(server, settings: SaveSettings | None) -> None:
+    """At shutdown, within ``drain_s`` in all (``settings``: the bucket's, if any):
+    wait for the save being written or uploaded, then save (and upload) the revisions
+    since it, the run's last state (trainers keep no full save under HeLoCo; an export
+    of the run's model is made from this save), then stop an upload still running, so
+    no rclone outlives the server."""
+    drain_s = settings.drain_s if settings is not None else DRAIN_S
+    until = time.monotonic() + drain_s
+    server.wait_for_checkpoint(drain_s)
     server.checkpoint_final()
     server.wait_for_checkpoint(max(0.0, until - time.monotonic()))
     if isinstance(server.on_checkpoint, PsUpload):

@@ -114,8 +114,9 @@ def test_fragment_roundtrip_matches_whole_model():
 
 
 def test_push_rejected_by_server_rebaselines():
-    """applied=False (stale baseline, e.g. server checkpoint restore): the
-    push is dropped but the response is still adopted as a re-baseline."""
+    """applied=False (stale baseline, e.g. server checkpoint restore) from an
+    older server: the push is dropped but the response is still adopted as a
+    re-baseline."""
     client = HeLoCoRLClient(
         "http://fake/sync",
         ["w", "b"],
@@ -124,7 +125,7 @@ def test_push_rejected_by_server_rebaselines():
     )
     client._global_params["w"].copy_(torch.tensor([1.0, 2.0]))
     # Replace the parent's HTTP roundtrip with a canned rejection response.
-    client._session_roundtrip = lambda flag, speed, flat_grads, fragment=None: (
+    client._session_roundtrip = lambda flag, speed, flat_grads, fragment=None, **_: (
         torch.tensor([9.0, 9.0, 9.0]),
         0,
         42,
@@ -333,11 +334,15 @@ print("DONE", flush=True)
 """
 
 
-def test_shutdown_saves_the_revisions_since_the_last_save(tmp_path):
+@pytest.mark.parametrize("bucket", [True, False])
+def test_shutdown_saves_the_revisions_since_the_last_save(tmp_path, bucket):
     """Saves every 3 revisions, 4 committed: the drain at shutdown saves revision 4,
-    the run's last state, and a server restarted on the path comes back there."""
+    the run's last state, and a server restarted on the path comes back there. Also
+    with no bucket: an export of the run's model is made from that save."""
     from panoengine.bucket import SaveSettings
     from panoengine.decentralized.tests.async_diloco_test import _make_model, push_pull
+
+    settings = SaveSettings("s3", "r:b", 30.0) if bucket else None
 
     path = str(tmp_path / "server.pt")
     model = _make_model()
@@ -348,9 +353,9 @@ def test_shutdown_saves_the_revisions_since_the_last_save(tmp_path):
         push_pull(server.address(), model, grad_value=1.0)
         server.wait_for_checkpoint()
     assert saved == [3]
-    server_mod._drain(server, SaveSettings("s3", "r:b", 30.0))
+    server_mod._drain(server, settings)
     assert saved == [3, 4]
-    server_mod._drain(server, SaveSettings("s3", "r:b", 30.0))  # nothing new: no save
+    server_mod._drain(server, settings)  # nothing new: no save
     assert saved == [3, 4]
     assert build_server(_make_model(), checkpoint_path=path)._revision == 4
 

@@ -254,7 +254,11 @@ class HeLoCoServer(AsyncDiLoCoServer):
 
     @torch.profiler.record_function("heloco.apply")
     def _apply_one(
-        self, pseudo_grads: Dict[str, torch.Tensor], fragment: int = 0
+        self,
+        pseudo_grads: Dict[str, torch.Tensor],
+        fragment: int = 0,
+        push: Optional[Tuple[str, int]] = None,
+        wire_dtype: str = "float32",
     ) -> None:
         """Block-correct one worker's pseudo-gradient, then commit the outer step.
 
@@ -268,14 +272,24 @@ class HeLoCoServer(AsyncDiLoCoServer):
         sync, which also shrinks the per-push clone to model/P). Block
         correction is per-parameter, so a fragment push corrects and commits
         bitwise the same values a whole-model push of the same deltas would.
+
+        A sparse push (``wire_dtype`` ``sparse_int8``) is compared with the
+        momentum only where it sent values. Against all of it, a push that
+        sends 1% of a tensor looks nearly orthogonal, and correction would
+        bend it toward the momentum and lose about half of it.
         """
         with self._lock:
             mom_bufs: Dict[str, Optional[torch.Tensor]] = {}
-            for name in pseudo_grads:
+            for name, delta in pseudo_grads.items():
                 p = self._params_by_name[name]
                 state = self._outer_optimizer.state.get(p)
                 m = state["m"] if (state and "m" in state) else None
-                mom_bufs[name] = m.clone() if m is not None else None
+                if m is None:
+                    mom_bufs[name] = None
+                elif wire_dtype == "sparse_int8":
+                    mom_bufs[name] = m * (delta != 0)
+                else:
+                    mom_bufs[name] = m.clone()
 
         # Block correction outside the lock
         corrected = block_correct(
@@ -291,7 +305,7 @@ class HeLoCoServer(AsyncDiLoCoServer):
         )
 
         with self._lock:
-            self._commit_step_locked(corrected, fragment)
+            self._commit_step_locked(corrected, fragment, push)
 
 
 # Workers are standard AsyncDiLoCo — all HeLoCo logic lives on the server.

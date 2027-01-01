@@ -31,6 +31,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import os
 import sys
 import types
 import typing
@@ -39,6 +40,7 @@ from typing import Any, Literal
 
 from torchtitan.config import ConfigLoader, Configurable
 from torchtitan.config.override import OverrideConfig, parse_cli_imports
+from torchtitan.observability.metrics import MLFlowLogger, WandBLogger
 
 from panoengine.train.metrics import StdoutJsonLogger
 
@@ -272,7 +274,7 @@ class EngineConfigLoader(ConfigLoader):
                 )
             override.imports.extend(parse_cli_imports(namespace.override))
 
-        _add_stdout_metrics(config)
+        _add_metric_loggers(config)
         self._apply_launch_options(config, namespace)
         self._validate_assets_path(config)
         config.__post_init__()
@@ -284,15 +286,36 @@ class EngineConfigLoader(ConfigLoader):
         return config
 
 
-def _add_stdout_metrics(config: Any) -> None:
+# The experiment trackers a run sends its metrics to, named in PF_METRICS_TRACKERS
+# (comma-separated) by the control plane for a run that asks. Only that variable
+# turns a logger on: WANDB_* and MLFLOW_* variables, which a user's env or a node's
+# profile may already export, carry each logger's settings (team, experiment, run
+# name, group, tags, credentials) and nothing more.
+_TRACKERS_ENV = "PF_METRICS_TRACKERS"
+_TRACKERS = {"wandb": WandBLogger.Config, "mlflow": MLFlowLogger.Config}
+
+
+def _trackers_asked() -> list[type]:
+    names = [n.strip() for n in os.environ.get(_TRACKERS_ENV, "").split(",") if n.strip()]
+    unknown = sorted(set(names) - _TRACKERS.keys())
+    if unknown:
+        raise ValueError(
+            f"{_TRACKERS_ENV} names unknown trackers {unknown}; "
+            f"known: {', '.join(_TRACKERS)}"
+        )
+    return [_TRACKERS[name] for name in names]
+
+
+def _add_metric_loggers(config: Any) -> None:
     """Every run prints its metrics as ``PFMETRICS`` lines, which the control
-    plane reads from stdout. Pretraining and RL configs both carry
-    ``metrics.loggers``."""
+    plane reads from stdout, and sends them to each tracker PF_METRICS_TRACKERS
+    names. Pretraining and RL configs both carry ``metrics.loggers``."""
     loggers = getattr(getattr(config, "metrics", None), "loggers", None)
-    if loggers is not None and not any(
-        isinstance(c, StdoutJsonLogger.Config) for c in loggers
-    ):
-        loggers.append(StdoutJsonLogger.Config())
+    if loggers is None:
+        return
+    for kind in (StdoutJsonLogger.Config, *_trackers_asked()):
+        if not any(isinstance(c, kind) for c in loggers):
+            loggers.append(kind())
 
 
 def presets(module: str) -> list[str]:

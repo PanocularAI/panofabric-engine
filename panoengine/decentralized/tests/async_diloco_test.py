@@ -822,7 +822,7 @@ class TestGracePeriod(TestCase):
         )
         self.assertTrue(is_processor)
         # Batch was detached at claim time: late arrivals can't join it.
-        self.assertIsNone(server._grace_batch)
+        self.assertNotIn(0, server._grace_batches)
 
         late_batch, late_is_processor = server._grace_accumulate_and_wait(
             self._grads(model, 2.0), 1.0
@@ -851,13 +851,12 @@ class TestGracePeriod(TestCase):
         # Wait for the waiter to open the batch, then claim it on its behalf
         # (simulating another session's processor) and publish a failure.
         deadline = time.monotonic() + 5
-        while server._grace_batch is None and time.monotonic() < deadline:
+        while 0 not in server._grace_batches and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertIsNotNone(server._grace_batch)
+        self.assertIn(0, server._grace_batches)
         with server._grace_cond:
-            batch = server._grace_batch
+            batch = server._grace_batches.pop(0)
             batch.claimed = True
-            server._grace_batch = None
             server._grace_cond.notify_all()
 
         server._grace_batch_publish(batch, error="RuntimeError: boom")
@@ -903,7 +902,11 @@ class TestWorkerResilience(TestCase):
             nn.CrossEntropyLoss()(worker_model(x), y).backward()
             inner_opt.step()
 
-        trainer = AsyncDiLoCo(server.address(), worker_model, inner_opt, sync_every=2)
+        trainer = AsyncDiLoCo(
+            server.address(), worker_model, inner_opt, sync_every=2,
+            wire_bf16=False, transient_retries=0,
+        )
+        theta0 = {k: v.clone() for k, v in global_model.state_dict().items()}
         with trainer:
             good_addr = trainer._server_address
             # Simulate a PS outage: nothing listens here.
@@ -912,6 +915,10 @@ class TestWorkerResilience(TestCase):
             for _ in range(2):
                 step()  # boundary sync fails — must NOT raise
             self.assertTrue(trainer._pending_resync)
+            self.assertIsNotNone(trainer._unacked)
+            local_at_push = {
+                n: p.detach().clone() for n, p in worker_model.named_parameters()
+            }
 
             for _ in range(2):
                 step()  # training continues while the server is down
@@ -921,10 +928,47 @@ class TestWorkerResilience(TestCase):
             trainer._server_address = good_addr
             trainer._resync_at = 0.0
             for _ in range(2):
-                step()  # boundary triggers the pull-only resync
+                step()  # boundary sends the failed push again
             self.assertFalse(trainer._pending_resync)
+            self.assertIsNone(trainer._unacked)
 
-            # Worker re-baselined to the server's authoritative params.
+            # The window landed once (SGD lr 0.1 on its delta), and the worker
+            # trains on from where the push left off.
+            self.assertEqual(server.status()["applied_pushes"], 1)
+            for name, p in global_model.named_parameters():
+                delta = theta0[name] - local_at_push[name]
+                once = theta0[name].clone().add_(delta, alpha=-0.1)  # SGD's op
+                self.assertTrue(torch.equal(p.data, once), name)
+                torch.testing.assert_close(
+                    trainer._global_params[name], local_at_push[name]
+                )
+        server.shutdown()
+
+    def test_older_server_outage_resyncs_pull_only(self) -> None:
+        """A server that takes no push ids never gets a failed push again: the
+        worker re-baselines to its params instead."""
+        d = 8
+        global_model = _make_model(d)
+        server = AsyncDiLoCoServer(
+            global_model, optim.SGD(global_model.parameters(), lr=0.1), port=0
+        )
+        self.addCleanup(server.shutdown)
+        worker_model = _make_model(d)
+        inner_opt = optim.SGD(worker_model.parameters(), lr=0.01)
+        trainer = AsyncDiLoCo(server.address(), worker_model, inner_opt, sync_every=2)
+        with trainer:
+            trainer._server_rejoin = False
+            good_addr = trainer._server_address
+            trainer._server_address = "http://127.0.0.1:9/sync"
+            _drive_windows(worker_model, inner_opt, windows=1, sync_every=2)
+            self.assertTrue(trainer._pending_resync)
+            trainer._server_address = good_addr
+            trainer._resync_at = 0.0
+            with patch.object(trainer, "_resend_unacked") as resend:
+                _drive_windows(worker_model, inner_opt, windows=1, sync_every=2)
+            resend.assert_not_called()
+            self.assertFalse(trainer._pending_resync)
+            self.assertEqual(server.status()["applied_pushes"], 0)
             for name, p in worker_model.named_parameters():
                 torch.testing.assert_close(
                     p.data.cpu(), global_model.state_dict()[name]
@@ -1488,16 +1532,19 @@ class TestReplicaMode(TestCase):
             server.shutdown()
 
     def test_replica_fragment_rotation(self) -> None:
-        server = self._server(num_fragments=2)
-        try:
-            self._spawn(_replica_fragment_child, server.address())
-            self.assertEqual(server.status()["applied_pushes"], 4)
-        finally:
-            server.shutdown()
+        # 0: a fragment comes back at the next boundary; 1: a step after its send.
+        for delay in (0, 1):
+            with self.subTest(fragment_sync_delay=delay):
+                server = self._server(num_fragments=2)
+                try:
+                    self._spawn(_replica_fragment_child, server.address(), delay)
+                    self.assertEqual(server.status()["applied_pushes"], 4)
+                finally:
+                    server.shutdown()
 
 
 def _replica_fragment_child(
-    rank: int, dist_port: int, server_addr: str
+    rank: int, dist_port: int, server_addr: str, delay: int
 ) -> None:
     """Child for test_replica_fragment_rotation: fragment boundaries must
     stay lockstep across ranks — the pseudo-gradient gathers and adopt
@@ -1510,7 +1557,7 @@ def _replica_fragment_child(
         opt = optim.SGD(model.parameters(), lr=0.1)
         client = _fp32_client(
             server_addr, model, opt, sync_every=4, num_fragments=2,
-            replica_pg=pt_dist.group.WORLD,
+            replica_pg=pt_dist.group.WORLD, fragment_sync_delay=delay,
         )
         with client:
             # sync_every=4, P=2 → a fragment boundary every 2 steps; 8 steps
@@ -1523,6 +1570,11 @@ def _replica_fragment_child(
             rank,
             client._baseline_revision,
         )
+        # f0 (weight) came back from push 3 with the two steps every rank
+        # trained on its own shard since that send carried over.
+        server_params, _, _, _ = push_pull(server_addr, model, full_sync=False)
+        expect = server_params["weight"][_local_shard_slices(model.weight)] - 2 * 0.1
+        assert torch.allclose(model.weight.to_local(), expect), rank
     finally:
         pt_dist.destroy_process_group()
 
@@ -1562,10 +1614,6 @@ class TestFragmentSync(TestCase):
     def test_ctor_validation(self) -> None:
         model = _make_model()
         opt = optim.SGD(model.parameters(), lr=0.5)
-        with self.assertRaises(ValueError):
-            AsyncDiLoCoServer(
-                model, opt, port=0, num_fragments=2, grace_period=0.5
-            )
         with self.assertRaises(ValueError):
             AsyncDiLoCo(
                 "http://localhost:1/sync", model, opt,
@@ -1783,11 +1831,11 @@ class TestFragmentSync(TestCase):
             order: list = []
             real = client._session_roundtrip
 
-            def slow_roundtrip(flag, speed, flat_grads, fragment=None):
+            def slow_roundtrip(flag, speed, flat_grads, fragment=None, **kw):
                 if flat_grads is not None:
                     order.append(fragment)
                     time.sleep(0.05)
-                return real(flag, speed, flat_grads, fragment=fragment)
+                return real(flag, speed, flat_grads, fragment=fragment, **kw)
 
             client._session_roundtrip = slow_roundtrip
             with client:
@@ -1797,19 +1845,25 @@ class TestFragmentSync(TestCase):
             # Adopted pushes 1..3 (revisions 1..3); push 4 drained at exit.
             self.assertEqual(client._baseline_revision, 3)
             self.assertFalse(client._pending_resync)
-            # f0 (weight) was last committed by push 3 and adopted at the
+            # f0 (weight) was last committed by push 3 and taken back at the
             # final boundary; push 4 only touched f1 — so the client's
-            # weight must equal the server's CURRENT weight exactly.
+            # baseline is the server's CURRENT weight exactly, and its weight
+            # that plus the two steps trained since push 3's send.
             server_params, _, _, _ = push_pull(
                 server.address(), model, full_sync=False
             )
             self.assertTrue(
-                torch.equal(model.weight.data, server_params["weight"])
+                torch.equal(client._global_params["weight"], server_params["weight"])
+            )
+            self.assertTrue(
+                torch.allclose(model.weight.data, server_params["weight"] - 2 * 0.1)
             )
         finally:
             server.shutdown()
 
     def test_join_failure_triggers_whole_model_resync(self) -> None:
+        """An older server (no push ids): a failed fragment push is dropped and
+        the whole model re-baselines."""
         torch.manual_seed(5)
         s_model = nn.Linear(4, 5)
         server = AsyncDiLoCoServer(
@@ -1825,10 +1879,12 @@ class TestFragmentSync(TestCase):
             )
             real = client._session_roundtrip
 
-            def flaky(flag, speed, flat_grads, fragment=None):
+            def flaky(flag, speed, flat_grads, fragment=None, **kw):
                 if flat_grads is not None:  # every push fails; pulls succeed
                     raise RuntimeError("boom")
-                return real(flag, speed, flat_grads, fragment=fragment)
+                out = real(flag, speed, flat_grads, fragment=fragment, **kw)
+                client._server_rejoin = False  # as an older server says
+                return out
 
             client._session_roundtrip = flaky
             with client:
@@ -1848,9 +1904,10 @@ class TestFragmentSync(TestCase):
             server.shutdown()
 
     def test_rejected_push_resyncs_whole_model(self) -> None:
-        """A stale-baseline rejection means EVERY fragment's baseline is
-        suspect (server checkpoint restore) — the client must skip the
-        fragment-sized response and re-baseline the whole model."""
+        """An older server: a stale-baseline rejection means EVERY
+        fragment's baseline is suspect (server checkpoint restore) — the client
+        must skip the fragment-sized response and re-baseline the whole
+        model."""
         torch.manual_seed(7)
         s_model = nn.Linear(4, 5)
         server = AsyncDiLoCoServer(
@@ -1864,6 +1921,14 @@ class TestFragmentSync(TestCase):
             client = _fp32_client(
                 server.address(), model, opt, sync_every=4, num_fragments=2
             )
+            real = client._session_roundtrip
+
+            def older(*args, **kw):
+                out = real(*args, **kw)
+                client._server_rejoin, client._gen = False, None  # an older server's
+                return out
+
+            client._session_roundtrip = older
             with client:
                 client._baseline_revision = 5  # ahead of server revision 0
                 _drive_windows(model, opt, windows=1, sync_every=2)  # launch

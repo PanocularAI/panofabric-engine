@@ -128,6 +128,10 @@ class DiLoCoRLReplica(RLControllerMixin, RLTrainer):
         """Outer Nesterov-SGD learning rate (stock DiLoCo default)."""
         outer_momentum: float = 0.9
         """Outer Nesterov-SGD momentum (stock DiLoCo default)."""
+        max_retries: int | None = None
+        """Syncs that may fail in a row before the replica stops with an error
+        (torchft's Manager max_retries). None retries forever, so replicas that
+        can't reach each other keep training without ever syncing."""
         num_generators: int = 1
         """Number of independent vLLM engines this replica spawns (each of
         generator.parallelism's world size, on its own GPU slice out of the
@@ -166,6 +170,7 @@ class DiLoCoRLReplica(RLControllerMixin, RLTrainer):
             sync_every=cfg.sync_every,
             outer_lr=cfg.outer_lr,
             outer_momentum=cfg.outer_momentum,
+            max_retries=cfg.max_retries,
         )
         logger.info(
             "[replica %d] DiLoCo trainer ready (lighthouse=%s)",

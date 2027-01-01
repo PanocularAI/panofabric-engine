@@ -25,6 +25,7 @@ if __name__ == "__main__":
     apply_env_defaults()
 
 import asyncio
+import contextlib
 import itertools
 import logging
 import math
@@ -56,8 +57,9 @@ from torchtitan.rl.rollout.rollouter import Rollouter
 from torchtitan.rl.routing.inter_generator import InterGeneratorRouter
 from torchtitan.tools.utils import get_visible_devices_env_var
 
-from panoengine.decentralized.relay import RelayClient
+from panoengine.decentralized.relay import RELAY_TOKEN_ENV, RelayClient, site_relay
 from panoengine.decentralized.rollout_queue import RolloutQueuePushClient
+from panoengine.train.rl.box import SandboxSettings
 from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.environment import Environment
 from panoengine.train.rl.train import (
@@ -132,6 +134,15 @@ class AsyncInferenceWorker(Configurable):
         """Comma-separated relay server base URLs. Required -- launch plumbing
         (usually from $ASYNC_INFERENCE_RELAY_ADDRS), set after the preset is
         built, so RelayClient checks it rather than __post_init__."""
+        site: str = ""
+        """Where this worker runs, as the launcher names the site (usually from
+        $ASYNC_INFERENCE_SITE). The workers of a site take shards from the relay
+        registered for it with the hub relay, and from the hub relay while there
+        is none or it fails."""
+        site_relay_host: str = ""
+        """This host's address for the rest of its site (usually from
+        $ASYNC_INFERENCE_SITE_RELAY_HOST): set on one worker per site, which then
+        runs the site's relay beside itself. Needs ``site``."""
         rollout_queue_address: str = ""
         """The standalone rollout-queue process's base URL (e.g.
         "http://localhost:8767"), usually from
@@ -156,6 +167,8 @@ class AsyncInferenceWorker(Configurable):
         """A public Verifiers environment to generate for instead of the preset's task."""
         rewards: RewardLimits = field(default_factory=RewardLimits)
         """Time and memory limits, and the environment, of the run's own reward code."""
+        sandbox: SandboxSettings = field(default_factory=SandboxSettings)
+        """The boxes the commands of an agent run's episodes run in."""
 
         def __post_init__(self):
             if self.group_size < 1:
@@ -177,10 +190,15 @@ class AsyncInferenceWorker(Configurable):
 
     def __init__(self, config: "AsyncInferenceWorker.Config"):
         self.config = config
+        if config.site_relay_host and not config.site:  # set after __post_init__
+            raise ValueError("site_relay_host runs a site's relay: it needs site")
         self._relay_client = RelayClient(
             [u.strip() for u in config.relay_addresses.split(",") if u.strip()],
             site_cache_dir=_site_relay_cache(),
+            site=config.site,
+            token=os.environ.get(RELAY_TOKEN_ENV, ""),
         )
+        self._site_relay = contextlib.AsyncExitStack()
         self._rollout_queue_client = RolloutQueuePushClient(
             config.rollout_queue_address
         )
@@ -199,6 +217,14 @@ class AsyncInferenceWorker(Configurable):
         generator router over it, as ``MonarchActorSystem`` does for a
         controller, and the TorchStore that relay checkpoints reach it through."""
         cfg = self.config
+        if cfg.site_relay_host:
+            try:
+                await self._site_relay.enter_async_context(site_relay(
+                    self._relay_client.relay_urls[0], cfg.site, cfg.site_relay_host,
+                    os.environ.get(RELAY_TOKEN_ENV, "")))
+            except (OSError, ValueError):  # no free port, no token
+                # Its site fetches from the hub relay instead: slower, never fatal.
+                logger.exception("the site relay could not start")
         world_size = compute_generator_world_size(cfg.generator.parallelism)
         visible = os.environ.get(get_visible_devices_env_var())
         devices = visible.split(",") if visible else [str(i) for i in range(world_size)]
@@ -422,6 +448,7 @@ class AsyncInferenceWorker(Configurable):
             except Exception:
                 logger.exception("stopping a proc mesh failed")
         self._meshes = []
+        await self._site_relay.aclose()
 
 
 def _make_generate_fn(generator_router):
@@ -465,6 +492,8 @@ def _make_release_session_fn(generator_router):
 
 _ENV_OVERRIDES = {
     "relay_addresses": (("ASYNC_INFERENCE_RELAY_ADDRS",), str),
+    "site": (("ASYNC_INFERENCE_SITE",), str),
+    "site_relay_host": (("ASYNC_INFERENCE_SITE_RELAY_HOST",), str),
     "rollout_queue_address": (("ASYNC_INFERENCE_ROLLOUT_QUEUE_ADDR",), str),
     "worker_id": (("ASYNC_INFERENCE_WORKER_ID",), int),
     "round_slowdown_factor": (("ASYNC_INFERENCE_ROUND_SLOWDOWN",), float),

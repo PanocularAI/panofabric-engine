@@ -57,7 +57,8 @@ _ENV_OVERRIDES = {
 def load_config(env_overrides: dict) -> object:
     """The run's config: the preset plus its flags (EngineConfigLoader), then
     the launch plumbing from ``env_overrides``' environment variables. Its own
-    reward code is set up to run in a reward process (rewards.py)."""
+    reward code is set up to run in a reward process (rewards.py), and the commands
+    of its agent episodes in boxes (sandbox.py)."""
     config = EngineConfigLoader().load()
     for field, (env_names, cast) in env_overrides.items():
         if not hasattr(config, field):
@@ -68,6 +69,10 @@ def load_config(env_overrides: dict) -> object:
                 break
     use_environment(config)  # a public environment it names replaces the preset's task
     contain_rewards(config)
+    if "verifiers.v1" in sys.modules:  # an agent run: its preset loaded Verifiers
+        from panoengine.train.rl.sandbox import box_commands
+
+        box_commands(config)
     return config
 
 

@@ -92,6 +92,10 @@ ROOM_FACTOR = 2
 # storage; derive it from the model size if larger exports run past it.
 GROUP_TIMEOUT = timedelta(hours=3)
 NON_FINITE = "the weights contain NaN/Inf values, so this step was not exported"
+# A model's output head and input embeddings by their Hugging Face names, and the head
+# by the HF backend's (its model holds the Hugging Face one as ``model``).
+HF_HEAD, HF_EMBED = "lm_head.weight", "model.embed_tokens.weight"
+_BACKEND_HEAD = "model." + HF_HEAD
 # A LoRA model's adapter parameters, and the files of the PEFT adapter it is exported as.
 LORA_A, LORA_B = ".lora_a.weight", ".lora_b.weight"
 ADAPTER_CONFIG = "adapter_config.json"
@@ -222,7 +226,27 @@ def finish_dir(out: Path, hf_assets: Path, base_model: str | None = None) -> int
         )
     for f in copied:
         shutil.copy2(f, out / f.name)
+    _untie(out)
     return _dir_size(out)
+
+
+def _untie(out: Path) -> None:
+    """Untie the copied config when it ties the output head to the input embeddings
+    but the weights hold a head of their own (``_with_head``): a server reading
+    ``tie_word_embeddings`` would serve the embeddings in its place."""
+    from safetensors import safe_open
+
+    path = out / "config.json"
+    config = json.loads(path.read_text())
+    if not config.get("tie_word_embeddings"):
+        return
+    names: set[str] = set()
+    for weights in out.glob("*.safetensors"):
+        with safe_open(weights, "pt") as f:
+            names.update(f.keys())
+    if HF_HEAD in names:
+        path.unlink()  # the copy keeps the base file's mode, which may be read-only
+        path.write_text(json.dumps({**config, "tie_word_embeddings": False}, indent=2) + "\n")
 
 
 def _step_of(d: Path) -> int | None:
@@ -273,6 +297,36 @@ def _cast(state_dict: dict) -> dict:
                 raise ValueError(NON_FINITE)
         out[k] = v
     return out
+
+
+def _local(t):
+    """This rank's own shard of ``t``."""
+    from torch.distributed.tensor import DTensor
+
+    return t.to_local() if isinstance(t, DTensor) else t
+
+
+def _head_moved(state: dict, hf_state: dict) -> bool:
+    """Whether ``to_hf`` left the model's output head out of ``hf_state`` as a copy of the
+    input embeddings (its base repo ties the two) though training moved it off them. The
+    HF-backend presets train the two apart (models/hf_transformers). Compares this
+    rank's shards, with no collective: the ranks agree on the outcome."""
+    head = state.get(_BACKEND_HEAD)
+    if head is None or HF_HEAD in hf_state or HF_EMBED not in hf_state:
+        return False
+    embed = hf_state[HF_EMBED]
+    same_layout = getattr(head, "placements", None) == getattr(embed, "placements", None)
+    return not (same_layout and _local(head).equal(_local(embed)))
+
+
+def _with_head(
+    state: dict, hf_state: dict, mapping: dict[str, int] | None
+) -> tuple[dict, dict[str, int] | None]:
+    """``hf_state`` with the model's output head, and the writer's file mapping with it
+    in the embeddings' file (a name the mapping leaves out is not written)."""
+    if mapping is not None:
+        mapping = {**mapping, HF_HEAD: mapping.get(HF_EMBED, 1)}
+    return {**hf_state, HF_HEAD: state[_BACKEND_HEAD]}, mapping
 
 
 def _nbytes(state_dict: dict) -> int:
@@ -661,6 +715,7 @@ class ServingExport:
         tmp: Path | None = None
         error: str | None = None
         group = cast = hf_state = adapter = None
+        agreed: list = []
         lora: dict = {}
         try:
             # Every rank makes the group first: a rank that failed before it (a broken
@@ -688,18 +743,24 @@ class ServingExport:
                 error = _first(_all(error, group))
             if error is None:
                 adapter = getattr(checkpointer, "sd_adapter", None)
+                moved = False
                 try:
                     if adapter is None:
                         raise ValueError("the model has no Hugging Face state-dict adapter")
                     hf_state = peft_adapter(cast, adapter) if lora else adapter.to_hf(cast)
+                    moved = not lora and _head_moved(cast, hf_state)
                 except Exception as e:  # agreed on below
                     logger.exception("checkpoint export of step %d failed", step)
                     error = _cause(e)
-                error = _first(_all(error, group))
+                agreed = _all((error, moved), group)
+                error = _first([e for e, _ in agreed])
             if error is None and lora:
                 write_adapter(hf_state, tmp)
             elif error is None:
-                write_hf(hf_state, tmp, adapter.fqn_to_index_mapping, group)
+                mapping = adapter.fqn_to_index_mapping
+                if any(m for _, m in agreed):  # on any rank: every rank adds its shard
+                    hf_state, mapping = _with_head(cast, hf_state, mapping)
+                write_hf(hf_state, tmp, mapping, group)
         except (Exception, CheckpointException) as e:  # boundary: never stops training
             logger.exception("checkpoint export of step %d failed", step)
             error = error or _cause(e)
@@ -766,6 +827,15 @@ def _hf_adapter(model, model_config, hf_assets: Path):
     return adapter_cls(model_config, str(hf_assets))
 
 
+def _write_model(state: dict, adapter, out: Path) -> None:
+    """Write a whole model's ``state`` to ``out``, in this process alone."""
+    cast = _cast(state)
+    hf_state, mapping = adapter.to_hf(cast), adapter.fqn_to_index_mapping
+    if _head_moved(cast, hf_state):
+        hf_state, mapping = _with_head(cast, hf_state, mapping)
+    write_hf(hf_state, out, mapping)
+
+
 def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) -> None:
     """Load ``step_dir``'s model weights into ``model_config``'s model (built on CPU) and
     write them to ``out`` as Hugging Face safetensors, or a LoRA model's adapters alone
@@ -784,7 +854,7 @@ def export_from_dcp(step_dir: Path, out: Path, model_config, hf_assets: Path) ->
         if lora:
             write_adapter(peft_adapter(_cast(lora), adapter), out)
         else:
-            write_hf(_cast(adapter.to_hf(state)), out, adapter.fqn_to_index_mapping)
+            _write_model(state, adapter, out)
 
 
 def load_ps_save(path: Path) -> dict:
@@ -808,7 +878,7 @@ def export_from_ps(weights: dict, out: Path, model_config, hf_assets: Path) -> N
     adapter = _hf_adapter(model, model_config, hf_assets)
     model.load_state_dict(weights, assign=True)  # strict: raises on a missing or extra name
     with torch.inference_mode():
-        write_hf(_cast(adapter.to_hf(weights)), out, adapter.fqn_to_index_mapping)
+        _write_model(weights, adapter, out)
 
 
 def trainer_config(trainer_args: list[str]):

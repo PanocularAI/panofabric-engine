@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -282,6 +283,77 @@ def test_ready_directory_is_servable(tmp_path):
         "tokenizer.json", "tokenizer_config.json", "vocab.json",
     ]
     assert lines.rows[-1]["size_bytes"] == sum(p.stat().st_size for p in out.iterdir())
+
+
+class TiedRepoModel(torch.nn.Module):
+    """A model under the HF backend's names (it holds the Hugging Face one as
+    ``model``), its head trained ``moved`` away from its input embeddings."""
+
+    from torchtitan.experiments.transformers_modeling_backend.state_dict_adapter import (
+        HFTransformerStateDictAdapter as state_dict_adapter_cls,
+    )
+
+    def __init__(self, moved: float = 0.0):
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.model = torch.nn.Module()
+        self.model.model.embed_tokens = torch.nn.Embedding(4, 2)
+        self.model.lm_head = torch.nn.Linear(2, 4, bias=False)
+        with torch.no_grad():
+            self.model.lm_head.weight.copy_(self.model.model.embed_tokens.weight + moved)
+
+
+def _tied_repo(tmp_path: Path, *, index: bool) -> Path:
+    """A base repo that ties the head to the embeddings, its weights in one file listed
+    in an index, or in one file the writer names itself."""
+    base = _base_repo(tmp_path)
+    (base / "config.json").write_text(json.dumps({"tie_word_embeddings": True}))
+    if index:
+        weight_map = {"model.embed_tokens.weight": "model-00001-of-00001.safetensors"}
+        (base / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    return base
+
+
+def _exported(out: Path) -> tuple[dict, dict]:
+    """An export's config and its weights by name."""
+    [weights] = out.glob("*.safetensors")
+    with safe_open(weights, "pt") as f:
+        tensors = {k: f.get_tensor(k) for k in f.keys()}
+    return json.loads((out / "config.json").read_text()), tensors
+
+
+@pytest.mark.parametrize("index", [False, True])
+@pytest.mark.parametrize("moved", [0.0, 1.0])
+def test_a_tied_repo_s_head_is_exported_untied_once_training_moved_it(tmp_path, moved, index):
+    exporter, lines = _exporter(tmp_path, "final")
+    base = _tied_repo(tmp_path, index=index)
+    model = TiedRepoModel(moved)
+    adapter = TiedRepoModel.state_dict_adapter_cls(None, str(base))
+    exporter.install(engine := FakeEngine(FakeCheckpointer(model, adapter=adapter)))
+    _train(engine, 1)
+    config, tensors = _exported(Path(lines.rows[-1]["path"]))
+    assert config["tie_word_embeddings"] is not bool(moved)
+    if moved:
+        assert torch.equal(tensors["lm_head.weight"], model.model.lm_head.weight.bfloat16())
+    else:  # still the embeddings: left to the tied config
+        assert set(tensors) == {"model.embed_tokens.weight"}
+
+
+@pytest.mark.parametrize("source", ["trainer", "parameter server"])
+def test_an_export_from_a_save_keeps_a_moved_head(tmp_path, source):
+    model = TiedRepoModel(1.0)
+    base, out = _tied_repo(tmp_path, index=True), tmp_path / "out"
+    model_config = SimpleNamespace(build=TiedRepoModel)
+    if source == "trainer":
+        step = tmp_path / "ckpt" / "step-2"
+        dcp.save(ModelWrapper(model)._get_state_dict(), checkpoint_id=str(step))
+        ex.export_from_dcp(step, out, model_config, base)
+    else:
+        ex.export_from_ps(model.state_dict(), out, model_config, base)
+    ex.finish_dir(out, base)
+    config, tensors = _exported(out)
+    assert config["tie_word_embeddings"] is False
+    assert torch.equal(tensors["lm_head.weight"], model.model.lm_head.weight.bfloat16())
 
 
 def test_failed_export_is_reported_and_training_goes_on(tmp_path):

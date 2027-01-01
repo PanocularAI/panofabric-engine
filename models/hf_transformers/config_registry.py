@@ -16,13 +16,15 @@ from torchtitan.config import CommConfig, TrainingConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
 from torchtitan.experiments.torchft.checkpoint import TorchFTCheckpointManager
+from torchtitan.experiments.transformers_modeling_backend import TitanModelConfig
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.observability.profiler import KinetoTraceProfiler, Profiler
 
 from panoengine.train.config import EngineTrainer
+from panoengine.train.dpo import preference_preset
 from panoengine.train.strategies import adamw, semi_sync
 
-from . import build_model_config
+from . import _untied_flavor, build_model_config
 
 
 def hf_debugmodel(
@@ -135,3 +137,22 @@ def hf_finetune(
     config.enable_checkpoint = True                  # the initial HF-weight load is gated on it
     config.checkpointer.initial_load_in_hf = True   # pretrained safetensors from hf_assets_path
     return config
+
+
+def hf_dpo(
+    seq_len: int = 2048,
+    *,
+    hf_model: str = "",
+    parallelism: ParallelismConfig | None = None,
+) -> EngineTrainer.Config:
+    """Preference tuning (DPO, panoengine.train.dpo) of every weight of a dense
+    CausalLM repo: hf_finetune's model and starting weights, pairs from
+    --dataset_path, and a frozen copy of the starting weights as the reference.
+    A block-causal mask keeps a pair's two answers from seeing each other."""
+    config = hf_finetune(seq_len, hf_model=hf_model, parallelism=parallelism)
+    config.model = _untied_flavor(TitanModelConfig(attn_mask_type="block_causal"))
+    config.model.load_hf_config(
+        hf_model_id=hf_model, max_context_length=seq_len, deterministic=False
+    )
+    # Full DPO moves every weight on a signal of a few pairs: well below hf_finetune.
+    return preference_preset(config, lr=5e-7)

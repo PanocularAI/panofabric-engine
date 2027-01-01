@@ -52,7 +52,7 @@ from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
 from torchtitan_recipes.data import c4_document_capacity
 
 from panoengine.tokenize import check_tokenizer
-from panoengine.train import resume, save_upload
+from panoengine.train import dpo, resume, save_upload
 from panoengine.train.export import (
     UPLOAD_WAIT_S,
     _destroy,
@@ -124,6 +124,9 @@ class EngineTrainer(FaultTolerantTrainer):
         config = apply_cli_knobs(config)
         if config.token_dataset is not None:
             check_tokenizer(Path(config.token_dataset), Path(config.hf_assets_path))
+        preference = isinstance(config.loss, dpo.DPOLoss.Config)
+        if preference:
+            dpo.check_config(config)
         super().__init__(config)
         # A save from the run's bucket to start from (PF_CKPT_RESUME), fetched before
         # train() loads the checkpoint folder; none when a live peer heals this island.
@@ -145,6 +148,8 @@ class EngineTrainer(FaultTolerantTrainer):
         self._save_upload = save_upload.install_from_env(self.engine)
         # Serving-format exports, when the control plane asked for them (PF_EXPORT_*).
         self._serving_export = install_from_env(self.engine, config.hf_assets_path)
+        # Preference tuning (DPO): a reference pass before each microbatch's own.
+        self._preferences = dpo.Preferences(self) if preference else None
 
     def train(self):
         ended = False
@@ -159,9 +164,12 @@ class EngineTrainer(FaultTolerantTrainer):
             self._wait_for_uploads(ended)
 
     _trains = False
+    _preferences: dpo.Preferences | None = None
 
     def train_step(self, data_iterator):
         _place_token_data(self)
+        if self._preferences is not None:
+            data_iterator = self._preferences.with_reference(data_iterator)
         super().train_step(data_iterator)
         if not self._trains:
             self._trains = True
@@ -394,11 +402,13 @@ def _with_dataset(dataloader, name: str | None, path: str | None):
     """Swap the single dataset inside the preset's packing config.
 
     Presets wrap exactly one ``SingleDatasetConfig`` in a packing config
-    (``ConcatThenSplitPackingConfig(dataset=...)``); a preset built any other way
-    has no single dataset to swap, and saying so beats guessing.
+    (``ConcatThenSplitPackingConfig(dataset=...)``), or read one dataset unpacked
+    (a preference preset's pairs); a preset built any other way has no single
+    dataset to swap, and saying so beats guessing.
     """
     packing = dataloader.dataset
-    single = getattr(packing, "dataset", None)
+    unpacked = hasattr(packing, "source")
+    single = packing if unpacked else getattr(packing, "dataset", None)
     if single is None or not hasattr(single, "source"):
         raise ValueError(
             f"--dataset/--dataset_path need a preset whose dataloader packs one "
@@ -420,7 +430,7 @@ def _with_dataset(dataloader, name: str | None, path: str | None):
             source=dataclasses.replace(source, path=path, load_dataset_kwargs=kwargs),
         )
     return dataclasses.replace(
-        dataloader, dataset=dataclasses.replace(packing, dataset=single)
+        dataloader, dataset=single if unpacked else dataclasses.replace(packing, dataset=single)
     )
 
 

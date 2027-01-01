@@ -103,6 +103,49 @@ Set them as flags (`--rewards.timeout_s=30`) or in your preset (`cfg.rewards.tim
   (bubblewrap), need `rewards.in_process`. If the rollout worker itself is killed, programs
   that a reward had started can go on running.
 
+## Before a run: check the grader, keep the tasks worth training on
+
+Both commands run in the engine image with the overlay mounted, like the eval runner
+(`python -m panoengine.eval`). Like it, they import the taskset and run its code and
+graders with your rights and your environment (all but variables whose names contain
+`API_KEY`, so an `HF_TOKEN` or `AWS_*` reaches the task's code). Run them only on a taskset
+you trust, in a container; validate needs no network, so give it `--network none`.
+
+**Check the grader.** With no model, `python -m panoengine.eval.validate` scores each
+task's reference answer (the task's `validate()` method; `ParcelTask.validate` submits the
+exact total) and an empty answer, three times each (`--tries`). The reference answer must
+pass and the empty one must not reach a reward of 1. It counts and lists the tasks that are
+broken (a check fails every time), flaky (the grader answers differently on the same answer)
+and unchecked (no `validate()`), writes `checks.jsonl`, and exits 1 when a task is broken.
+
+```bash
+docker run --rm --network none -v "$PWD:/overlay:ro" -v "$PWD/validate-out:/out" \
+  --entrypoint python <engine image> -m panoengine.eval.validate \
+  --overlay /overlay --taskset models.rl_tool_agent.parcels --out /out
+# 512 tasks, each check run 3 times: 512 ok, 0 broken, 0 flaky, 0 unchecked (11 s)
+```
+
+**Keep the tasks worth training on.** A group of answers that all score the same teaches
+nothing, and training drops it. `python -m panoengine.eval.filter` takes the eval runner's
+flags, scores every task 8 times (`--tries`) against an endpoint serving the model you start
+from, and writes `kept.jsonl`: the tasks solved in at most 75% of their tries
+(`--max-solve-rate`) and at least once (`--min-solves`); a task never solved is kept too
+when its scores differ between tries (partial credit). A try counts as solved when it
+scores at least 1 (`--solved-score`; for a graded reward, set the score that means solved).
+Sample as the run does: `--temperature 0.8 --max-tokens 512` for these presets. Copy
+`kept.jsonl` into `models/rl_tool_agent/` and train on those tasks only; validation still
+uses every task. The filter scores the taskset with its default settings, and a task's key
+covers all of the task, its system prompt too, so train with the config at its defaults
+(`ParcelTasksetConfig()`, as these presets do); for other settings, make them the defaults
+before you filter:
+
+```python
+cfg.rollouter = verifiers_rollouter(
+    ParcelTasksetConfig(), max_rollout_tokens=SEQ_LEN,
+    tasks_file=Path(__file__).with_name("kept.jsonl"),
+)
+```
+
 ## Strategies
 
 `config_registry.py` defines the single-island (`rl_solo_*`), colocated multi-island

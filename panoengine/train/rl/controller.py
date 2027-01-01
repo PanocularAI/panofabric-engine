@@ -58,6 +58,7 @@ from panoengine.train.rl.box import SandboxSettings
 from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.rewards import REWARD_FAILURE
 from panoengine.train.rl.environment import Environment
+from panoengine.train.rl.teacher import Teacher, check_teacher, teacher_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +156,8 @@ class RLTrainer(Controller):
         """A public Verifiers environment to train on instead of the preset's task."""
         rewards: RewardLimits = dataclasses.field(default_factory=RewardLimits)
         """Time and memory limits, and the environment, of the run's own reward code."""
+        teacher: Teacher = dataclasses.field(default_factory=Teacher)
+        """A model to distill from (teacher.py); its URL left empty, none."""
         sandbox: SandboxSettings = dataclasses.field(default_factory=SandboxSettings)
         """The boxes the commands of an agent run's episodes run in."""
         storage_saves: bool = False
@@ -201,6 +204,8 @@ class RLTrainer(Controller):
     _unrewarded = (0, 0, 0.0)
     # Rollouts whose reward was not computed, in this window's log line.
     _without_reward = 0
+    # Training rollouts in a row without a teacher score (teacher.check_teacher).
+    _unscored = (0, 0, 0.0)
     # Groups whose prompt alone filled the context, in this window's log line.
     _too_long = 0
 
@@ -217,7 +222,9 @@ class RLTrainer(Controller):
         reward; one that always does trains on nothing.
 
         Two groups at least: all answers to one odd prompt can break the same limit. And
-        some minutes: a service that rewards ask can be away for a while."""
+        some minutes: a service that rewards ask can be away for a while. The same
+        for a teacher to distill from (teacher.check_teacher)."""
+        self._unscored = check_teacher(group, self._unscored, time.monotonic())
         scored = [rollout for rollout in group.rollouts if rollout.reward is not None]
         if not scored:
             return  # generation failed: that says nothing about the reward
@@ -465,6 +472,7 @@ class RLControllerMixin:
             "policy_version": self._policy_version,
             "num_rollouts": len(rewards),
             "staleness": staleness,
+            "teacher": teacher_metrics(rollout_groups),
         }
 
     def _batch_staleness(
@@ -756,6 +764,7 @@ class RLControllerMixin:
                 }
                 if not math.isnan(val_reward):
                     pf["val_reward"] = val_reward
+                pf.update(last.get("teacher", {}))  # the window's last step, as loss
                 answers, self._window_answers = self._window_answers, ()
                 if answers:
                     # The spread of the window's rewards and the length of its answers:

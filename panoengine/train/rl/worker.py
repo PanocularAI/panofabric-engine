@@ -68,6 +68,7 @@ from panoengine.decentralized.rollout_queue import (
 from panoengine.train.rl.box import SandboxSettings
 from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.environment import Environment
+from panoengine.train.rl.teacher import Teacher
 from panoengine.train.rl.train import (
     _ensure_cuda_toolchain,
     load_config,
@@ -189,6 +190,8 @@ class AsyncInferenceWorker(Configurable):
         """A public Verifiers environment to generate for instead of the preset's task."""
         rewards: RewardLimits = field(default_factory=RewardLimits)
         """Time and memory limits, and the environment, of the run's own reward code."""
+        teacher: Teacher = field(default_factory=Teacher)
+        """A model to distill from, which scores this worker's rollouts (teacher.py)."""
         sandbox: SandboxSettings = field(default_factory=SandboxSettings)
         """The boxes the commands of an agent run's episodes run in."""
 

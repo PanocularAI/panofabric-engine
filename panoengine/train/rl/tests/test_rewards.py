@@ -628,7 +628,7 @@ def test_a_run_whose_rewards_always_fail_ends_with_the_reason(monkeypatch):
                 rollout.logs[REWARD_FAILURE] = "a reward took more than 120 s"
         return RolloutGroup(group_id=1, rollouts=rollouts)
 
-    host = SimpleNamespace(_unrewarded=(0, 0, 0.0), _without_reward=0)
+    host = SimpleNamespace(_unrewarded=(0, 0, 0.0), _without_reward=0, _unscored=(0, 0, 0.0))
     now = [1000.0]
     monkeypatch.setattr(controller_mod.time, "monotonic", lambda: now[0])
 

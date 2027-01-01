@@ -36,6 +36,7 @@ Every recipe in this repo is a `FaultTolerantTrainer.Config`, so a workload does
 | **SFT (instruction tuning)**             |  —   |   —    |   —    |  —    |
 | **preference tuning (DPO)** <sup>‡</sup> |  ✅  |   —    |   —    |  —    |
 | **RL (GRPO)** <sup>†</sup>               |  ✅  |   ✅   |   ✅   |  ✅   |
+| **on-policy distillation** <sup>§</sup>  |  ✅  |   —    |   —    |  —    |
 | **serving (spliced pipeline)**           |  ✅  |  n/a   |  n/a   |  n/a  |
 
 <sup>†</sup> `panoengine/train/rl/` holds the presets and the decentralized coordinators —
@@ -48,6 +49,11 @@ copied. See [FORK-DELTA.md](FORK-DELTA.md) for exactly where that line falls.
 answers, rendered through the model's chat template, trained with DPO's sigmoid loss through
 LoRA (`models.lora`, `lora_dpo_qwen3_*`) or every weight (`models.hf_transformers`, `hf_dpo`).
 One island only so far: no strategy across islands has been tried with it.
+
+<sup>§</sup> `panoengine/train/rl/teacher.py`: an RL run whose answers a teacher model, served
+behind an OpenAI-compatible API, scores token by token; each token trains on its reverse KL
+to the teacher ([examples/rl_distill](examples/rl_distill)). Every RL strategy takes it, but
+only one island has run it so far.
 
 **On the SFT row:** the em-dashes are honest. What exists is LoRA fine-tuning
 (`models/lora`) and a full-parameter HF backend

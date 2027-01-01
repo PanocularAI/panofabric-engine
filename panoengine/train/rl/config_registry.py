@@ -26,12 +26,15 @@
 import copy
 import dataclasses
 import functools
+import hashlib
 import inspect
+import logging
 import os
 
 from renderers import DefaultRendererConfig, Qwen3RendererConfig, Qwen35RendererConfig
 from torchtitan import rl as _rl_pkg
 from torchtitan.components.checkpointer import CheckpointManager
+from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
 from torchtitan.components.loss import ChunkedLossWrapper
 from torchtitan.components.optim import (
     AdamW,
@@ -45,7 +48,9 @@ from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.models.common.config_utils import decoder_vocab_size
 from torchtitan.models.llama3 import build_model_config as _build_llama3
 from torchtitan.models.qwen3 import build_model_config as _build_qwen3
+from torchtitan.models.qwen3_5 import QWEN3_5_VISION_PROCESSOR_KWARGS
 from torchtitan.rl.controller.controller import AsyncLoopConfig, ValidationConfig
+from torchtitan.rl.examples.geometry3k import Geometry3kDataset
 from torchtitan.rl.generator.generator import Generator
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
 from torchtitan.rl.generator.types import SamplingConfig
@@ -59,7 +64,14 @@ from torchtitan.rl.routing.strategies import (
     LeastLoadedRoutingStrategy,
     RoundRobinRoutingStrategy,
 )
-from torchtitan.rl.trainer.losses import DAPOLoss, GRPOLoss
+from torchtitan.rl.trainer.losses import (
+    CISPOLoss,
+    DAPOLoss,
+    DPPOLoss,
+    GRPOLoss,
+    IcePopLoss,
+    PolicyGradientLoss,
+)
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
@@ -73,6 +85,8 @@ from panoengine.train.rl.replicas import (
     SoloRLReplica,
 )
 from panoengine.train.rl.worker import AsyncInferenceWorker
+
+logger = logging.getLogger(__name__)
 
 
 def _build_qwen3_5(flavor: str, **kwargs):
@@ -164,6 +178,7 @@ def base_rl_config(
     generator_parallelism: InferenceParallelismConfig | None = None,
     rollouter=None,
     seq_len: int = _SEQ_LEN,
+    vision_processor: VisionProcessor.Config | None = None,
 ) -> RLTrainer.Config:
     """Shared base RLTrainer config: stock GRPO loss, no metric backends.
 
@@ -188,6 +203,9 @@ def base_rl_config(
     ``Rollouter.Config``); it defaults to the alphabet-sort example task and
     flows through ``wrap_replica`` unchanged, so a different task/reward needs
     no coordinator changes.
+
+    ``vision_processor`` is the image preprocessing a flavor with a vision tower
+    (``*_mm``) needs, shared by the renderer, the generator and the trainer.
     """
     if model not in _MODEL_BUILDERS:
         raise ValueError(
@@ -223,6 +241,7 @@ def base_rl_config(
     no_traces = DebugConfig(enable_structured_logging=False)
     return RLTrainer.Config(
         hf_assets_path=resolved_hf_assets_path,
+        vision_processor=vision_processor,
         async_loop=AsyncLoopConfig(
             num_training_steps=10,
             num_prompts_per_train_step=5,
@@ -329,8 +348,10 @@ def wrap_replica(cls, base: RLTrainer.Config, **kwargs):
 
 # === Presets =================================================================
 #
-# A preset is named ``<strategy>[_dapo_math]_<model>_<size>``, e.g.
+# A preset is named ``<strategy>[_<task>]_<model>_<size>``, e.g.
 # rl_heloco_qwen3_5_9b or rl_heloco_async_inference_worker_dapo_math_qwen3_4b.
+# The tasks: dapo_math (Qwen3, text) and geometry3k (Qwen3.5-0.8B with its vision
+# tower: a diagram per problem).
 # The names are the API (specs pin them, controld getattr()s them, derives the
 # generator preset by inserting "_worker" after the strategy segment, and reads
 # the size off the suffix), so they are all defined -- but generated from the
@@ -340,8 +361,45 @@ def wrap_replica(cls, base: RLTrainer.Config, **kwargs):
 # A preset takes keyword overrides from Python: any base_rl_config argument
 # (seq_len, hf_assets_path, flavor, trainer_parallelism, ...) or any field of
 # the strategy's Config (sync_every, num_outer_steps, group_size, ...). From
-# the command line only the two parallelism parameters are reachable; every
-# other flag sets a field of the returned config.
+# the command line only the two parallelism parameters and ``loss`` are
+# reachable; every other flag sets a field of the returned config.
+
+#: The policy losses a trainer preset's ``loss`` parameter picks by name
+#: (``--loss=icepop``); torchtitan's rl/trainer/losses/README.md compares them.
+#: Left unset, a preset keeps its own: DAPO for the dapo_math presets, GRPO for
+#: the rest.
+_POLICY_LOSSES = {
+    "grpo": GRPOLoss,
+    "dapo": DAPOLoss,
+    "icepop": IcePopLoss,
+    "cispo": CISPOLoss,
+    "dppo": DPPOLoss,
+}
+
+
+def _set_policy_loss(cfg, name: str) -> None:
+    """Swap the trainer's policy loss for the one ``name`` picks, in place. The
+    preset's loss chunking and the settings every policy loss shares carry
+    over; the new loss's own settings start at its defaults, and flags can set
+    them after (``--trainer.loss.ratio_mask_high=4``). Naming the preset's own
+    loss keeps it as the preset tuned it (dapo_math's clip-higher bound)."""
+    if name not in _POLICY_LOSSES:
+        raise ValueError(f"--loss={name}: one of {sorted(_POLICY_LOSSES)}")
+    trainer = getattr(cfg, "trainer", None)
+    if trainer is None:
+        raise ValueError(
+            f"--loss={name}: a worker preset trains nothing; give it to the trainer"
+        )
+    holder, attr = trainer, "loss"
+    if isinstance(trainer.loss, ChunkedLossWrapper.Config):
+        holder, attr = trainer.loss, "loss_fn"
+    current = getattr(holder, attr)
+    wanted = _POLICY_LOSSES[name].Config
+    if type(current) is not wanted:
+        shared = dataclasses.fields(PolicyGradientLoss.Config)
+        setattr(holder, attr, wanted(**{f.name: getattr(current, f.name) for f in shared}))
+    logger.info("--loss=%s: the trainer uses %s", name, _POLICY_LOSSES[name].__name__)
+
 
 #: Strategy segment -> (Config class, role, values that differ from that
 #: Config's own defaults). The classes' docstrings describe each strategy.
@@ -499,6 +557,82 @@ def _apply_dapo_math(cfg: RLTrainer.Config, *, colocated: bool) -> None:
     cfg.generator_router.strategy = LeastLoadedRoutingStrategy.Config()
 
 
+#: Geometry3K's responses: upstream's recipe budget. A diagram takes 64-700 image
+#: tokens (median 96) of the 2048-token context.
+_GEOMETRY3K_MAX_RESPONSE_TOKENS = 1024
+#: The largest image the preset feeds the model, in pixels (896 x 896): 784 image tokens,
+#: which leaves room for the problem and a 1024-token answer in the 2048-token context.
+#: A larger image is scaled down to it. Geometry3K's diagrams all fit as they are.
+_MAX_IMAGE_PIXELS = 802_816
+#: Where the dataset writes the images it reads from the Hugging Face release, on each
+#: machine that renders prompts: a folder per dataset under it. The prompt carries the
+#: image's bytes from there on.
+_GEOMETRY3K_IMAGE_DIR = "./assets/datasets/geometry3k/images"
+
+
+class Geometry3kDatasetOwnImageDir(Geometry3kDataset):
+    """Upstream's Geometry3K dataset, with the images of each dataset in a folder of
+    their own under ``image_dir``. Upstream skips an image file that is already there, so
+    two datasets in one folder would show the second one's problems with the first one's
+    images."""
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class Config(Geometry3kDataset.Config):
+        pass
+
+    def __init__(self, config: Config) -> None:
+        # shortcut: keyed by the dataset's path, so a dataset changed in place under the
+        # same path keeps its old images; key by the images' bytes if that bites.
+        folder = hashlib.sha256(config.path.encode()).hexdigest()[:16]
+        super().__init__(
+            dataclasses.replace(config, image_dir=os.path.join(config.image_dir, folder))
+        )
+
+
+def _apply_geometry3k(cfg: RLTrainer.Config) -> None:
+    """Overlay upstream's Geometry3K task (torchtitan_recipes/rl/geometry3k.py) onto a
+    base_rl_config of a model with a vision tower, in place: a geometry diagram and its
+    problem, the final answer graded by Math-Verify, and the renderer that reads images.
+    The vision processor comes with the model (``_build``): the Config refuses a model
+    with a vision tower and no vision processor.
+
+    Images stay inline once a prompt is rendered: the rollout worker reads each diagram
+    from its own copy of the dataset and the prompt carries the file's bytes, through the
+    generator, the rollout batch and the trainer's packing. No path crosses machines.
+    """
+    # Lazy, like the dapo_math task: the reward imports math_verify at module level.
+    from renderers import CustomRendererConfig
+    from torchtitan.rl.examples.dapo_math import RewardMathVerify
+    from torchtitan.rl.examples.geometry3k import Geometry3kEnv
+
+    seq_len = cfg.trainer.model.max_context_length
+    cfg.rollouter = Rollouter.Config(
+        training_dataloader=IterableRolloutDataLoader.Config(
+            dataset=Geometry3kDatasetOwnImageDir.Config(
+                split="train", image_dir=_GEOMETRY3K_IMAGE_DIR, seed=42
+            )
+        ),
+        validation_dataset=Geometry3kDatasetOwnImageDir.Config(
+            split="test", image_dir=_GEOMETRY3K_IMAGE_DIR, seed=99
+        ),
+        worker=MessageEnvRolloutWorker.Config(
+            rubric=Rubric.Config(reward_fns=[RewardMathVerify.Config(weight=1.0)]),
+            message_env=Geometry3kEnv.Config(),
+            token_env=TokenEnv.Config(max_rollout_tokens=seq_len),
+        ),
+    )
+    cfg.renderer = from_renderers(
+        CustomRendererConfig(
+            import_path="torchtitan.models.qwen3_5.renderer.Qwen35ImageRefRenderer",
+            enable_thinking=False,
+        )
+    )
+    cfg.generator.sampling.temperature = 1.0
+    cfg.generator.sampling.max_tokens = _GEOMETRY3K_MAX_RESPONSE_TOKENS
+    # Linear-attention (GDN) CUDA graphs need capture sizes <= max_model_len.
+    cfg.generator.max_num_batched_tokens = seq_len
+
+
 _BASE_RL_CONFIG_ARGS = frozenset(inspect.signature(base_rl_config).parameters)
 
 
@@ -511,6 +645,23 @@ def _build(strategy: str, model: str, flavor: str, task: str | None, **kwargs):
     kwargs = {**layout, **kwargs}
     if task == "dapo_math":
         kwargs.setdefault("seq_len", _DAPO_MATH_SEQ_LEN)
+    if task == "geometry3k":
+        # The published checkpoint ships the vision tower; the _mm flavor keeps it.
+        key = (kwargs["model"], kwargs["flavor"])
+        kwargs.setdefault("hf_assets_path", _DEFAULT_HF_ASSETS_PATH.get(key))
+        kwargs["flavor"] += "_mm"
+        # One processor for the renderer, the generator and the trainer: they must agree
+        # on every image's size.
+        resize = QWEN3_5_VISION_PROCESSOR_KWARGS["resize"]
+        kwargs.setdefault(
+            "vision_processor",
+            VisionProcessor.Config(
+                **{
+                    **QWEN3_5_VISION_PROCESSOR_KWARGS,
+                    "resize": dataclasses.replace(resize, max_pixels=_MAX_IMAGE_PIXELS),
+                }
+            ),
+        )
     if role != "colocated":
         kwargs.pop("num_generators", None)  # no local generators in this role
     base = base_rl_config(
@@ -518,6 +669,8 @@ def _build(strategy: str, model: str, flavor: str, task: str | None, **kwargs):
     )
     if task == "dapo_math":
         _apply_dapo_math(base, colocated=role == "colocated")
+    if task == "geometry3k":
+        _apply_geometry3k(base)
     if role == "worker":
         # A worker emits whole GRPO groups; a trainer expecting N siblings
         # cannot use groups of any other size.
@@ -529,6 +682,7 @@ def _build(strategy: str, model: str, flavor: str, task: str | None, **kwargs):
             num_topk_logprobs=base.num_topk_logprobs,
             rollouter=base.rollouter,
             renderer=base.renderer,
+            vision_processor=base.vision_processor,
             **kwargs,
         )
     # Run-bound by wall clock unless a step count is given (exactly one is set).
@@ -542,16 +696,25 @@ def _register(namespace: dict, strategy, model, flavor, task, build, apply=None)
     size = flavor.lower().replace(".", "_")
     name = "_".join(filter(None, (strategy, task, model, size)))
 
-    def preset(*, trainer_parallelism=None, generator_parallelism=None, **kwargs):
+    def preset(
+        *,
+        trainer_parallelism=None,
+        generator_parallelism=None,
+        loss: str | None = None,
+        **kwargs,
+    ):
         # Named parameters, so the loader can see them and pass the
-        # --trainer.parallelism.* / --generator.parallelism.* flags in here: the
-        # model configs are built for them.
+        # --trainer.parallelism.* / --generator.parallelism.* flags in here (the
+        # model configs are built for them) and --loss (see _POLICY_LOSSES).
         layout = {
             "trainer_parallelism": trainer_parallelism,
             "generator_parallelism": generator_parallelism,
         }
         cfg = build(**{k: v for k, v in layout.items() if v is not None}, **kwargs)
-        return apply(cfg) if apply else cfg
+        cfg = apply(cfg) if apply else cfg
+        if loss is not None:  # after an overlay's apply: the run's choice wins
+            _set_policy_loss(cfg, loss)
+        return cfg
 
     preset.__name__ = preset.__qualname__ = name
     preset.__module__ = namespace["__name__"]
@@ -580,3 +743,6 @@ for _strategy in _STRATEGIES:
         if _model == "qwen3":  # the recipe pins the Qwen3 (thinking) renderer
             _build_dapo = functools.partial(_build, *_args, "dapo_math")
             _register(globals(), *_args, "dapo_math", _build_dapo)
+        if (_model, _flavor) == ("qwen3_5", "0.8B"):  # the smallest model that sees
+            _build_vision = functools.partial(_build, *_args, "geometry3k")
+            _register(globals(), *_args, "geometry3k", _build_vision)

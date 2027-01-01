@@ -13,9 +13,14 @@ after every window of inner steps and pull updated global parameters back.
 Reference: https://arxiv.org/pdf/2401.09135
 """
 
+import contextlib
 import dataclasses
+import functools
 from collections import OrderedDict
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 
+import http.client
 import json
 import logging
 import math
@@ -43,6 +48,11 @@ from torchft.parameter_server import _resolve_advertise_host
 logger: logging.Logger = logging.getLogger(__name__)
 
 _MAX_HEADER_BYTES: int = 1 << 16
+# Newest committed push id per worker, kept for this many workers (see
+# AsyncDiLoCoServer: exactly-once pushes).
+_PUSH_IDS_KEPT: int = 1024
+# How long a worker on its way out waits on each push it still owes the server.
+_EXIT_FLUSH_TIMEOUT_S: float = 30.0
 
 
 class _BoundHTTPServer(_IPv6HTTPServer):
@@ -94,7 +104,7 @@ def _local_shard_slices(p: "DTensor") -> Tuple[slice, ...]:
     return tuple(slice(o, o + s) for o, s in zip(offset, shape))
 
 
-def _read_exact(stream: BinaryIO, nbytes: int) -> bytearray:
+def _read_exact(stream: BinaryIO, nbytes: int) -> Union[bytearray, memoryview]:
     """Read exactly ``nbytes`` from a stream or raise on early EOF.
 
     Returns a WRITABLE bytearray of exactly ``nbytes``, filled in place, so
@@ -107,7 +117,12 @@ def _read_exact(stream: BinaryIO, nbytes: int) -> bytearray:
     growth buffer, the immutable copy, and then another bytearray inside
     _bytes_to_tensor — which is a large part of why a cloud PS OOM'd with two
     workers (panofabric docs/heloco-ps-memory.md).
+
+    A body already in memory (a staged exchange's) is handed out as a view of
+    its own bytes, not copied again.
     """
+    if isinstance(stream, _BufferReader):
+        return stream.take(nbytes)
     buf = bytearray(nbytes)
     _read_exact_into(stream, memoryview(buf))
     return buf
@@ -145,16 +160,17 @@ def _tensor_to_bytes(t: torch.Tensor) -> bytes:
 
 
 def _bytes_to_tensor(
-    data: Union[bytes, bytearray], dtype: torch.dtype
+    data: Union[bytes, bytearray, memoryview], dtype: torch.dtype
 ) -> torch.Tensor:
     """Wrap a buffer as a tensor, WITHOUT copying when the buffer allows it.
 
     ``torch.frombuffer`` needs a writable buffer and keeps a reference to it, so
-    a bytearray (what :func:`_read_exact` now returns) is wrapped in place — the
-    payload is never duplicated. Immutable ``bytes`` still has to be copied;
-    only callers holding literal payloads (tests) pass those.
+    a bytearray (what :func:`_read_exact` now returns), or a view of one, is
+    wrapped in place — the payload is never duplicated. Immutable ``bytes``
+    still has to be copied; only callers holding literal payloads (tests) pass
+    those.
     """
-    if not isinstance(data, bytearray):
+    if isinstance(data, bytes):
         data = bytearray(data)
     return torch.frombuffer(data, dtype=dtype)
 
@@ -207,6 +223,74 @@ def _dequantize_int8(
         flat[offset : offset + n] = q[offset : offset + n].float() * scales[i]
         offset += n
     return flat
+
+
+# A sparse push finds each bigger tensor's threshold in a sample this size.
+_PICK_SAMPLE = 1 << 16
+
+
+def _sparsify_int8(
+    flat: torch.Tensor, numels: List[int], fraction: float
+) -> Tuple[torch.Tensor, bytes]:
+    """
+    A sparse push: of each parameter tensor, only about ``fraction × numel``
+    of its values largest in magnitude, int8-quantized as
+    :func:`_quantize_int8` does (one scale per tensor, from the values sent).
+    The values sent are all those at least the ``ceil(fraction × n)``-th
+    largest of a random sample of ``n`` = ``_PICK_SAMPLE`` of them (of all of
+    them, in a smaller tensor), so the count varies a little; it is on the
+    wire. That costs a fraction of a full sort. A value that rounds to 0 is
+    not sent.
+
+    Returns ``(sent, body)``: ``sent`` is ``flat`` with every value not sent
+    set to 0 and the rest as the server decodes them, bit for bit, so
+    ``flat - sent`` is exactly what this push left out. ``body`` is the wire
+    form (see ``AsyncDiLoCoServer``, ``sparse_int8``), read by
+    :func:`_read_sparse_int8`.
+    """
+    sent = torch.zeros_like(flat)
+    scales = torch.empty(len(numels), dtype=torch.float32)
+    counts = torch.empty(len(numels), dtype=torch.int32)
+    parts: List[bytes] = []
+    gen = torch.Generator().manual_seed(0)  # the same sample every push
+    for i, (x, out) in enumerate(zip(flat.split(numels), sent.split(numels))):
+        a = x.abs()
+        if a.numel() > _PICK_SAMPLE:
+            a_s = a[torch.randint(a.numel(), (_PICK_SAMPLE,), generator=gen)]
+        else:
+            a_s = a
+        th = a_s.kthvalue(a_s.numel() - math.ceil(fraction * a_s.numel()) + 1).values
+        # At a threshold of 0 every zero would be picked, and none sent.
+        pos = (a >= th if th > 0 else a > 0).nonzero().squeeze(1)
+        top = a[pos].max().item() if pos.numel() else 0.0
+        scale = top / 127.0 or 1.0  # nothing to send: any scale
+        q = torch.round(x[pos] / scale).clamp_(-127, 127).to(torch.int8)
+        pos, q = pos[q != 0], q[q != 0]
+        scales[i], counts[i] = scale, q.numel()
+        out[pos] = q.float() * scales[i]  # what the server computes
+        parts += [_tensor_to_bytes(pos.to(torch.int32)), _tensor_to_bytes(q)]
+    body = b"".join([_tensor_to_bytes(scales), _tensor_to_bytes(counts), *parts])
+    return sent, body
+
+
+def _read_sparse_int8(
+    stream: BinaryIO, numels: List[int], out: List[torch.Tensor]
+) -> None:
+    """Read one ``sparse_int8`` body (:func:`_sparsify_int8`) into ``out``,
+    one flat fp32 tensor per parameter: zeros but where the push sent a value."""
+    scales = _bytes_to_tensor(_read_exact(stream, len(numels) * 4), torch.float32)
+    counts = _bytes_to_tensor(_read_exact(stream, len(numels) * 4), torch.int32)
+    for i, (n, k, buf) in enumerate(zip(numels, counts.tolist(), out)):
+        if not 0 <= k <= n:
+            raise ValueError(f"{k} values sent of a tensor of {n}")
+        buf.zero_()
+        if not k:
+            continue  # torch.frombuffer refuses an empty buffer
+        pos = _bytes_to_tensor(_read_exact(stream, k * 4), torch.int32).long()
+        q = _bytes_to_tensor(_read_exact(stream, k), torch.int8)
+        if not (0 <= int(pos.min()) and int(pos.max()) < n):
+            raise ValueError(f"a position outside a tensor of {n} values")
+        buf[pos] = q.float() * scales[i]
 
 
 def _fragment_bounds(
@@ -346,13 +430,19 @@ class DelayedNesterovOptimizer(optim.Optimizer):
                     p.add_(-g / N, alpha=lr)
 
 
+#: A grace batch waits at least this share of ``grace_period`` for an island that
+#: is due: the slack for an island a little later than its own last gap says.
+_GRACE_MIN_SHARE: float = 0.1
+
+
 @dataclasses.dataclass
 class _GraceBatch:
-    """One grace-period aggregation window.
+    """One grace-period aggregation window, of one fragment (0 at P=1).
 
     Created by the first worker to arrive. Subsequent workers that arrive
-    before ``deadline`` append their pseudo-gradients to ``grads_list``.
-    The first thread whose ``deadline`` has passed becomes the *processor*:
+    before it closes (see ``AsyncDiLoCoServer._grace_wait_locked``) append
+    their pseudo-gradients to ``grads_list``. The first thread that finds it
+    due to close becomes the *processor*:
     at claim time the batch is detached from the server (late arrivals open
     a fresh batch), so the processor can safely iterate ``grads_list``. It
     applies each worker's update sequentially (matching paper Algorithm 2:
@@ -363,13 +453,179 @@ class _GraceBatch:
     """
     grads_list: List[Dict[str, torch.Tensor]]  # per-worker pseudo_grads, arrival order
     speeds: List[float]                         # per-worker speeds (for DyLU pool)
-    deadline: float                             # time.monotonic() deadline
+    pushes: List[Optional[Tuple[str, int]]]     # per-worker (worker_id, push_id)
+    dtypes: List[str]                           # per-worker wire dtype
+    opened: float                               # time.monotonic() of its first push
     claimed: bool = False                       # processor has been elected
     done: bool = False                          # results (or error) are ready
     error: Optional[str] = None                 # set if the processor failed
     snapshot_flat: Optional[torch.Tensor] = None
     revision: int = 0                           # global-model revision of snapshot
     pool_speed: float = 0.0                     # DyLU pool speed after step
+
+
+#: Most connections one transfer opens, whatever ``$PF_HUB_CONNECTIONS`` asks.
+_MAX_HUB_CONNECTIONS: int = 32
+#: Smallest range a staged exchange sends on its own connection: a body of
+#: fewer than two of these is not split (the split costs a round trip).
+_PART_BYTES: int = 8 << 20
+
+
+def hub_connections(env: Mapping[str, str] = os.environ) -> int:
+    """``$PF_HUB_CONNECTIONS``: how many parallel connections each transfer to the
+    hub (parameter-server push and pull, relay fetch) opens. One flow over a long
+    path often carries a fraction of what the path can; the control plane sets it
+    per island from the measured link to the hub. 1 when unset or not a number,
+    at most _MAX_HUB_CONNECTIONS."""
+    raw = env.get("PF_HUB_CONNECTIONS") or "1"
+    try:
+        return min(max(1, int(raw)), _MAX_HUB_CONNECTIONS)
+    except ValueError:
+        _warn_bad_hub_connections(raw)
+        return 1
+
+
+@functools.cache
+def _warn_bad_hub_connections(raw: str) -> None:
+    logger.warning("PF_HUB_CONNECTIONS=%r is not a whole number; using 1 connection", raw)
+
+
+def _env_number(name: str, env: Mapping[str, str] = os.environ) -> float:
+    """``$name`` as a finite number of at least 0; 0 when unset or not one."""
+    raw = env.get(name) or "0"
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _warn_bad_env_number(name, raw)
+        return 0.0
+    return value
+
+
+@functools.cache
+def _warn_bad_env_number(name: str, raw: str) -> None:
+    logger.warning("%s=%r is not a number of at least 0; ignoring it", name, raw)
+
+
+# A sparse push sends 5 bytes a value (int8 and an int32 position), a whole
+# int8 push 1: from this fraction up a sparse one is no smaller.
+_MAX_SPARSE_PUSH = 0.2
+
+
+def _sparse_push(fraction: Optional[float], numels: List[int]) -> float:
+    """A worker's ``sparse_push``, for a model of tensors of ``numels``
+    values: the fraction of each tensor a push sends; ``None`` reads
+    ``$PF_SPARSE_PUSH``. 0 sends whole pushes."""
+    fraction = _env_number("PF_SPARSE_PUSH") if fraction is None else fraction
+    if not 0.0 <= fraction < _MAX_SPARSE_PUSH:
+        raise ValueError(
+            f"sparse_push (PF_SPARSE_PUSH) is the fraction of each tensor a push "
+            f"sends, from 0 to below {_MAX_SPARSE_PUSH}; got {fraction}. A sparse "
+            f"push sends 5 bytes a value (the value and its position) and a whole "
+            f"int8 push 1, so from {_MAX_SPARSE_PUSH} up it saves nothing"
+        )
+    if fraction and max(numels, default=0) > 2**31:
+        raise ValueError(
+            f"sparse_push (PF_SPARSE_PUSH) cannot be used with this model: it has "
+            f"a tensor of {max(numels)} values, more than the 2**31 a sparse push "
+            f"can tell apart (it sends each value's position as a 32-bit number)"
+        )
+    return fraction
+
+
+def _fragment_sync_delay(
+    delay: Optional[int], sync_every: int, num_fragments: int
+) -> int:
+    """A worker's ``fragment_sync_delay``: the inner steps it trains after
+    sending a fragment before it takes the merged fragment back; ``None``
+    reads ``$PF_FRAGMENT_SYNC_DELAY``. 0 waits the whole fragment window."""
+    delay = _env_number("PF_FRAGMENT_SYNC_DELAY") if delay is None else delay
+    window = sync_every // num_fragments
+    if delay != int(delay) or not 0 <= delay <= window or (delay and num_fragments < 2):
+        raise ValueError(
+            f"fragment_sync_delay (PF_FRAGMENT_SYNC_DELAY) is how many steps a "
+            f"worker trains after it sends a fragment before it takes the merged "
+            f"fragment back: a whole number up to the {window} steps between two "
+            f"fragment sends (sync_every / num_fragments), and 0 for all of them. "
+            f"It needs num_fragments of 2 or more. Got {delay} with "
+            f"{num_fragments} fragment(s)"
+        )
+    return int(delay)
+
+
+def _parts(nbytes: int, connections: int) -> int:
+    """How many ranges a staged exchange splits ``nbytes`` into: one per
+    connection, none smaller than _PART_BYTES (so 0 or 1 for a small body)."""
+    return min(connections, nbytes // _PART_BYTES)
+
+
+def _byte_ranges(nbytes: int, parts: int) -> List[Tuple[int, int]]:
+    """``[start, end)`` of ``parts`` contiguous, near-equal ranges covering
+    ``nbytes`` (fewer when there are fewer bytes than parts)."""
+    parts = max(1, min(parts, nbytes))
+    bounds = [nbytes * i // parts for i in range(parts + 1)]
+    return list(zip(bounds[:-1], bounds[1:]))
+
+
+def _in_parallel(fn: Callable[[int, int], None], ranges: List[Tuple[int, int]]) -> None:
+    """``fn(start, end)`` for every range, one thread each; re-raises the first
+    failure."""
+    with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+        for future in [pool.submit(fn, a, b) for a, b in ranges]:
+            future.result()
+
+
+class _BufferReader:
+    """A body held in memory, read the way the wire code reads a socket
+    (``readline``, ``readinto``): a staged request on the server, a staged
+    response on the client."""
+
+    def __init__(self, buf: bytearray) -> None:
+        self._buf = buf
+        self._view = memoryview(buf)
+        self._pos = 0
+
+    def readline(self, limit: int = -1) -> bytes:
+        end = len(self._buf) if limit < 0 else min(len(self._buf), self._pos + limit)
+        newline = self._buf.find(b"\n", self._pos, end)
+        stop = end if newline < 0 else newline + 1
+        line = bytes(self._view[self._pos : stop])
+        self._pos = stop
+        return line
+
+    def readinto(self, view: memoryview) -> int:
+        n = min(view.nbytes, len(self._buf) - self._pos)
+        view[:n] = self._view[self._pos : self._pos + n]
+        self._pos += n
+        return n
+
+    def take(self, nbytes: int) -> memoryview:
+        """The next ``nbytes`` as a view of the body, not a copy."""
+        if self._pos + nbytes > len(self._buf):
+            raise IOError(
+                f"body ends after {len(self._buf) - self._pos}/{nbytes} payload bytes"
+            )
+        view = self._view[self._pos : self._pos + nbytes]
+        self._pos += nbytes
+        return view
+
+
+class _ServerBusy(Exception):
+    """Every staged-upload slot is taken: answered 503, as a busy POST is."""
+
+
+@dataclasses.dataclass
+class _Staged:
+    """One side of a staged exchange: a request body its ranged uploads fill, or
+    a response its ranged downloads read."""
+    buf: Optional[Any]                          # bytearray (upload) / memoryview (reply)
+    size: int
+    worker: Optional[str]                       # whose exchange it is
+    ranges: List[Tuple[int, int]] = dataclasses.field(default_factory=list)  # uploads claimed
+    moved: int = 0                              # bytes uploaded / downloaded so far
+    in_flight: int = 0                          # ranges moving right now
+    touched: float = dataclasses.field(default_factory=time.monotonic)
 
 
 class AsyncDiLoCoServer:
@@ -392,6 +648,50 @@ class AsyncDiLoCoServer:
     after the server restored from an older checkpoint) is rejected and the
     worker resyncs instead of silently corrupting the outer trajectory.
 
+    **Surviving a restart.** A worker names itself (``worker_id``) and numbers
+    its pushes (``push_id``, rising per worker). The server keeps the newest
+    committed id per worker with the revision it landed at, so a push sent
+    again because its reply was lost is applied at most once. Every server
+    process has its own ``gen`` (a fresh token per start); a worker echoes the
+    ``gen`` its baseline came from. A saving server also says in every reply
+    which revision its last finished save holds (``saved``) and which one a
+    save in progress captured (``saving``); a save captures the state at the
+    moment it claims a revision, and only one save writes at a time.
+
+    A worker keeps its own committed pushes that no finished save holds yet,
+    summed per fragment (see :class:`_OwnPushes`). After a restart, its next
+    push carries an old ``gen`` and is refused with ``restored``, the revision
+    up to which this worker's pushes survived, and ``applied_id``, its newest
+    push id in the restored state. The worker then sends its pushes newer than
+    ``restored`` (and the refused one, if its id is above ``applied_id``) as
+    one fresh push, applied once through the outer optimizer like any other.
+    What holds: a window this worker pushed is applied exactly once, across
+    any number of restarts, as long as the worker process lives. With
+    fragments, a fragment's lost pushes ride on its next push; on a clean exit
+    the worker makes one short try to send what it still owes, and names in a
+    warning what does not land. A worker restarted under a new id loses its
+    windows since the last finished save; none is applied twice.
+
+    **Weighting by tokens.** Islands with different batch sizes train
+    different amounts per step. A worker that knows its tokens per inner step
+    says them in each push (``tokens``); the server keeps each worker's latest
+    count and replies to a worker whose count it holds with their mean
+    (``tokens_ref``). The worker scales its next push by its tokens per step
+    over that mean. Per step, not per window: a pseudo-gradient already grows
+    with the steps behind it (DyLU gives islands windows of different
+    lengths), so weighting it by its window's tokens would count the steps
+    twice, and an island with twice the steps would count four times as much
+    (the bias FedNova corrects). So an island with half the batch of another
+    counts half per step, and islands with the same batch count exactly as
+    before, bit for bit. A worker's first push weighs 1, as the mean does not
+    hold its count yet. The worker applies the weight, not the server, so a
+    push it sends again after a restart keeps the weight it had and is never
+    weighted twice. A push without a count weighs 1 (``tokens_per_step`` 0
+    turns weighting off). HeLoCo's block correction does not scale with the
+    push: its confidence ``|D|/(|D| + kappa*|m|)`` falls as the push gets
+    smaller, so a push weighted down is shrunk and rotated less than the same
+    push at weight 1.
+
     **Transport**: each sync is a single worker-initiated HTTP ``POST /sync``
     carrying length-prefixed, coalesced buffers — no per-tensor round trips
     and no side-channel process group. Because the server never dials the
@@ -402,13 +702,23 @@ class AsyncDiLoCoServer:
     ``named_parameters()`` order, little-endian):
       - Request body: one JSON line
         ``{"flag": 0|1, "speed": float, "baseline_revision": int,
-        "dtype": "float32"|"bfloat16"|"int8", "numel": int}``
-        followed, when ``flag == 1`` (full sync; ``flag == 0`` is
+        "dtype": "float32"|"bfloat16"|"int8", "numel": int}``, optionally with
+        ``"worker_id": str``, ``"push_id": int``, ``"gen": str`` (the
+        server process the worker's baseline came from) and ``"resend": 1``
+        (a push sent again: the reply carries no parameters, the worker keeps
+        its own) and ``"tokens": int`` (its tokens per inner step), followed, when
+        ``flag == 1`` (full sync; ``flag == 0`` is
         pull-only), by the raw pseudo-gradient payload:
           - ``dtype == "float32"``: ``numel × 4`` bytes.
           - ``dtype == "int8"`` (``should_quantize``): one fp32 scale per
             parameter tensor (``num_params × 4`` bytes, blockwise symmetric
             quantization) then ``numel`` int8 bytes.
+          - ``dtype == "sparse_int8"`` (a worker's ``sparse_push``, only to a
+            server that says ``"sparse": 1``): one fp32 scale per parameter
+            tensor, then one int32 count per tensor (how many of its values
+            the push sends), then per tensor its ``count`` int32 positions
+            (within the tensor) and their ``count`` int8 values. Every value
+            not sent is 0 (see :func:`_sparsify_int8`).
         Fragment-wise sync (``num_fragments`` > 1) adds ``"fragment": int``
         and ``"num_fragments": int`` to a push's header; the payload then
         covers only that fragment's parameters (its contiguous
@@ -417,13 +727,42 @@ class AsyncDiLoCoServer:
         on ``num_fragments`` (validated per push). Pull-only requests are
         always whole-model.
       - Response body (200): one JSON line
-        ``{"new_steps": int, "revision": int, "applied": bool, "numel": int}``
+        ``{"new_steps": int, "revision": int, "applied": bool, "numel": int,
+        "rejoin": 1, "gen": str}``, plus ``"saved"`` and ``"saving"`` (int or
+        null) from a saving server, ``"committed": int`` (the revision a push
+        with an id landed at) on an applied push, and ``"restored": int`` and
+        ``"applied_id": int`` (with no parameters) on a push refused after a
+        restart (``rejoin`` tells a worker all this is understood here; an
+        older server sends none of these keys), ``"sparse": 1`` (this server
+        takes ``sparse_int8`` pushes; an older one does not say it, and gets
+        dense pushes), and ``"tokens_ref": float``
+        (the workers' mean tokens per step) to a worker whose count it holds
         followed by ``numel × 4`` raw float32 bytes of the global params —
         the pushed fragment's slice for a fragment push, the whole model
         otherwise (the download is never quantized — see
         ``should_quantize``).
         Failures are plain HTTP errors (500 processing / 503 at capacity),
         so a broken sync fails fast instead of wedging the worker.
+
+    **Staged exchange** (a client with ``connections`` > 1): the same request
+    and response bytes, each split over several connections, because one flow
+    over a long path often carries a fraction of what the path can. Every
+    request names the session ``S`` and the worker ``W``
+    (``?session=S&worker=W``); a worker runs one exchange at a time, so a new
+    session drops that worker's earlier ones.
+      - A big request body goes up first. ``PUT /sync?...&offset=0&total=N``
+        with no body opens the upload (503 when ``max_sessions`` uploads are
+        open already); then ``PUT /sync?...&offset=O&total=N``, in parallel:
+        bytes ``[O, O + Content-Length)`` of the body (``N`` bytes in all).
+        Ranges must not overlap and must cover the body exactly.
+      - ``POST /sync?...`` with no body once every byte is up, or with the
+        body as usual when it was small: handled exactly as above. A big
+        response is kept under ``S`` and only its header line is sent, with
+        ``"staged": M`` (its remaining ``M`` bytes).
+      - ``GET /sync?session=S&offset=O&length=L``, in parallel: those bytes of
+        the response. The last one frees it.
+    A 503 on the POST keeps the uploaded body for the retry. A session idle
+    for ``request_timeout`` with nothing moving is dropped.
 
     **Security**: HTTP here is unauthenticated plaintext. Run on a trusted,
     isolated network (VPC / WireGuard or similar); anyone who can reach the
@@ -505,15 +844,24 @@ class AsyncDiLoCoServer:
                 worker→server pseudo-gradients are quantized, following the
                 DiLoCo int8 practice. Must match the worker's
                 ``should_quantize`` setting.
-            grace_period: Seconds the server waits after the first worker
-                delivers pseudo-gradients before applying the outer step.
-                Workers arriving within the window have their gradients
-                averaged into a single outer step (§3.3 of the paper).
-                0.0 (default) disables grace-period aggregation.
+            grace_period: The longest the server waits after the first worker
+                delivers pseudo-gradients (of one fragment) before applying
+                them: workers arriving within the window are applied as one
+                batch, and each gets the model with all of them (§3.3 of the
+                paper). The wait adapts: it ends once every worker still in the
+                run has pushed, and otherwise lasts until the last one due is
+                expected, from its own gap between its pushes of that fragment,
+                plus a tenth of ``grace_period``; it never waits for a worker
+                that left (no heartbeat, or finished) or one not due within
+                ``grace_period``. A worker that has not pushed that fragment
+                twice yet, and any batch while the server knows no worker by
+                name, gets the whole ``grace_period``. 0.0 (default) disables
+                grace-period aggregation.
             checkpoint_path: File path for periodic server-state checkpoints
-                (global model, outer optimizer state, revision). If the file
-                exists at construction time, state is restored from it.
-                None (default) disables checkpointing.
+                (global model, outer optimizer state, revision, push ids and
+                the server processes before this one). If the file exists at
+                construction time, state is restored from it. None (default)
+                disables checkpointing.
             checkpoint_every: Outer steps between checkpoints when
                 ``checkpoint_path`` is set. Defaults to 10.
             num_fragments: Fragment-wise sync (Decoupled DiLoCo,
@@ -526,14 +874,9 @@ class AsyncDiLoCoServer:
                 per-parameter, so P fragment pushes commit bitwise the same
                 state as one whole-model push of the same deltas. Must match
                 the workers' ``num_fragments``. 1 (default) is the legacy
-                whole-model protocol. Incompatible with ``grace_period`` > 0
-                (grace batches whole-model gradient dicts).
+                whole-model protocol. With ``grace_period`` each fragment
+                batches on its own.
         """
-        if num_fragments > 1 and grace_period > 0.0:
-            raise ValueError(
-                "fragment-wise sync (num_fragments > 1) is incompatible with "
-                "grace_period batching"
-            )
         self._lock = threading.Lock()
         self._model = model
         self._outer_optimizer = outer_optimizer
@@ -558,8 +901,12 @@ class AsyncDiLoCoServer:
 
         self._quantize: bool = should_quantize
         self._grace_period: float = grace_period
-        self._grace_batch: Optional[_GraceBatch] = None
+        # The open grace batch of each fragment (see _GraceBatch).
+        self._grace_batches: Dict[int, _GraceBatch] = {}
         self._grace_cond: threading.Condition = threading.Condition()
+        # (worker, fragment) -> when its last push of that fragment came, and the
+        # gap before that one (None after its first): when it is due next.
+        self._arrivals: Dict[Tuple[str, int], Tuple[float, Optional[float]]] = {}
         self._dylu_H: int = dylu_H
         self._dylu_timeout: float = dylu_timeout
         self._dylu_percentile: float = dylu_percentile
@@ -572,6 +919,9 @@ class AsyncDiLoCoServer:
         # finished worker can never be mistaken for a lost one (see the /done handler).
         self._finished: set[str] = set()
         self._heartbeat_timeout: float = heartbeat_timeout
+        # Each worker's tokens per step, from its latest push that said them (see
+        # "Weighting by tokens"); a worker that leaves is forgotten.
+        self._tokens: Dict[str, int] = {}
 
         # Global-model revision: incremented on every committed outer step.
         self._revision: int = 0
@@ -591,6 +941,19 @@ class AsyncDiLoCoServer:
         # model-size clones; the caches sum to at most one model copy).
         # P=1: key 0 is the whole model — the legacy behavior exactly.
         self._snapshot_cache: Dict[int, Tuple[int, torch.Tensor]] = {}
+        # Exactly-once pushes: per worker, its newest committed push id and
+        # the revision it landed at.
+        self._applied_push_ids: "OrderedDict[str, Tuple[int, int]]" = OrderedDict()
+        # This server process, and every one before it whose state this one
+        # carries on: [gen, revision it started from] (see "Surviving a
+        # restart"; _load_checkpoint prepends the saved ones).
+        self._gen: str = uuid.uuid4().hex[:12]
+        self._lineage: List[List[Any]] = [[self._gen, 0]]
+        # Revision held by the last finished save, and the one a save in
+        # progress captured (reported in every reply of a saving server).
+        self._saved: Optional[int] = None
+        self._saving: Optional[int] = None
+        self._save_lock = threading.Lock()  # one writer at a time
 
         self._checkpoint_path: Optional[str] = checkpoint_path
         self._checkpoint_every: int = checkpoint_every
@@ -604,7 +967,22 @@ class AsyncDiLoCoServer:
 
         self._advertise_host: str = _resolve_advertise_host(advertise_host)
         self._session_slots = threading.BoundedSemaphore(max_sessions)
+        self._max_sessions = max_sessions
         self._shutdown_event = threading.Event()
+        # Staged exchanges by session (see the class docstring): request bodies
+        # being uploaded, and responses being downloaded. An uploaded body is
+        # wire-sized (bf16: half the fp32 model) and held until its POST takes
+        # it; at most max_sessions are open at once.
+        self._uploads: Dict[str, _Staged] = {}
+        self._replies: Dict[str, _Staged] = {}
+        self._staged_lock = threading.Lock()
+        self._staged_idle_s = request_timeout
+        # The largest request body a push can have: a sparse_int8 one that
+        # sends every value (5 bytes each, plus a scale and a count per
+        # parameter) is bigger than an fp32 one, behind its header line.
+        self._max_body = (
+            _MAX_HEADER_BYTES + 5 * self._total_numel + 8 * len(self._param_numels)
+        )
         # Streaming request path (grace_period == 0 only): pushes are read
         # chunk-by-chunk into ONE persistent, lazily-allocated buffer set instead
         # of fresh whole-model allocations per push. The buffers are shared, so
@@ -625,20 +1003,34 @@ class AsyncDiLoCoServer:
             timeout = request_timeout
 
             def do_POST(self) -> None:
-                if urlparse(self.path).path != "/sync":
+                parsed = urlparse(self.path)
+                if parsed.path != "/sync":
                     self._respond(400, b"unknown path")
                     return
+                query = parse_qs(parsed.query)
+                session = query.get("session", [None])[0]
+                worker = query.get("worker", [None])[0]
                 if not server_ref._session_slots.acquire(blocking=False):
-                    self.send_response(503)
-                    self.send_header("Retry-After", "1")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
+                    self._busy()
                     return
                 try:
+                    # A staged session's body was uploaded already (do_PUT).
+                    staged = (
+                        None if session is None
+                        else server_ref._take_body(session, worker)
+                    )
+                    body: BinaryIO = self.rfile if staged is None else staged
                     header = json.loads(
-                        self.rfile.readline(_MAX_HEADER_BYTES)
+                        body.readline(_MAX_HEADER_BYTES)
                     )
                     is_full_sync = bool(header["flag"])
+                    worker_id = header.get("worker_id")
+                    push_id = header.get("push_id")
+                    gen = header.get("gen")
+                    resend = bool(header.get("resend"))
+                    tokens = int(header.get("tokens") or 0)
+                    if tokens < 0:
+                        raise ValueError(f"a push of {tokens} tokens per step")
                     flat_grads: Optional[torch.Tensor] = None
                     stream_bufs: Optional[Dict[str, torch.Tensor]] = None
                     # Streaming read (grace off): land the body in the shared
@@ -650,8 +1042,8 @@ class AsyncDiLoCoServer:
                         is_full_sync and server_ref._grace_period == 0.0
                     )
                     fragment: Optional[int] = None
+                    wire_dtype = header.get("dtype", "float32")
                     if is_full_sync:
-                        wire_dtype = header.get("dtype", "float32")
                         numel = int(header["numel"])
                         # A fragmented server accepts only fragment pushes at
                         # its own P; a P=1 server only the legacy whole-model
@@ -686,30 +1078,38 @@ class AsyncDiLoCoServer:
                                 f"pseudo-gradient numel mismatch: got {numel}, "
                                 f"expected {expected_numel}"
                             )
+                        # One int8 scale per parameter the push covers.
+                        numels = (
+                            server_ref._param_numels
+                            if fragment is None
+                            else server_ref._param_numels[
+                                slice(*server_ref._frag_bounds[fragment])
+                            ]
+                        )
                         if use_streaming:
                             pass  # body is read under the stream lock below
                         elif wire_dtype == "int8":
                             scales = _bytes_to_tensor(
-                                _read_exact(
-                                    self.rfile,
-                                    len(server_ref._param_numels) * 4,
-                                ),
+                                _read_exact(body, len(numels) * 4),
                                 torch.float32,
                             )
                             q = _bytes_to_tensor(
-                                _read_exact(self.rfile, numel), torch.int8
+                                _read_exact(body, numel), torch.int8
                             )
-                            flat_grads = _dequantize_int8(
-                                q, scales, server_ref._param_numels
+                            flat_grads = _dequantize_int8(q, scales, numels)
+                        elif wire_dtype == "sparse_int8":
+                            flat_grads = torch.empty(numel)
+                            _read_sparse_int8(
+                                body, numels, list(flat_grads.split(numels))
                             )
                         elif wire_dtype == "bfloat16":
                             flat_grads = _bytes_to_tensor(
-                                _read_exact(self.rfile, numel * 2),
+                                _read_exact(body, numel * 2),
                                 torch.bfloat16,
                             ).to(torch.float32)
                         elif wire_dtype == "float32":
                             flat_grads = _bytes_to_tensor(
-                                _read_exact(self.rfile, numel * 4),
+                                _read_exact(body, numel * 4),
                                 torch.float32,
                             )
                         else:
@@ -724,7 +1124,7 @@ class AsyncDiLoCoServer:
                         # copy, so a slow reader can't stall the next apply.
                         with server_ref._stream_lock:
                             stream_bufs = server_ref._stream_body_into_bufs(
-                                self.rfile, wire_dtype, fragment
+                                body, wire_dtype, fragment
                             )
                             resp, snapshot_flat = server_ref._handle_sync(
                                 is_full_sync=is_full_sync,
@@ -735,6 +1135,11 @@ class AsyncDiLoCoServer:
                                 flat_grads=None,
                                 pseudo_grads=stream_bufs,
                                 fragment=fragment,
+                                worker_id=worker_id,
+                                push_id=push_id,
+                                gen=gen,
+                                tokens=tokens,
+                                wire_dtype=wire_dtype,
                             )
                     else:
                         resp, snapshot_flat = server_ref._handle_sync(
@@ -745,8 +1150,16 @@ class AsyncDiLoCoServer:
                             ),
                             flat_grads=flat_grads,
                             fragment=fragment,
+                            worker_id=worker_id,
+                            push_id=push_id,
+                            gen=gen,
+                            tokens=tokens,
+                            wire_dtype=wire_dtype,
                         )
 
+                    if resend:
+                        # A re-sent push's worker keeps its own parameters.
+                        snapshot_flat = snapshot_flat[:0]
                     resp["numel"] = snapshot_flat.numel()
                     # bf16 download, sent only to a client that
                     # advertised `accept_dtype` in its push header, and the
@@ -770,8 +1183,10 @@ class AsyncDiLoCoServer:
                     delta_base = None
                     if (
                         header.get("accept_delta")
+                        and snapshot_flat.numel() > 0
                         and fragment is None
                         and server_ref._num_fragments == 1
+                        and server_ref._same_model_at(base_rev, gen)
                     ):
                         with server_ref._lock:
                             delta_base = server_ref._served.get(base_rev)
@@ -804,11 +1219,20 @@ class AsyncDiLoCoServer:
                         payload = memoryview(
                             snapshot_flat.contiguous().numpy()
                         ).cast("B")
-                    if fragment is None and server_ref._num_fragments == 1:
+                    if (
+                        snapshot_flat.numel() > 0
+                        and fragment is None
+                        and server_ref._num_fragments == 1
+                    ):
                         with server_ref._lock:
                             server_ref._served[resp["revision"]] = snapshot_flat
                             while len(server_ref._served) > server_ref._served_max:
                                 server_ref._served.popitem(last=False)
+                    if session is not None and payload.nbytes >= 2 * _PART_BYTES:
+                        server_ref._stage_reply(session, worker, payload)
+                        resp = {**resp, "staged": payload.nbytes}
+                        self._respond(200, (json.dumps(resp) + "\n").encode())
+                        return
                     head = (json.dumps(resp) + "\n").encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/octet-stream")
@@ -822,6 +1246,8 @@ class AsyncDiLoCoServer:
                     # Fail the sync fast with a plain HTTP error: the worker
                     # drops the push and resyncs instead of wedging.
                     logger.exception("sync session failed")
+                    if session is not None:
+                        server_ref._drop_staged(session)
                     try:
                         self._respond(
                             500, f"{type(exc).__name__}: {exc}".encode()
@@ -831,9 +1257,65 @@ class AsyncDiLoCoServer:
                 finally:
                     server_ref._session_slots.release()
 
+            def do_PUT(self) -> None:
+                """One byte range of a staged request body."""
+                parsed = urlparse(self.path)
+                if parsed.path != "/sync":
+                    self._respond(400, b"unknown path")
+                    return
+                query = parse_qs(parsed.query)
+                try:
+                    session = query["session"][0]
+                    nbytes = int(self.headers.get("Content-Length", 0))
+                    view = server_ref._stage_range(
+                        session, query.get("worker", [None])[0],
+                        int(query["offset"][0]), nbytes, int(query["total"][0]),
+                    )
+                except _ServerBusy:
+                    self._busy()
+                    return
+                except (KeyError, ValueError) as exc:
+                    self._respond(400, f"{type(exc).__name__}: {exc}".encode())
+                    return
+                try:
+                    _read_exact_into(self.rfile, view)
+                except Exception:
+                    logger.exception("staged upload failed")  # peer gone mid-body
+                    if nbytes:
+                        server_ref._staged_moved(server_ref._uploads, session, 0)
+                    return
+                # Counted before the 200: the client posts as soon as its last
+                # range is answered. An empty request (the opening one) claims
+                # no range.
+                if nbytes:
+                    server_ref._staged_moved(server_ref._uploads, session, nbytes)
+                self._respond(200, b"ok")
+
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
-                if parsed.path == "/heartbeat":
+                if parsed.path == "/sync":
+                    # One byte range of a staged response.
+                    query = parse_qs(parsed.query)
+                    session = query.get("session", [""])[0]
+                    try:
+                        length = int(query["length"][0])
+                        view = server_ref._reply_range(
+                            session, int(query["offset"][0]), length
+                        )
+                    except (KeyError, ValueError) as exc:
+                        self._respond(400, f"{type(exc).__name__}: {exc}".encode())
+                        return
+                    moved = 0
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(length))
+                        self.end_headers()
+                        self.wfile.write(view)
+                        moved = length
+                    finally:
+                        server_ref._staged_moved(server_ref._replies, session, moved)
+                elif parsed.path == "/heartbeat":
                     wids = parse_qs(parsed.query).get("worker_id", [])
                     if not wids:
                         self._respond(400, b"missing worker_id")
@@ -858,7 +1340,9 @@ class AsyncDiLoCoServer:
                     with server_ref._lock:
                         server_ref._finished.add(wids[0])
                         server_ref._heartbeats.pop(wids[0], None)
+                        server_ref._forget_worker_locked(wids[0])
                         n = len(server_ref._finished)
+                    server_ref._wake_grace_batches()
                     logger.info(f"Worker finished: {wids[0]} ({n} done)")
                     self._respond(200, b"ok")
                 elif parsed.path == "/status":
@@ -879,6 +1363,13 @@ class AsyncDiLoCoServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _busy(self) -> None:
+                """503: every slot is taken; come back after Retry-After."""
+                self.send_response(503)
+                self.send_header("Retry-After", "1")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def log_message(self, fmt: str, *args: Any) -> None:
                 pass  # suppress default access-log noise
 
@@ -893,6 +1384,106 @@ class AsyncDiLoCoServer:
         threading.Thread(
             target=self._run_heartbeat_monitor, daemon=True
         ).start()
+
+    # ------------------------------------------------------------------ #
+    # Staged exchanges (see the class docstring).
+    # ------------------------------------------------------------------ #
+
+    def _start_session_locked(self, worker: Optional[str]) -> None:
+        """Before a new session of ``worker``: drop its earlier ones (a worker
+        runs one exchange at a time, so they are a push that failed midway),
+        and every session idle for ``request_timeout`` with nothing moving."""
+        cutoff = time.monotonic() - self._staged_idle_s
+        for table in (self._uploads, self._replies):
+            for session in [
+                s for s, st in table.items()
+                if (worker is not None and st.worker == worker)
+                or (st.touched < cutoff and not st.in_flight)
+            ]:
+                del table[session]
+
+    def _stage_range(
+        self, session: str, worker: Optional[str], offset: int, nbytes: int, total: int
+    ) -> memoryview:
+        """Where one uploaded range of ``session``'s request body lands. The
+        first request opens the upload (raises _ServerBusy when max_sessions
+        are open); the body is allocated when its first bytes come."""
+        if not 0 < total <= self._max_body:
+            raise ValueError(f"a staged body of {total} bytes (at most {self._max_body})")
+        if offset < 0 or nbytes < 0 or offset + nbytes > total:
+            raise ValueError(f"bytes {offset}+{nbytes} of a {total}-byte body")
+        with self._staged_lock:
+            staged = self._uploads.get(session)
+            if staged is None:
+                self._start_session_locked(worker)
+                if len(self._uploads) >= self._max_sessions:
+                    raise _ServerBusy()
+                staged = self._uploads[session] = _Staged(None, total, worker)
+            elif staged.size != total:
+                raise ValueError(f"session {session} is {staged.size} bytes, not {total}")
+            if not nbytes:
+                return memoryview(b"")
+            if any(offset < end and start < offset + nbytes for start, end in staged.ranges):
+                raise ValueError(f"bytes {offset}+{nbytes} overlap a range already sent")
+            if staged.buf is None:
+                staged.buf = bytearray(total)
+            staged.ranges.append((offset, offset + nbytes))
+            staged.in_flight += 1
+            staged.touched = time.monotonic()
+            return memoryview(staged.buf)[offset : offset + nbytes]
+
+    def _staged_moved(
+        self, table: Dict[str, _Staged], session: str, nbytes: int
+    ) -> None:
+        """A range finished: ``nbytes`` landed (an upload) or went out (a
+        download), 0 when it failed. A response is freed once all of it went
+        out."""
+        with self._staged_lock:
+            staged = table.get(session)
+            if staged is None:
+                return
+            staged.in_flight -= 1
+            staged.moved += nbytes
+            staged.touched = time.monotonic()
+            if table is self._replies and staged.moved >= staged.size:
+                del table[session]
+
+    def _take_body(self, session: str, worker: Optional[str]) -> Optional[_BufferReader]:
+        """``session``'s uploaded request body, now the caller's; it must be
+        complete. None when nothing was uploaded under ``session`` (its POST
+        carries the body), which starts the session."""
+        with self._staged_lock:
+            staged = self._uploads.pop(session, None)
+            if staged is None:
+                self._start_session_locked(worker)
+                return None
+        # Claimed ranges never overlap, so all of them landing covers the body.
+        if staged.buf is None or staged.in_flight or staged.moved != staged.size:
+            raise ValueError(
+                f"session {session}: {staged.moved} of {staged.size} bytes uploaded"
+            )
+        return _BufferReader(staged.buf)
+
+    def _stage_reply(self, session: str, worker: Optional[str], payload: memoryview) -> None:
+        """Keep ``session``'s response body for its ranged downloads."""
+        with self._staged_lock:
+            self._replies[session] = _Staged(payload, payload.nbytes, worker)
+
+    def _reply_range(self, session: str, offset: int, length: int) -> memoryview:
+        with self._staged_lock:
+            staged = self._replies.get(session)
+            if staged is None:
+                raise KeyError(f"no staged response for session {session}")
+            if offset < 0 or length < 0 or offset + length > staged.size:
+                raise ValueError(f"bytes {offset}+{length} of a {staged.size}-byte response")
+            staged.in_flight += 1
+            staged.touched = time.monotonic()
+        return staged.buf[offset : offset + length]
+
+    def _drop_staged(self, session: str) -> None:
+        with self._staged_lock:
+            self._uploads.pop(session, None)
+            self._replies.pop(session, None)
 
     def _port(self) -> int:
         return self._server.socket.getsockname()[1]
@@ -966,12 +1557,27 @@ class AsyncDiLoCoServer:
                 for wid, ts in list(self._heartbeats.items()):
                     if ts < cutoff:
                         del self._heartbeats[wid]
+                        self._forget_worker_locked(wid)
                         departed.append(wid)
                 n = len(self._heartbeats)
+            if departed:
+                self._wake_grace_batches()
             for wid in departed:
                 logger.info(
                     f"Worker departed (no heartbeat): {wid} ({n} active)"
                 )
+
+    def _forget_worker_locked(self, worker_id: str) -> None:
+        """What the server learned about a worker that left. Hold ``self._lock``."""
+        self._tokens.pop(worker_id, None)
+        for key in [k for k in self._arrivals if k[0] == worker_id]:
+            del self._arrivals[key]
+
+    def _wake_grace_batches(self) -> None:
+        """A worker left: open grace batches stop waiting for it. Call without
+        ``self._lock`` (a batch takes it inside ``_grace_cond``)."""
+        with self._grace_cond:
+            self._grace_cond.notify_all()
 
     def active_workers(self) -> Dict[str, float]:
         """
@@ -1000,26 +1606,46 @@ class AsyncDiLoCoServer:
     def save_checkpoint(self, path: str) -> int:
         """
         Atomically persist the server's authoritative state: global model,
-        outer optimizer state, and revision. Tensors are cloned under the
-        lock; the (slow) disk write happens outside it. Returns the revision
-        saved.
+        outer optimizer state, revision, push ids and the server processes
+        this one carries on from. Tensors are cloned under the lock; the
+        (slow) disk write happens outside it. Returns the revision saved.
+
+        One save writes at a time. A save to this server's own
+        ``checkpoint_path`` is announced to workers: ``saving`` from the
+        moment it captures the state, ``saved`` once the file is in place.
         """
-        with self._lock:
-            state = {
-                "model": {
-                    k: v.detach().clone()
-                    for k, v in self._model.state_dict().items()
-                },
-                "outer_optimizer": self._outer_optimizer.state_dict(),
-                "revision": self._revision,
-                "applied_pushes": self._applied_pushes,
-            }
-            # Optimizer state tensors are references — clone before leaving the lock
-            state["outer_optimizer"] = _clone_tensors(state["outer_optimizer"])
-        tmp = f"{path}.tmp"
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        torch.save(state, tmp)
-        os.replace(tmp, path)
+        with self._save_lock:
+            ours = path == self._checkpoint_path
+            with self._lock:
+                state = {
+                    "model": {
+                        k: v.detach().clone()
+                        for k, v in self._model.state_dict().items()
+                    },
+                    "outer_optimizer": _clone_tensors(
+                        self._outer_optimizer.state_dict()
+                    ),
+                    "revision": self._revision,
+                    "applied_pushes": self._applied_pushes,
+                    "push_ids": {w: list(p) for w, p in self._applied_push_ids.items()},
+                    "lineage": [list(g) for g in self._lineage],
+                }
+                if ours:
+                    self._saving = self._revision
+            try:
+                tmp = f"{path}.tmp"
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                torch.save(state, tmp)
+                os.replace(tmp, path)
+            except BaseException:
+                if ours:
+                    with self._lock:
+                        self._saving = None
+                raise
+            if ours:
+                # One step: a reply never shows this save as neither.
+                with self._lock:
+                    self._saving, self._saved = None, state["revision"]
         logger.info(f"Checkpointed server state at revision {state['revision']} to {path}")
         return state["revision"]
 
@@ -1029,6 +1655,14 @@ class AsyncDiLoCoServer:
         self._outer_optimizer.load_state_dict(state["outer_optimizer"])
         self._revision = state["revision"]
         self._applied_pushes = state["applied_pushes"]
+        # .get: older checkpoints have neither push ids nor processes (an
+        # unknown one then stands for the process that wrote it).
+        self._applied_push_ids = OrderedDict(
+            (w, (int(p[0]), int(p[1]))) for w, p in state.get("push_ids", {}).items()
+        )
+        self._lineage = [list(g) for g in state.get("lineage", [[None, 0]])]
+        self._lineage.append([self._gen, self._revision])
+        self._saved = self._revision
         self._last_checkpoint_revision = self._revision
         logger.info(f"Restored server state at revision {self._revision} from {path}")
 
@@ -1083,6 +1717,24 @@ class AsyncDiLoCoServer:
     # Flat-buffer helpers (R1: one coalesced transfer per direction)      #
     # ------------------------------------------------------------------ #
 
+    def _same_model_at(self, revision: int, gen: Optional[str]) -> bool:
+        """Whether a worker's baseline at ``revision`` is the model this server
+        process served at that revision, so a delta against it is safe. A
+        restart reuses revision numbers: only a baseline from this process
+        (same ``gen``) qualifies, or, for a worker that names no gen, one no
+        restart could have replaced (at or before every restore point)."""
+        if gen is not None:
+            return gen == self._gen
+        return all(revision <= start for _, start in self._lineage[1:])
+
+    def _survived_to_locked(self, gen: str) -> int:
+        """The revision up to which pushes made under server process ``gen``
+        are in this state: the lowest restore point since that process (one
+        this server does not know of: its own start). Must hold the lock."""
+        gens = [g for g, _ in self._lineage]
+        later = self._lineage[gens.index(gen) + 1:] if gen in gens else self._lineage[-1:]
+        return min(start for _, start in later)
+
     def _frag_names(self, fragment: Optional[int]) -> List[str]:
         """The parameter names a push covers: one fragment's contiguous slice,
         or every parameter for whole-model (``fragment=None``; P=1 legacy)."""
@@ -1124,6 +1776,8 @@ class AsyncDiLoCoServer:
             for i, (name, n) in enumerate(zip(names, numels)):
                 q = _bytes_to_tensor(_read_exact(rfile, n), torch.int8)
                 torch.mul(q.float(), scales[i], out=bufs[name].view(-1))
+        elif wire_dtype == "sparse_int8":
+            _read_sparse_int8(rfile, numels, [bufs[n].view(-1) for n in names])
         elif wire_dtype == "bfloat16":
             for name, n in zip(names, numels):
                 bufs[name].view(-1).copy_(
@@ -1213,15 +1867,24 @@ class AsyncDiLoCoServer:
     # ------------------------------------------------------------------ #
 
     def _commit_step_locked(
-        self, grads: Dict[str, torch.Tensor], fragment: int = 0
+        self,
+        grads: Dict[str, torch.Tensor],
+        fragment: int = 0,
+        push: Optional[Tuple[str, int]] = None,
     ) -> None:
         """Apply one outer step over exactly the parameters in ``grads`` (one
         fragment's, or all of them). Must be called with ``self._lock`` held.
+        ``push`` (worker_id, push_id) is recorded with the step and the
+        revision it made, so a checkpoint never holds one without the other.
+        A push whose id is applied already is skipped: a copy sent again can
+        wait in the same grace batch as the first.
 
         ``zero_grad()`` leaves every other parameter's ``.grad`` as None and
         both outer optimizers skip None grads, so a single optimizer steps one
         fragment natively — momentum is per-parameter state.
         """
+        if push is not None and push[1] <= self._applied_push_ids.get(push[0], (0, 0))[0]:
+            return
         with torch.no_grad():
             for name, g in grads.items():
                 p = self._params_by_name[name]
@@ -1232,17 +1895,29 @@ class AsyncDiLoCoServer:
         self._applied_pushes += 1
         self._last_step_time = time.time()
         self._snapshot_cache.pop(fragment, None)
+        if push is not None:
+            worker_id, push_id = push
+            self._applied_push_ids[worker_id] = (push_id, self._revision)
+            self._applied_push_ids.move_to_end(worker_id)
+            while len(self._applied_push_ids) > _PUSH_IDS_KEPT:
+                self._applied_push_ids.popitem(last=False)
 
     def _apply_one(
-        self, pseudo_grads: Dict[str, torch.Tensor], fragment: int = 0
+        self,
+        pseudo_grads: Dict[str, torch.Tensor],
+        fragment: int = 0,
+        push: Optional[Tuple[str, int]] = None,
+        wire_dtype: str = "float32",
     ) -> None:
         """
         Apply one worker's pseudo-gradient as one outer step. Subclasses may
         override to transform the gradient first (e.g. HeLoCo block
         correction) as long as they end with ``_commit_step_locked``.
+        ``wire_dtype`` is how the push came: a ``sparse_int8`` one is 0
+        wherever it sent nothing.
         """
         with self._lock:
-            self._commit_step_locked(pseudo_grads, fragment)
+            self._commit_step_locked(pseudo_grads, fragment, push)
 
     def _record_speeds_locked(self, speeds: List[float]) -> None:
         """Add worker speeds to the DyLU pool. Must hold ``self._lock``."""
@@ -1282,45 +1957,82 @@ class AsyncDiLoCoServer:
     # Grace-period aggregation                                            #
     # ------------------------------------------------------------------ #
 
+    def _note_arrival_locked(self, worker_id: str, fragment: int) -> None:
+        """A fresh push of ``fragment`` from ``worker_id`` came now (see
+        ``_arrivals``). Hold ``self._lock``."""
+        now = time.monotonic()
+        last = self._arrivals.get((worker_id, fragment))
+        self._arrivals[(worker_id, fragment)] = (
+            now, None if last is None else now - last[0]
+        )
+
+    def _grace_wait_locked(self, batch: _GraceBatch, fragment: int) -> float:
+        """How long after its first push ``batch`` closes (see ``grace_period``
+        in the constructor). Hold ``self._lock``."""
+        longest = self._grace_period
+        live = (
+            set(self._heartbeats) | {w for w, _ in self._arrivals}
+        ) - self._finished
+        if not live:
+            return longest  # no worker known by name: the fixed window
+        shortest = longest * _GRACE_MIN_SHARE
+        wait: Optional[float] = None  # None: no worker still in the run is due
+        for worker in live - {p[0] for p in batch.pushes if p is not None}:
+            last, gap = self._arrivals.get((worker, fragment), (0.0, None))
+            if gap is None:
+                return longest  # not learned yet
+            due = last + gap - batch.opened
+            if -gap < due <= longest:  # due within the window, or a little late
+                wait = max(wait or 0.0, due + shortest)
+        return 0.0 if wait is None else min(max(wait, shortest), longest)
+
     def _grace_accumulate_and_wait(
         self,
         pseudo_grads: Dict[str, torch.Tensor],
         worker_speed: float,
+        push: Optional[Tuple[str, int]] = None,
+        fragment: int = 0,
+        wire_dtype: str = "float32",
     ) -> Tuple[_GraceBatch, bool]:
-        """Accumulate pseudo-grads into the current grace window and wait.
+        """Accumulate pseudo-grads into ``fragment``'s grace window and wait.
 
         Returns ``(batch, is_processor)``.  If ``is_processor`` is True the
         caller must process the batch and call :meth:`_grace_batch_publish`
         (with an error on failure) to unblock all waiting threads. At claim
-        time the batch is detached from ``self._grace_batch`` so workers
+        time the batch is detached from ``self._grace_batches`` so workers
         arriving after the processor election open a fresh batch instead of
-        racing the processor's iteration of ``grads_list``.
+        racing the processor's iteration of ``grads_list``. The close time is
+        worked out again whenever a thread wakes: a push that completes the
+        batch, or a worker leaving, closes it at once.
 
         Non-processor threads return only after the batch is published; they
         must check ``batch.error``.
         """
         i_am_processor = False
         with self._grace_cond:
-            now = time.monotonic()
-            if self._grace_batch is None:
-                self._grace_batch = _GraceBatch(
-                    grads_list=[pseudo_grads],
-                    speeds=[worker_speed],
-                    deadline=now + self._grace_period,
+            batch = self._grace_batches.get(fragment)
+            if batch is None:
+                batch = self._grace_batches[fragment] = _GraceBatch(
+                    grads_list=[], speeds=[], pushes=[], dtypes=[],
+                    opened=time.monotonic(),
                 )
-            else:
-                self._grace_batch.grads_list.append(pseudo_grads)
-                self._grace_batch.speeds.append(worker_speed)
-
-            batch = self._grace_batch
+            batch.grads_list.append(pseudo_grads)
+            batch.speeds.append(worker_speed)
+            batch.pushes.append(push)
+            batch.dtypes.append(wire_dtype)
 
             while not (batch.done or batch.claimed):
-                remaining = batch.deadline - time.monotonic()
+                with self._lock:
+                    remaining = (
+                        batch.opened
+                        + self._grace_wait_locked(batch, fragment)
+                        - time.monotonic()
+                    )
                 if remaining <= 0:
                     batch.claimed = True
                     # Detach: late arrivals open a fresh batch; grads_list is
                     # now safe for the processor to iterate without the lock.
-                    self._grace_batch = None
+                    del self._grace_batches[fragment]
                     i_am_processor = True
                     break
                 self._grace_cond.wait(timeout=remaining)
@@ -1354,6 +2066,11 @@ class AsyncDiLoCoServer:
         flat_grads: Optional[torch.Tensor],
         pseudo_grads: Optional[Dict[str, torch.Tensor]] = None,
         fragment: Optional[int] = None,
+        worker_id: Optional[str] = None,
+        push_id: Optional[int] = None,
+        gen: Optional[str] = None,
+        tokens: int = 0,
+        wire_dtype: str = "float32",
     ) -> Tuple[Dict[str, Any], torch.Tensor]:
         """
         Process one worker sync (transport-independent core; the HTTP handler
@@ -1371,9 +2088,23 @@ class AsyncDiLoCoServer:
         ``None`` is a whole-model sync (the P=1 protocol, and every
         pull-only request).
 
-        Returns ``({"new_steps", "revision", "applied"}, flat_params)``.
+        ``worker_id``/``push_id`` make the push exactly-once; ``gen`` (the
+        server process the worker's baseline came from) lets a restarted
+        server refuse a push with what the worker needs to send its lost
+        pushes again (see the class docstring, "Surviving a restart").
+        ``tokens`` (the worker's tokens per step; 0: not said) feeds the mean
+        a reply carries (see "Weighting by tokens"). ``wire_dtype`` (the
+        push's ``dtype``) goes on to :meth:`_apply_one`.
+
+        Returns ``({"new_steps", "revision", "applied", ...}, flat_params)``.
         """
         applied = False
+        reply: Dict[str, Any] = {}
+        push = (
+            (worker_id, int(push_id))
+            if worker_id is not None and push_id is not None
+            else None
+        )
         if is_full_sync:
             if pseudo_grads is None:
                 assert flat_grads is not None
@@ -1381,8 +2112,44 @@ class AsyncDiLoCoServer:
                 pseudo_grads = self._unflatten(flat_grads, fragment)
 
             with self._lock:
-                stale = baseline_revision > self._revision
-            if stale:
+                last = self._applied_push_ids.get(worker_id) if push else None
+                # A worker naming a gen is stale when its baseline came from
+                # another server process; one naming none, when its baseline
+                # is ahead of this server (a restore from an older save).
+                stale = (
+                    gen != self._gen
+                    if gen is not None
+                    else baseline_revision > self._revision
+                )
+                dup = not stale and last is not None and push[1] <= last[0]
+                if tokens and worker_id is not None:
+                    self._tokens[worker_id] = tokens
+                if worker_id is not None and not (stale or dup):
+                    self._note_arrival_locked(worker_id, fragment or 0)
+                if stale and gen is not None:
+                    reply["restored"] = self._survived_to_locked(gen)
+                    reply["applied_id"] = last[0] if last is not None else 0
+            if dup:
+                # Its reply was lost and it came again: applied once already.
+                logger.info(
+                    f"Push {push[1]} from {worker_id} was applied already; "
+                    "not applying it again"
+                )
+                applied = True
+                new_steps = self._dylu_H
+                snapshot_flat, revision = self._snapshot_flat(fragment)
+            elif stale and gen is not None:
+                # From before this server process started (it restored from a
+                # save, or started over): refused with what the worker needs
+                # to send its own lost pushes again, and no parameters.
+                logger.warning(
+                    f"Refusing push {push_id} from {worker_id}: it is from "
+                    "before this server restarted; it sends its pushes since "
+                    f"revision {reply['restored']} again"
+                )
+                new_steps = self._dylu_H
+                snapshot_flat, revision = torch.empty(0), self._revision
+            elif stale:
                 # Only possible after this server restored from an older
                 # checkpoint: the pseudo-gradient is relative to params we no
                 # longer have continuity with. Reject; the worker resyncs.
@@ -1395,7 +2162,7 @@ class AsyncDiLoCoServer:
                 snapshot_flat, revision = self._snapshot_flat(fragment)
             elif self._grace_period > 0.0:
                 batch, i_am_processor = self._grace_accumulate_and_wait(
-                    pseudo_grads, worker_speed
+                    pseudo_grads, worker_speed, push, fragment or 0, wire_dtype
                 )
 
                 if i_am_processor:
@@ -1407,10 +2174,14 @@ class AsyncDiLoCoServer:
 
                         # Apply each worker's update sequentially (paper
                         # Algorithm 2: θ ← sync(θ, w.update) in arrival order)
-                        for grads in batch.grads_list:
-                            self._apply_one(grads)
+                        for grads, one, dtype in zip(
+                            batch.grads_list, batch.pushes, batch.dtypes
+                        ):
+                            self._apply_one(grads, fragment or 0, one, dtype)
 
-                        batch.snapshot_flat, batch.revision = self._snapshot_flat()
+                        batch.snapshot_flat, batch.revision = (
+                            self._snapshot_flat(fragment)
+                        )
                     except Exception as exc:
                         self._grace_batch_publish(
                             batch, error=f"{type(exc).__name__}: {exc}"
@@ -1433,7 +2204,7 @@ class AsyncDiLoCoServer:
                 with self._lock:
                     self._record_speeds_locked([worker_speed])
                     pool_speed = self._pool_speed_locked()
-                self._apply_one(pseudo_grads, fragment or 0)
+                self._apply_one(pseudo_grads, fragment or 0, push, wire_dtype)
                 applied = True
                 snapshot_flat, revision = self._snapshot_flat(fragment)
                 new_steps = self._dylu_steps(worker_speed, pool_speed)
@@ -1442,10 +2213,19 @@ class AsyncDiLoCoServer:
             snapshot_flat, revision = self._snapshot_flat()
             new_steps = self._dylu_H
 
-        return (
-            {"new_steps": new_steps, "revision": revision, "applied": applied},
-            snapshot_flat,
-        )
+        with self._lock:
+            if applied and push is not None:
+                reply["committed"] = self._applied_push_ids[worker_id][1]
+            # Read after the commit: see _OwnPushes for why that matters.
+            reply["rejoin"] = 1  # push ids and refusals with "restored" understood
+            reply["sparse"] = 1  # sparse_int8 pushes understood
+            reply["gen"] = self._gen
+            if self._checkpoint_path is not None:
+                reply["saved"], reply["saving"] = self._saved, self._saving
+            if worker_id in self._tokens:  # see "Weighting by tokens": a first push weighs 1
+                reply["tokens_ref"] = sum(self._tokens.values()) / len(self._tokens)
+        reply.update(new_steps=new_steps, revision=revision, applied=applied)
+        return reply, snapshot_flat
 
 
 def _clone_tensors(obj: Any) -> Any:
@@ -1473,6 +2253,128 @@ class _InflightPush:
     # (flat_params, new_steps, revision, applied) from _session_roundtrip
     result: Optional[Tuple[torch.Tensor, int, int, bool]] = None
     error: Optional[BaseException] = None
+    # The push's own part (baseline minus parameters at the send), kept so
+    # the take can carry over what was trained since. None once the baseline
+    # itself was moved to the parameters at the send (_shift_baseline).
+    local: Optional[torch.Tensor] = None
+
+
+@dataclasses.dataclass
+class _Unacked:
+    """A push whose reply never came: it may or may not have landed. Sent again
+    as it was (same id), the server applies it at most once."""
+
+    push_id: int
+    payload: torch.Tensor  # flat fp32, before any wire encoding
+    fragment: Optional[int]
+    # ``payload`` = ``local`` (this worker's baseline minus its parameters
+    # then), times its token weight, + ``owed`` (its pushes a restart lost,
+    # weighted already) + ``residual`` (what this fragment's sparse pushes
+    # left out); any may be None. A sparse push sends part of that sum:
+    # ``payload`` is then the part, and ``wire`` its sparse_int8 body.
+    local: Optional[torch.Tensor]
+    owed: Optional[torch.Tensor]
+    residual: Optional[torch.Tensor] = None
+    wire: Optional[bytes] = None
+
+
+class ParameterServerSavesFailing(RuntimeError):
+    """The parameter server's saves keep failing, so this worker would have to
+    hold more of its own pushes than it is allowed to."""
+
+
+@dataclasses.dataclass
+class _PushGroup:
+    """Some of this worker's committed pushes, summed per fragment in fp32:
+    the ones the save that claimed revision ``claim`` holds (None: no save has
+    claimed them yet). ``newest`` is the revision the newest of them made."""
+
+    claim: Optional[int]
+    newest: int = -1
+    sums: Dict[int, torch.Tensor] = dataclasses.field(default_factory=dict)
+
+
+class _OwnPushes:
+    """This worker's own committed pushes that no finished save holds yet, so
+    that after a restart it can send exactly the ones the restore lost.
+
+    Fed with each applied push: the revision it made and the server's
+    ``saved`` / ``saving`` read after that commit. The server claims a save
+    at its current revision, captures the state in the same step, and writes
+    one save at a time, so a claim this worker had not seen came after every
+    push it had filed: those all go in that claim's group (or, when ``saved``
+    covers them all, are dropped). A group goes once a finished save covers
+    its claim. Normally that leaves at most two groups (one claimed, one not
+    yet); failed saves add one each, and past ``MAX_GROUPS`` the worker stops
+    rather than guess.
+
+    The restore point can be a save this worker never heard of, claimed and
+    finished after its last reply; it then holds every push the worker filed.
+    So a group is lost to a restore at ``s`` exactly when its newest push is
+    after ``s`` (:meth:`lost_since`).
+    """
+
+    MAX_GROUPS = 3
+
+    def __init__(self) -> None:
+        self.claim: Optional[int] = None  # the newest claim seen
+        self.groups: List[_PushGroup] = []
+
+    def note(
+        self,
+        revision: int,
+        fragment: int,
+        payload: torch.Tensor,
+        saved: Optional[int],
+        saving: Optional[int],
+    ) -> None:
+        claims = [c for c in (saved, saving) if c is not None]
+        newest = max(claims) if claims else None
+        if newest is not None and (self.claim is None or newest > self.claim):
+            if saved is not None and all(g.newest <= saved for g in self.groups):
+                self.groups = []
+            else:
+                for g in self.groups:
+                    if g.claim is None:
+                        g.claim = newest
+            self.claim = newest
+        if saved is None or revision > saved:
+            claim = (
+                self.claim
+                if self.claim is not None and revision <= self.claim
+                else None
+            )
+            group = next((g for g in self.groups if g.claim == claim), None)
+            if group is None:
+                group = _PushGroup(claim)
+                self.groups.append(group)
+            group.newest = max(group.newest, revision)
+            held = group.sums.get(fragment)
+            group.sums[fragment] = (
+                payload.float().clone() if held is None else held.add_(payload)
+            )
+        if saved is not None:
+            self.groups = [
+                g for g in self.groups if g.claim is None or g.claim > saved
+            ]
+        if len(self.groups) > self.MAX_GROUPS:
+            raise ParameterServerSavesFailing(
+                "the parameter server's saves keep failing: this worker would "
+                f"have to hold {len(self.groups)} unsaved sets of its own "
+                "pushes. Stopping, so a restart cannot lose them. Check the "
+                "parameter server's disk."
+            )
+
+    def lost_since(self, restored: int) -> Dict[int, torch.Tensor]:
+        """The sums, per fragment, of the pushes a restore at revision
+        ``restored`` lost; forgets every push."""
+        lost: Dict[int, torch.Tensor] = {}
+        for g in self.groups:
+            if g.newest > restored:
+                for f, t in g.sums.items():
+                    lost[f] = t if f not in lost else lost[f].add_(t)
+        self.claim, self.groups = None, []
+        return lost
 
 
 class AsyncDiLoCo:
@@ -1528,6 +2430,12 @@ class AsyncDiLoCo:
         replica_pg: Optional[dist.ProcessGroup] = None,
         num_fragments: int = 1,
         wire_bf16: Optional[bool] = None,
+        transient_retries: int = 2,
+        connections: Optional[int] = None,
+        tokens_per_step: Optional[int] = None,
+        train_below_min_s: Optional[float] = None,
+        sparse_push: Optional[float] = None,
+        fragment_sync_delay: Optional[int] = None,
     ) -> None:
         """
         Args:
@@ -1542,6 +2450,8 @@ class AsyncDiLoCo:
                 sync: ``p = (1 - alpha) * global + alpha * local``.
                 ``alpha=0`` (default): full reset to global params (standard DiLoCo).
                 ``alpha=1``: keep fully local params (outer optimizer has no effect).
+                With fragments, ``global`` also holds what was trained on the
+                fragment since its send (see ``fragment_sync_delay``).
             heartbeat_address: URL returned by
                 :py:meth:`AsyncDiLoCoServer.heartbeat_address`.
                 When provided, a daemon thread pings this endpoint every
@@ -1592,6 +2502,9 @@ class AsyncDiLoCo:
                 must construct and drive this object in lockstep (same
                 ``sync_every``, same step cadence). ``None`` (default) is the
                 single-process behavior, byte-for-byte.
+            connections: How many parallel connections each exchange with the
+                server opens (its staged exchange); ``None`` reads
+                ``$PF_HUB_CONNECTIONS`` (default 1, one plain request).
             num_fragments: Fragment-wise sync with communication overlap
                 (Decoupled DiLoCo, arXiv 2604.21428). ``sync_every`` stays the
                 FULL cycle: the model is split into this many contiguous,
@@ -1600,10 +2513,52 @@ class AsyncDiLoCo:
                 in a BACKGROUND thread; its merged result is adopted at the
                 NEXT fragment boundary while the next fragment's exchange is
                 in flight — the roundtrip has a full fragment-window of steps
-                to complete before anything blocks on it. Requires
+                to complete before anything blocks on it (fewer with
+                ``fragment_sync_delay``). Requires
                 ``sync_every % num_fragments == 0`` and must match the
                 server's ``num_fragments``. 1 (default) is the legacy
                 synchronous whole-model sync, byte-for-byte.
+            transient_retries: How many times to send a push again, 1 s then
+                2 s later, when its reply does not come (connection refused or
+                dropped, timeout, HTTP 5xx). Only to a server that dedups push
+                ids (it says so in every reply), so a push that landed before
+                its reply was lost is not applied twice. A push still without
+                a reply after that is kept and sent again at a later boundary
+                instead of being dropped. Defaults to 2.
+            tokens_per_step: Tokens this worker (the whole replica) trains per
+                inner step. Each push then says them, and is weighted by them
+                against the cohort's mean (see
+                ``AsyncDiLoCoServer``, "Weighting by tokens"). ``None`` reads
+                ``$PF_TOKENS_PER_STEP``; unset or 0, pushes carry no count and
+                weigh as they always did.
+            train_below_min_s: Mid-run, how long this worker trains on when
+                fewer than ``min_replicas`` workers are left, before it stops
+                with the reason. A worker that comes back (registers again)
+                ends the count. ``None`` reads ``$PF_TRAIN_BELOW_MIN_S``;
+                unset or 0, training pauses at the boundary and waits for the
+                cohort as at startup (``min_replicas_timeout``).
+            sparse_push: The fraction of each parameter tensor a push sends,
+                from 0 to below 0.2 (from there up a whole int8 push is no
+                bigger): only its values largest in magnitude, as int8
+                (``sparse_int8`` in ``AsyncDiLoCoServer``'s wire format). What a
+                push leaves out, and what int8 rounds off, is kept per fragment
+                and added to that fragment's next push, so nothing is lost but
+                the remainder at the end of training. It costs one more fp32
+                copy of the model in this worker's memory. Only to a server
+                that takes sparse pushes; an older one gets whole pushes.
+                ``None`` reads ``$PF_SPARSE_PUSH``; unset or 0, pushes are
+                whole.
+            fragment_sync_delay: With ``num_fragments`` of 2 or more, how many
+                inner steps this worker trains after it sends a fragment
+                before it waits for the reply and takes the merged fragment
+                back, from 1 to ``sync_every / num_fragments``. What it trained
+                on that fragment meanwhile is carried over onto the merged
+                fragment and goes with its next push. A shorter delay gives
+                the exchange less time: the link must move a fragment's push
+                and pull in that many steps or training waits. ``None`` reads
+                ``$PF_FRAGMENT_SYNC_DELAY``; unset or 0, the whole window up
+                to the next fragment send (torchft's ``fragment_sync_delay=0``
+                is the opposite: it waits at once).
         """
         if num_fragments < 1:
             raise ValueError(
@@ -1637,6 +2592,10 @@ class AsyncDiLoCo:
                 "0", "false", "off")
         self._wire_bf16 = wire_bf16
         self._server_bf16 = False
+        self._connections = hub_connections() if connections is None else connections
+        self._tokens_per_step = int(
+            _env_number("PF_TOKENS_PER_STEP") if tokens_per_step is None else tokens_per_step
+        )
         # Delta downloads ride the same knob as bf16 (wire_bf16=False means a
         # bitwise-fp32 wire, full stop). _have_baseline flips once
         # _global_params holds a WHOLE adopted model; the refresh counter
@@ -1650,6 +2609,7 @@ class AsyncDiLoCo:
         self._reset_inner_state = reset_inner_state
         self._sync_timeout = sync_timeout
         self._local_step = 0
+        self._inner_steps = 0  # every inner step trained: the comm metrics' step
         # Communication accounting for the metrics sink (see _emit_comm_metrics):
         # per-exchange bytes and wall time, plus running totals, so a run reports
         # what it actually moved rather than an estimate.
@@ -1690,6 +2650,10 @@ class AsyncDiLoCo:
         ]
         self._frag_idx: int = 0
         self._inflight: Optional[_InflightPush] = None
+        self._sync_delay = _fragment_sync_delay(
+            fragment_sync_delay, sync_every, num_fragments
+        )
+        self._said_delay_too_long = False  # see _apply_dylu
         self._params_by_name: Dict[str, torch.Tensor] = dict(
             model.named_parameters()
         )
@@ -1721,6 +2685,22 @@ class AsyncDiLoCo:
         self._resync_backoff: float = 1.0
         self._resync_backoff_max: float = resync_backoff_max
         self._busy_retries: int = busy_retries
+        # Exactly-once pushes (see AsyncDiLoCoServer, "Surviving a restart").
+        self._transient_retries: int = transient_retries
+        self._push_seq: int = 0
+        self._unacked: Optional[_Unacked] = None
+        self._server_rejoin: bool = False  # the server said it takes push ids
+        self._gen: Optional[str] = None  # the server process of our baseline
+        self._reply: Dict[str, Any] = {}  # the last response's header
+        self._own = _OwnPushes()
+        # Per fragment (0 at P=1): own pushes a restart lost, not sent again
+        # yet; they ride on that fragment's next push.
+        self._owed: Dict[int, torch.Tensor] = {}
+        # Sparse pushes (see sparse_push): per fragment, what its pushes left
+        # out; the server says whether it takes them.
+        self._sparse_push = _sparse_push(sparse_push, self._param_numels)
+        self._server_sparse = False
+        self._residual: Dict[int, torch.Tensor] = {}
         # The window right after a resync started from stale params and an
         # unusual boundary — exclude it from DyLU speed measurement.
         self._skip_speed_report: bool = False
@@ -1748,6 +2728,12 @@ class AsyncDiLoCo:
         # never /status.
         self._min_replicas = int(min_replicas or 0)
         self._min_replicas_timeout = float(min_replicas_timeout)
+        self._train_below_min_s = (
+            _env_number("PF_TRAIN_BELOW_MIN_S")
+            if train_below_min_s is None
+            else train_below_min_s
+        )
+        self._below_min_since: Optional[float] = None  # monotonic, while below
         self._status_url: Optional[str] = (
             urlunparse(urlparse(server_address)._replace(path="/status", query=""))
             if server_address
@@ -1770,7 +2756,8 @@ class AsyncDiLoCo:
         Checked at STARTUP and again at every sync boundary, mirroring the
         lighthouse: ``min_replicas`` there gates every quorum, not just the first,
         so a cohort that shrinks mid-run stops training instead of quietly
-        degrading to solo pushes. ``startup`` only changes the log wording.
+        degrading to solo pushes. ``startup`` only changes the log wording. With
+        ``train_below_min_s`` the boundaries use :meth:`_check_cohort` instead.
 
         Counts replicas, not ranks: a 4-GPU island registers once.
 
@@ -1795,17 +2782,7 @@ class AsyncDiLoCo:
         deadline = time.monotonic() + self._min_replicas_timeout
         last_seen = -1
         while True:
-            count = -1
-            try:
-                with urllib.request.urlopen(self._status_url, timeout=10.0) as resp:
-                    snap = json.loads(resp.read())
-                    # finished_count matters as much as worker_count: an island that
-                    # completed its steps has left for a GOOD reason, and blocking on
-                    # it deadlocks the slower island's last boundary (run 9a64a0588dc3).
-                    count = (int(snap.get("worker_count", 0))
-                             + int(snap.get("finished_count", 0)))
-            except Exception as e:  # noqa: BLE001 - the server may still be coming up
-                logger.debug("cohort probe failed: %s", e)
+            count = self._cohort_count()
             if count >= self._min_replicas:
                 if not startup or last_seen >= 0:
                     logger.info(
@@ -1833,6 +2810,66 @@ class AsyncDiLoCo:
                     f"min_replicas=0 to allow a solo run."
                 )
             time.sleep(min(2.0, self._heartbeat_interval))
+
+    def _check_cohort(self) -> None:
+        """At a window boundary: is the cohort still ``min_replicas`` strong?
+
+        With ``train_below_min_s`` the worker trains on below the floor for
+        that long, counted from the first boundary that found it below, and
+        then stops with the reason; a boundary that finds the cohort back ends
+        the count. A probe that fails (server out of reach) changes nothing:
+        the push path deals with that. Without it, the boundary waits as at
+        startup (:meth:`_await_cohort`). Lead only, like the gate.
+        """
+        if self._train_below_min_s <= 0:
+            self._await_cohort(startup=False)
+            return
+        if self._min_replicas <= 1 or not self._is_lead or self._status_url is None:
+            return
+        count = self._cohort_count()
+        if count < 0:
+            return
+        if count >= self._min_replicas:
+            if self._below_min_since is not None:
+                logger.info(
+                    "cohort back: %d/%d workers registered; training as before",
+                    count, self._min_replicas,
+                )
+            self._below_min_since = None
+            return
+        now = time.monotonic()
+        if self._below_min_since is None:
+            self._below_min_since = now
+            logger.warning(
+                "only %d workers are left, fewer than the minimum cohort of %d; "
+                "training goes on with them for up to %.0fs while the others come back",
+                count, self._min_replicas, self._train_below_min_s,
+            )
+        elif now - self._below_min_since >= self._train_below_min_s:
+            # The control plane recognises this wording to end the run: keep it.
+            raise TimeoutError(
+                f"training went on for {self._train_below_min_s:.0f}s with fewer "
+                f"workers than the minimum cohort of {self._min_replicas}, and the "
+                f"others did not come back (only {count} registered with the "
+                f"parameter server). Stopping. Raise PF_TRAIN_BELOW_MIN_S to wait "
+                f"longer, or lower the minimum cohort."
+            )
+
+    def _cohort_count(self) -> int:
+        """Workers registered with the server, finished ones included; -1 when
+        the server could not be asked."""
+        assert self._status_url is not None
+        try:
+            with urllib.request.urlopen(self._status_url, timeout=10.0) as resp:
+                snap = json.loads(resp.read())
+                # finished_count matters as much as worker_count: an island that
+                # completed its steps has left for a GOOD reason, and blocking on
+                # it deadlocks the slower island's last boundary (run 9a64a0588dc3).
+                return (int(snap.get("worker_count", 0))
+                        + int(snap.get("finished_count", 0)))
+        except Exception as e:  # noqa: BLE001 - the server may still be coming up
+            logger.debug("cohort probe failed: %s", e)
+            return -1
 
     def __enter__(self) -> "AsyncDiLoCo":
         # Start heartbeats before the initial pull: on a large model the pull
@@ -1863,6 +2900,20 @@ class AsyncDiLoCo:
         exc_value: Optional[BaseException],
         traceback: Optional[TracebackType],
     ) -> bool:
+        # Fragment mode: drain (never adopt) an in-flight exchange — the
+        # process is shutting down and replica followers couldn't join the
+        # adopt broadcast anyway.
+        inflight = self._inflight
+        thread = inflight.thread if inflight is not None else None
+        if thread is not None:
+            # Capped independently of _sync_timeout: that bounds a stall
+            # mid-transfer (minutes), this is a discard on the way out.
+            thread.join(timeout=min(self._sync_timeout, 60.0))
+        self._inflight = None
+        if exc_type is None and thread is not None and thread.is_alive():
+            self._warn_dropped("its last push got no answer in time")
+        elif exc_type is None:
+            self._flush_owed()
         # Announce completion BEFORE the heartbeat stops: a peer still training reads
         # the cohort from /status, and a worker that simply goes quiet is
         # indistinguishable from one that crashed. Only on a clean exit -- an
@@ -1870,19 +2921,50 @@ class AsyncDiLoCo:
         if exc_type is None:
             self._announce_done()
         self._stop_heartbeat()
-        # Fragment mode: drain (never adopt) an in-flight exchange — the
-        # process is shutting down and replica followers couldn't join the
-        # adopt broadcast anyway; losing the final fragment window is the
-        # same cost as any dropped push.
-        inflight, self._inflight = self._inflight, None
-        if inflight is not None and inflight.thread is not None:
-            # Capped independently of _sync_timeout: that bounds a stall
-            # mid-transfer (minutes), this is a discard on the way out.
-            inflight.thread.join(timeout=min(self._sync_timeout, 60.0))
         for hook in self._hooks:
             hook.remove()
         self._hooks.clear()
         return False
+
+    def _flush_owed(self) -> None:
+        """On a clean exit: one short try to land what this worker still owes
+        the server, exactly once as ever: the push whose reply never came, and
+        the pushes a restart lost that no later push of their fragment carried
+        (with fragments, that push may not come before the end), sent whole
+        with what that fragment's sparse pushes left out. What does not land
+        is named in a warning. Lead only; a no-op on an older server."""
+        if not self._server_rejoin or (self._unacked is None and not self._owed):
+            return
+        # The worker is done: no later exchange needs the usual patience, and
+        # no later push would carry what a sparse one left out.
+        self._transient_retries = 0
+        self._sync_timeout = min(self._sync_timeout, _EXIT_FLUSH_TIMEOUT_S)
+        self._sparse_push = 0.0
+        try:
+            if self._unacked is not None:
+                self._resend_unacked()
+            while self._owed:  # each push takes its fragment's sum out
+                key = min(self._owed)
+                self._push_roundtrip(0.0, None, key if self._num_fragments > 1 else None)
+        except Exception as exc:  # noqa: BLE001 - never fail a finished run on this
+            self._warn_dropped(f"the parameter server could not be reached ({exc})")
+            return
+        logger.info("AsyncDiLoCo sent the server what this worker still owed it")
+
+    def _warn_dropped(self, why: str) -> None:
+        """On the way out: name what this worker trained that may not have
+        reached the server."""
+        dropped = [f"fragment {f}'s pushes a restart lost" for f in sorted(self._owed)]
+        if self._unacked is not None:
+            u = self._unacked
+            dropped.insert(0, f"push {u.push_id} (fragment {u.fragment or 0})")
+        if dropped:
+            logger.warning(
+                "AsyncDiLoCo is stopping and %s; these windows of its training "
+                "may never have reached the server: %s",
+                why,
+                "; ".join(dropped),
+            )
 
     def _announce_done(self) -> None:
         """Tell the parameter server this worker finished its planned steps.
@@ -1936,23 +3018,28 @@ class AsyncDiLoCo:
         _kwargs: Dict[str, Any],
     ) -> None:
         self._local_step += 1
+        self._inner_steps += 1
         # Fragment mode shortens the boundary cadence: one fragment syncs per
         # sync_every/P window, so a full rotation still moves the whole model
         # every sync_every steps (P=1: the legacy whole-model boundary).
-        if self._local_step < self._sync_every // self._num_fragments:
+        window = self._sync_every // self._num_fragments
+        if self._local_step == self._sync_delay < window:
+            self._take_inflight()
+        if self._local_step < window:
             return
 
         # Lighthouse parity: min_replicas gates EVERY quorum there, so re-check the
         # cohort at every sync boundary here. Pushing into a cohort that has shrunk
-        # below the floor is the silent-solo-training failure this exists to stop.
-        self._await_cohort(startup=False)
+        # below the floor is the silent-solo-training failure this exists to stop,
+        # unless train_below_min_s allows it for a while.
+        self._check_cohort()
 
         if self._replica_pg is not None:
             self._boundary_replica()
         elif self._pending_resync:
-            # Server was unreachable on a previous boundary: the dropped
-            # push's window is gone, so just try to re-baseline (pull-only)
-            # with backoff and keep training locally in the meantime.
+            # Server was unreachable on a previous boundary: send the failed
+            # push again (or, to an older server, re-baseline pull-only) with
+            # backoff, and keep training locally in the meantime.
             if time.monotonic() >= self._resync_at:
                 self._try_resync()
         elif self._num_fragments > 1:
@@ -1960,15 +3047,17 @@ class AsyncDiLoCo:
         else:
             try:
                 self._sync()
+            except ParameterServerSavesFailing:
+                raise
             except Exception as exc:
-                # A transient server/network failure must not kill the
-                # training loop (and must not leave a half-applied push: the
-                # server may have committed our step before the return
-                # transfer failed, so the push is dropped and we re-baseline
-                # via a pull-only resync instead of retrying it).
+                # A server/network failure must not kill the training loop.
+                # The server may have committed the push before the reply
+                # failed: a server that dedups push ids gets it again as it
+                # was (applied once); an older one never sees it again, and
+                # we re-baseline via a pull-only resync instead.
                 logger.warning(
-                    "AsyncDiLoCo sync failed; dropping push and continuing "
-                    "local training (will resync): %s",
+                    "AsyncDiLoCo sync failed; continuing local training "
+                    "(will send it again or resync): %s",
                     exc,
                 )
                 self._pending_resync = True
@@ -1979,9 +3068,15 @@ class AsyncDiLoCo:
         self._window_start = time.monotonic()
 
     def _try_resync(self) -> None:
-        """Attempt a pull-only re-baseline after a failed sync."""
+        """After a failed sync: send the failed push again to a server that
+        dedups push ids, else attempt a pull-only re-baseline."""
         try:
-            self._pull_global()
+            if self._unacked is not None and self._server_rejoin:
+                self._resend_unacked()
+            else:
+                self._pull_global()
+        except ParameterServerSavesFailing:
+            raise
         except Exception as exc:
             self._resync_at = time.monotonic() + self._resync_backoff
             self._resync_backoff = min(
@@ -2023,6 +3118,20 @@ class AsyncDiLoCo:
         elapsed = time.monotonic() - self._window_start
         return self._local_step / elapsed if elapsed > 0 else 0.0
 
+    def _window_tokens(self) -> Optional[int]:
+        """The tokens per inner step the window just ended trained, which its
+        push says and is weighted by (per step, not per window: see
+        ``AsyncDiLoCoServer``, "Weighting by tokens"); None when this worker
+        does not know them."""
+        return self._tokens_per_step or None
+
+    def _token_weight(self, tokens: int) -> float:
+        """A push's weight: its tokens per step over the cohort's mean, from
+        the server's last reply. 1 while that mean does not hold this worker's
+        own count yet (its first push), and against an older server."""
+        ref = self._reply.get("tokens_ref")
+        return tokens / float(ref) if ref else 1.0
+
     def _apply_dylu(self, new_steps: int) -> None:
         """Adopt a DyLU window-length recommendation. ``new_steps`` always
         means the FULL cycle; fragment mode rounds it to a multiple of P so
@@ -2038,6 +3147,16 @@ class AsyncDiLoCo:
                 f"{self._sync_every} → {new_steps}"
             )
             self._sync_every = new_steps
+            window = new_steps // self._num_fragments
+            if window < self._sync_delay and not self._said_delay_too_long:
+                self._said_delay_too_long = True
+                logger.warning(
+                    "AsyncDiLoCo: the parameter server shortened the window to "
+                    "%d steps per fragment, fewer than fragment_sync_delay (%d). "
+                    "Each fragment now comes back at the next send. Said once.",
+                    window,
+                    self._sync_delay,
+                )
 
     def _fragment_pseudo_grad(self, fragment: int) -> torch.Tensor:
         """Δ = θ_baseline − θ_local over ONE fragment's parameters, flat fp32
@@ -2057,13 +3176,13 @@ class AsyncDiLoCo:
     ) -> None:
         """Start one fragment exchange in the background. The 503 busy-retry
         loop lives inside _session_roundtrip and works unchanged there."""
-        inflight = _InflightPush(fragment=fragment)
+        inflight = _InflightPush(fragment=fragment, local=flat_grads)
+        tokens = self._window_tokens()
 
         def _run() -> None:
             try:
-                inflight.result = self._session_roundtrip(
-                    flag=1.0, speed=speed, flat_grads=flat_grads,
-                    fragment=fragment,
+                inflight.result = self._push_roundtrip(
+                    speed, flat_grads, fragment, tokens=tokens
                 )
             except BaseException as exc:  # surfaced at join, never raised here
                 inflight.error = exc
@@ -2079,14 +3198,18 @@ class AsyncDiLoCo:
         if the roundtrip was slower than one fragment-window of training) and
         adopt its merged fragment. Returns False when this boundary must not
         launch a new push (failure or rejection → whole-model resync)."""
-        inflight, self._inflight = self._inflight, None
+        inflight = self._inflight
         if inflight is None:
             return True  # first boundary of the pipeline: nothing in flight
         inflight.thread.join()
+        # Cleared only now: until its push is done, _shift_baseline finds it.
+        self._inflight = None
+        if isinstance(inflight.error, ParameterServerSavesFailing):
+            raise inflight.error
         if inflight.error is not None:
             logger.warning(
-                "AsyncDiLoCo fragment sync failed; dropping push and "
-                "continuing local training (will resync): %s",
+                "AsyncDiLoCo fragment sync failed; continuing local training "
+                "(will send it again or resync): %s",
                 inflight.error,
             )
             self._enter_resync()
@@ -2104,7 +3227,9 @@ class AsyncDiLoCo:
             self._skip_speed_report = True
             self._enter_resync()
             return False
-        self._adopt_fragment(inflight.fragment, flat_params, revision, new_steps)
+        self._adopt_fragment(
+            inflight.fragment, flat_params, revision, new_steps, inflight.local
+        )
         return True
 
     def _adopt_fragment(
@@ -2113,14 +3238,18 @@ class AsyncDiLoCo:
         flat_params: torch.Tensor,
         revision: int,
         new_steps: int,
+        local: Optional[torch.Tensor],
     ) -> None:
-        """Install one merged fragment into the model and the baseline backup.
+        """Install one merged fragment into the baseline backup, and into the
+        model with what this worker trained on it since its send carried over:
+        ``p = merged + (p_now - p_send)``, ``p_send`` being the baseline minus
+        the push's own part ``local`` (the baseline itself when None). That
+        progress goes with the fragment's next push, so every step still
+        lands once.
 
-        With ``fragment_update_alpha`` > 0 the merge lerps toward the
-        parameter's CURRENT local value — the steps trained while the
-        exchange was in flight — which is Streaming DiLoCo's merge semantics
-        (at P=1 push-time and adopt-time locals coincide, so this matches the
-        legacy blend exactly).
+        With ``fragment_update_alpha`` > 0 the result lerps toward the
+        parameter's current local value, which leaves the legacy blend
+        between the merge and the parameters at the send, plus the carry.
         """
         a, b = self._frag_bounds[fragment]
         alpha = self._fragment_update_alpha
@@ -2130,18 +3259,43 @@ class AsyncDiLoCo:
                 p = self._params_by_name[name]
                 n = p.numel()
                 chunk = flat_params[offset : offset + n].view(p.shape)
+                p.data.add_(
+                    self._merged_since_send(name, chunk, local, offset).to(p.device),
+                    alpha=1.0 - alpha,
+                )
                 offset += n
                 self._global_params[name].copy_(chunk)
-                if alpha > 0.0:
-                    local_prev = p.data.clone()
-                p.data.copy_(chunk.to(p.device))
-                if alpha > 0.0:
-                    p.data.lerp_(local_prev, alpha)
         self._baseline_revision = revision
         if self._reset_inner_state and fragment == self._num_fragments - 1:
             # Opt-in reset keeps its once-per-full-cycle cadence.
             self._inner_optimizer.state.clear()
         self._apply_dylu(new_steps)
+
+    def _merged_since_send(
+        self,
+        name: str,
+        merged: torch.Tensor,
+        local: Optional[torch.Tensor],
+        offset: int,
+    ) -> torch.Tensor:
+        """``merged - p_send`` for one parameter of the fragment taken back:
+        what the merge moved it by from where this worker's push left off
+        (see :meth:`_adopt_fragment`). Lead only."""
+        sent_from = self._global_params[name]
+        if local is not None:
+            part = local[offset : offset + sent_from.numel()]
+            sent_from = sent_from - part.view(sent_from.shape)
+        return merged - sent_from
+
+    def _take_inflight(self) -> None:
+        """Adopt the fragment in flight ``fragment_sync_delay`` steps after
+        its send, before the next fragment boundary. A failed exchange leaves
+        the resync to that boundary. Replica mode: every rank calls this at
+        the same step, so the lead's outcome broadcast stays lockstep."""
+        if self._replica_pg is not None:
+            self._join_replica_fragment()
+        else:
+            self._join_and_adopt_inflight()
 
     def _boundary_fragment(self) -> None:
         """One fragment boundary (single-process): adopt the previous
@@ -2160,8 +3314,10 @@ class AsyncDiLoCo:
     # Broadcast words (lead -> followers). Action picks the boundary branch;
     # outcome picks the post-HTTP branch. _OUT_NONE: fragment mode's first
     # boundary — nothing in flight yet, nothing to adopt, proceed to launch.
-    _ACT_SKIP, _ACT_SYNC, _ACT_RESYNC = 0, 1, 2
-    _OUT_FAIL, _OUT_ADOPT, _OUT_ADOPT_BLEND, _OUT_NONE = 0, 1, 2, 3
+    _ACT_SKIP, _ACT_SYNC, _ACT_RESYNC, _ACT_ABORT = 0, 1, 2, 3
+    _OUT_FAIL, _OUT_ADOPT, _OUT_ADOPT_BLEND, _OUT_NONE, _OUT_ABORT = 0, 1, 2, 3, 4
+    # Every rank stops on the lead's ParameterServerSavesFailing.
+    _ABORT_MSG = "the parameter server's saves keep failing (see the replica lead's log)"
 
     def _bcast_words(self, words: List[int]) -> List[int]:
         """Broadcast small control integers from the lead. Every branch the
@@ -2179,15 +3335,22 @@ class AsyncDiLoCo:
         (its resync clock is the replica's), everyone follows the broadcast."""
         act = self._ACT_SKIP
         if self._is_lead:
-            if self._pending_resync:
-                act = (
-                    self._ACT_RESYNC
-                    if time.monotonic() >= self._resync_at
-                    else self._ACT_SKIP
-                )
-            else:
+            if not self._pending_resync:
                 act = self._ACT_SYNC
+            elif time.monotonic() < self._resync_at:
+                act = self._ACT_SKIP
+            elif self._unacked is not None and self._server_rejoin:
+                # Sending the failed push again changes no parameters, so the
+                # lead does it alone; the replica syncs at the next boundary.
+                try:
+                    self._try_resync()
+                except ParameterServerSavesFailing:
+                    act = self._ACT_ABORT
+            else:
+                act = self._ACT_RESYNC
         (act,) = self._bcast_words([act])
+        if act == self._ACT_ABORT:
+            raise ParameterServerSavesFailing(self._ABORT_MSG)
         if act == self._ACT_SYNC:
             if self._num_fragments > 1:
                 self._boundary_fragment_replica()
@@ -2237,10 +3400,8 @@ class AsyncDiLoCo:
                 speed = self._local_step / elapsed if elapsed > 0 else 0.0
             try:
                 flat_params, new_steps, revision, applied = (
-                    self._session_roundtrip(
-                        flag=1.0,
-                        speed=speed,
-                        flat_grads=torch.cat(grad_chunks),
+                    self._push_roundtrip(
+                        speed, torch.cat(grad_chunks), tokens=self._window_tokens()
                     )
                 )
                 if applied:
@@ -2258,16 +3419,20 @@ class AsyncDiLoCo:
                     )
                     self._skip_speed_report = True
                     outcome = self._OUT_ADOPT
+            except ParameterServerSavesFailing:
+                outcome = self._OUT_ABORT
             except Exception as exc:
                 logger.warning(
-                    "AsyncDiLoCo sync failed; dropping push and continuing "
-                    "local training (will resync): %s",
+                    "AsyncDiLoCo sync failed; continuing local training "
+                    "(will send it again or resync): %s",
                     exc,
                 )
                 self._pending_resync = True
                 self._resync_backoff = 1.0
                 self._resync_at = time.monotonic()
         outcome, new_steps = self._bcast_words([outcome, new_steps])
+        if outcome == self._OUT_ABORT:
+            raise ParameterServerSavesFailing(self._ABORT_MSG)
         if outcome != self._OUT_FAIL:
             self._adopt_replica(
                 flat_params,
@@ -2278,49 +3443,10 @@ class AsyncDiLoCo:
 
     def _boundary_fragment_replica(self) -> None:
         """One fragment boundary in replica mode. Phase 1 joins and adopts
-        the previous fragment's exchange (every branch keys off broadcast
-        words — per-rank decisions would diverge and deadlock the next
-        collective). Phase 2 gathers this fragment's pseudo-gradient with
-        collectives on the MAIN thread, then only the lead's HTTP roundtrip
-        runs in the background."""
-        out, new_steps, frag_prev = self._OUT_NONE, 0, 0
-        revision = 0
-        flat_params: Optional[torch.Tensor] = None
-        if self._is_lead:
-            inflight, self._inflight = self._inflight, None
-            if inflight is not None:
-                inflight.thread.join()
-                frag_prev = inflight.fragment
-                if inflight.error is not None:
-                    logger.warning(
-                        "AsyncDiLoCo fragment sync failed; dropping push and "
-                        "continuing local training (will resync): %s",
-                        inflight.error,
-                    )
-                    self._enter_resync()
-                    out = self._OUT_FAIL
-                else:
-                    flat_params, new_steps, revision, applied = inflight.result
-                    if applied:
-                        out = self._OUT_ADOPT
-                    else:
-                        logger.warning(
-                            "AsyncDiLoCo fragment push rejected by server "
-                            "(baseline revision %d); scheduling whole-model "
-                            "resync",
-                            self._baseline_revision,
-                        )
-                        self._skip_speed_report = True
-                        self._enter_resync()
-                        out = self._OUT_FAIL
-        out, new_steps, frag_prev = self._bcast_words(
-            [out, new_steps, frag_prev]
-        )
-        if out == self._OUT_ADOPT:
-            self._adopt_replica_fragment(
-                frag_prev, flat_params, revision, new_steps
-            )
-        elif out == self._OUT_FAIL:
+        the previous fragment's exchange. Phase 2 gathers this fragment's
+        pseudo-gradient with collectives on the MAIN thread, then only the
+        lead's HTTP roundtrip runs in the background."""
+        if not self._join_replica_fragment():
             return  # the resync path takes over at the next boundary
 
         fragment = self._frag_idx
@@ -2344,17 +3470,70 @@ class AsyncDiLoCo:
                 fragment, self._window_speed(), torch.cat(grad_chunks)
             )
 
+    def _join_replica_fragment(self) -> bool:
+        """Replica-mode :meth:`_join_and_adopt_inflight`: the lead joins the
+        outstanding fragment exchange and every rank adopts its result (every
+        branch keys off broadcast words — per-rank decisions would diverge and
+        deadlock the next collective). Returns False when the exchange failed
+        or was rejected (whole-model resync)."""
+        out, new_steps, frag_prev = self._OUT_NONE, 0, 0
+        revision = 0
+        flat_params: Optional[torch.Tensor] = None
+        local: Optional[torch.Tensor] = None
+        if self._is_lead:
+            inflight = self._inflight
+            if inflight is not None:
+                inflight.thread.join()
+                self._inflight = None  # only now, as in _join_and_adopt_inflight
+                frag_prev, local = inflight.fragment, inflight.local
+                if isinstance(inflight.error, ParameterServerSavesFailing):
+                    out = self._OUT_ABORT
+                elif inflight.error is not None:
+                    logger.warning(
+                        "AsyncDiLoCo fragment sync failed; continuing local "
+                        "training (will send it again or resync): %s",
+                        inflight.error,
+                    )
+                    self._enter_resync()
+                    out = self._OUT_FAIL
+                else:
+                    flat_params, new_steps, revision, applied = inflight.result
+                    if applied:
+                        out = self._OUT_ADOPT
+                    else:
+                        logger.warning(
+                            "AsyncDiLoCo fragment push rejected by server "
+                            "(baseline revision %d); scheduling whole-model "
+                            "resync",
+                            self._baseline_revision,
+                        )
+                        self._skip_speed_report = True
+                        self._enter_resync()
+                        out = self._OUT_FAIL
+        out, new_steps, frag_prev = self._bcast_words(
+            [out, new_steps, frag_prev]
+        )
+        if out == self._OUT_ABORT:
+            raise ParameterServerSavesFailing(self._ABORT_MSG)
+        if out == self._OUT_ADOPT:
+            self._adopt_replica_fragment(
+                frag_prev, flat_params, revision, new_steps, local
+            )
+        return out != self._OUT_FAIL
+
     def _adopt_replica_fragment(
         self,
         fragment: int,
         flat_params: Optional[torch.Tensor],
         revision: int,
         new_steps: int,
+        local: Optional[torch.Tensor],
     ) -> None:
-        """Fragment-scoped :meth:`_adopt_replica`: broadcast the merged
-        fragment parameter-by-parameter; each rank installs its own slice.
-        Blend (alpha > 0) lerps toward the rank's CURRENT local shard — the
-        in-flight training progress (see :meth:`_adopt_fragment`)."""
+        """Fragment-scoped :meth:`_adopt_replica`: the lead broadcasts, per
+        parameter, what the merge moved it by from where the push left off
+        (:meth:`_merged_since_send`, from its own ``local``); each rank adds
+        its slice to its shard, carrying over what it trained since the send
+        (see :meth:`_adopt_fragment`, alpha included)."""
         alpha = self._fragment_update_alpha
         a, b = self._frag_bounds[fragment]
         with torch.no_grad():
@@ -2364,7 +3543,9 @@ class AsyncDiLoCo:
                 numel = p.numel()
                 shape = tuple(p.shape)
                 if self._is_lead:
-                    full = flat_params[offset : offset + numel].view(shape)
+                    merged = flat_params[offset : offset + numel].view(shape)
+                    full = self._merged_since_send(name, merged, local, offset).float()
+                    self._global_params[name].copy_(merged)
                 else:
                     full = torch.empty(shape, dtype=torch.float32)
                 offset += numel
@@ -2372,21 +3553,15 @@ class AsyncDiLoCo:
                     full, src=self._lead_rank, group=self._replica_pg
                 )
                 if isinstance(p, DTensor):
-                    local = p.to_local()
+                    shard = p.to_local()
                     chunk = (
                         full
-                        if tuple(local.shape) == shape
+                        if tuple(shard.shape) == shape
                         else full[_local_shard_slices(p)]
                     )
                 else:
-                    local, chunk = p.data, full
-                if alpha > 0.0:
-                    prev = local.clone()
-                local.copy_(chunk)
-                if alpha > 0.0:
-                    local.lerp_(prev, alpha)
-                if self._is_lead:
-                    self._global_params[name].copy_(full)
+                    shard, chunk = p.data, full
+                shard.add_(chunk.to(shard.device), alpha=1.0 - alpha)
                 del full
         if self._is_lead:
             self._baseline_revision = revision
@@ -2525,7 +3700,10 @@ class AsyncDiLoCo:
         self._comm_bytes_down_total += bytes_down
         total = bytes_up + bytes_down
         payload = {
-            "step": self._sync_every * self._exchange_count,
+            # The inner steps trained when the exchange ended (0: the first
+            # pull). A driver without inner steps (HeLoCoRLClient) counts
+            # exchanges.
+            "step": getattr(self, "_inner_steps", self._exchange_count),
             "comm/exchange": self._exchange_count,
             "comm/seconds": round(seconds, 4),
             "comm/bytes_up": bytes_up,
@@ -2551,12 +3729,20 @@ class AsyncDiLoCo:
         speed: float,
         flat_grads: Optional[torch.Tensor],
         fragment: Optional[int] = None,
+        push_id: Optional[int] = None,
+        resend: bool = False,
+        tokens: Optional[int] = None,
+        sparse: Optional[bytes] = None,
     ) -> Tuple[torch.Tensor, int, int, bool]:
         """
         One push/pull cycle: a single HTTP POST to the server's /sync
         endpoint (see :class:`AsyncDiLoCoServer` for the wire format).
         ``fragment`` scopes the push (and the returned params) to one
         fragment's slice; pull-only requests are always whole-model.
+        A push with a ``push_id`` is sent again on a transient failure when
+        the server dedups ids; ``resend`` asks for no parameters back.
+        ``sparse`` is ``flat_grads`` as a sparse_int8 body, sent instead. The
+        response's header is kept in ``self._reply``.
 
         Fragment mode runs this on a background thread — it only reads
         construction-time state plus ``_baseline_revision`` (an int read,
@@ -2570,6 +3756,19 @@ class AsyncDiLoCo:
             "speed": speed,
             "baseline_revision": self._baseline_revision,
         }
+        # getattr, like _num_fragments below: some drivers build the client
+        # through __new__ with only the fields they use.
+        worker_id = getattr(self, "_worker_id", None)
+        if worker_id is not None:
+            header["worker_id"] = worker_id
+        if push_id is not None:
+            header["push_id"] = push_id
+        if getattr(self, "_gen", None) is not None:
+            header["gen"] = self._gen
+        if resend:
+            header["resend"] = 1
+        if tokens:
+            header["tokens"] = tokens
         if self._wire_bf16:
             # Download negotiation: an old server ignores this key and replies
             # fp32 with no `dtype` field; a new one replies bf16 AND names it.
@@ -2582,13 +3781,16 @@ class AsyncDiLoCo:
             # demand.
             if (
                 self._have_baseline
+                and not resend
                 and fragment is None
                 and getattr(self, "_num_fragments", 1) == 1
                 and self._deltas_since_full < self._delta_refresh_every
             ):
                 header["accept_delta"] = 1
         expected_numel = (
-            self._total_numel
+            0
+            if resend
+            else self._total_numel
             if fragment is None
             else self._frag_numels[fragment]
         )
@@ -2601,7 +3803,10 @@ class AsyncDiLoCo:
                 header["num_fragments"] = self._num_fragments
                 a, b = self._frag_bounds[fragment]
                 numels = self._param_numels[a:b]
-            if self._quantize:
+            if sparse is not None:
+                header["dtype"] = "sparse_int8"
+                body = sparse
+            elif self._quantize:
                 q, scales = _quantize_int8(flat_grads, numels)
                 header["dtype"] = "int8"
                 body = _tensor_to_bytes(scales) + _tensor_to_bytes(q)
@@ -2617,6 +3822,13 @@ class AsyncDiLoCo:
                 body = _tensor_to_bytes(flat_grads)
 
         payload = (json.dumps(header) + "\n").encode() + body
+        # Several connections: one staged session (see AsyncDiLoCoServer). A
+        # big body goes up in parallel ranges first, once (a 503 on its opening
+        # PUT is retried like one on the POST): a 503 on the POST re-sends only
+        # the POST, and the upload's time counts in every attempt.
+        session = uuid.uuid4().hex if self._connections > 1 else None
+        post_body = payload
+        staged_s = 0.0
 
         # 503 means "all session slots busy, come back" (the server's
         # max_sessions semaphore), NOT a failure: WAIT AND RETRY THE SAME PUSH.
@@ -2624,24 +3836,34 @@ class AsyncDiLoCo:
         # the push and re-baselines — throwing away the whole window's
         # pseudo-gradient. That turns a capped-concurrency server (the memory fix
         # for a central PS) into silent training loss, so the cap is only safe
-        # with this retry. Every other error still propagates untouched.
-        for attempt in range(self._busy_retries + 1):
-            request = urllib.request.Request(
-                self._server_address,
-                data=payload,
-                headers={"Content-Type": "application/octet-stream"},
-                method="POST",
-            )
+        # with this retry.
+        # A push with an id is also sent again when its reply does not come:
+        # only to a server that dedups ids, so one that landed before its
+        # reply was lost is not applied twice. Every other error propagates.
+        retries = (
+            getattr(self, "_transient_retries", 0)
+            if push_id is not None and getattr(self, "_server_rejoin", False)
+            else 0
+        )
+        busy = transient = 0
+        while True:
             # Times the BLOCKING round trip: upload, server-side outer step, and
             # the download the worker then adopts. With num_fragments=1 this is
             # exactly the training stall at a boundary.
-            _comm_t0 = time.monotonic()
+            _comm_t0 = time.monotonic() - staged_s
             try:
-                with urllib.request.urlopen(
-                    request, timeout=self._sync_timeout
-                ) as resp:
-                    resp_header = json.loads(resp.readline(_MAX_HEADER_BYTES))
+                if session and post_body and _parts(len(post_body), self._connections) > 1:
+                    # A fresh session per upload attempt: a retried one would
+                    # overlap its own ranges claimed before the failure.
+                    session = uuid.uuid4().hex
+                    post_body = self._stage_upload(session, post_body)
+                    staged_s = time.monotonic() - _comm_t0
+                    if post_body:  # the server cannot stage: a plain exchange
+                        session = None
+                with self._sync_response(session, post_body) as (resp_header, resp):
                     numel = int(resp_header["numel"])
+                    if "restored" in resp_header:
+                        expected_numel = 0  # refused after a restart: no params
                     if numel != expected_numel:
                         raise ValueError(
                             f"global param numel mismatch: got {numel}, "
@@ -2652,7 +3874,14 @@ class AsyncDiLoCo:
                     self._server_bf16 = (
                         self._wire_bf16 and "dtype" in resp_header
                     )
-                    if resp_header.get("dtype") == "delta_int8":
+                    self._server_rejoin = bool(resp_header.get("rejoin"))
+                    self._server_sparse = bool(resp_header.get("sparse"))
+                    self._reply = resp_header
+                    if getattr(self, "_gen", None) is None and "gen" in resp_header:
+                        self._gen = resp_header["gen"]  # our first reply's
+                    if numel == 0:  # no parameters: a re-sent push or a refusal
+                        flat_params = torch.empty(0)
+                    elif resp_header.get("dtype") == "delta_int8":
                         if int(resp_header["delta_from"]) != self._baseline_revision:
                             raise ValueError(
                                 "delta against revision "
@@ -2697,21 +3926,41 @@ class AsyncDiLoCo:
                     )
                 break
             except urllib.error.HTTPError as exc:
-                if exc.code != 503 or attempt == self._busy_retries:
+                if exc.code == 503 and busy < self._busy_retries:
+                    busy += 1
+                    # Honor Retry-After when the server sends it (it does:
+                    # "1"), else fall back to the same delay.
+                    try:
+                        delay = float(exc.headers.get("Retry-After", 1.0))
+                    except (TypeError, ValueError):
+                        delay = 1.0
+                    logger.debug(
+                        "Server busy (503); retrying push in %.1fs "
+                        "(attempt %d/%d)",
+                        delay,
+                        busy,
+                        self._busy_retries,
+                    )
+                    time.sleep(min(delay, self._sync_timeout))
+                    continue
+                if exc.code == 503 or exc.code < 500 or transient >= retries:
                     raise
-                # Honor Retry-After when the server sends it (it does: "1"),
-                # else fall back to the same delay.
-                try:
-                    delay = float(exc.headers.get("Retry-After", 1.0))
-                except (TypeError, ValueError):
-                    delay = 1.0
-                logger.debug(
-                    "Server busy (503); retrying push in %.1fs (attempt %d/%d)",
-                    delay,
-                    attempt + 1,
-                    self._busy_retries,
-                )
-                time.sleep(min(delay, self._sync_timeout))
+                error: BaseException = exc
+            except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+                if transient >= retries:
+                    raise
+                error = exc
+            transient += 1
+            logger.warning(
+                "push %d got no reply (%s); sending it again in %ds",
+                push_id,
+                error,
+                2 ** (transient - 1),
+            )
+            time.sleep(2 ** (transient - 1))
+            # The server took (or dropped) the staged body: upload it again.
+            session = uuid.uuid4().hex if self._connections > 1 else None
+            post_body, staged_s = payload, 0.0
 
         return (
             flat_params,
@@ -2720,14 +3969,272 @@ class AsyncDiLoCo:
             bool(resp_header["applied"]),
         )
 
-    def _baseline_flat(self) -> torch.Tensor:
-        """This worker's adopted baseline as one flat fp32 tensor, in the
-        canonical parameter order (the layout every wire payload uses)."""
+    def _session_url(self, session: str) -> str:
+        return f"{self._server_address}?session={session}&worker={self._worker_id}"
+
+    def _stage_upload(self, session: str, payload: bytes) -> bytes:
+        """Upload ``payload`` under ``session`` in parallel byte ranges ahead of
+        its ``POST /sync``; returns what that POST carries then: nothing, or
+        ``payload`` itself from a server too old to stage (which also drops
+        this client to one connection). Raises HTTPError 503 while every
+        upload slot is taken."""
+        url = f"{self._session_url(session)}&total={len(payload)}"
+
+        def put(start: int, end: int) -> None:
+            request = urllib.request.Request(
+                f"{url}&offset={start}", data=view[start:end],
+                headers={"Content-Type": "application/octet-stream"}, method="PUT",
+            )
+            with urllib.request.urlopen(request, timeout=self._sync_timeout) as resp:
+                resp.read()
+
+        view = memoryview(payload)
+        try:
+            put(0, 0)  # opens the upload: a busy server says so before any bytes go
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (404, 405, 501):
+                raise
+            logger.warning(
+                "the parameter server cannot split a transfer over several "
+                "connections (HTTP %d); using one", exc.code,
+            )
+            self._connections = 1
+            return payload
+        _in_parallel(put, _byte_ranges(len(payload), _parts(len(payload), self._connections)))
+        return b""
+
+    @contextlib.contextmanager
+    def _sync_response(
+        self, session: Optional[str], body: bytes
+    ) -> Iterator[Tuple[Dict[str, Any], BinaryIO]]:
+        """The header line and the rest of one ``POST /sync``'s response: read
+        off its connection, or, when the server kept a staged ``session``'s
+        big response, downloaded in parallel ranges first. Raises HTTPError as
+        urlopen does (a 503 included)."""
+        request = urllib.request.Request(
+            self._server_address if session is None else self._session_url(session),
+            data=body,
+            headers={"Content-Type": "application/octet-stream"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self._sync_timeout) as resp:
+            header = json.loads(resp.readline(_MAX_HEADER_BYTES))
+            if "staged" not in header:
+                yield header, resp
+                return
+        buf = bytearray(int(header["staged"]))
+        view = memoryview(buf)
+
+        def get(start: int, end: int) -> None:
+            url = (f"{self._server_address}?session={session}"
+                   f"&offset={start}&length={end - start}")
+            with urllib.request.urlopen(url, timeout=self._sync_timeout) as part:
+                _read_exact_into(part, view[start:end])
+
+        _in_parallel(get, _byte_ranges(len(buf), max(1, _parts(len(buf), self._connections))))
+        yield header, _BufferReader(buf)
+
+    def _scope_names(self, fragment: Optional[int]) -> List[str]:
+        """The parameters an exchange covers: one fragment's, or all."""
+        if fragment is None:
+            return self._param_names
+        a, b = self._frag_bounds[fragment]
+        return self._param_names[a:b]
+
+    def _baseline_flat(self, fragment: Optional[int] = None) -> torch.Tensor:
+        """This worker's adopted baseline (of one fragment, or all) as one flat
+        fp32 tensor, in the canonical parameter order (the layout every wire
+        payload uses)."""
         return torch.cat(
             [
                 self._global_params[name].reshape(-1).float()
-                for name in self._param_names
+                for name in self._scope_names(fragment)
             ]
+        )
+
+    def _push_roundtrip(
+        self,
+        speed: float,
+        grads: Optional[torch.Tensor],
+        fragment: Optional[int] = None,
+        *,
+        tokens: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, int, int, bool]:
+        """Push ``grads`` (this worker's baseline minus its parameters; None:
+        nothing new) under a new id, with the pushes a restart lost that this
+        fragment still owes. Until its reply comes it is kept, so a failed
+        push is sent again later (:meth:`_resend_unacked`), not dropped.
+
+        ``tokens`` (this worker's tokens per step) goes in the header and
+        weights ``grads`` (:meth:`_token_weight`) before anything is kept:
+        what is owed or sent again carries the weight it had, so it is never
+        weighted twice.
+
+        With ``sparse_push``, to a server that takes it, the push sends part
+        of all that plus what this fragment's pushes before left out (see
+        :func:`_sparsify_int8`), and keeps the rest for the next one. From
+        here on ``payload`` is the part sent: what the server applies, what
+        is sent again, and what a restart makes this worker owe.
+
+        A refusal after a restart (``restored`` in the reply) is answered at
+        once: the pushes it lost, and this one if it did not survive, go
+        again as one fresh push, whose result is returned. An older server's
+        refusal is returned as it came (``applied`` False). Lead only."""
+        key = fragment or 0
+        owed = self._owed.pop(key, None)
+        sent = grads
+        if grads is not None and tokens:
+            weight = self._token_weight(tokens)
+            sent = grads if weight == 1.0 else grads * weight
+        payload = owed if sent is None else sent if owed is None else sent + owed
+        residual = self._residual.get(key)
+        if residual is not None:
+            payload = payload + residual
+        wire = None
+        if self._sparse_push and self._server_sparse:
+            numels = (
+                self._param_numels
+                if fragment is None
+                else self._param_numels[slice(*self._frag_bounds[fragment])]
+            )
+            whole = payload
+            payload, wire = _sparsify_int8(whole, numels, self._sparse_push)
+            self._residual[key] = whole - payload
+        else:
+            self._residual.pop(key, None)  # carried whole by this push
+        self._push_seq += 1
+        push_id = self._push_seq
+        self._unacked = _Unacked(
+            push_id, payload, fragment, grads, owed, residual, wire
+        )
+        result = self._session_roundtrip(
+            1.0, speed, payload, fragment, push_id=push_id, tokens=tokens,
+            sparse=wire,
+        )
+        self._unacked = None
+        reply = self._reply
+        if result[3]:
+            self._note_push(reply, key, payload)
+            return result
+        if "restored" not in reply:
+            return result
+        self._account_refusal(reply, push_id, payload, key)
+        # ``grads`` is owed now: should the push below fail, the next one
+        # carries only what this worker learns from here.
+        self._shift_baseline(fragment, grads)
+        if key in self._owed:
+            return self._push_roundtrip(0.0, None, fragment)
+        # Nothing of this fragment to send again: take the model as it is.
+        flat_params, new_steps, revision, _ = self._session_roundtrip(
+            0.0, 0.0, None
+        )
+        if fragment is not None:
+            a, b = self._frag_bounds[fragment]
+            start = sum(self._param_numels[:a])
+            flat_params = flat_params[start : start + self._frag_numels[fragment]]
+        return flat_params, new_steps, revision, True
+
+    def _note_push(self, reply: Dict[str, Any], key: int, payload: torch.Tensor) -> None:
+        """Remember an applied push until a finished save holds it (only a
+        saving server that answers refusals with ``restored`` needs that)."""
+        if self._server_rejoin and "saved" in reply and "committed" in reply:
+            self._own.note(
+                int(reply["committed"]), key, payload, reply["saved"], reply["saving"]
+            )
+
+    def _account_refusal(
+        self, reply: Dict[str, Any], push_id: int, payload: torch.Tensor, key: int
+    ) -> None:
+        """The server restarted and refused push ``push_id``: owe, per
+        fragment, this worker's pushes the restore lost, plus this one unless
+        it survived. From now on this worker speaks to the new server."""
+        restored = int(reply["restored"])
+        lost = self._own.lost_since(restored)
+        if push_id > int(reply.get("applied_id", 0)):
+            lost[key] = payload if key not in lost else lost[key] + payload
+        for f, t in lost.items():
+            self._owed[f] = t if f not in self._owed else self._owed[f] + t
+        self._gen = reply["gen"]
+        self._have_baseline = False  # a baseline from before the restart
+        logger.warning(
+            "AsyncDiLoCo: the parameter server restarted and kept this worker's "
+            "pushes up to revision %d; it sends its later ones again",
+            restored,
+        )
+
+    def _shift_baseline(
+        self, fragment: Optional[int], local: Optional[torch.Tensor]
+    ) -> None:
+        """Account a push's ``local`` part (baseline minus parameters then):
+        the baseline becomes the parameters the push was computed from, so
+        the next push carries only what this worker learned since."""
+        if local is None:
+            return
+        with torch.no_grad():
+            offset = 0
+            for name in self._scope_names(fragment):
+                base = self._global_params[name]
+                chunk = local[offset : offset + base.numel()].view(base.shape)
+                offset += base.numel()
+                base.sub_(chunk.to(base.dtype))  # baseline - delta = local then
+        # No longer a snapshot the server holds: the next download is full.
+        self._have_baseline = False
+        inflight = getattr(self, "_inflight", None)  # None: HeLoCoRLClient
+        if inflight is not None and inflight.local is local:
+            inflight.local = None  # its take carries over from this baseline
+
+    def _resend_unacked(self) -> None:
+        """Send the push whose reply never came again, as it was. Raises while
+        the server is still out of reach; the push is then kept. Lead only.
+
+        Applied (now, or before its reply was lost: either way once) or
+        refused by a restarted server (which makes this worker owe it, unless
+        it survived), it is accounted for. Either way this worker trains on
+        from where the push left off: its baseline becomes the parameters the
+        push was computed from, and its next push carries what it learned
+        since, plus anything it owes."""
+        u = self._unacked
+        assert u is not None
+        try:
+            _, _, revision, applied = self._session_roundtrip(
+                1.0, 0.0, u.payload, u.fragment,
+                push_id=u.push_id, resend=True, sparse=u.wire,
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code >= 500:
+                # Busy, or failing mid-way (the first copy may have landed):
+                # kept and sent again later, as on a dropped connection.
+                raise
+            # It answered, so it is up, and refused it as malformed: the push
+            # is dropped and its progress rides on the next one, which starts
+            # from the same baseline.
+            self._unacked = None
+            key = u.fragment or 0
+            if u.owed is not None:
+                self._owed[key] = u.owed if key not in self._owed else self._owed[key] + u.owed
+            # What the fragment's pushes left out before this one, as it was.
+            self._residual.pop(key, None)
+            if u.residual is not None:
+                self._residual[key] = u.residual
+            logger.warning(
+                "AsyncDiLoCo push %d failed on the server again (%s); its "
+                "progress goes with the next push",
+                u.push_id,
+                exc,
+            )
+            return
+        self._unacked = None
+        reply = self._reply
+        if applied:
+            self._note_push(reply, u.fragment or 0, u.payload)
+            self._baseline_revision = revision
+        elif "restored" in reply:
+            self._account_refusal(reply, u.push_id, u.payload, u.fragment or 0)
+        self._shift_baseline(u.fragment, u.local)
+        logger.info(
+            "AsyncDiLoCo push %d is accounted for; training goes on from "
+            "where it left off",
+            u.push_id,
         )
 
     def _adopt_global(
@@ -2782,6 +4289,11 @@ class AsyncDiLoCo:
         Also receives the server's DyLU H value as the initial sync_every hint.
         """
         self._pull_global()
+        if self._sparse_push and self._is_lead and not self._server_sparse:
+            logger.warning(
+                "PF_SPARSE_PUSH (sparse_push) is set, but the parameter server is "
+                "older and takes no sparse pushes; this worker sends whole pushes"
+            )
         self._window_start = time.monotonic()
 
     @torch.profiler.record_function("async_diloco.sync")
@@ -2789,10 +4301,10 @@ class AsyncDiLoCo:
         """Push pseudo-gradients to server and pull new global params.
 
         Note: the outer step is committed on the server before the response is
-        delivered. If the return transfer fails, the caller
-        (:meth:`_step_post_hook`) drops the push and re-baselines via a
-        pull-only resync — it never retries the push, so a committed-but-
-        unacknowledged step can't be applied twice.
+        delivered. If the return transfer fails, the push is sent again under
+        the same id (the server applies it at most once); an older server that
+        keeps no ids never gets it again, and the caller
+        (:meth:`_step_post_hook`) re-baselines via a pull-only resync instead.
         """
         logger.info(f"AsyncDiLoCo syncing after {self._sync_every} inner steps")
 
@@ -2819,8 +4331,8 @@ class AsyncDiLoCo:
                 )
         flat_grads = torch.cat(grad_chunks)
 
-        flat_params, new_steps, revision, applied = self._session_roundtrip(
-            flag=1.0, speed=speed, flat_grads=flat_grads
+        flat_params, new_steps, revision, applied = self._push_roundtrip(
+            speed, flat_grads, tokens=self._window_tokens()
         )
 
         if not applied:

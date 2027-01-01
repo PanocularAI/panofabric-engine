@@ -32,7 +32,7 @@ def test_stats_counts_pushes_rejections_and_pops():
                         return await resp.json()
 
                 assert await stats() == {"qsize": 0, "maxsize": 2, "received": 0,
-                                         "rejected": 0, "popped": 0}
+                                         "rejected": 0, "popped": 0, "generators": {}}
                 codes = []
                 for _ in range(3):   # the third push finds the queue full
                     async with session.post(f"{base}/rollouts", data=payload,
@@ -42,7 +42,7 @@ def test_stats_counts_pushes_rejections_and_pops():
                 async with session.post(f"{base}/rollouts/pop") as resp:
                     assert resp.status == 200
                 assert await stats() == {"qsize": 1, "maxsize": 2, "received": 2,
-                                         "rejected": 1, "popped": 1}
+                                         "rejected": 1, "popped": 1, "generators": {}}
         finally:
             await test_server.close()
 

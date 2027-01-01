@@ -35,6 +35,7 @@ import sys
 from torchtitan.observability.logging import init_logger
 
 from panoengine.train.cli import EngineConfigLoader
+from panoengine.train.rl.environment import use_environment
 from panoengine.train.rl.rewards import contain_rewards
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,7 @@ def load_config(env_overrides: dict) -> object:
             if os.environ.get(env_name):
                 setattr(config, field, cast(os.environ[env_name]))
                 break
+    use_environment(config)  # a public environment it names replaces the preset's task
     contain_rewards(config)
     if "verifiers.v1" in sys.modules:  # an agent run: its preset loaded Verifiers
         from panoengine.train.rl.sandbox import box_commands

@@ -56,6 +56,7 @@ from panoengine.train.rl.actors import ServingExportTrainer
 from panoengine.train.rl.box import SandboxSettings
 from panoengine.train.rl.reward_process import RewardLimits
 from panoengine.train.rl.rewards import REWARD_FAILURE
+from panoengine.train.rl.environment import Environment
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +150,8 @@ class RLTrainer(Controller):
         lr: float | None = None
         """Learning rate for every trainer optimizer: the control plane's knob,
         since a preset's optimizer list is no flag-settable field."""
+        environment: Environment = dataclasses.field(default_factory=Environment)
+        """A public Verifiers environment to train on instead of the preset's task."""
         rewards: RewardLimits = dataclasses.field(default_factory=RewardLimits)
         """Time and memory limits, and the environment, of the run's own reward code."""
         sandbox: SandboxSettings = dataclasses.field(default_factory=SandboxSettings)

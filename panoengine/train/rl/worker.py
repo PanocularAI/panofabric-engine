@@ -61,6 +61,7 @@ from panoengine.decentralized.relay import RELAY_TOKEN_ENV, RelayClient, site_re
 from panoengine.decentralized.rollout_queue import RolloutQueuePushClient
 from panoengine.train.rl.box import SandboxSettings
 from panoengine.train.rl.reward_process import RewardLimits
+from panoengine.train.rl.environment import Environment
 from panoengine.train.rl.train import (
     _ensure_cuda_toolchain,
     load_config,
@@ -162,6 +163,8 @@ class AsyncInferenceWorker(Configurable):
         contribute fewer (and staler) rollouts to the shared pool while the
         trainer never waits on them. 1.0 = no slowdown."""
         dump_folder: str = "outputs/rl_worker"
+        environment: Environment = field(default_factory=Environment)
+        """A public Verifiers environment to generate for instead of the preset's task."""
         rewards: RewardLimits = field(default_factory=RewardLimits)
         """Time and memory limits, and the environment, of the run's own reward code."""
         sandbox: SandboxSettings = field(default_factory=SandboxSettings)

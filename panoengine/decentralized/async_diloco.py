@@ -225,6 +225,74 @@ def _dequantize_int8(
     return flat
 
 
+# A sparse push finds each bigger tensor's threshold in a sample this size.
+_PICK_SAMPLE = 1 << 16
+
+
+def _sparsify_int8(
+    flat: torch.Tensor, numels: List[int], fraction: float
+) -> Tuple[torch.Tensor, bytes]:
+    """
+    A sparse push: of each parameter tensor, only about ``fraction × numel``
+    of its values largest in magnitude, int8-quantized as
+    :func:`_quantize_int8` does (one scale per tensor, from the values sent).
+    The values sent are all those at least the ``ceil(fraction × n)``-th
+    largest of a random sample of ``n`` = ``_PICK_SAMPLE`` of them (of all of
+    them, in a smaller tensor), so the count varies a little; it is on the
+    wire. That costs a fraction of a full sort. A value that rounds to 0 is
+    not sent.
+
+    Returns ``(sent, body)``: ``sent`` is ``flat`` with every value not sent
+    set to 0 and the rest as the server decodes them, bit for bit, so
+    ``flat - sent`` is exactly what this push left out. ``body`` is the wire
+    form (see ``AsyncDiLoCoServer``, ``sparse_int8``), read by
+    :func:`_read_sparse_int8`.
+    """
+    sent = torch.zeros_like(flat)
+    scales = torch.empty(len(numels), dtype=torch.float32)
+    counts = torch.empty(len(numels), dtype=torch.int32)
+    parts: List[bytes] = []
+    gen = torch.Generator().manual_seed(0)  # the same sample every push
+    for i, (x, out) in enumerate(zip(flat.split(numels), sent.split(numels))):
+        a = x.abs()
+        if a.numel() > _PICK_SAMPLE:
+            a_s = a[torch.randint(a.numel(), (_PICK_SAMPLE,), generator=gen)]
+        else:
+            a_s = a
+        th = a_s.kthvalue(a_s.numel() - math.ceil(fraction * a_s.numel()) + 1).values
+        # At a threshold of 0 every zero would be picked, and none sent.
+        pos = (a >= th if th > 0 else a > 0).nonzero().squeeze(1)
+        top = a[pos].max().item() if pos.numel() else 0.0
+        scale = top / 127.0 or 1.0  # nothing to send: any scale
+        q = torch.round(x[pos] / scale).clamp_(-127, 127).to(torch.int8)
+        pos, q = pos[q != 0], q[q != 0]
+        scales[i], counts[i] = scale, q.numel()
+        out[pos] = q.float() * scales[i]  # what the server computes
+        parts += [_tensor_to_bytes(pos.to(torch.int32)), _tensor_to_bytes(q)]
+    body = b"".join([_tensor_to_bytes(scales), _tensor_to_bytes(counts), *parts])
+    return sent, body
+
+
+def _read_sparse_int8(
+    stream: BinaryIO, numels: List[int], out: List[torch.Tensor]
+) -> None:
+    """Read one ``sparse_int8`` body (:func:`_sparsify_int8`) into ``out``,
+    one flat fp32 tensor per parameter: zeros but where the push sent a value."""
+    scales = _bytes_to_tensor(_read_exact(stream, len(numels) * 4), torch.float32)
+    counts = _bytes_to_tensor(_read_exact(stream, len(numels) * 4), torch.int32)
+    for i, (n, k, buf) in enumerate(zip(numels, counts.tolist(), out)):
+        if not 0 <= k <= n:
+            raise ValueError(f"{k} values sent of a tensor of {n}")
+        buf.zero_()
+        if not k:
+            continue  # torch.frombuffer refuses an empty buffer
+        pos = _bytes_to_tensor(_read_exact(stream, k * 4), torch.int32).long()
+        q = _bytes_to_tensor(_read_exact(stream, k), torch.int8)
+        if not (0 <= int(pos.min()) and int(pos.max()) < n):
+            raise ValueError(f"a position outside a tensor of {n} values")
+        buf[pos] = q.float() * scales[i]
+
+
 def _fragment_bounds(
     numels: List[int], num_fragments: int
 ) -> List[Tuple[int, int]]:
@@ -386,6 +454,7 @@ class _GraceBatch:
     grads_list: List[Dict[str, torch.Tensor]]  # per-worker pseudo_grads, arrival order
     speeds: List[float]                         # per-worker speeds (for DyLU pool)
     pushes: List[Optional[Tuple[str, int]]]     # per-worker (worker_id, push_id)
+    dtypes: List[str]                           # per-worker wire dtype
     opened: float                               # time.monotonic() of its first push
     claimed: bool = False                       # processor has been elected
     done: bool = False                          # results (or error) are ready
@@ -437,6 +506,32 @@ def _env_number(name: str, env: Mapping[str, str] = os.environ) -> float:
 @functools.cache
 def _warn_bad_env_number(name: str, raw: str) -> None:
     logger.warning("%s=%r is not a number of at least 0; ignoring it", name, raw)
+
+
+# A sparse push sends 5 bytes a value (int8 and an int32 position), a whole
+# int8 push 1: from this fraction up a sparse one is no smaller.
+_MAX_SPARSE_PUSH = 0.2
+
+
+def _sparse_push(fraction: Optional[float], numels: List[int]) -> float:
+    """A worker's ``sparse_push``, for a model of tensors of ``numels``
+    values: the fraction of each tensor a push sends; ``None`` reads
+    ``$PF_SPARSE_PUSH``. 0 sends whole pushes."""
+    fraction = _env_number("PF_SPARSE_PUSH") if fraction is None else fraction
+    if not 0.0 <= fraction < _MAX_SPARSE_PUSH:
+        raise ValueError(
+            f"sparse_push (PF_SPARSE_PUSH) is the fraction of each tensor a push "
+            f"sends, from 0 to below {_MAX_SPARSE_PUSH}; got {fraction}. A sparse "
+            f"push sends 5 bytes a value (the value and its position) and a whole "
+            f"int8 push 1, so from {_MAX_SPARSE_PUSH} up it saves nothing"
+        )
+    if fraction and max(numels, default=0) > 2**31:
+        raise ValueError(
+            f"sparse_push (PF_SPARSE_PUSH) cannot be used with this model: it has "
+            f"a tensor of {max(numels)} values, more than the 2**31 a sparse push "
+            f"can tell apart (it sends each value's position as a 32-bit number)"
+        )
+    return fraction
 
 
 def _parts(nbytes: int, connections: int) -> int:
@@ -598,6 +693,12 @@ class AsyncDiLoCoServer:
           - ``dtype == "int8"`` (``should_quantize``): one fp32 scale per
             parameter tensor (``num_params × 4`` bytes, blockwise symmetric
             quantization) then ``numel`` int8 bytes.
+          - ``dtype == "sparse_int8"`` (a worker's ``sparse_push``, only to a
+            server that says ``"sparse": 1``): one fp32 scale per parameter
+            tensor, then one int32 count per tensor (how many of its values
+            the push sends), then per tensor its ``count`` int32 positions
+            (within the tensor) and their ``count`` int8 values. Every value
+            not sent is 0 (see :func:`_sparsify_int8`).
         Fragment-wise sync (``num_fragments`` > 1) adds ``"fragment": int``
         and ``"num_fragments": int`` to a push's header; the payload then
         covers only that fragment's parameters (its contiguous
@@ -612,7 +713,9 @@ class AsyncDiLoCoServer:
         with an id landed at) on an applied push, and ``"restored": int`` and
         ``"applied_id": int`` (with no parameters) on a push refused after a
         restart (``rejoin`` tells a worker all this is understood here; an
-        older server sends none of these keys), and ``"tokens_ref": float``
+        older server sends none of these keys), ``"sparse": 1`` (this server
+        takes ``sparse_int8`` pushes; an older one does not say it, and gets
+        dense pushes), and ``"tokens_ref": float``
         (the workers' mean tokens per step) to a worker whose count it holds
         followed by ``numel × 4`` raw float32 bytes of the global params —
         the pushed fragment's slice for a fragment push, the whole model
@@ -854,10 +957,11 @@ class AsyncDiLoCoServer:
         self._replies: Dict[str, _Staged] = {}
         self._staged_lock = threading.Lock()
         self._staged_idle_s = request_timeout
-        # The largest request body a push can have: fp32 payload plus one int8
-        # scale per parameter, behind its header line.
+        # The largest request body a push can have: a sparse_int8 one that
+        # sends every value (5 bytes each, plus a scale and a count per
+        # parameter) is bigger than an fp32 one, behind its header line.
         self._max_body = (
-            _MAX_HEADER_BYTES + 4 * self._total_numel + 4 * len(self._param_numels)
+            _MAX_HEADER_BYTES + 5 * self._total_numel + 8 * len(self._param_numels)
         )
         # Streaming request path (grace_period == 0 only): pushes are read
         # chunk-by-chunk into ONE persistent, lazily-allocated buffer set instead
@@ -918,8 +1022,8 @@ class AsyncDiLoCoServer:
                         is_full_sync and server_ref._grace_period == 0.0
                     )
                     fragment: Optional[int] = None
+                    wire_dtype = header.get("dtype", "float32")
                     if is_full_sync:
-                        wire_dtype = header.get("dtype", "float32")
                         numel = int(header["numel"])
                         # A fragmented server accepts only fragment pushes at
                         # its own P; a P=1 server only the legacy whole-model
@@ -954,17 +1058,17 @@ class AsyncDiLoCoServer:
                                 f"pseudo-gradient numel mismatch: got {numel}, "
                                 f"expected {expected_numel}"
                             )
+                        # One int8 scale per parameter the push covers.
+                        numels = (
+                            server_ref._param_numels
+                            if fragment is None
+                            else server_ref._param_numels[
+                                slice(*server_ref._frag_bounds[fragment])
+                            ]
+                        )
                         if use_streaming:
                             pass  # body is read under the stream lock below
                         elif wire_dtype == "int8":
-                            # One scale per parameter the push covers.
-                            numels = (
-                                server_ref._param_numels
-                                if fragment is None
-                                else server_ref._param_numels[
-                                    slice(*server_ref._frag_bounds[fragment])
-                                ]
-                            )
                             scales = _bytes_to_tensor(
                                 _read_exact(body, len(numels) * 4),
                                 torch.float32,
@@ -973,6 +1077,11 @@ class AsyncDiLoCoServer:
                                 _read_exact(body, numel), torch.int8
                             )
                             flat_grads = _dequantize_int8(q, scales, numels)
+                        elif wire_dtype == "sparse_int8":
+                            flat_grads = torch.empty(numel)
+                            _read_sparse_int8(
+                                body, numels, list(flat_grads.split(numels))
+                            )
                         elif wire_dtype == "bfloat16":
                             flat_grads = _bytes_to_tensor(
                                 _read_exact(body, numel * 2),
@@ -1010,6 +1119,7 @@ class AsyncDiLoCoServer:
                                 push_id=push_id,
                                 gen=gen,
                                 tokens=tokens,
+                                wire_dtype=wire_dtype,
                             )
                     else:
                         resp, snapshot_flat = server_ref._handle_sync(
@@ -1024,6 +1134,7 @@ class AsyncDiLoCoServer:
                             push_id=push_id,
                             gen=gen,
                             tokens=tokens,
+                            wire_dtype=wire_dtype,
                         )
 
                     if resend:
@@ -1645,6 +1756,8 @@ class AsyncDiLoCoServer:
             for i, (name, n) in enumerate(zip(names, numels)):
                 q = _bytes_to_tensor(_read_exact(rfile, n), torch.int8)
                 torch.mul(q.float(), scales[i], out=bufs[name].view(-1))
+        elif wire_dtype == "sparse_int8":
+            _read_sparse_int8(rfile, numels, [bufs[n].view(-1) for n in names])
         elif wire_dtype == "bfloat16":
             for name, n in zip(names, numels):
                 bufs[name].view(-1).copy_(
@@ -1774,11 +1887,14 @@ class AsyncDiLoCoServer:
         pseudo_grads: Dict[str, torch.Tensor],
         fragment: int = 0,
         push: Optional[Tuple[str, int]] = None,
+        wire_dtype: str = "float32",
     ) -> None:
         """
         Apply one worker's pseudo-gradient as one outer step. Subclasses may
         override to transform the gradient first (e.g. HeLoCo block
         correction) as long as they end with ``_commit_step_locked``.
+        ``wire_dtype`` is how the push came: a ``sparse_int8`` one is 0
+        wherever it sent nothing.
         """
         with self._lock:
             self._commit_step_locked(pseudo_grads, fragment, push)
@@ -1856,6 +1972,7 @@ class AsyncDiLoCoServer:
         worker_speed: float,
         push: Optional[Tuple[str, int]] = None,
         fragment: int = 0,
+        wire_dtype: str = "float32",
     ) -> Tuple[_GraceBatch, bool]:
         """Accumulate pseudo-grads into ``fragment``'s grace window and wait.
 
@@ -1876,11 +1993,13 @@ class AsyncDiLoCoServer:
             batch = self._grace_batches.get(fragment)
             if batch is None:
                 batch = self._grace_batches[fragment] = _GraceBatch(
-                    grads_list=[], speeds=[], pushes=[], opened=time.monotonic()
+                    grads_list=[], speeds=[], pushes=[], dtypes=[],
+                    opened=time.monotonic(),
                 )
             batch.grads_list.append(pseudo_grads)
             batch.speeds.append(worker_speed)
             batch.pushes.append(push)
+            batch.dtypes.append(wire_dtype)
 
             while not (batch.done or batch.claimed):
                 with self._lock:
@@ -1931,6 +2050,7 @@ class AsyncDiLoCoServer:
         push_id: Optional[int] = None,
         gen: Optional[str] = None,
         tokens: int = 0,
+        wire_dtype: str = "float32",
     ) -> Tuple[Dict[str, Any], torch.Tensor]:
         """
         Process one worker sync (transport-independent core; the HTTP handler
@@ -1953,7 +2073,8 @@ class AsyncDiLoCoServer:
         server refuse a push with what the worker needs to send its lost
         pushes again (see the class docstring, "Surviving a restart").
         ``tokens`` (the worker's tokens per step; 0: not said) feeds the mean
-        a reply carries (see "Weighting by tokens").
+        a reply carries (see "Weighting by tokens"). ``wire_dtype`` (the
+        push's ``dtype``) goes on to :meth:`_apply_one`.
 
         Returns ``({"new_steps", "revision", "applied", ...}, flat_params)``.
         """
@@ -2021,7 +2142,7 @@ class AsyncDiLoCoServer:
                 snapshot_flat, revision = self._snapshot_flat(fragment)
             elif self._grace_period > 0.0:
                 batch, i_am_processor = self._grace_accumulate_and_wait(
-                    pseudo_grads, worker_speed, push, fragment or 0
+                    pseudo_grads, worker_speed, push, fragment or 0, wire_dtype
                 )
 
                 if i_am_processor:
@@ -2033,8 +2154,10 @@ class AsyncDiLoCoServer:
 
                         # Apply each worker's update sequentially (paper
                         # Algorithm 2: θ ← sync(θ, w.update) in arrival order)
-                        for grads, one in zip(batch.grads_list, batch.pushes):
-                            self._apply_one(grads, fragment or 0, one)
+                        for grads, one, dtype in zip(
+                            batch.grads_list, batch.pushes, batch.dtypes
+                        ):
+                            self._apply_one(grads, fragment or 0, one, dtype)
 
                         batch.snapshot_flat, batch.revision = (
                             self._snapshot_flat(fragment)
@@ -2061,7 +2184,7 @@ class AsyncDiLoCoServer:
                 with self._lock:
                     self._record_speeds_locked([worker_speed])
                     pool_speed = self._pool_speed_locked()
-                self._apply_one(pseudo_grads, fragment or 0, push)
+                self._apply_one(pseudo_grads, fragment or 0, push, wire_dtype)
                 applied = True
                 snapshot_flat, revision = self._snapshot_flat(fragment)
                 new_steps = self._dylu_steps(worker_speed, pool_speed)
@@ -2075,6 +2198,7 @@ class AsyncDiLoCoServer:
                 reply["committed"] = self._applied_push_ids[worker_id][1]
             # Read after the commit: see _OwnPushes for why that matters.
             reply["rejoin"] = 1  # push ids and refusals with "restored" understood
+            reply["sparse"] = 1  # sparse_int8 pushes understood
             reply["gen"] = self._gen
             if self._checkpoint_path is not None:
                 reply["saved"], reply["saving"] = self._saved, self._saving
@@ -2121,9 +2245,13 @@ class _Unacked:
     fragment: Optional[int]
     # ``payload`` = ``local`` (this worker's baseline minus its parameters
     # then), times its token weight, + ``owed`` (its pushes a restart lost,
-    # weighted already); either may be None.
+    # weighted already) + ``residual`` (what this fragment's sparse pushes
+    # left out); any may be None. A sparse push sends part of that sum:
+    # ``payload`` is then the part, and ``wire`` its sparse_int8 body.
     local: Optional[torch.Tensor]
     owed: Optional[torch.Tensor]
+    residual: Optional[torch.Tensor] = None
+    wire: Optional[bytes] = None
 
 
 class ParameterServerSavesFailing(RuntimeError):
@@ -2282,6 +2410,7 @@ class AsyncDiLoCo:
         connections: Optional[int] = None,
         tokens_per_step: Optional[int] = None,
         train_below_min_s: Optional[float] = None,
+        sparse_push: Optional[float] = None,
     ) -> None:
         """
         Args:
@@ -2380,6 +2509,17 @@ class AsyncDiLoCo:
                 ends the count. ``None`` reads ``$PF_TRAIN_BELOW_MIN_S``;
                 unset or 0, training pauses at the boundary and waits for the
                 cohort as at startup (``min_replicas_timeout``).
+            sparse_push: The fraction of each parameter tensor a push sends,
+                from 0 to below 0.2 (from there up a whole int8 push is no
+                bigger): only its values largest in magnitude, as int8
+                (``sparse_int8`` in ``AsyncDiLoCoServer``'s wire format). What a
+                push leaves out, and what int8 rounds off, is kept per fragment
+                and added to that fragment's next push, so nothing is lost but
+                the remainder at the end of training. It costs one more fp32
+                copy of the model in this worker's memory. Only to a server
+                that takes sparse pushes; an older one gets whole pushes.
+                ``None`` reads ``$PF_SPARSE_PUSH``; unset or 0, pushes are
+                whole.
         """
         if num_fragments < 1:
             raise ValueError(
@@ -2512,6 +2652,11 @@ class AsyncDiLoCo:
         # Per fragment (0 at P=1): own pushes a restart lost, not sent again
         # yet; they ride on that fragment's next push.
         self._owed: Dict[int, torch.Tensor] = {}
+        # Sparse pushes (see sparse_push): per fragment, what its pushes left
+        # out; the server says whether it takes them.
+        self._sparse_push = _sparse_push(sparse_push, self._param_numels)
+        self._server_sparse = False
+        self._residual: Dict[int, torch.Tensor] = {}
         # The window right after a resync started from stale params and an
         # unusual boundary — exclude it from DyLU speed measurement.
         self._skip_speed_report: bool = False
@@ -2740,13 +2885,16 @@ class AsyncDiLoCo:
         """On a clean exit: one short try to land what this worker still owes
         the server, exactly once as ever: the push whose reply never came, and
         the pushes a restart lost that no later push of their fragment carried
-        (with fragments, that push may not come before the end). What does
-        not land is named in a warning. Lead only; a no-op on an older server."""
+        (with fragments, that push may not come before the end), sent whole
+        with what that fragment's sparse pushes left out. What does not land
+        is named in a warning. Lead only; a no-op on an older server."""
         if not self._server_rejoin or (self._unacked is None and not self._owed):
             return
-        # The worker is done: no later exchange needs the usual patience.
+        # The worker is done: no later exchange needs the usual patience, and
+        # no later push would carry what a sparse one left out.
         self._transient_retries = 0
         self._sync_timeout = min(self._sync_timeout, _EXIT_FLUSH_TIMEOUT_S)
+        self._sparse_push = 0.0
         try:
             if self._unacked is not None:
                 self._resend_unacked()
@@ -3479,6 +3627,7 @@ class AsyncDiLoCo:
         push_id: Optional[int] = None,
         resend: bool = False,
         tokens: Optional[int] = None,
+        sparse: Optional[bytes] = None,
     ) -> Tuple[torch.Tensor, int, int, bool]:
         """
         One push/pull cycle: a single HTTP POST to the server's /sync
@@ -3486,7 +3635,8 @@ class AsyncDiLoCo:
         ``fragment`` scopes the push (and the returned params) to one
         fragment's slice; pull-only requests are always whole-model.
         A push with a ``push_id`` is sent again on a transient failure when
-        the server dedups ids; ``resend`` asks for no parameters back. The
+        the server dedups ids; ``resend`` asks for no parameters back.
+        ``sparse`` is ``flat_grads`` as a sparse_int8 body, sent instead. The
         response's header is kept in ``self._reply``.
 
         Fragment mode runs this on a background thread — it only reads
@@ -3548,7 +3698,10 @@ class AsyncDiLoCo:
                 header["num_fragments"] = self._num_fragments
                 a, b = self._frag_bounds[fragment]
                 numels = self._param_numels[a:b]
-            if self._quantize:
+            if sparse is not None:
+                header["dtype"] = "sparse_int8"
+                body = sparse
+            elif self._quantize:
                 q, scales = _quantize_int8(flat_grads, numels)
                 header["dtype"] = "int8"
                 body = _tensor_to_bytes(scales) + _tensor_to_bytes(q)
@@ -3617,6 +3770,7 @@ class AsyncDiLoCo:
                         self._wire_bf16 and "dtype" in resp_header
                     )
                     self._server_rejoin = bool(resp_header.get("rejoin"))
+                    self._server_sparse = bool(resp_header.get("sparse"))
                     self._reply = resp_header
                     if getattr(self, "_gen", None) is None and "gen" in resp_header:
                         self._gen = resp_header["gen"]  # our first reply's
@@ -3810,6 +3964,12 @@ class AsyncDiLoCo:
         what is owed or sent again carries the weight it had, so it is never
         weighted twice.
 
+        With ``sparse_push``, to a server that takes it, the push sends part
+        of all that plus what this fragment's pushes before left out (see
+        :func:`_sparsify_int8`), and keeps the rest for the next one. From
+        here on ``payload`` is the part sent: what the server applies, what
+        is sent again, and what a restart makes this worker owe.
+
         A refusal after a restart (``restored`` in the reply) is answered at
         once: the pushes it lost, and this one if it did not survive, go
         again as one fresh push, whose result is returned. An older server's
@@ -3821,11 +3981,29 @@ class AsyncDiLoCo:
             weight = self._token_weight(tokens)
             sent = grads if weight == 1.0 else grads * weight
         payload = owed if sent is None else sent if owed is None else sent + owed
+        residual = self._residual.get(key)
+        if residual is not None:
+            payload = payload + residual
+        wire = None
+        if self._sparse_push and self._server_sparse:
+            numels = (
+                self._param_numels
+                if fragment is None
+                else self._param_numels[slice(*self._frag_bounds[fragment])]
+            )
+            whole = payload
+            payload, wire = _sparsify_int8(whole, numels, self._sparse_push)
+            self._residual[key] = whole - payload
+        else:
+            self._residual.pop(key, None)  # carried whole by this push
         self._push_seq += 1
         push_id = self._push_seq
-        self._unacked = _Unacked(push_id, payload, fragment, grads, owed)
+        self._unacked = _Unacked(
+            push_id, payload, fragment, grads, owed, residual, wire
+        )
         result = self._session_roundtrip(
-            1.0, speed, payload, fragment, push_id=push_id, tokens=tokens
+            1.0, speed, payload, fragment, push_id=push_id, tokens=tokens,
+            sparse=wire,
         )
         self._unacked = None
         reply = self._reply
@@ -3911,7 +4089,7 @@ class AsyncDiLoCo:
         try:
             _, _, revision, applied = self._session_roundtrip(
                 1.0, 0.0, u.payload, u.fragment,
-                push_id=u.push_id, resend=True,
+                push_id=u.push_id, resend=True, sparse=u.wire,
             )
         except urllib.error.HTTPError as exc:
             if exc.code >= 500:
@@ -3922,9 +4100,13 @@ class AsyncDiLoCo:
             # is dropped and its progress rides on the next one, which starts
             # from the same baseline.
             self._unacked = None
+            key = u.fragment or 0
             if u.owed is not None:
-                key = u.fragment or 0
                 self._owed[key] = u.owed if key not in self._owed else self._owed[key] + u.owed
+            # What the fragment's pushes left out before this one, as it was.
+            self._residual.pop(key, None)
+            if u.residual is not None:
+                self._residual[key] = u.residual
             logger.warning(
                 "AsyncDiLoCo push %d failed on the server again (%s); its "
                 "progress goes with the next push",
@@ -3998,6 +4180,11 @@ class AsyncDiLoCo:
         Also receives the server's DyLU H value as the initial sync_every hint.
         """
         self._pull_global()
+        if self._sparse_push and self._is_lead and not self._server_sparse:
+            logger.warning(
+                "PF_SPARSE_PUSH (sparse_push) is set, but the parameter server is "
+                "older and takes no sparse pushes; this worker sends whole pushes"
+            )
         self._window_start = time.monotonic()
 
     @torch.profiler.record_function("async_diloco.sync")

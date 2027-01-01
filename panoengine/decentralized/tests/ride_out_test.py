@@ -214,7 +214,8 @@ def test_weighted_pushes_a_restart_lost_land_once_with_their_weight(tmp_path):
 
 def _batch(opened: float, *workers: str) -> _GraceBatch:
     return _GraceBatch(
-        grads_list=[], speeds=[], pushes=[(w, 1) for w in workers], opened=opened
+        grads_list=[], speeds=[], pushes=[(w, 1) for w in workers], dtypes=[],
+        opened=opened,
     )
 
 

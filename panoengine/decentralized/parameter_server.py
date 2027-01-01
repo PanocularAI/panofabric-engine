@@ -52,6 +52,7 @@ from torch import nn
 from panoengine.decentralized.async_diloco import (
     _fragment_bounds,
     _OwnPushes,
+    _sparse_push,
     AsyncDiLoCo,
     AsyncDiLoCoServer,
     DelayedNesterovOptimizer,
@@ -429,6 +430,8 @@ class HeLoCoRLClient(AsyncDiLoCo):
             is kept and sent again first thing at the next :meth:`push`.
         connections: Parallel connections per exchange (AsyncDiLoCo's);
             ``None`` reads ``$PF_HUB_CONNECTIONS``.
+        sparse_push: The fraction of each tensor a push sends (AsyncDiLoCo's);
+            ``None`` reads ``$PF_SPARSE_PUSH``.
     """
 
     def __init__(
@@ -447,6 +450,7 @@ class HeLoCoRLClient(AsyncDiLoCo):
         wire_bf16: bool = True,
         transient_retries: int = 2,
         connections: int | None = None,
+        sparse_push: float | None = None,
     ) -> None:
         # Intentionally do NOT call super().__init__: it requires an nn.Module
         # and an inner optimizer, neither of which exists here. The parent
@@ -503,6 +507,10 @@ class HeLoCoRLClient(AsyncDiLoCo):
         self._param_numels: list[int] = [
             self._global_params[name].numel() for name in self._param_names
         ]
+        # Sparse pushes, as in AsyncDiLoCo.__init__.
+        self._sparse_push = _sparse_push(sparse_push, self._param_numels)
+        self._server_sparse = False
+        self._residual: dict[int, torch.Tensor] = {}
         self._total_numel: int = sum(self._param_numels)
         # Fragment-wise sync: the same deterministic partition the server
         # derives (must match the server's --num_fragments).

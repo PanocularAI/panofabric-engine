@@ -822,7 +822,7 @@ class TestGracePeriod(TestCase):
         )
         self.assertTrue(is_processor)
         # Batch was detached at claim time: late arrivals can't join it.
-        self.assertIsNone(server._grace_batch)
+        self.assertNotIn(0, server._grace_batches)
 
         late_batch, late_is_processor = server._grace_accumulate_and_wait(
             self._grads(model, 2.0), 1.0
@@ -851,13 +851,12 @@ class TestGracePeriod(TestCase):
         # Wait for the waiter to open the batch, then claim it on its behalf
         # (simulating another session's processor) and publish a failure.
         deadline = time.monotonic() + 5
-        while server._grace_batch is None and time.monotonic() < deadline:
+        while 0 not in server._grace_batches and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertIsNotNone(server._grace_batch)
+        self.assertIn(0, server._grace_batches)
         with server._grace_cond:
-            batch = server._grace_batch
+            batch = server._grace_batches.pop(0)
             batch.claimed = True
-            server._grace_batch = None
             server._grace_cond.notify_all()
 
         server._grace_batch_publish(batch, error="RuntimeError: boom")
@@ -1607,10 +1606,6 @@ class TestFragmentSync(TestCase):
     def test_ctor_validation(self) -> None:
         model = _make_model()
         opt = optim.SGD(model.parameters(), lr=0.5)
-        with self.assertRaises(ValueError):
-            AsyncDiLoCoServer(
-                model, opt, port=0, num_fragments=2, grace_period=0.5
-            )
         with self.assertRaises(ValueError):
             AsyncDiLoCo(
                 "http://localhost:1/sync", model, opt,

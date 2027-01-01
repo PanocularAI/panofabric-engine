@@ -796,7 +796,14 @@ def build_parser() -> argparse.ArgumentParser:
         "recommends 1/sqrt(num_workers))",
     )
     parser.add_argument("--dylu_H", type=int, default=0)
-    parser.add_argument("--grace_period", type=float, default=0.0)
+    parser.add_argument(
+        "--grace_period",
+        type=float,
+        default=0.0,
+        help="the longest seconds the server waits to apply near-simultaneous "
+        "pushes (of one fragment) as one batch; it stops waiting once every "
+        "worker still in the run has pushed or none is due (default 0: off)",
+    )
     parser.add_argument(
         "--heartbeat_timeout",
         type=float,

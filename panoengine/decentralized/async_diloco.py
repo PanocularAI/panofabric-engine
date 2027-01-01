@@ -362,13 +362,19 @@ class DelayedNesterovOptimizer(optim.Optimizer):
                     p.add_(-g / N, alpha=lr)
 
 
+#: A grace batch waits at least this share of ``grace_period`` for an island that
+#: is due: the slack for an island a little later than its own last gap says.
+_GRACE_MIN_SHARE: float = 0.1
+
+
 @dataclasses.dataclass
 class _GraceBatch:
-    """One grace-period aggregation window.
+    """One grace-period aggregation window, of one fragment (0 at P=1).
 
     Created by the first worker to arrive. Subsequent workers that arrive
-    before ``deadline`` append their pseudo-gradients to ``grads_list``.
-    The first thread whose ``deadline`` has passed becomes the *processor*:
+    before it closes (see ``AsyncDiLoCoServer._grace_wait_locked``) append
+    their pseudo-gradients to ``grads_list``. The first thread that finds it
+    due to close becomes the *processor*:
     at claim time the batch is detached from the server (late arrivals open
     a fresh batch), so the processor can safely iterate ``grads_list``. It
     applies each worker's update sequentially (matching paper Algorithm 2:
@@ -380,7 +386,7 @@ class _GraceBatch:
     grads_list: List[Dict[str, torch.Tensor]]  # per-worker pseudo_grads, arrival order
     speeds: List[float]                         # per-worker speeds (for DyLU pool)
     pushes: List[Optional[Tuple[str, int]]]     # per-worker (worker_id, push_id)
-    deadline: float                             # time.monotonic() deadline
+    opened: float                               # time.monotonic() of its first push
     claimed: bool = False                       # processor has been elected
     done: bool = False                          # results (or error) are ready
     error: Optional[str] = None                 # set if the processor failed
@@ -413,6 +419,24 @@ def hub_connections(env: Mapping[str, str] = os.environ) -> int:
 @functools.cache
 def _warn_bad_hub_connections(raw: str) -> None:
     logger.warning("PF_HUB_CONNECTIONS=%r is not a whole number; using 1 connection", raw)
+
+
+def _env_number(name: str, env: Mapping[str, str] = os.environ) -> float:
+    """``$name`` as a finite number of at least 0; 0 when unset or not one."""
+    raw = env.get(name) or "0"
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _warn_bad_env_number(name, raw)
+        return 0.0
+    return value
+
+
+@functools.cache
+def _warn_bad_env_number(name: str, raw: str) -> None:
+    logger.warning("%s=%r is not a number of at least 0; ignoring it", name, raw)
 
 
 def _parts(nbytes: int, connections: int) -> int:
@@ -533,6 +557,26 @@ class AsyncDiLoCoServer:
     warning what does not land. A worker restarted under a new id loses its
     windows since the last finished save; none is applied twice.
 
+    **Weighting by tokens.** Islands with different batch sizes train
+    different amounts per step. A worker that knows its tokens per inner step
+    says them in each push (``tokens``); the server keeps each worker's latest
+    count and replies to a worker whose count it holds with their mean
+    (``tokens_ref``). The worker scales its next push by its tokens per step
+    over that mean. Per step, not per window: a pseudo-gradient already grows
+    with the steps behind it (DyLU gives islands windows of different
+    lengths), so weighting it by its window's tokens would count the steps
+    twice, and an island with twice the steps would count four times as much
+    (the bias FedNova corrects). So an island with half the batch of another
+    counts half per step, and islands with the same batch count exactly as
+    before, bit for bit. A worker's first push weighs 1, as the mean does not
+    hold its count yet. The worker applies the weight, not the server, so a
+    push it sends again after a restart keeps the weight it had and is never
+    weighted twice. A push without a count weighs 1 (``tokens_per_step`` 0
+    turns weighting off). HeLoCo's block correction does not scale with the
+    push: its confidence ``|D|/(|D| + kappa*|m|)`` falls as the push gets
+    smaller, so a push weighted down is shrunk and rotated less than the same
+    push at weight 1.
+
     **Transport**: each sync is a single worker-initiated HTTP ``POST /sync``
     carrying length-prefixed, coalesced buffers — no per-tensor round trips
     and no side-channel process group. Because the server never dials the
@@ -547,7 +591,8 @@ class AsyncDiLoCoServer:
         ``"worker_id": str``, ``"push_id": int``, ``"gen": str`` (the
         server process the worker's baseline came from) and ``"resend": 1``
         (a push sent again: the reply carries no parameters, the worker keeps
-        its own), followed, when ``flag == 1`` (full sync; ``flag == 0`` is
+        its own) and ``"tokens": int`` (its tokens per inner step), followed, when
+        ``flag == 1`` (full sync; ``flag == 0`` is
         pull-only), by the raw pseudo-gradient payload:
           - ``dtype == "float32"``: ``numel × 4`` bytes.
           - ``dtype == "int8"`` (``should_quantize``): one fp32 scale per
@@ -567,7 +612,8 @@ class AsyncDiLoCoServer:
         with an id landed at) on an applied push, and ``"restored": int`` and
         ``"applied_id": int`` (with no parameters) on a push refused after a
         restart (``rejoin`` tells a worker all this is understood here; an
-        older server sends none of these keys)
+        older server sends none of these keys), and ``"tokens_ref": float``
+        (the workers' mean tokens per step) to a worker whose count it holds
         followed by ``numel × 4`` raw float32 bytes of the global params —
         the pushed fragment's slice for a fragment push, the whole model
         otherwise (the download is never quantized — see
@@ -675,11 +721,19 @@ class AsyncDiLoCoServer:
                 worker→server pseudo-gradients are quantized, following the
                 DiLoCo int8 practice. Must match the worker's
                 ``should_quantize`` setting.
-            grace_period: Seconds the server waits after the first worker
-                delivers pseudo-gradients before applying the outer step.
-                Workers arriving within the window have their gradients
-                averaged into a single outer step (§3.3 of the paper).
-                0.0 (default) disables grace-period aggregation.
+            grace_period: The longest the server waits after the first worker
+                delivers pseudo-gradients (of one fragment) before applying
+                them: workers arriving within the window are applied as one
+                batch, and each gets the model with all of them (§3.3 of the
+                paper). The wait adapts: it ends once every worker still in the
+                run has pushed, and otherwise lasts until the last one due is
+                expected, from its own gap between its pushes of that fragment,
+                plus a tenth of ``grace_period``; it never waits for a worker
+                that left (no heartbeat, or finished) or one not due within
+                ``grace_period``. A worker that has not pushed that fragment
+                twice yet, and any batch while the server knows no worker by
+                name, gets the whole ``grace_period``. 0.0 (default) disables
+                grace-period aggregation.
             checkpoint_path: File path for periodic server-state checkpoints
                 (global model, outer optimizer state, revision, push ids and
                 the server processes before this one). If the file exists at
@@ -697,14 +751,9 @@ class AsyncDiLoCoServer:
                 per-parameter, so P fragment pushes commit bitwise the same
                 state as one whole-model push of the same deltas. Must match
                 the workers' ``num_fragments``. 1 (default) is the legacy
-                whole-model protocol. Incompatible with ``grace_period`` > 0
-                (grace batches whole-model gradient dicts).
+                whole-model protocol. With ``grace_period`` each fragment
+                batches on its own.
         """
-        if num_fragments > 1 and grace_period > 0.0:
-            raise ValueError(
-                "fragment-wise sync (num_fragments > 1) is incompatible with "
-                "grace_period batching"
-            )
         self._lock = threading.Lock()
         self._model = model
         self._outer_optimizer = outer_optimizer
@@ -729,8 +778,12 @@ class AsyncDiLoCoServer:
 
         self._quantize: bool = should_quantize
         self._grace_period: float = grace_period
-        self._grace_batch: Optional[_GraceBatch] = None
+        # The open grace batch of each fragment (see _GraceBatch).
+        self._grace_batches: Dict[int, _GraceBatch] = {}
         self._grace_cond: threading.Condition = threading.Condition()
+        # (worker, fragment) -> when its last push of that fragment came, and the
+        # gap before that one (None after its first): when it is due next.
+        self._arrivals: Dict[Tuple[str, int], Tuple[float, Optional[float]]] = {}
         self._dylu_H: int = dylu_H
         self._dylu_timeout: float = dylu_timeout
         self._dylu_percentile: float = dylu_percentile
@@ -743,6 +796,9 @@ class AsyncDiLoCoServer:
         # finished worker can never be mistaken for a lost one (see the /done handler).
         self._finished: set[str] = set()
         self._heartbeat_timeout: float = heartbeat_timeout
+        # Each worker's tokens per step, from its latest push that said them (see
+        # "Weighting by tokens"); a worker that leaves is forgotten.
+        self._tokens: Dict[str, int] = {}
 
         # Global-model revision: incremented on every committed outer step.
         self._revision: int = 0
@@ -848,6 +904,9 @@ class AsyncDiLoCoServer:
                     push_id = header.get("push_id")
                     gen = header.get("gen")
                     resend = bool(header.get("resend"))
+                    tokens = int(header.get("tokens") or 0)
+                    if tokens < 0:
+                        raise ValueError(f"a push of {tokens} tokens per step")
                     flat_grads: Optional[torch.Tensor] = None
                     stream_bufs: Optional[Dict[str, torch.Tensor]] = None
                     # Streaming read (grace off): land the body in the shared
@@ -898,19 +957,22 @@ class AsyncDiLoCoServer:
                         if use_streaming:
                             pass  # body is read under the stream lock below
                         elif wire_dtype == "int8":
+                            # One scale per parameter the push covers.
+                            numels = (
+                                server_ref._param_numels
+                                if fragment is None
+                                else server_ref._param_numels[
+                                    slice(*server_ref._frag_bounds[fragment])
+                                ]
+                            )
                             scales = _bytes_to_tensor(
-                                _read_exact(
-                                    body,
-                                    len(server_ref._param_numels) * 4,
-                                ),
+                                _read_exact(body, len(numels) * 4),
                                 torch.float32,
                             )
                             q = _bytes_to_tensor(
                                 _read_exact(body, numel), torch.int8
                             )
-                            flat_grads = _dequantize_int8(
-                                q, scales, server_ref._param_numels
-                            )
+                            flat_grads = _dequantize_int8(q, scales, numels)
                         elif wire_dtype == "bfloat16":
                             flat_grads = _bytes_to_tensor(
                                 _read_exact(body, numel * 2),
@@ -947,6 +1009,7 @@ class AsyncDiLoCoServer:
                                 worker_id=worker_id,
                                 push_id=push_id,
                                 gen=gen,
+                                tokens=tokens,
                             )
                     else:
                         resp, snapshot_flat = server_ref._handle_sync(
@@ -960,6 +1023,7 @@ class AsyncDiLoCoServer:
                             worker_id=worker_id,
                             push_id=push_id,
                             gen=gen,
+                            tokens=tokens,
                         )
 
                     if resend:
@@ -1145,7 +1209,9 @@ class AsyncDiLoCoServer:
                     with server_ref._lock:
                         server_ref._finished.add(wids[0])
                         server_ref._heartbeats.pop(wids[0], None)
+                        server_ref._forget_worker_locked(wids[0])
                         n = len(server_ref._finished)
+                    server_ref._wake_grace_batches()
                     logger.info(f"Worker finished: {wids[0]} ({n} done)")
                     self._respond(200, b"ok")
                 elif parsed.path == "/status":
@@ -1360,12 +1426,27 @@ class AsyncDiLoCoServer:
                 for wid, ts in list(self._heartbeats.items()):
                     if ts < cutoff:
                         del self._heartbeats[wid]
+                        self._forget_worker_locked(wid)
                         departed.append(wid)
                 n = len(self._heartbeats)
+            if departed:
+                self._wake_grace_batches()
             for wid in departed:
                 logger.info(
                     f"Worker departed (no heartbeat): {wid} ({n} active)"
                 )
+
+    def _forget_worker_locked(self, worker_id: str) -> None:
+        """What the server learned about a worker that left. Hold ``self._lock``."""
+        self._tokens.pop(worker_id, None)
+        for key in [k for k in self._arrivals if k[0] == worker_id]:
+            del self._arrivals[key]
+
+    def _wake_grace_batches(self) -> None:
+        """A worker left: open grace batches stop waiting for it. Call without
+        ``self._lock`` (a batch takes it inside ``_grace_cond``)."""
+        with self._grace_cond:
+            self._grace_cond.notify_all()
 
     def active_workers(self) -> Dict[str, float]:
         """
@@ -1740,48 +1821,79 @@ class AsyncDiLoCoServer:
     # Grace-period aggregation                                            #
     # ------------------------------------------------------------------ #
 
+    def _note_arrival_locked(self, worker_id: str, fragment: int) -> None:
+        """A fresh push of ``fragment`` from ``worker_id`` came now (see
+        ``_arrivals``). Hold ``self._lock``."""
+        now = time.monotonic()
+        last = self._arrivals.get((worker_id, fragment))
+        self._arrivals[(worker_id, fragment)] = (
+            now, None if last is None else now - last[0]
+        )
+
+    def _grace_wait_locked(self, batch: _GraceBatch, fragment: int) -> float:
+        """How long after its first push ``batch`` closes (see ``grace_period``
+        in the constructor). Hold ``self._lock``."""
+        longest = self._grace_period
+        live = (
+            set(self._heartbeats) | {w for w, _ in self._arrivals}
+        ) - self._finished
+        if not live:
+            return longest  # no worker known by name: the fixed window
+        shortest = longest * _GRACE_MIN_SHARE
+        wait: Optional[float] = None  # None: no worker still in the run is due
+        for worker in live - {p[0] for p in batch.pushes if p is not None}:
+            last, gap = self._arrivals.get((worker, fragment), (0.0, None))
+            if gap is None:
+                return longest  # not learned yet
+            due = last + gap - batch.opened
+            if -gap < due <= longest:  # due within the window, or a little late
+                wait = max(wait or 0.0, due + shortest)
+        return 0.0 if wait is None else min(max(wait, shortest), longest)
+
     def _grace_accumulate_and_wait(
         self,
         pseudo_grads: Dict[str, torch.Tensor],
         worker_speed: float,
         push: Optional[Tuple[str, int]] = None,
+        fragment: int = 0,
     ) -> Tuple[_GraceBatch, bool]:
-        """Accumulate pseudo-grads into the current grace window and wait.
+        """Accumulate pseudo-grads into ``fragment``'s grace window and wait.
 
         Returns ``(batch, is_processor)``.  If ``is_processor`` is True the
         caller must process the batch and call :meth:`_grace_batch_publish`
         (with an error on failure) to unblock all waiting threads. At claim
-        time the batch is detached from ``self._grace_batch`` so workers
+        time the batch is detached from ``self._grace_batches`` so workers
         arriving after the processor election open a fresh batch instead of
-        racing the processor's iteration of ``grads_list``.
+        racing the processor's iteration of ``grads_list``. The close time is
+        worked out again whenever a thread wakes: a push that completes the
+        batch, or a worker leaving, closes it at once.
 
         Non-processor threads return only after the batch is published; they
         must check ``batch.error``.
         """
         i_am_processor = False
         with self._grace_cond:
-            now = time.monotonic()
-            if self._grace_batch is None:
-                self._grace_batch = _GraceBatch(
-                    grads_list=[pseudo_grads],
-                    speeds=[worker_speed],
-                    pushes=[push],
-                    deadline=now + self._grace_period,
+            batch = self._grace_batches.get(fragment)
+            if batch is None:
+                batch = self._grace_batches[fragment] = _GraceBatch(
+                    grads_list=[], speeds=[], pushes=[], opened=time.monotonic()
                 )
-            else:
-                self._grace_batch.grads_list.append(pseudo_grads)
-                self._grace_batch.speeds.append(worker_speed)
-                self._grace_batch.pushes.append(push)
-
-            batch = self._grace_batch
+            batch.grads_list.append(pseudo_grads)
+            batch.speeds.append(worker_speed)
+            batch.pushes.append(push)
 
             while not (batch.done or batch.claimed):
-                remaining = batch.deadline - time.monotonic()
+                with self._lock:
+                    remaining = (
+                        batch.opened
+                        + self._grace_wait_locked(batch, fragment)
+                        - time.monotonic()
+                    )
                 if remaining <= 0:
                     batch.claimed = True
                     # Detach: late arrivals open a fresh batch; grads_list is
                     # now safe for the processor to iterate without the lock.
-                    self._grace_batch = None
+                    del self._grace_batches[fragment]
                     i_am_processor = True
                     break
                 self._grace_cond.wait(timeout=remaining)
@@ -1818,6 +1930,7 @@ class AsyncDiLoCoServer:
         worker_id: Optional[str] = None,
         push_id: Optional[int] = None,
         gen: Optional[str] = None,
+        tokens: int = 0,
     ) -> Tuple[Dict[str, Any], torch.Tensor]:
         """
         Process one worker sync (transport-independent core; the HTTP handler
@@ -1839,6 +1952,8 @@ class AsyncDiLoCoServer:
         server process the worker's baseline came from) lets a restarted
         server refuse a push with what the worker needs to send its lost
         pushes again (see the class docstring, "Surviving a restart").
+        ``tokens`` (the worker's tokens per step; 0: not said) feeds the mean
+        a reply carries (see "Weighting by tokens").
 
         Returns ``({"new_steps", "revision", "applied", ...}, flat_params)``.
         """
@@ -1866,6 +1981,10 @@ class AsyncDiLoCoServer:
                     else baseline_revision > self._revision
                 )
                 dup = not stale and last is not None and push[1] <= last[0]
+                if tokens and worker_id is not None:
+                    self._tokens[worker_id] = tokens
+                if worker_id is not None and not (stale or dup):
+                    self._note_arrival_locked(worker_id, fragment or 0)
                 if stale and gen is not None:
                     reply["restored"] = self._survived_to_locked(gen)
                     reply["applied_id"] = last[0] if last is not None else 0
@@ -1902,7 +2021,7 @@ class AsyncDiLoCoServer:
                 snapshot_flat, revision = self._snapshot_flat(fragment)
             elif self._grace_period > 0.0:
                 batch, i_am_processor = self._grace_accumulate_and_wait(
-                    pseudo_grads, worker_speed, push
+                    pseudo_grads, worker_speed, push, fragment or 0
                 )
 
                 if i_am_processor:
@@ -1915,9 +2034,11 @@ class AsyncDiLoCoServer:
                         # Apply each worker's update sequentially (paper
                         # Algorithm 2: θ ← sync(θ, w.update) in arrival order)
                         for grads, one in zip(batch.grads_list, batch.pushes):
-                            self._apply_one(grads, push=one)
+                            self._apply_one(grads, fragment or 0, one)
 
-                        batch.snapshot_flat, batch.revision = self._snapshot_flat()
+                        batch.snapshot_flat, batch.revision = (
+                            self._snapshot_flat(fragment)
+                        )
                     except Exception as exc:
                         self._grace_batch_publish(
                             batch, error=f"{type(exc).__name__}: {exc}"
@@ -1957,6 +2078,8 @@ class AsyncDiLoCoServer:
             reply["gen"] = self._gen
             if self._checkpoint_path is not None:
                 reply["saved"], reply["saving"] = self._saved, self._saving
+            if worker_id in self._tokens:  # see "Weighting by tokens": a first push weighs 1
+                reply["tokens_ref"] = sum(self._tokens.values()) / len(self._tokens)
         reply.update(new_steps=new_steps, revision=revision, applied=applied)
         return reply, snapshot_flat
 
@@ -1997,7 +2120,8 @@ class _Unacked:
     payload: torch.Tensor  # flat fp32, before any wire encoding
     fragment: Optional[int]
     # ``payload`` = ``local`` (this worker's baseline minus its parameters
-    # then) + ``owed`` (its pushes a restart lost); either may be None.
+    # then), times its token weight, + ``owed`` (its pushes a restart lost,
+    # weighted already); either may be None.
     local: Optional[torch.Tensor]
     owed: Optional[torch.Tensor]
 
@@ -2156,6 +2280,8 @@ class AsyncDiLoCo:
         wire_bf16: Optional[bool] = None,
         transient_retries: int = 2,
         connections: Optional[int] = None,
+        tokens_per_step: Optional[int] = None,
+        train_below_min_s: Optional[float] = None,
     ) -> None:
         """
         Args:
@@ -2242,6 +2368,18 @@ class AsyncDiLoCo:
                 its reply was lost is not applied twice. A push still without
                 a reply after that is kept and sent again at a later boundary
                 instead of being dropped. Defaults to 2.
+            tokens_per_step: Tokens this worker (the whole replica) trains per
+                inner step. Each push then says them, and is weighted by them
+                against the cohort's mean (see
+                ``AsyncDiLoCoServer``, "Weighting by tokens"). ``None`` reads
+                ``$PF_TOKENS_PER_STEP``; unset or 0, pushes carry no count and
+                weigh as they always did.
+            train_below_min_s: Mid-run, how long this worker trains on when
+                fewer than ``min_replicas`` workers are left, before it stops
+                with the reason. A worker that comes back (registers again)
+                ends the count. ``None`` reads ``$PF_TRAIN_BELOW_MIN_S``;
+                unset or 0, training pauses at the boundary and waits for the
+                cohort as at startup (``min_replicas_timeout``).
         """
         if num_fragments < 1:
             raise ValueError(
@@ -2276,6 +2414,9 @@ class AsyncDiLoCo:
         self._wire_bf16 = wire_bf16
         self._server_bf16 = False
         self._connections = hub_connections() if connections is None else connections
+        self._tokens_per_step = int(
+            _env_number("PF_TOKENS_PER_STEP") if tokens_per_step is None else tokens_per_step
+        )
         # Delta downloads ride the same knob as bf16 (wire_bf16=False means a
         # bitwise-fp32 wire, full stop). _have_baseline flips once
         # _global_params holds a WHOLE adopted model; the refresh counter
@@ -2398,6 +2539,12 @@ class AsyncDiLoCo:
         # never /status.
         self._min_replicas = int(min_replicas or 0)
         self._min_replicas_timeout = float(min_replicas_timeout)
+        self._train_below_min_s = (
+            _env_number("PF_TRAIN_BELOW_MIN_S")
+            if train_below_min_s is None
+            else train_below_min_s
+        )
+        self._below_min_since: Optional[float] = None  # monotonic, while below
         self._status_url: Optional[str] = (
             urlunparse(urlparse(server_address)._replace(path="/status", query=""))
             if server_address
@@ -2420,7 +2567,8 @@ class AsyncDiLoCo:
         Checked at STARTUP and again at every sync boundary, mirroring the
         lighthouse: ``min_replicas`` there gates every quorum, not just the first,
         so a cohort that shrinks mid-run stops training instead of quietly
-        degrading to solo pushes. ``startup`` only changes the log wording.
+        degrading to solo pushes. ``startup`` only changes the log wording. With
+        ``train_below_min_s`` the boundaries use :meth:`_check_cohort` instead.
 
         Counts replicas, not ranks: a 4-GPU island registers once.
 
@@ -2445,17 +2593,7 @@ class AsyncDiLoCo:
         deadline = time.monotonic() + self._min_replicas_timeout
         last_seen = -1
         while True:
-            count = -1
-            try:
-                with urllib.request.urlopen(self._status_url, timeout=10.0) as resp:
-                    snap = json.loads(resp.read())
-                    # finished_count matters as much as worker_count: an island that
-                    # completed its steps has left for a GOOD reason, and blocking on
-                    # it deadlocks the slower island's last boundary (run 9a64a0588dc3).
-                    count = (int(snap.get("worker_count", 0))
-                             + int(snap.get("finished_count", 0)))
-            except Exception as e:  # noqa: BLE001 - the server may still be coming up
-                logger.debug("cohort probe failed: %s", e)
+            count = self._cohort_count()
             if count >= self._min_replicas:
                 if not startup or last_seen >= 0:
                     logger.info(
@@ -2483,6 +2621,66 @@ class AsyncDiLoCo:
                     f"min_replicas=0 to allow a solo run."
                 )
             time.sleep(min(2.0, self._heartbeat_interval))
+
+    def _check_cohort(self) -> None:
+        """At a window boundary: is the cohort still ``min_replicas`` strong?
+
+        With ``train_below_min_s`` the worker trains on below the floor for
+        that long, counted from the first boundary that found it below, and
+        then stops with the reason; a boundary that finds the cohort back ends
+        the count. A probe that fails (server out of reach) changes nothing:
+        the push path deals with that. Without it, the boundary waits as at
+        startup (:meth:`_await_cohort`). Lead only, like the gate.
+        """
+        if self._train_below_min_s <= 0:
+            self._await_cohort(startup=False)
+            return
+        if self._min_replicas <= 1 or not self._is_lead or self._status_url is None:
+            return
+        count = self._cohort_count()
+        if count < 0:
+            return
+        if count >= self._min_replicas:
+            if self._below_min_since is not None:
+                logger.info(
+                    "cohort back: %d/%d workers registered; training as before",
+                    count, self._min_replicas,
+                )
+            self._below_min_since = None
+            return
+        now = time.monotonic()
+        if self._below_min_since is None:
+            self._below_min_since = now
+            logger.warning(
+                "only %d workers are left, fewer than the minimum cohort of %d; "
+                "training goes on with them for up to %.0fs while the others come back",
+                count, self._min_replicas, self._train_below_min_s,
+            )
+        elif now - self._below_min_since >= self._train_below_min_s:
+            # The control plane recognises this wording to end the run: keep it.
+            raise TimeoutError(
+                f"training went on for {self._train_below_min_s:.0f}s with fewer "
+                f"workers than the minimum cohort of {self._min_replicas}, and the "
+                f"others did not come back (only {count} registered with the "
+                f"parameter server). Stopping. Raise PF_TRAIN_BELOW_MIN_S to wait "
+                f"longer, or lower the minimum cohort."
+            )
+
+    def _cohort_count(self) -> int:
+        """Workers registered with the server, finished ones included; -1 when
+        the server could not be asked."""
+        assert self._status_url is not None
+        try:
+            with urllib.request.urlopen(self._status_url, timeout=10.0) as resp:
+                snap = json.loads(resp.read())
+                # finished_count matters as much as worker_count: an island that
+                # completed its steps has left for a GOOD reason, and blocking on
+                # it deadlocks the slower island's last boundary (run 9a64a0588dc3).
+                return (int(snap.get("worker_count", 0))
+                        + int(snap.get("finished_count", 0)))
+        except Exception as e:  # noqa: BLE001 - the server may still be coming up
+            logger.debug("cohort probe failed: %s", e)
+            return -1
 
     def __enter__(self) -> "AsyncDiLoCo":
         # Start heartbeats before the initial pull: on a large model the pull
@@ -2635,8 +2833,9 @@ class AsyncDiLoCo:
 
         # Lighthouse parity: min_replicas gates EVERY quorum there, so re-check the
         # cohort at every sync boundary here. Pushing into a cohort that has shrunk
-        # below the floor is the silent-solo-training failure this exists to stop.
-        self._await_cohort(startup=False)
+        # below the floor is the silent-solo-training failure this exists to stop,
+        # unless train_below_min_s allows it for a while.
+        self._check_cohort()
 
         if self._replica_pg is not None:
             self._boundary_replica()
@@ -2722,6 +2921,20 @@ class AsyncDiLoCo:
         elapsed = time.monotonic() - self._window_start
         return self._local_step / elapsed if elapsed > 0 else 0.0
 
+    def _window_tokens(self) -> Optional[int]:
+        """The tokens per inner step the window just ended trained, which its
+        push says and is weighted by (per step, not per window: see
+        ``AsyncDiLoCoServer``, "Weighting by tokens"); None when this worker
+        does not know them."""
+        return self._tokens_per_step or None
+
+    def _token_weight(self, tokens: int) -> float:
+        """A push's weight: its tokens per step over the cohort's mean, from
+        the server's last reply. 1 while that mean does not hold this worker's
+        own count yet (its first push), and against an older server."""
+        ref = self._reply.get("tokens_ref")
+        return tokens / float(ref) if ref else 1.0
+
     def _apply_dylu(self, new_steps: int) -> None:
         """Adopt a DyLU window-length recommendation. ``new_steps`` always
         means the FULL cycle; fragment mode rounds it to a multiple of P so
@@ -2757,10 +2970,13 @@ class AsyncDiLoCo:
         """Start one fragment exchange in the background. The 503 busy-retry
         loop lives inside _session_roundtrip and works unchanged there."""
         inflight = _InflightPush(fragment=fragment)
+        tokens = self._window_tokens()
 
         def _run() -> None:
             try:
-                inflight.result = self._push_roundtrip(speed, flat_grads, fragment)
+                inflight.result = self._push_roundtrip(
+                    speed, flat_grads, fragment, tokens=tokens
+                )
             except BaseException as exc:  # surfaced at join, never raised here
                 inflight.error = exc
 
@@ -2944,7 +3160,9 @@ class AsyncDiLoCo:
                 speed = self._local_step / elapsed if elapsed > 0 else 0.0
             try:
                 flat_params, new_steps, revision, applied = (
-                    self._push_roundtrip(speed, torch.cat(grad_chunks))
+                    self._push_roundtrip(
+                        speed, torch.cat(grad_chunks), tokens=self._window_tokens()
+                    )
                 )
                 if applied:
                     outcome = (
@@ -3260,6 +3478,7 @@ class AsyncDiLoCo:
         fragment: Optional[int] = None,
         push_id: Optional[int] = None,
         resend: bool = False,
+        tokens: Optional[int] = None,
     ) -> Tuple[torch.Tensor, int, int, bool]:
         """
         One push/pull cycle: a single HTTP POST to the server's /sync
@@ -3293,6 +3512,8 @@ class AsyncDiLoCo:
             header["gen"] = self._gen
         if resend:
             header["resend"] = 1
+        if tokens:
+            header["tokens"] = tokens
         if self._wire_bf16:
             # Download negotiation: an old server ignores this key and replies
             # fp32 with no `dtype` field; a new one replies bf16 AND names it.
@@ -3576,11 +3797,18 @@ class AsyncDiLoCo:
         speed: float,
         grads: Optional[torch.Tensor],
         fragment: Optional[int] = None,
+        *,
+        tokens: Optional[int] = None,
     ) -> Tuple[torch.Tensor, int, int, bool]:
         """Push ``grads`` (this worker's baseline minus its parameters; None:
         nothing new) under a new id, with the pushes a restart lost that this
         fragment still owes. Until its reply comes it is kept, so a failed
         push is sent again later (:meth:`_resend_unacked`), not dropped.
+
+        ``tokens`` (this worker's tokens per step) goes in the header and
+        weights ``grads`` (:meth:`_token_weight`) before anything is kept:
+        what is owed or sent again carries the weight it had, so it is never
+        weighted twice.
 
         A refusal after a restart (``restored`` in the reply) is answered at
         once: the pushes it lost, and this one if it did not survive, go
@@ -3588,12 +3816,16 @@ class AsyncDiLoCo:
         refusal is returned as it came (``applied`` False). Lead only."""
         key = fragment or 0
         owed = self._owed.pop(key, None)
-        payload = owed if grads is None else grads if owed is None else grads + owed
+        sent = grads
+        if grads is not None and tokens:
+            weight = self._token_weight(tokens)
+            sent = grads if weight == 1.0 else grads * weight
+        payload = owed if sent is None else sent if owed is None else sent + owed
         self._push_seq += 1
         push_id = self._push_seq
         self._unacked = _Unacked(push_id, payload, fragment, grads, owed)
         result = self._session_roundtrip(
-            1.0, speed, payload, fragment, push_id=push_id
+            1.0, speed, payload, fragment, push_id=push_id, tokens=tokens
         )
         self._unacked = None
         reply = self._reply
@@ -3804,7 +4036,7 @@ class AsyncDiLoCo:
         flat_grads = torch.cat(grad_chunks)
 
         flat_params, new_steps, revision, applied = self._push_roundtrip(
-            speed, flat_grads
+            speed, flat_grads, tokens=self._window_tokens()
         )
 
         if not applied:

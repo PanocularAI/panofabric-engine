@@ -274,6 +274,10 @@ def test_a_copy_sent_while_the_first_waits_in_a_grace_batch_is_applied_once():
         model, optim.SGD(model.parameters(), lr=1.0), port=0, grace_period=0.3
     )
     try:
+        # Another worker in the run, not yet heard pushing: the batch waits for it.
+        urllib.request.urlopen(
+            f"{server.heartbeat_address()}?worker_id=other", timeout=5
+        ).read()
         flat = torch.ones(sum(p.numel() for p in model.parameters()))
         replies = []
 

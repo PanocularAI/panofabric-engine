@@ -83,6 +83,57 @@ What holds:
 Without `--checkpoint_path`, a restarted server starts again from its initial model; each
 island sends only the push the restart refused, and the rest of its progress is lost.
 
+## When islands differ, lag or drop out
+
+Three things keep the islands that are training from waiting on the others.
+
+**Each push counts by the tokens behind it.** This is on by default. Each push says how
+many tokens its island trains per step; the server keeps each island's latest count and
+replies with their mean, and the island scales its next push by its tokens per step over that
+mean. An island with half the batch of another counts half. Islands with the same batch
+weigh exactly 1, so their runs are unchanged, bit for bit; runs whose islands have different
+batch sizes change. The weight is per step, not per window, because a push already grows
+with the steps behind it: weighting it by its window's tokens too would make an island with
+twice the steps (DyLU) count four times as much. An island's first push weighs 1, since the
+mean does not hold its count yet. The island applies the weight itself, so a push it sends
+again after a server restart keeps its weight and is never weighted twice. The engine's
+trainer sets `PF_TOKENS_PER_STEP` from its batch shape. To turn weighting off, set
+`PF_TOKENS_PER_STEP=0` in every island's environment; an older server also gives no weights.
+With HeLoCo, the block correction does not scale with the push: its confidence
+`|D|/(|D| + kappa*|m|)` falls as a push gets smaller, so a push weighted down is shrunk and
+rotated a little less than it would be at weight 1.
+
+**The grace window adapts, per fragment.** `--grace_period=G` on the parameter server applies
+pushes of one fragment that arrive close together as one batch, so each island gets the model
+with all of them. The batch ends as soon as every island still in the run has pushed that
+fragment. Otherwise it waits until the last island due is expected, from that island's own
+gap between its pushes of the fragment, plus `G/10`, and never longer than `G`. It never waits
+for an island that left (no heartbeat, or finished), and one that leaves mid-wait ends the
+batch at once. An island that has not pushed a fragment twice yet gets the whole `G`, as does
+every batch while the server knows no island by name (older engines). With fragments the wait
+runs behind training, so it costs the islands nothing as long as it fits in a fragment's
+window.
+
+**Training goes on with fewer islands, for a set time.** `min_replicas` (the trainer's
+`--fault_tolerance.min_replica_size`) is checked at startup and at every window boundary. By
+default a boundary that finds fewer islands pauses training and waits; after
+`min_replicas_timeout` (600 s) the island stops. With `PF_TRAIN_BELOW_MIN_S=T` in an island's
+environment, the islands that are left train on for `T` seconds instead, then stop with the
+reason. An island that comes back in that time rejoins as usual and the count ends. The
+control plane sets it from the run's spec, and ends the run with that reason when an island
+stops this way, instead of starting the island again. Startup still waits for the whole
+cohort.
+
+Measured on one CPU machine with real processes (three islands with `min_replicas=3`, one at
+half speed, one stopped with `kill -9` mid-run, `T` and the timeout both 20 s): before, the
+two islands left trained at most one more window, then sat 20.0 s at a boundary and stopped.
+Now they sat 0 s, trained 23 and 11 more windows, and stopped 20.2 to 20.4 s after they saw
+the cohort short. With the stopped island started again 8 s later, they never stopped. With
+`G=1` s and whole-model sync, the fixed window held the fast island 1.0 s at each boundary
+of a 2 s window; the adaptive one held it 0.5 s, and after the stop a push waited 0.02 s
+instead of 1.0 s. With two fragments the boundaries held 0.003 s and a batch averaged 2.2
+pushes.
+
 ## Choosing at launch, not in the recipe
 
 The strategy is **not** a property of a recipe. Every recipe in `panoengine/train/` carries the

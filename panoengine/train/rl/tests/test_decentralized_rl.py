@@ -919,9 +919,10 @@ def test_train_on_keeps_the_reward_and_answer_length_of_each_scored_rollout():
         return None, 0.1  # no optimizer step: nothing to refresh
 
     host._apply_training_batch = apply
+    host._window_metrics = []  # as _run_window starts each window
 
     def rollout(reward, *turn_lengths):
-        turns = [SimpleNamespace(completion_token_ids=[0] * n) for n in turn_lengths]
+        turns = [SimpleNamespace(completion_token_ids=[0] * n, metrics=[]) for n in turn_lengths]
         return SimpleNamespace(reward=reward, turns=turns, logs={})
 
     group = SimpleNamespace(rollouts=[rollout(1.0, 3, 2), rollout(None, 9), rollout(0.0, 4)])

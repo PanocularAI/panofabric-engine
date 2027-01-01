@@ -347,7 +347,9 @@ class _SelfPlayLoopHost(_LoopHost):
 
     async def _collect_and_build(self, step):
         def rollout(reward, *metrics):
-            turn = SimpleNamespace(metrics=[m.Metric(k, m.Mean(v)) for k, v in metrics])
+            turn = SimpleNamespace(
+                metrics=[m.Metric(k, m.Mean(v)) for k, v in metrics], completion_token_ids=[]
+            )
             return Rollout(
                 group_id=step,
                 rollout_id=0,

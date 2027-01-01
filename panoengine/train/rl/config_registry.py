@@ -28,6 +28,7 @@ import dataclasses
 import functools
 import hashlib
 import inspect
+import logging
 import os
 
 from renderers import DefaultRendererConfig, Qwen3RendererConfig, Qwen35RendererConfig
@@ -63,7 +64,14 @@ from torchtitan.rl.routing.strategies import (
     LeastLoadedRoutingStrategy,
     RoundRobinRoutingStrategy,
 )
-from torchtitan.rl.trainer.losses import DAPOLoss, GRPOLoss
+from torchtitan.rl.trainer.losses import (
+    CISPOLoss,
+    DAPOLoss,
+    DPPOLoss,
+    GRPOLoss,
+    IcePopLoss,
+    PolicyGradientLoss,
+)
 from torchtitan.rl.trainer.trainer import Trainer
 from torchtitan.rl.trainer.training_batch_builder import TrainingBatchBuilder
 from torchtitan_recipes.rl.model_configs import build_rl_model_configs
@@ -77,6 +85,8 @@ from panoengine.train.rl.replicas import (
     SoloRLReplica,
 )
 from panoengine.train.rl.worker import AsyncInferenceWorker
+
+logger = logging.getLogger(__name__)
 
 
 def _build_qwen3_5(flavor: str, **kwargs):
@@ -351,8 +361,45 @@ def wrap_replica(cls, base: RLTrainer.Config, **kwargs):
 # A preset takes keyword overrides from Python: any base_rl_config argument
 # (seq_len, hf_assets_path, flavor, trainer_parallelism, ...) or any field of
 # the strategy's Config (sync_every, num_outer_steps, group_size, ...). From
-# the command line only the two parallelism parameters are reachable; every
-# other flag sets a field of the returned config.
+# the command line only the two parallelism parameters and ``loss`` are
+# reachable; every other flag sets a field of the returned config.
+
+#: The policy losses a trainer preset's ``loss`` parameter picks by name
+#: (``--loss=icepop``); torchtitan's rl/trainer/losses/README.md compares them.
+#: Left unset, a preset keeps its own: DAPO for the dapo_math presets, GRPO for
+#: the rest.
+_POLICY_LOSSES = {
+    "grpo": GRPOLoss,
+    "dapo": DAPOLoss,
+    "icepop": IcePopLoss,
+    "cispo": CISPOLoss,
+    "dppo": DPPOLoss,
+}
+
+
+def _set_policy_loss(cfg, name: str) -> None:
+    """Swap the trainer's policy loss for the one ``name`` picks, in place. The
+    preset's loss chunking and the settings every policy loss shares carry
+    over; the new loss's own settings start at its defaults, and flags can set
+    them after (``--trainer.loss.ratio_mask_high=4``). Naming the preset's own
+    loss keeps it as the preset tuned it (dapo_math's clip-higher bound)."""
+    if name not in _POLICY_LOSSES:
+        raise ValueError(f"--loss={name}: one of {sorted(_POLICY_LOSSES)}")
+    trainer = getattr(cfg, "trainer", None)
+    if trainer is None:
+        raise ValueError(
+            f"--loss={name}: a worker preset trains nothing; give it to the trainer"
+        )
+    holder, attr = trainer, "loss"
+    if isinstance(trainer.loss, ChunkedLossWrapper.Config):
+        holder, attr = trainer.loss, "loss_fn"
+    current = getattr(holder, attr)
+    wanted = _POLICY_LOSSES[name].Config
+    if type(current) is not wanted:
+        shared = dataclasses.fields(PolicyGradientLoss.Config)
+        setattr(holder, attr, wanted(**{f.name: getattr(current, f.name) for f in shared}))
+    logger.info("--loss=%s: the trainer uses %s", name, _POLICY_LOSSES[name].__name__)
+
 
 #: Strategy segment -> (Config class, role, values that differ from that
 #: Config's own defaults). The classes' docstrings describe each strategy.
@@ -649,16 +696,25 @@ def _register(namespace: dict, strategy, model, flavor, task, build, apply=None)
     size = flavor.lower().replace(".", "_")
     name = "_".join(filter(None, (strategy, task, model, size)))
 
-    def preset(*, trainer_parallelism=None, generator_parallelism=None, **kwargs):
+    def preset(
+        *,
+        trainer_parallelism=None,
+        generator_parallelism=None,
+        loss: str | None = None,
+        **kwargs,
+    ):
         # Named parameters, so the loader can see them and pass the
-        # --trainer.parallelism.* / --generator.parallelism.* flags in here: the
-        # model configs are built for them.
+        # --trainer.parallelism.* / --generator.parallelism.* flags in here (the
+        # model configs are built for them) and --loss (see _POLICY_LOSSES).
         layout = {
             "trainer_parallelism": trainer_parallelism,
             "generator_parallelism": generator_parallelism,
         }
         cfg = build(**{k: v for k, v in layout.items() if v is not None}, **kwargs)
-        return apply(cfg) if apply else cfg
+        cfg = apply(cfg) if apply else cfg
+        if loss is not None:  # after an overlay's apply: the run's choice wins
+            _set_policy_loss(cfg, loss)
+        return cfg
 
     preset.__name__ = preset.__qualname__ = name
     preset.__module__ = namespace["__name__"]

@@ -34,6 +34,7 @@ Every recipe in this repo is a `FaultTolerantTrainer.Config`, so a workload does
 | **pretraining**                          |  ✅  |   ✅   |   ✅   |  ✅   |
 | **LoRA fine-tuning**                     |  ✅  |   ✅   |   ✅   |  ✅   |
 | **SFT (instruction tuning)**             |  —   |   —    |   —    |  —    |
+| **preference tuning (DPO)** <sup>‡</sup> |  ✅  |   —    |   —    |  —    |
 | **RL (GRPO)** <sup>†</sup>               |  ✅  |   ✅   |   ✅   |  ✅   |
 | **serving (spliced pipeline)**           |  ✅  |  n/a   |  n/a   |  n/a  |
 
@@ -42,6 +43,11 @@ the Monarch trainer actors, the four replica strategies and their launch entry p
 `panoengine/decentralized/` holds the parameter server, relay and rollout queue. The RL
 implementation they all build on stays in the torchtitan fork and is imported from there, not
 copied. See [FORK-DELTA.md](FORK-DELTA.md) for exactly where that line falls.
+
+<sup>‡</sup> `panoengine/train/dpo.py`: a JSON Lines file of prompt, chosen and rejected
+answers, rendered through the model's chat template, trained with DPO's sigmoid loss through
+LoRA (`models.lora`, `lora_dpo_qwen3_*`) or every weight (`models.hf_transformers`, `hf_dpo`).
+One island only so far: no strategy across islands has been tried with it.
 
 **On the SFT row:** the em-dashes are honest. What exists is LoRA fine-tuning
 (`models/lora`) and a full-parameter HF backend
@@ -176,8 +182,8 @@ uv run ./run_train.sh ... --fault_tolerance.semi_sync_method=heloco
 | Llama3 | `models.llama3` |
 | Qwen3 (incl. MoE) | `models.qwen3` |
 | GPT-OSS | `models.gpt_oss` |
-| Any HF architecture | `models.hf_transformers` |
-| LoRA (Qwen3, Llama3) | `models.lora` |
+| Any HF architecture, and DPO of every weight (`hf_dpo`) | `models.hf_transformers` |
+| LoRA (Qwen3, Llama3), and DPO through LoRA (Qwen3) | `models.lora` |
 | ResNet / CIFAR-10 | `models.resnet` |
 
 `models.<pkg>` is the canonical path: it is what the control plane stores in a run

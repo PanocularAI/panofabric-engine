@@ -84,6 +84,7 @@ from panoengine.train.rl.replicas import (
     HeLoCoRLReplica,
     SoloRLReplica,
 )
+from panoengine.train.rl.selfplay import selfplay_rollouter
 from panoengine.train.rl.worker import AsyncInferenceWorker
 
 logger = logging.getLogger(__name__)
@@ -351,7 +352,8 @@ def wrap_replica(cls, base: RLTrainer.Config, **kwargs):
 # A preset is named ``<strategy>[_<task>]_<model>_<size>``, e.g.
 # rl_heloco_qwen3_5_9b or rl_heloco_async_inference_worker_dapo_math_qwen3_4b.
 # The tasks: dapo_math (Qwen3, text), geometry3k (Qwen3.5-0.8B with its vision
-# tower: a diagram per problem) and distill_math (Qwen3: GSM8K, scored by a teacher).
+# tower: a diagram per problem), distill_math (Qwen3: GSM8K, scored by a teacher) and
+# selfplay_math (proposer-solver self-play: selfplay.py).
 # The names are the API (specs pin them, controld getattr()s them, derives the
 # generator preset by inserting "_worker" after the strategy segment, and reads
 # the size off the suffix), so they are all defined -- but generated from the
@@ -787,3 +789,15 @@ for _strategy in _STRATEGIES:
         if (_model, _flavor) == ("qwen3_5", "0.8B"):  # the smallest model that sees
             _build_vision = functools.partial(_build, *_args, "geometry3k")
             _register(globals(), *_args, "geometry3k", _build_vision)
+
+
+def _apply_selfplay_math(cfg):
+    """The selfplay_math task on a preset: the model writes arithmetic problems and
+    solves them (selfplay.py), and validates on 64 fixed problems."""
+    cfg.rollouter = selfplay_rollouter(_SEQ_LEN)
+    if hasattr(cfg, "async_loop"):  # a trainer: a worker runs no validation
+        cfg.async_loop.validation.steps = 64
+    return cfg
+
+
+register_task(globals(), "selfplay_math", _apply_selfplay_math, model="qwen3")

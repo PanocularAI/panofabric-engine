@@ -1057,7 +1057,8 @@ def test_worker_seeds_its_pace_with_the_first_rounds_mean(monkeypatch):
 
 def _group(num_tokens=4, reward=0.5):
     turn = SimpleNamespace(
-        prompt_token_ids=[0] * 2, completion_token_ids=[0] * (num_tokens - 1)
+        prompt_token_ids=[0] * 2, completion_token_ids=[0] * (num_tokens - 1),
+        metrics=[],
     )
     rollout = SimpleNamespace(
         turns=[turn], reward=reward, logs={}, status=RolloutStatus.COMPLETED

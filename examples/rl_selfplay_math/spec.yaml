@@ -1,0 +1,32 @@
+# Proposer-solver self-play: Qwen3-0.6B writes arithmetic problems and solves them, on
+# one island with two GPUs (one trainer GPU, one generator GPU), nothing synchronized.
+# See README.md.
+#
+# Submit with:
+#   panofabric run submit spec.yaml
+name: rl-selfplay-math
+workload:
+  kind: rl
+  sync:
+    # One island training by itself (rl_solo_*). For several islands use
+    # `method: heloco`: the same preset name runs as rl_heloco_*.
+    method: none
+model:
+  module: decentralized_rl
+  preset: rl_solo_selfplay_math_qwen3_0_6b
+  # The weights to start from: fetched into the island's assets dir.
+  hf_model: Qwen/Qwen3-0.6B
+training:
+  steps: 100
+metrics:
+  log_freq: 10          # steps per window: the validation and logging cadence
+# What the proposer writes about, and how often the solver answers each problem. Leave
+# these out to keep the preset's (eight topics, eight answers).
+overrides:
+  rollouter.training_dataloader.dataset.topics: "fractions,negative numbers,the order of operations"
+  rollouter.worker.solver_attempts: 8
+fabric:
+  islands:
+    - count: 1
+      resources:
+        accelerators: "A100:2"   # split 1 generator + 1 trainer GPU

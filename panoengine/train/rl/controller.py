@@ -47,6 +47,7 @@ from torchtitan.models.common.multimodal import MultimodalModel
 from torchtitan.rl.actors.monarch import system as _monarch_system
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.controller.controller import Controller
+from torchtitan.rl.observability import metrics as m
 from torchtitan.rl.observability.metrics import Metric, NoReduce
 from torchtitan.rl.rollout.types import RolloutStatus
 
@@ -61,6 +62,10 @@ from panoengine.train.rl.environment import Environment
 from panoengine.train.rl.teacher import Teacher, check_teacher, teacher_metrics
 
 logger = logging.getLogger(__name__)
+
+#: The turn metrics each window's metrics line carries, by the start of their name: the
+#: ones a task adds, such as self-play's per role. A new task adds its prefix here.
+WINDOW_METRICS = ("selfplay/",)
 
 
 #: Where Linux lists RDMA devices (InfiniBand, RoCE, EFA), which UCX uses when it has any.
@@ -463,6 +468,15 @@ class RLControllerMixin:
             (r.reward, sum(len(t.completion_token_ids) for t in r.turns)) for r in scored
         )
         reward_mean = sum(rewards) / len(rewards) if rewards else float("nan")
+        # A task's own metrics, for the window's metrics line.
+        self._window_metrics.extend(
+            metric
+            for g in rollout_groups
+            for r in g.rollouts
+            for turn in r.turns
+            for metric in turn.metrics
+            if metric.key.startswith(WINDOW_METRICS)
+        )
         staleness = self._batch_staleness(
             pre_optim_policy_version, packed.min_policy_versions
         )
@@ -516,6 +530,7 @@ class RLControllerMixin:
         # collection task instead of doing fwd/bwd. High fraction => generation
         # is the bottleneck (add generators); ~0 => trainer-bound.
         self._window_wait_s = 0.0
+        self._window_metrics: list[m.Metric] = []
 
         global_step += 1
         pending = asyncio.create_task(self._collect_and_build(global_step))
@@ -780,6 +795,10 @@ class RLControllerMixin:
                 window_yield = self._window_yield_snapshot()
                 if window_yield:
                     pf.update(window_yield)
+                # getattr: tests drive train() with a stubbed _run_window.
+                pf.update(
+                    m.MetricsProcessor._aggregate_metrics(getattr(self, "_window_metrics", []))
+                )
                 self.metrics_processor.log(
                     step=global_step,
                     metrics=[Metric(key, NoReduce(value)) for key, value in pf.items()],

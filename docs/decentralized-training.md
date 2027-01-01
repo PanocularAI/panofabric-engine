@@ -292,6 +292,29 @@ the result against a sha256 of the weights the trainer published. The trainer an
 the weights in host memory for this. A generator or relay from before patches works on
 full copies only, so such a generator sees a new version once per full copy.
 
+Generators on many sites would each pull every version from the one relay on the hub, so its
+uplink limits them all. A site can run a relay of its own instead. Set
+`ASYNC_INFERENCE_SITE` to the same name on the site's generators, and
+`ASYNC_INFERENCE_SITE_RELAY_HOST` to its own address on one of them: that one runs the site
+relay on a free port and tells the hub relay where it is. The site relay pulls each shard from
+the hub relay once, on the first request, in as many parallel ranges as `PF_HUB_CONNECTIONS`
+gives, and streams it to every generator that asks while it still arrives. Generators ask it
+for whole shards. Patches pass through it like full copies. Manifests still come from the hub
+relay, so the site relay's bytes are checked against the hub's sha256 sums, and the site relay
+checks each shard against them too before it keeps it. A generator whose site relay fails, is
+gone, or serves bytes that do not check out takes the shards from the hub relay, and tries the
+site relay again five minutes later. Set `ASYNC_INFERENCE_RELAY_TOKEN` to the same value on
+the site's generators and on the hub relay: a site relay will not start without it and answers
+only requests that carry it, and the hub relay takes a site relay's address only with it.
+
+A site relay keeps its shards in RAM only while they fit four times over under the machine's
+free memory and every memory limit on its own cgroup; when those limits can't be read it keeps
+them on disk. A site whose generators share a filesystem has no need for one: they split each
+version's shards through a cache there (`PF_ENV_CACHE_DIR`, or a Slurm job's shared home) and
+take every shard over the link once already. So the control plane starts site relays only on
+SSH pools with two or more of a run's generators, whose machines share no filesystem but reach
+each other, and only where the hub runs off that pool.
+
 ## Where the implementations live
 
 These algorithms are **not** in this repo. They subclass upstream internals, so they live in

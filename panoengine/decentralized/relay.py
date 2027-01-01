@@ -24,6 +24,11 @@
 #     training pauses only for the device->host copy. After the first version
 #     it publishes most versions as a lossless patch on the one before
 #     (weight_patch), with a full copy every few versions.
+#   - Site relays: a RelayServer with an ``upstream`` relay pulls each shard
+#     from it once, on the first request, and streams it to every fetcher on
+#     its site while the bytes still arrive (site_relay). Fetchers keep taking
+#     manifests from the hub relay, so the bytes of a site relay are checked
+#     against the hub's checksums, and fall back to the hub when it fails.
 #
 # Needs torch (state-dict tensors) but never the torchtitan training stack or
 # vLLM, so the standalone relay-server process stays CPU-only, like heloco's
@@ -35,6 +40,7 @@ import asyncio
 import contextlib
 import dataclasses
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -77,6 +83,17 @@ _SITE_HEARTBEAT_S = 10.0
 _SITE_CLAIM_STALE_S = 120.0
 # A site cache dir: "v" for a full copy, "p" for a patch, the version, a content tag.
 _SITE_DIR = re.compile(r"[vp](\d+)-[0-9a-f]{12}")
+# Site relays: how often one tells its upstream relay where it is, and how long the
+# upstream names it to fetchers without hearing from it.
+_SITE_REGISTER_S = 30.0
+_SITE_TTL_S = 90.0
+# How long a fetcher leaves its site relay alone after it failed (gone, unreachable,
+# or bytes that do not check out), taking every shard from the hub relay meanwhile.
+_SITE_RELAY_BACKOFF_S = 300.0
+_RELAY_URL = re.compile(r"https?://[^\s/]{1,255}")
+#: Where a site relay and the fetchers of its run read the token it asks for: a site
+#: relay listens on a machine others can reach, the hub relay only behind the run's link.
+RELAY_TOKEN_ENV = "ASYNC_INFERENCE_RELAY_TOKEN"
 
 
 # --------------------------------------------------------------------- #
@@ -387,20 +404,45 @@ _IN_USE_S = 300.0
 
 def _ram_room() -> int:
     """Bytes a RAM-backed spool may take: the least of the tmpfs's free space,
-    the host's available memory, and this cgroup's memory headroom (tmpfs
-    pages count against the cgroup limit). 0 when there is no /dev/shm."""
+    the host's available memory, and the headroom under every memory limit on
+    this process's cgroup (tmpfs pages count against them). 0 when there is no
+    /dev/shm or those limits can't be read, so the spool goes to disk."""
     try:
         room = [shutil.disk_usage(_RAM_SPOOL).free]
         with open("/proc/meminfo") as f:
             room += [int(line.split()[1]) * 1024 for line in f
                      if line.startswith("MemAvailable:")]
-        limit = Path("/sys/fs/cgroup/memory.max")
-        if limit.exists() and (cap := limit.read_text().strip()) != "max":
-            used = Path("/sys/fs/cgroup/memory.current").read_text()
-            room.append(int(cap) - int(used))
+        room += _cgroup_headroom()
     except (OSError, ValueError):
         return 0
     return min(room)
+
+
+def _cgroup_headroom(proc_cgroup: Path = Path("/proc/self/cgroup"),
+                     root: Path = Path("/sys/fs/cgroup")) -> list[int]:
+    """The headroom under each memory limit on this process's cgroup and the ones
+    above it (none without a limit), from cgroup v2 or v1's memory controller. A
+    Slurm job sees the host's tree, where its limit sits deep below the root.
+    Raises ValueError when the process has no memory cgroup to read."""
+    for line in proc_cgroup.read_text().splitlines():
+        _, controllers, path = line.split(":", 2)
+        if controllers == "":
+            base, cap_file, used_file = root, "memory.max", "memory.current"
+        elif "memory" in controllers.split(","):  # listed before v2's line on a hybrid
+            base, cap_file, used_file = (
+                root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes")
+        else:
+            continue
+        own = Path(path.lstrip("/"))
+        if not (base / own).is_dir():
+            # A container without a cgroup namespace of its own: its cgroup is the root.
+            own = Path(".")
+        room = []
+        for d in (base / p for p in (own, *own.parents)):
+            if (d / cap_file).exists() and (cap := (d / cap_file).read_text().strip()) != "max":
+                room.append(int(cap) - int((d / used_file).read_text()))
+        return room
+    raise ValueError("no memory cgroup for this process")
 
 
 def _sweep_dead_spools(base: Path) -> None:
@@ -440,22 +482,39 @@ class RelayServer:
     the versions in RAM and keeps the disk. An explicit ``spool_dir`` holds
     every version.
 
+    With ``upstream`` it is a site relay: it takes no publishes and holds what
+    its fetchers asked for, each shard pulled from ``upstream`` once and streamed
+    to every request for it while it lands (_Pull), checked against the
+    upstream's checksum before it is kept.
+
+    Any relay also tells fetchers where their site's relay is (/site_relay), once
+    that relay registered with the run's ``token``. A site relay asks it of every
+    request; the hub relay only of a site relay registering.
+
     Not thread-safe by locking (aiohttp's default single-threaded event loop
     serializes handler bodies between awaits, which is enough here since
     nothing awaits mid-mutation) but IS safe under normal aiohttp concurrency
     for that reason.
     """
 
-    def __init__(self, retain_last: int = 5, spool_dir: str | None = None):
+    def __init__(
+        self, retain_last: int = 5, spool_dir: str | None = None, *,
+        upstream: str | None = None, token: str = "",
+    ):
         self.retain_last = retain_last
         self.spool_dir = Path(spool_dir) if spool_dir is not None else None
         if self.spool_dir is not None:
             self.spool_dir.mkdir(parents=True, exist_ok=True)
+        self.upstream = upstream.rstrip("/") if upstream else None
+        self.token = token
         self._roots: dict[Path, Path] = {}  # base -> this server's private spool
         self._dirs: dict[int, Path] = {}
         self._landed: dict[int, set[int]] = {}
         self._manifests: dict[int, CheckpointManifest] = {}
         self._touched: dict[int, float] = {}  # version -> last fetcher access
+        self._pulls: dict[tuple[int, int], _Pull] = {}  # (version, shard) landing now
+        self._sites: dict[str, tuple[str, float]] = {}  # site -> (its relay, last heard)
+        self._session: aiohttp.ClientSession | None = None
 
     def _private_root(self, base: Path) -> Path:
         if base not in self._roots:
@@ -514,13 +573,19 @@ class RelayServer:
             keep |= {v for v in self._manifests if v >= full}
         for version in list(self._manifests):
             if version not in keep:
-                del self._manifests[version]
-                self._landed.pop(version, None)
-                self._touched.pop(version, None)
-                # A download already streaming one of these files keeps its
-                # open fd, so unlinking never cuts a transfer short.
-                if (vdir := self._dirs.pop(version, None)) is not None:
-                    shutil.rmtree(vdir, ignore_errors=True)
+                self._drop(version)
+
+    def _drop(self, version: int) -> None:
+        self._manifests.pop(version, None)
+        self._landed.pop(version, None)
+        self._touched.pop(version, None)
+        # A pull still landing for it fails when it ends (_fill); no new request joins it.
+        for key in [k for k in self._pulls if k[0] == version]:
+            del self._pulls[key]
+        # A download already streaming one of these files keeps its
+        # open fd, so unlinking never cuts a transfer short.
+        if (vdir := self._dirs.pop(version, None)) is not None:
+            shutil.rmtree(vdir, ignore_errors=True)
 
     def publish_manifest(self, version: int, manifest: CheckpointManifest) -> None:
         self._manifests[version] = manifest
@@ -577,10 +642,23 @@ class RelayServer:
         # smallest model this swarm supports. Relay workers are already
         # trusted (no TOPLOC-style admission check), so an unbounded body
         # size adds no new trust assumption.
-        app = web.Application(client_max_size=0)
+        app = web.Application(
+            client_max_size=0,
+            middlewares=[_check_token] if self.upstream is not None and self.token else [])
         app[_RELAY_KEY] = self
+        sites = [web.post("/site_relay", _handle_register_site),
+                 web.get("/site_relay", _handle_site_relay)]
+        if self.upstream is not None:
+            app.on_cleanup.append(self._close_session)
+            app.add_routes([
+                *sites,
+                web.get("/manifest/{version}", _handle_mirror_manifest),
+                web.get("/shard/{version}/{idx}", _handle_mirror_shard),
+            ])
+            return app
         app.add_routes(
             [
+                *sites,
                 web.post("/publish/{version}/manifest", _handle_publish_manifest),
                 web.post("/publish/{version}/shard/{idx}", _handle_publish_shard),
                 web.get("/manifest/latest", _handle_manifest_latest),
@@ -589,6 +667,222 @@ class RelayServer:
             ]
         )
         return app
+
+    # ----------------------------------------------------------------- #
+    # Site relay: pull from the upstream relay, stream while it lands.
+    # ----------------------------------------------------------------- #
+
+    def register_site(self, site: str, url: str) -> None:
+        if self._sites.get(site, ("",))[0] != url:
+            logger.info("site relay for %s at %s", site, url)
+        self._sites[site] = (url, time.monotonic())
+
+    def site_relay(self, site: str) -> str | None:
+        """Where ``site``'s relay is, while it keeps saying so (register_site)."""
+        url, heard = self._sites.get(site, ("", -math.inf))
+        return url if time.monotonic() - heard <= _SITE_TTL_S else None
+
+    def _client(self) -> aiohttp.ClientSession:
+        if self._session is None:  # made in the server's loop, on first use
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120),
+                headers={"Authorization": f"Bearer {self.token}"} if self.token else None)
+        return self._session
+
+    async def _close_session(self, _app: web.Application) -> None:
+        if self._session is not None:
+            await self._session.close()
+
+    async def upstream_manifest(self, which: str) -> CheckpointManifest:
+        """``which`` ("latest" or a version) as the upstream relay has it, kept so this
+        relay can pull its shards. A version the upstream now holds with other content
+        (published again under the same number) replaces the one kept. Raises
+        aiohttp.ClientError when the upstream does not answer with one."""
+        async with self._client().get(f"{self.upstream}/manifest/{which}",
+                                      params={"patches": "1"}) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+        try:
+            manifest = CheckpointManifest.from_json(data)
+        except ValueError as exc:
+            raise aiohttp.ClientPayloadError(f"upstream manifest: {exc}") from exc
+        if self._manifests.get(manifest.version) != manifest:
+            self._drop(manifest.version)
+            self.publish_manifest(manifest.version, manifest)
+        # The one kept, which a pull of its shards holds on to (_fill).
+        return self._manifests.get(manifest.version, manifest)
+
+    async def pull(self, version: int, idx: int, checksum: str = "") -> "_Pull | None":
+        """Shard ``idx`` of ``version`` landing from the upstream relay, or None once
+        it has landed (shard_path). ``checksum``: the one the fetcher holds, so a
+        version kept from an earlier publish is asked for again. Raises LookupError
+        when the upstream holds no such shard, aiohttp.ClientError when it fails."""
+        manifest = self._manifests.get(version)
+        spec = _shard_spec(manifest, idx) if manifest is not None else None
+        if spec is None or checksum not in ("", spec[1]):
+            manifest = await self.upstream_manifest(str(version))
+            spec = _shard_spec(manifest, idx)
+        if spec is None or checksum not in ("", spec[1]):
+            raise LookupError(f"the upstream relay has no shard {idx} of version {version} "
+                              "with that checksum")
+        if self.shard_path(version, idx) is not None:
+            return None
+        if (pull := self._pulls.get((version, idx))) is None:
+            # Split as a fetcher splits its download from the hub (RelayClient._fetch_shards),
+            # so a long path to the hub is no slower through the site relay.
+            shards = manifest.num_shards if idx < manifest.num_shards else manifest.patch.num_shards
+            pull = _Pull(self.new_shard_file(version, idx), spec[0],
+                         _byte_ranges(spec[0], -(-hub_connections() // shards)))
+            self._pulls[version, idx] = pull
+            pull.task = asyncio.ensure_future(self._fill(version, idx, manifest, spec[1], pull))
+        return pull
+
+    async def _fill(
+        self, version: int, idx: int, manifest: CheckpointManifest, checksum: str, pull: "_Pull"
+    ) -> None:
+        """Download ``pull`` from the upstream relay, all its ranges at once, and keep
+        it once it checks out."""
+        try:
+            fd = os.open(pull.path, os.O_WRONLY)
+            try:
+                # No cancelling the rest when one range fails: a write of theirs may be
+                # in a thread, which the fd must outlive. They fail soon too, or end.
+                ends = await asyncio.gather(
+                    *(self._pull_range(version, idx, pull, part, fd)
+                      for part in range(len(pull.ranges))),
+                    return_exceptions=True)
+            finally:
+                os.close(fd)
+            if failed := [e for e in ends if e is not None]:
+                raise failed[0]
+            if pull.got != pull.size or await asyncio.to_thread(_sha256_of, pull.path) != checksum:
+                raise ShardIntegrityError(f"{pull.got} bytes that fail its checksum")
+            if self._manifests.get(version) is not manifest:
+                raise KeyError("its version was dropped or published again meanwhile")
+            self.publish_shard_file(version, idx, pull.path)
+            state = "landed"
+        except (aiohttp.ClientError, asyncio.TimeoutError, ShardIntegrityError, KeyError,
+                OSError) as exc:
+            logger.warning("site relay: v%d shard %d from %s: %s",
+                           version, idx, self.upstream, exc)
+            pull.path.unlink(missing_ok=True)
+            state = "failed"
+        # Before anything awaits: a request now finds the shard landed, or pulls it anew.
+        if self._pulls.get((version, idx)) is pull:
+            del self._pulls[version, idx]
+        await pull.end(state)
+
+    async def _pull_range(
+        self, version: int, idx: int, pull: "_Pull", part: int, fd: int
+    ) -> None:
+        start, end = pull.ranges[part]
+        whole = (start, end) == (0, pull.size)
+        headers = None if whole else {"Range": f"bytes={start}-{end - 1}"}
+        async with self._client().get(
+                f"{self.upstream}/shard/{version}/{idx}", headers=headers) as resp:
+            if resp.status != (200 if whole else 206):
+                raise aiohttp.ClientResponseError(
+                    resp.request_info, resp.history, status=resp.status, message=resp.reason)
+            pos = start
+            async for chunk in resp.content.iter_chunked(_UPLOAD_CHUNK):
+                if pos + len(chunk) > end:
+                    raise ShardIntegrityError("more bytes than its manifest says")
+                # A thread, as uploads do: a slow disk must not stall the loop.
+                await asyncio.to_thread(os.pwrite, fd, chunk, pos)
+                pos += len(chunk)
+                await pull.grew(part, len(chunk))
+
+    async def keep_registered(self, site: str, url: str) -> None:
+        """Tell the upstream relay, again and again, that this relay serves ``site``
+        at ``url``. Runs until cancelled."""
+        while True:
+            try:
+                async with self._client().post(f"{self.upstream}/site_relay",
+                                               json={"site": site, "url": url}) as resp:
+                    resp.raise_for_status()
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                logger.warning("site relay: %s did not take its address: %s", self.upstream, exc)
+            await asyncio.sleep(_SITE_REGISTER_S)
+
+
+def _shard_spec(manifest: CheckpointManifest, idx: int) -> tuple[int, str] | None:
+    """Relay shard ``idx``'s size and checksum, the patch's that follow a full copy's
+    included; None when the version has no such shard."""
+    parts = [manifest, *([manifest.patch] if manifest.patch else [])]
+    sizes = [n for part in parts for n in part.shard_sizes]
+    checksums = [c for part in parts for c in part.shard_checksums]
+    return (sizes[idx], checksums[idx]) if 0 <= idx < len(sizes) else None
+
+
+def _sha256_of(path: Path) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+class _Pull:
+    """A shard a site relay is downloading from its upstream, in ``ranges`` at once.
+    Every request for it streams from the file as it grows from the start, so a
+    fetcher has the bytes moments after the relay does, not after the whole shard."""
+
+    def __init__(self, path: Path, size: int, ranges: list[tuple[int, int]]):
+        self.path = path
+        self.size = size
+        self.ranges = ranges
+        self._landed = [0] * len(ranges)  # bytes written of each range
+        self.got = 0  # bytes written from the start with no gap
+        self.state = "pulling"  # then "landed" or "failed"
+        self.task: asyncio.Future | None = None
+        self._moved = asyncio.Condition()
+
+    async def grew(self, part: int, nbytes: int) -> None:
+        async with self._moved:
+            self._landed[part] += nbytes
+            self.got = next((a + n for (a, b), n in zip(self.ranges, self._landed)
+                             if a + n < b), self.size)
+            self._moved.notify_all()
+
+    async def end(self, state: str) -> None:
+        async with self._moved:
+            self.state = state
+            self._moved.notify_all()
+
+    async def stream(self, request: web.Request) -> web.StreamResponse:
+        """The response to ``request``: the whole shard, or the byte range it asks for.
+        Cut short when the download fails, so the fetcher tries elsewhere."""
+        try:
+            wanted = request.http_range
+        except ValueError:
+            wanted = slice(-1, None)
+        start = wanted.start or 0
+        stop = self.size if wanted.stop is None else wanted.stop
+        if not 0 <= start <= stop <= self.size:
+            return web.Response(status=416, text=f"the shard has {self.size} bytes")
+        # Opened before anything awaits: the file is renamed when it lands, and an
+        # open file follows it.
+        with open(self.path, "rb") as f:
+            ranged = "Range" in request.headers
+            resp = web.StreamResponse(status=206 if ranged else 200)
+            resp.content_length = stop - start
+            if ranged:
+                resp.headers["Content-Range"] = f"bytes {start}-{stop - 1}/{self.size}"
+            await resp.prepare(request)
+            pos = start
+            while pos < stop:
+                async with self._moved:
+                    await self._moved.wait_for(
+                        lambda: self.got > pos or self.state != "pulling")
+                if self.state == "failed":
+                    # Cut short: the fetcher gets too few bytes and tries elsewhere.
+                    if request.transport is not None:
+                        request.transport.close()
+                    return resp
+                f.seek(pos)
+                data = await asyncio.to_thread(
+                    f.read, min(self.got, stop, pos + _UPLOAD_CHUNK) - pos)
+                await resp.write(data)
+                pos += len(data)
+            await resp.write_eof()
+        return resp
 
 
 async def _handle_publish_manifest(request: web.Request) -> web.Response:
@@ -683,13 +977,82 @@ async def _handle_get_shard(request: web.Request) -> web.Response:
     return web.FileResponse(path)
 
 
+def _carries(request: web.Request, token: str) -> bool:
+    """Whether ``request`` carries ``token`` as its bearer; never an empty one."""
+    given = request.headers.get("Authorization", "").encode()
+    return bool(token) and hmac.compare_digest(given, f"Bearer {token}".encode())
+
+
+@web.middleware
+async def _check_token(request: web.Request, handler) -> web.StreamResponse:
+    if not _carries(request, request.app[_RELAY_KEY].token):
+        return web.Response(status=401, text="this relay takes requests from its run only")
+    return await handler(request)
+
+
+async def _handle_register_site(request: web.Request) -> web.Response:
+    """A site relay says where it is (RelayServer.keep_registered), with its run's
+    token: fetchers are sent where it says."""
+    relay: RelayServer = request.app[_RELAY_KEY]
+    if not _carries(request, relay.token):
+        return web.Response(status=401, text="a site relay registers with its run's token")
+    try:
+        body = await request.json()
+        site, url = str(body["site"]), str(body["url"])
+    except (ValueError, KeyError, TypeError) as exc:
+        return web.Response(status=400, text=f"expected a site and a url: {exc!r}")
+    if not site or len(site) > 255 or not _RELAY_URL.fullmatch(url):
+        return web.Response(status=400, text="expected a site and an http(s)://host:port url")
+    relay.register_site(site, url)
+    return web.Response(status=204)
+
+
+async def _handle_site_relay(request: web.Request) -> web.Response:
+    relay: RelayServer = request.app[_RELAY_KEY]
+    url = relay.site_relay(request.query.get("site", ""))
+    if url is None:
+        return web.Response(status=404, text="no relay for that site")
+    return web.json_response({"url": url})
+
+
+async def _handle_mirror_manifest(request: web.Request) -> web.Response:
+    relay: RelayServer = request.app[_RELAY_KEY]
+    try:
+        manifest = await relay.upstream_manifest(request.match_info["version"])
+    except aiohttp.ClientResponseError as exc:
+        return web.Response(status=exc.status, text=exc.message)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        return web.Response(status=502, text=f"the upstream relay failed: {exc!r}")
+    relay.touch(manifest.version)
+    return web.json_response(manifest.to_json())
+
+
+async def _handle_mirror_shard(request: web.Request) -> web.StreamResponse:
+    relay: RelayServer = request.app[_RELAY_KEY]
+    version = int(request.match_info["version"])
+    idx = int(request.match_info["idx"])
+    try:
+        pull = await relay.pull(version, idx, request.query.get("sha256", ""))
+    except LookupError as exc:
+        return web.Response(status=404, text=str(exc))
+    except aiohttp.ClientResponseError as exc:
+        return web.Response(status=exc.status, text=exc.message)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        return web.Response(status=502, text=f"the upstream relay failed: {exc!r}")
+    relay.touch(version)
+    if pull is None:
+        return web.FileResponse(relay.shard_path(version, idx))
+    return await pull.stream(request)
+
+
 async def run_relay_server(
     host: str = "0.0.0.0", port: int = 8765, retain_last: int = 5,
-    spool_dir: str | None = None,
+    spool_dir: str | None = None, token: str = "",
 ):
     """Start a relay server; returns the ``web.AppRunner`` (caller keeps it
-    alive and calls ``.cleanup()`` to stop)."""
-    relay = RelayServer(retain_last=retain_last, spool_dir=spool_dir)
+    alive and calls ``.cleanup()`` to stop). ``token``: the one its run's site
+    relays register with; none takes no site relays."""
+    relay = RelayServer(retain_last=retain_last, spool_dir=spool_dir, token=token)
     runner = web.AppRunner(relay.app())
     await runner.setup()
     await web.TCPSite(runner, host, port).start()
@@ -699,6 +1062,32 @@ async def run_relay_server(
         relay.spool_dir or "auto: /dev/shm when it fits, else disk",
     )
     return runner
+
+
+@contextlib.asynccontextmanager
+async def site_relay(upstream: str, site: str, host: str, token: str):
+    """Run a relay for ``site`` that pulls from ``upstream`` while the context lasts,
+    listening on every interface on a free port and registered with ``upstream``,
+    which tells the site's fetchers to reach it at ``host``. Yields its URL. Raises
+    ValueError without the run's ``token``, which it asks of every request."""
+    if not token:
+        raise ValueError("a site relay listens where anyone on its network can reach it: "
+                         "it needs its run's token")
+    relay = RelayServer(upstream=upstream, token=token)
+    runner = web.AppRunner(relay.app())
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "0.0.0.0", 0).start()
+        url = f"http://{f'[{host}]' if ':' in host else host}:{runner.addresses[0][1]}"
+        registering = asyncio.ensure_future(relay.keep_registered(site, url))
+        logger.info("site relay for %s at %s, pulling from %s", site, url, upstream)
+        try:
+            yield url
+        finally:
+            registering.cancel()
+            await asyncio.gather(registering, return_exceptions=True)
+    finally:
+        await runner.cleanup()
 
 
 # --------------------------------------------------------------------- #
@@ -724,8 +1113,16 @@ class RelayClient:
         stall_timeout_s: float = 120.0,
         site_cache_dir: str | None = None,
         connections: int | None = None,
+        site: str = "",
+        token: str = "",
     ):
-        """``site_cache_dir``: a directory shared with the other fetchers on this
+        """``site``: where this fetcher runs, as its launcher names it. When a relay
+        for it registered with a relay this client fetches from (site_relay), the
+        shards come from that site relay, and from the relay itself once the site
+        relay fails; manifests always come from the relay. ``token``: the bearer
+        token the site relay asks for.
+
+        ``site_cache_dir``: a directory shared with the other fetchers on this
         site (a cluster's shared filesystem). Fetchers then split each version's
         shards between them -- every shard crosses the link to the relay ONCE per
         site -- and read the rest from there (_fetch_shards_via_site). Four
@@ -745,6 +1142,9 @@ class RelayClient:
         self._held: tuple[int, dict[str, torch.Tensor]] | None = None
         self._connections = hub_connections() if connections is None else connections
         self._site_cache = Path(site_cache_dir) if site_cache_dir else None
+        self._site = site
+        self._headers = {"Authorization": f"Bearer {token}"} if token else None
+        self._site_relay_after = 0.0  # monotonic time to try the site relay again
         self._rng = rng or random.Random()
         # A checkpoint transfer is multi-GB, so `total` is the wrong bound: it
         # caps the whole manifest+shards exchange regardless of progress. At
@@ -782,17 +1182,18 @@ class RelayClient:
         return self._weighted_choice(self.relay_urls)
 
     def _record_success(self, url: str, num_bytes: int, elapsed_s: float) -> None:
+        # .get: a site relay is not one of relay_urls.
         self._success_rate[url] = (
-            _EMA_ALPHA + (1 - _EMA_ALPHA) * self._success_rate[url]
+            _EMA_ALPHA + (1 - _EMA_ALPHA) * self._success_rate.get(url, 1.0)
         )
         if elapsed_s > 0:
             observed_bw = num_bytes / elapsed_s
             self._bandwidth[url] = (
-                _EMA_ALPHA * observed_bw + (1 - _EMA_ALPHA) * self._bandwidth[url]
+                _EMA_ALPHA * observed_bw + (1 - _EMA_ALPHA) * self._bandwidth.get(url, 1.0)
             )
 
     def _record_failure(self, url: str) -> None:
-        self._success_rate[url] = (1 - _EMA_ALPHA) * self._success_rate[url]
+        self._success_rate[url] = (1 - _EMA_ALPHA) * self._success_rate.get(url, 1.0)
 
     async def publish(
         self,
@@ -873,9 +1274,13 @@ class RelayClient:
         """Every shard of ``manifest``, ``connections`` requests at a time: whole
         shards, or byte ranges of each when there are fewer shards than
         connections. The manifest's checksums vouch for the reassembled bytes.
-        Bytes land straight in their shard; the first failure cancels the rest."""
+        Bytes land straight in their shard; the first failure cancels the rest.
+        A site relay gets whole shards only: it streams a shard from its start as
+        it lands, so a range further in would wait with no bytes until then. It
+        splits its own download from the hub instead (RelayServer.pull)."""
         shards = [bytearray(n) for n in manifest.shard_sizes]
-        per_shard = -(-self._connections // max(1, manifest.num_shards))
+        per_shard = (-(-self._connections // max(1, manifest.num_shards))
+                     if url in self.relay_urls else 1)
         gate = asyncio.Semaphore(self._connections)
 
         async def fetch(idx: int, start: int, end: int) -> None:
@@ -883,7 +1288,7 @@ class RelayClient:
             headers = None if whole else {"Range": f"bytes={start}-{end - 1}"}
             async with gate, session.get(
                 f"{url}/shard/{manifest.version}/{manifest.first_shard + idx}",
-                headers=headers,
+                headers=headers, params={"sha256": manifest.shard_checksums[idx]},
             ) as resp:
                 if resp.status != (200 if whole else 206):
                     raise aiohttp.ClientResponseError(
@@ -996,7 +1401,8 @@ class RelayClient:
             # Opened right after the claim, while its dir is sure to be there.
             with open(tmp, "wb") as f:
                 async with session.get(
-                        f"{url}/shard/{manifest.version}/{manifest.first_shard + idx}") as resp:
+                        f"{url}/shard/{manifest.version}/{manifest.first_shard + idx}",
+                        params={"sha256": manifest.shard_checksums[idx]}) as resp:
                     if resp.status != 200:
                         return None
                     async for chunk in resp.content.iter_chunked(_UPLOAD_CHUNK):
@@ -1081,12 +1487,14 @@ class RelayClient:
             shutil.rmtree(old, ignore_errors=True)
 
     async def _fetch_shards_via_site(
-        self, session: aiohttp.ClientSession, url: str, manifest: CheckpointManifest
+        self, session: aiohttp.ClientSession, url: str, manifest: CheckpointManifest,
+        source: str,
     ) -> list[bytes] | None:
         """Every fetcher on the site walks the shards: it reads the ones already in
         the cache, downloads the ones it can claim, and waits for the ones another
         fetcher holds. Fetchers that start together each claim a different shard,
-        so the relay link carries each shard once instead of once per fetcher."""
+        so the relay link carries each shard once instead of once per fetcher.
+        ``url``'s cache holds them; they download from ``source``."""
         vdir = self._site_version_dir(url, manifest)
         vdir.mkdir(parents=True, exist_ok=True)
         shards: dict[int, bytes] = {}
@@ -1105,9 +1513,9 @@ class RelayClient:
                         claim.unlink(missing_ok=True)
                         continue
                     data = await self._download_to_site(
-                        session, url, manifest, idx, final, claim)
+                        session, source, manifest, idx, final, claim)
                     if data is None:
-                        self._record_failure(url)
+                        self._record_failure(source)
                         return None
                     downloaded.append(idx)
                     downloaded_bytes += len(data)
@@ -1120,12 +1528,12 @@ class RelayClient:
                 await asyncio.sleep(_SITE_POLL_S)
         dt = time.monotonic() - t0
         if downloaded_bytes:
-            self._record_success(url, downloaded_bytes, dt)
+            self._record_success(source, downloaded_bytes, dt)
         total = sum(len(d) for d in shards.values())
         logger.info(
             "fetched %s via site cache: downloaded shards %s from %s "
             "(%.2f GB), read %d from the cache; %.2f GB in %.1fs",
-            _label(manifest), downloaded, url, downloaded_bytes / 1e9,
+            _label(manifest), downloaded, source, downloaded_bytes / 1e9,
             manifest.num_shards - len(downloaded), total / 1e9, dt,
         )
         # Not after a patch: the newest full copy and every dir after it stay anyway.
@@ -1161,7 +1569,7 @@ class RelayClient:
         fetch: a caller copies what it keeps past that. One fetch at a time."""
         remaining = list(self.relay_urls)
         async with aiohttp.ClientSession(
-            timeout=self._transfer_timeout
+            timeout=self._transfer_timeout, headers=self._headers
         ) as session:
             while remaining:
                 url = self._weighted_choice(remaining)
@@ -1201,26 +1609,74 @@ class RelayClient:
         chain = await self._chain(session, url, target)
         if chain is None:
             return None
-        fetch = (self._fetch_shards_via_site if self._site_cache is not None
-                 else self._fetch_shards)
         state_dict = None if chain[0].base is None else self._held[1]
         if state_dict is None:
             self._held = None  # never two full copies in memory at once
         for manifest in chain:
-            shard_bytes = await fetch(session, url, manifest)
+            shard_bytes, source = await self._shards(session, url, manifest)
             if shard_bytes is None:
                 return None
-            if manifest.base is None:
-                state_dict = reassemble_state_dict(shard_bytes, manifest, consume=True)
-            else:
-                self._held = None  # held again once the patched weights check out
-                t0 = time.monotonic()
-                await asyncio.to_thread(patch_state_dict, state_dict, shard_bytes, manifest)
-                logger.info("applied and checked %s in %.1fs",
-                            _label(manifest), time.monotonic() - t0)
+            try:
+                if manifest.base is None:
+                    # A thread: a site relay may share this loop, and every stream it
+                    # serves would stop while a whole version is checked and decoded.
+                    state_dict = await asyncio.to_thread(
+                        reassemble_state_dict, shard_bytes, manifest, consume=True)
+                else:
+                    self._held = None  # held again once the patched weights check out
+                    t0 = time.monotonic()
+                    await asyncio.to_thread(
+                        patch_state_dict, state_dict, shard_bytes, manifest)
+                    logger.info("applied and checked %s in %.1fs",
+                                _label(manifest), time.monotonic() - t0)
+            except ShardIntegrityError:
+                if source == url:
+                    raise
+                # The site relay's bytes, not the relay's: the next fetch skips it.
+                self._site_relay_failed(source)
+                return None
             # No digest: its publisher sends no patches, so holding it only costs memory.
             self._held = (manifest.version, state_dict) if manifest.digest else None
         return state_dict
+
+    async def _shards(
+        self, session: aiohttp.ClientSession, url: str, manifest: CheckpointManifest
+    ) -> tuple[list[bytes] | None, str]:
+        """``manifest``'s shards, and the relay they came from: this client's site
+        relay when it has one, else (or when that one fails) ``url``."""
+        site = await self._site_relay(session, url)
+        if site is not None:
+            shards = await self._shards_from(session, url, manifest, site)
+            if shards is not None:
+                return shards, site
+            self._site_relay_failed(site)
+        return await self._shards_from(session, url, manifest, url), url
+
+    async def _shards_from(
+        self, session: aiohttp.ClientSession, url: str, manifest: CheckpointManifest,
+        source: str,
+    ) -> list[bytes] | None:
+        if self._site_cache is not None:
+            return await self._fetch_shards_via_site(session, url, manifest, source)
+        return await self._fetch_shards(session, source, manifest)
+
+    async def _site_relay(self, session: aiohttp.ClientSession, url: str) -> str | None:
+        """The relay ``url`` names for this client's site; None without one, or for a
+        while after it failed."""
+        if not self._site or time.monotonic() < self._site_relay_after:
+            return None
+        try:
+            async with session.get(f"{url}/site_relay", params={"site": self._site}) as resp:
+                if resp.status != 200:  # none, or a relay from before site relays
+                    return None
+                return str((await resp.json())["url"])
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError):
+            return None
+
+    def _site_relay_failed(self, site: str) -> None:
+        logger.warning("site relay %s failed; fetching from the hub relay for %.0fs",
+                       site, _SITE_RELAY_BACKOFF_S)
+        self._site_relay_after = time.monotonic() + _SITE_RELAY_BACKOFF_S
 
     async def _chain(
         self, session: aiohttp.ClientSession, url: str, target: CheckpointManifest
@@ -1403,7 +1859,8 @@ class BackgroundPublisher:
 async def _serve(host: str, port: int, retain_last: int,
                  spool_dir: str | None) -> None:
     runner = await run_relay_server(host=host, port=port, retain_last=retain_last,
-                                    spool_dir=spool_dir)
+                                    spool_dir=spool_dir,
+                                    token=os.environ.get(RELAY_TOKEN_ENV, ""))
     print(f"ASYNC_INFERENCE_RELAY_ADDR=http://{host}:{port}", flush=True)
     # A job cancel SIGTERMs us; die through the normal exit so the spool's
     # finalizers run (default SIGTERM skips them and leaked a 34 GB spool).

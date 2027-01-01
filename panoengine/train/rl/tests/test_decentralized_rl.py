@@ -20,10 +20,13 @@ from types import SimpleNamespace
 
 import pytest
 from torchtitan.config.parallelism import ParallelismConfig
+from torchtitan.observability.metrics import BaseLogger
 from torchtitan.rl.actors.monarch import system as _monarch_system
 from torchtitan.rl.actors.monarch.system import MonarchActorSystem
 from torchtitan.rl.generator.parallelism import InferenceParallelismConfig
+from torchtitan.rl.observability.metrics import MetricsProcessor
 
+from panoengine.train.metrics import StdoutJsonLogger
 from panoengine.train.rl.actors import (
     FINAL_UPLOAD_WAIT_S,
     DiLoCoManagerTrainer,
@@ -471,6 +474,20 @@ def test_run_window_pipelined_overlap_and_divergence_cancel():
     assert ("collect_end", 2) not in host.events
 
 
+class _TrackerStub(BaseLogger):
+    """Stands in for an experiment tracker's logger: keeps each (step, metrics)."""
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class Config(BaseLogger.Config):
+        sent: list = dataclasses.field(default_factory=list)
+
+    def __init__(self, config, **_):
+        self.sent = config.sent
+
+    def log(self, metrics, step):
+        self.sent.append((step, metrics))
+
+
 class _LoopHost(RLControllerMixin):
     def __init__(
         self,
@@ -497,6 +514,11 @@ class _LoopHost(RLControllerMixin):
         self.sync_attempts = 0
         self.windows_run = 0
         self.trainer = SimpleNamespace(all_ranks=_ExportingTrainer(self.calls))
+        # As the engine's loader leaves a run that turned a tracker on.
+        self.tracker = _TrackerStub.Config()
+        self.metrics_processor = MetricsProcessor.Config(
+            loggers=[StdoutJsonLogger.Config(), self.tracker]
+        ).build(log_dir="unused")
 
     async def _run_window(self, sync_every, start_step):
         self.calls.append(("window", sync_every, start_step))
@@ -839,6 +861,19 @@ def test_train_emits_one_pfmetrics_line_per_window(caplog):
     assert "groups_consumed" not in first
     second = json.loads(lines[1].removeprefix("PFMETRICS "))
     assert second["step"] == 4
+
+
+def test_train_sends_each_window_to_the_run_s_trackers():
+    """train() replaces upstream's trainer loop, the metrics processor's only
+    caller, so it hands each window over itself: a tracker the run turned on
+    gets the window's loss and reward, keyed by global step."""
+    host = _LoopHost(num_outer_steps=2, sync_every=2)
+    asyncio.run(host.train())
+    assert [step for step, _ in host.tracker.sent] == [2, 4]
+    first = host.tracker.sent[0][1]
+    assert first["loss"] == pytest.approx(0.1234)
+    assert first["reward_mean"] == pytest.approx(0.6)
+    assert first["val_reward"] == pytest.approx(0.25)
 
 
 def test_train_counts_the_rollouts_without_a_reward_of_each_window(caplog):

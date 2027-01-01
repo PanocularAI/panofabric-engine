@@ -62,7 +62,7 @@ from panoengine.decentralized.relay import (
     RelayClient,
     shard_state_dict,
 )
-from panoengine.bucket import MANIFEST, Rclone, Report, SaveSettings, report_save
+from panoengine.bucket import DRAIN_S, MANIFEST, Rclone, Report, SaveSettings, report_save
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -731,8 +731,9 @@ def fetch_ps_from_env(path: str, env: Mapping[str, str] = os.environ) -> int | N
     return revision
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+def build_parser() -> argparse.ArgumentParser:
+    """The server's command line, also read by the export of its saves
+    (``python -m panoengine.train.export --from_ps``), which rebuilds its model from it."""
     parser = argparse.ArgumentParser(
         description="HeLoCo RL parameter server (with --relay_addr: the "
         "heloco_async_inference hub, publishing checkpoints to the relay)"
@@ -837,14 +838,24 @@ def main() -> None:
     parser.add_argument("--module", type=str, default="decentralized_rl")
     parser.add_argument("--config", type=str, required=True)
     parser.add_argument("--hf_assets_path", type=str, default=None)
-    args = parser.parse_args()
+    return parser
 
+
+def replica_config(args: argparse.Namespace):
+    """The config of the replicas the server (``args``: its parsed command line) serves,
+    which its global model is built from."""
     from panoengine.train.cli import EngineConfigLoader
 
     cfg_args = ["--module", args.module, "--config", args.config]
     if args.hf_assets_path:
         cfg_args.append(f"--hf_assets_path={args.hf_assets_path}")
-    replica_cfg = EngineConfigLoader().load(cfg_args)
+    return EngineConfigLoader().load(cfg_args)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO)
+    args = build_parser().parse_args()
+    replica_cfg = replica_config(args)
     model = build_global_model(
         global_model_config(replica_cfg), replica_cfg.hf_assets_path
     )
@@ -907,17 +918,19 @@ def main() -> None:
                 time.sleep(3600)
         except KeyboardInterrupt:
             logger.info("server shutting down")
-    if saves is not None:
+    if args.checkpoint_path:
         _drain(server, saves)
 
 
-def _drain(server, settings: SaveSettings) -> None:
-    """At shutdown, within ``drain_s`` in all: wait for the save being uploaded, then
-    save and upload the revisions since it (the run's last state: trainers keep no
-    full save under HeLoCo), then stop an upload still running, so no rclone outlives
-    the server."""
-    until = time.monotonic() + settings.drain_s
-    server.wait_for_checkpoint(settings.drain_s)
+def _drain(server, settings: SaveSettings | None) -> None:
+    """At shutdown, within ``drain_s`` in all (``settings``: the bucket's, if any):
+    wait for the save being written or uploaded, then save (and upload) the revisions
+    since it, the run's last state (trainers keep no full save under HeLoCo; an export
+    of the run's model is made from this save), then stop an upload still running, so
+    no rclone outlives the server."""
+    drain_s = settings.drain_s if settings is not None else DRAIN_S
+    until = time.monotonic() + drain_s
+    server.wait_for_checkpoint(drain_s)
     server.checkpoint_final()
     server.wait_for_checkpoint(max(0.0, until - time.monotonic()))
     if isinstance(server.on_checkpoint, PsUpload):

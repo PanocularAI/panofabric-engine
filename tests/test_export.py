@@ -798,3 +798,88 @@ def test_cli_export_lands_in_place_whole(tmp_path, tiny_run):
     }
     assert (out / "config.json").exists() and not (out / "sharded").exists()
     assert _on_disk(tmp_path) == ["step-6"]
+
+
+# ------------------------------------------------- from a parameter server's save
+
+
+@pytest.fixture
+def ps_run(tmp_path, monkeypatch):
+    """A HeLoCo run's parameter server (a tiny model) that merged one push and saved,
+    as the real server does; returns its arguments and its save."""
+    pytest.importorskip("torchft")  # the server is built on it; the CPU job has none
+    from panoengine.decentralized import parameter_server as ps
+    from panoengine.decentralized.tests.async_diloco_test import push_pull
+
+    (tmp_path / "tiny_export_registry.py").write_text(_TINY_REGISTRY)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    server_args = [
+        "--module", "tiny_export_registry", "--config", "tiny",
+        f"--hf_assets_path={_base_repo(tmp_path)}",
+        "--port=0", "--checkpoint_path=checkpoint/r1/ps/server.pt", "--checkpoint_every=1",
+    ]  # fmt: skip
+    args = ps.build_parser().parse_args(server_args)
+    cfg = ps.replica_config(args)
+    model = ps.build_global_model(ps.global_model_config(cfg), cfg.hf_assets_path)
+    server = ps.build_server(
+        model, checkpoint_path=args.checkpoint_path, checkpoint_every=args.checkpoint_every
+    )
+    try:
+        push_pull(server.address(), model, grad_value=0.01)
+        server.wait_for_checkpoint()
+    finally:
+        server.shutdown()
+    return server_args, torch.load(args.checkpoint_path, weights_only=True)
+
+
+def test_cli_exports_a_parameter_server_s_save_weight_for_weight(tmp_path, ps_run):
+    from panoengine.decentralized import parameter_server as ps
+
+    server_args, saved = ps_run
+    assert saved["revision"] == 1
+    lines = Lines()
+    assert ex.main(["--out_root", "exports", "--from_ps", "--", *server_args], report=lines) == 0
+    out = (tmp_path / "exports" / "step-1").resolve()
+    assert lines.statuses == [(1, "exporting"), (1, "ready")]
+    assert lines.rows[-1]["path"] == str(out)
+    assert (out / "config.json").exists()
+    exported = {}
+    for f in out.glob("*.safetensors"):
+        with safe_open(f, "pt") as st:
+            exported |= {k: st.get_tensor(k) for k in st.keys()}
+    cfg = ps.replica_config(ps.build_parser().parse_args(server_args))
+    model_config = ps.global_model_config(cfg)
+    with torch.device("meta"):
+        model = model_config.build()
+    adapter = type(model).state_dict_adapter_cls(model_config, cfg.hf_assets_path)
+    reloaded = adapter.from_hf(exported)
+    assert reloaded.keys() == saved["model"].keys()
+    for name, weight in saved["model"].items():
+        assert torch.equal(reloaded[name], weight.to(torch.bfloat16)), name
+
+
+def test_cli_refuses_a_parameter_server_save_of_another_model(tmp_path, ps_run):
+    server_args, saved = ps_run
+    saved["model"].pop("tok_embeddings.weight")
+    torch.save(saved, "checkpoint/r1/ps/server.pt")
+    lines = Lines()
+    assert ex.main(["--out_root", "exports", "--from_ps", "--", *server_args], report=lines) == 1
+    assert lines.statuses == [(1, "exporting"), (1, "failed")]
+    assert "tok_embeddings.weight" in lines.rows[-1]["error"]
+    assert _on_disk(tmp_path) == []
+
+
+def test_cli_from_a_server_without_a_save_fails_on_stderr(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("torchft")  # the export reads the server's command line from its module
+    monkeypatch.chdir(tmp_path)
+    lines = Lines()
+    server_args = ["--config", "tiny", "--checkpoint_path=checkpoint/r1/ps/server.pt"]
+    assert ex.main(["--out_root", "x", "--from_ps", "--", *server_args], report=lines) == 1
+    assert lines.rows == []
+    assert "no save at checkpoint/r1/ps/server.pt" in capsys.readouterr().err
+
+
+def test_cli_from_a_server_takes_no_step():
+    with pytest.raises(SystemExit):
+        ex.main(["--out_root", "x", "--from_ps", "--step", "3", "--", "--config", "c"])

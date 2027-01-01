@@ -55,6 +55,10 @@ jobs:
           uv pip install --no-deps \
             "torchstore @ https://github.com/meta-pytorch/torchstore/archive/$(pin RL_TORCHSTORE_SHA).tar.gz"
           make install-rclone
+      # The box that an agent run's commands go into needs unprivileged user namespaces,
+      # which Ubuntu 23.10 and newer restrict; without them its tests are skipped.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # test_stage_chat.py is a serving test, but needs vLLM.
       - name: Test
         run: |

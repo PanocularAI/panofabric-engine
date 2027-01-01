@@ -1,0 +1,28 @@
+# The student: Qwen3-0.6B learns GSM8K from the teacher endpoint on its own answers
+# (on-policy distillation), on one island that trains and generates.
+#
+#   panofabric run submit spec.yaml
+name: distill-qwen3-0-6b
+workload:
+  kind: rl
+  sync:
+    method: none                  # one island; `heloco` runs the same preset on several
+  teacher:
+    endpoint: qwen3-1-7b-teacher  # a live endpoint of this workspace, by name
+    reward_weight: 0.0            # distillation alone; the reward is still logged
+model:
+  module: decentralized_rl
+  preset: rl_solo_distill_math_qwen3_0_6b
+  hf_model: Qwen/Qwen3-0.6B
+  requirements: torchtitan.rl.examples.dapo_math   # Math-Verify, which scores answers
+training:
+  steps: 100
+metrics:
+  log_freq: 4          # steps per window: the validation and logging cadence
+fabric:
+  islands:
+    # No `role: generator` islands: this island generates for itself, one GPU for the
+    # trainer and one for vLLM.
+    - count: 1
+      resources:
+        accelerators: "L40S:2"

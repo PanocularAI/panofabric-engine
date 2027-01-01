@@ -24,6 +24,8 @@ import pytest
 import torch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from torchtitan.rl.observability.metrics import MetricsProcessor
+from torchtitan.rl.rollout.types import RolloutStatus
 
 import panoengine.decentralized.relay as relay_mod
 import panoengine.train.rl.worker as worker_mod
@@ -45,6 +47,7 @@ from panoengine.decentralized.rollout_queue import (
     RolloutQueueServer,
 )
 from panoengine.decentralized.wire_format import WireFormatError
+from panoengine.train.metrics import StdoutJsonLogger
 from panoengine.train.rl.replicas import AsyncInferenceReplica
 from panoengine.train.rl.rollout_format import encode
 from panoengine.train.rl.worker import AsyncInferenceWorker
@@ -188,6 +191,68 @@ def test_relay_server_publish_and_fetch_round_trip(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_relay_fetch_splits_shards_over_its_connections(monkeypatch):
+    ranges = []
+    serve = relay_mod._handle_get_shard
+
+    async def recording(request):
+        ranges.append(request.headers.get("Range"))
+        return await serve(request)
+
+    monkeypatch.setattr(relay_mod, "_handle_get_shard", recording)
+
+    async def scenario():
+        relay, server, base_url = await _start_relay()
+        try:
+            sd = _state_dict()
+            shards = shard_state_dict(sd, num_shards=2)
+            await RelayClient([base_url]).publish(3, shards, build_manifest(3, shards))
+            version, restored = await RelayClient([base_url], connections=8).fetch_latest()
+        finally:
+            await server.close()
+        assert version == 3
+        assert all(torch.equal(restored[name], sd[name]) for name in sd)
+
+    asyncio.run(scenario())
+    assert len(ranges) == 8 and all(r and r.startswith("bytes=") for r in ranges)
+
+
+def test_a_failed_relay_fetch_stops_its_other_downloads():
+    """One shard failing ends the fetch: nothing keeps downloading that version
+    while the caller moves on to the next relay."""
+    shards = shard_state_dict(_state_dict(), num_shards=4)
+    manifest = build_manifest(1, shards)
+    started = []
+
+    async def shard(request):
+        idx = int(request.match_info["idx"])
+        started.append(idx)
+        if idx == 0:
+            return web.Response(status=500)
+        await asyncio.sleep(0.2)
+        return web.Response(body=bytes(shards[idx]))
+
+    async def scenario():
+        app = web.Application()
+        app.router.add_get("/shard/{version}/{idx}", shard)
+        server = TestServer(app)
+        await server.start_server()
+        url = str(server.make_url("")).rstrip("/")
+        try:
+            async with aiohttp.ClientSession() as session:
+                got = await RelayClient([url], connections=1)._fetch_shards(
+                    session, url, manifest)
+                at_return = len(started)
+                await asyncio.sleep(1.0)
+        finally:
+            await server.close()
+        return got, at_return
+
+    got, at_return = asyncio.run(scenario())
+    assert got is None
+    assert len(started) == at_return, started
+
+
 def test_relay_spools_shards_to_disk_and_evicts_them(tmp_path, monkeypatch):
     """Shards live on disk, not in the relay's memory: a 9B checkpoint is ~18 GB
     per version and the in-memory store OOM-killed a 16 GB hub mid-publish. A
@@ -251,6 +316,39 @@ def test_relay_spools_in_ram_only_when_it_fits(tmp_path, monkeypatch):
     assert relay.shard_path(2, 0).is_relative_to(disk)
     assert relay.get_shard(2, 0) == shards[0]
     assert not list(ram.glob("pf-relay-*/1"))  # v1 evicted from RAM
+
+
+@pytest.mark.parametrize(
+    ("cgroup", "files", "room"),
+    [
+        # A Slurm job under cgroup v2 sees the host's tree: its limit sits deep in it.
+        ("0::/slurm/job_7/step_0\n",
+         {"slurm/job_7/memory.max": "1000", "slurm/job_7/memory.current": "300",
+          "slurm/job_7/step_0/memory.max": "max"}, [700]),
+        # v1's memory controller, listed before a hybrid host's v2 line.
+        ("4:memory:/slurm/job_7\n0::/user.slice\n",
+         {"memory/slurm/job_7/memory.limit_in_bytes": "1000",
+          "memory/slurm/job_7/memory.usage_in_bytes": "100"}, [900]),
+        # A container without a cgroup namespace of its own: its cgroup is the root.
+        ("0::/docker/abc\n", {"memory.max": "500", "memory.current": "200"}, [300]),
+        ("0::/user.slice\n", {"user.slice/memory.max": "max"}, []),
+    ],
+)
+def test_relay_ram_room_reads_the_limits_on_its_own_cgroup(tmp_path, cgroup, files, room):
+    (tmp_path / "cgroup").write_text(cgroup)
+    for rel, text in files.items():
+        (tmp_path / "fs" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "fs" / rel).write_text(text)
+    assert relay_mod._cgroup_headroom(tmp_path / "cgroup", tmp_path / "fs") == room
+
+
+def test_relay_spools_on_disk_when_its_memory_limits_cannot_be_read(tmp_path, monkeypatch):
+    (tmp_path / "cgroup").write_text("3:cpu,cpuacct:/job_7\n")  # no memory controller
+    real = relay_mod._cgroup_headroom
+    with pytest.raises(ValueError, match="no memory cgroup"):
+        real(tmp_path / "cgroup", tmp_path)
+    monkeypatch.setattr(relay_mod, "_cgroup_headroom", lambda: real(tmp_path / "cgroup", tmp_path))
+    assert relay_mod._ram_room() == 0
 
 
 def _site_sd():
@@ -431,6 +529,11 @@ def test_worker_site_cache_dir(monkeypatch):
     monkeypatch.delenv("PF_ENV_CACHE_DIR")
     monkeypatch.setenv("HOME", "/root")                                  # a cloud VM
     assert worker_mod._site_relay_cache() is None
+
+
+def test_worker_refuses_a_site_relay_without_its_site():
+    with pytest.raises(ValueError, match="needs site"):
+        AsyncInferenceWorker(SimpleNamespace(site_relay_host="10.0.0.7", site=""))
 
 
 def test_relay_advertises_only_complete_versions():
@@ -661,14 +764,14 @@ def make_async_inference_replica():
     acts like SnapshotPolicyTrainer.publish_to_relay: it starts an upload when
     the previous one finished (``r.upload_done``) and reports finished ones."""
     r = object.__new__(AsyncInferenceReplica)
-    r.config = SimpleNamespace(replica_id=0, num_shards=2)
+    r.config = SimpleNamespace(replica_id=0, num_shards=2, full_copy_every=10)
     r._relay_urls = ["http://relay"]
     r._latest_published = r._window_published = 0
     r._policy_version = r._version_base = 0
     r.offered, r.started, r.upload_done = [], [], True
     pending = []
 
-    async def publish_to_relay(*, version, relay_urls, num_shards):
+    async def publish_to_relay(*, version, relay_urls, num_shards, full_copy_every):
         r.offered.append(version)
         reports = []
         if r.upload_done and pending:
@@ -726,7 +829,7 @@ def test_background_publisher_uploads_off_the_caller_and_reports(tmp_path):
             gate = threading.Event()
             real_upload = pub._upload
             pub._upload = lambda *a: (gate.wait(5), real_upload(*a))
-            pub.start(7, [base_url], 2)
+            pub.start(7, [base_url], 2, 1)  # full copies only: the buffers are reused
             assert pub.busy()
             with pytest.raises(RuntimeError, match="previous upload"):
                 pub.stage("layer.bias", sd["layer.bias"])
@@ -742,7 +845,7 @@ def test_background_publisher_uploads_off_the_caller_and_reports(tmp_path):
             pub.stage("layer.weight", sd["layer.weight"] + 1)  # reused, not regrown
             assert pub._buffers["layer.weight"] is buf
             pub._upload = real_upload
-            pub.start(8, ["http://127.0.0.1:9"], 1)  # nothing listens there
+            pub.start(8, ["http://127.0.0.1:9"], 1, 1)  # nothing listens there
             await asyncio.to_thread(pub.join)
             [report] = pub.take_reports()
             assert report["version"] == 8 and "error" in report
@@ -768,16 +871,54 @@ class _FakeRollouter:
         self, *, generate_fn, release_session_fn, sample, group_id, group_size, sampling
     ):
         self.groups_run.append(group_id)
-        return group_id  # stands in for a real RolloutGroup
+        # Stands in for a real RolloutGroup: one rollout of 3 generated tokens.
+        turn = SimpleNamespace(completion_token_ids=[0] * 3)
+        return SimpleNamespace(group_id=group_id, rollouts=[SimpleNamespace(turns=[turn])])
 
 
 class _FakeRolloutQueueClient:
     def __init__(self):
         self.sent = []
+        self.paces = []
+        self.share = None
 
-    async def send(self, worker_id, version, groups):
+    async def send(self, worker_id, version, groups, pace=None):
         self.sent.append((worker_id, version, list(groups)))
+        self.paces.append(pace)
         return True
+
+
+class _SharingQueueClient(_FakeRolloutQueueClient):
+    """A queue that asks a worker for ``share`` groups in flight once it reports
+    its pace, unless the worker is set to keep its own (rollout_queue.split_groups)."""
+
+    def __init__(self, share):
+        super().__init__()
+        self._share = share
+
+    async def send(self, worker_id, version, groups, pace=None):
+        await super().send(worker_id, version, groups, pace)
+        if pace is not None:
+            self.share = self._share if pace.split == "speed" else pace.groups
+        return True
+
+
+class _TimedRollouter(_FakeRollouter):
+    """Each group takes a moment; notes how many run when one starts."""
+
+    def __init__(self):
+        super().__init__()
+        self.running = 0
+        self.load_at_start = []
+
+    async def run_group_rollouts(self, **kwargs):
+        self.running += 1
+        self.load_at_start.append(self.running)
+        try:
+            await asyncio.sleep(0.01)
+            return await super().run_group_rollouts(**kwargs)
+        finally:
+            self.running -= 1
 
 
 class _FakeTorchStore:
@@ -793,7 +934,9 @@ class _FakeTorchStore:
 
 
 
-def make_worker(monkeypatch, results, *, num_rounds=0, groups_per_round=1):
+def make_worker(
+    monkeypatch, results, *, num_rounds=0, groups_per_round=1, work_split="speed"
+):
     fake_ts = _FakeTorchStore()
     monkeypatch.setattr(worker_mod, "ts", fake_ts)
 
@@ -814,8 +957,11 @@ def make_worker(monkeypatch, results, *, num_rounds=0, groups_per_round=1):
         groups_per_round=groups_per_round,
         group_size=1,
         round_slowdown_factor=1.0,
+        work_split=work_split,
     )
     w._version = 0
+    w._pace_speed = w._pace_seconds = 0.0
+    w._pace_in_flight = w._paced = 0
     w._relay_client = _FakeRelayClient(results)
     w._rollout_queue_client = _FakeRolloutQueueClient()
     w.generator_router = SimpleNamespace(
@@ -861,12 +1007,63 @@ def test_worker_free_runs_without_a_newer_checkpoint(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize(
+    "work_split, share, last_load", [("speed", 2, 2), ("even", 2, 4), ("speed", 10**6, 8)]
+)
+def test_worker_keeps_the_share_the_queue_gives_it(monkeypatch, work_split, share, last_load):
+    """A worker reports its pace once a round of its groups has finished, and from
+    then on keeps as many groups in flight as the queue answers (which keeps a
+    worker set to "even" at its own groups_per_round), but never more than twice
+    its own. A new number of groups in flight is measured afresh before the worker
+    reports its pace again."""
+    w, _, _ = make_worker(
+        monkeypatch, [(1, {"w": torch.zeros(1)})], num_rounds=6, groups_per_round=4,
+        work_split=work_split,
+    )
+    w._rollouter = _TimedRollouter()
+    w._rollout_queue_client = _SharingQueueClient(share=share)
+
+    asyncio.run(w.run())
+
+    paces = w._rollout_queue_client.paces
+    # 6 rounds of 4 groups, each sent whole; the last finished groups go out together.
+    assert len(paces) >= 24
+    assert paces[:3] == [None] * 3
+    measured = [p for p in paces if p is not None]
+    assert all(
+        (p.groups, p.split) == (4, work_split) and p.speed > 0 and p.seconds > 0
+        for p in measured
+    )
+    assert measured[0] == paces[3] and measured[0].in_flight == 4
+    assert {p.in_flight for p in measured[1:]} == {last_load}
+    assert w._rollouter.load_at_start[:4] == [1, 2, 3, 4]
+    assert max(w._rollouter.load_at_start[-8:]) == last_load
+
+
+def test_worker_seeds_its_pace_with_the_first_rounds_mean(monkeypatch):
+    w, _, _ = make_worker(monkeypatch, [], groups_per_round=4)
+    turn = SimpleNamespace(completion_token_ids=[0] * 3)
+    group = SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn])])
+
+    paces = [w._measure(group, 4, seconds) for seconds in (1.0, 2.0, 3.0, 6.0, 8.0)]
+
+    assert paces[:3] == [None] * 3
+    assert paces[3].seconds == 3.0  # the first round's mean
+    assert paces[4].seconds == pytest.approx(3.0 + 0.2 * (8.0 - 3.0))
+    # A new number of groups in flight starts a new measurement.
+    assert w._measure(group, 2, 10.0) is None
+    assert w._measure(group, 2, 20.0).seconds == 15.0
+
+
 def _group(num_tokens=4, reward=0.5):
     turn = SimpleNamespace(
         prompt_token_ids=[0] * 2, completion_token_ids=[0] * (num_tokens - 1),
         metrics=[],
     )
-    return SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn], reward=reward, logs={})])
+    rollout = SimpleNamespace(
+        turns=[turn], reward=reward, logs={}, status=RolloutStatus.COMPLETED
+    )
+    return SimpleNamespace(rollouts=[rollout])
 
 
 def _packed(min_policy_versions):
@@ -1053,6 +1250,9 @@ class _InfiniteQueueClient:
             [_group(num_tokens=5) for _ in range(self.groups_per_batch)],
         )
 
+    async def generator_metrics(self):
+        return {}
+
 
 def test_train_end_to_end_pure_learner_on_fakes():
     async def scenario():
@@ -1068,6 +1268,7 @@ def test_train_end_to_end_pure_learner_on_fakes():
             queue_poll_interval_s=0,
             rollout_stall_timeout_s=0,
             num_shards=2,
+            full_copy_every=10,
         )
         r._policy_version = r._version_base = 0
         r._num_dropped = 0
@@ -1078,6 +1279,10 @@ def test_train_end_to_end_pure_learner_on_fakes():
         r._producers_started = False
         r._pull_task = None
         r._rollouter = SimpleNamespace(state_dict=dict)
+        # As the engine's loader leaves every run's metrics processor.
+        r.metrics_processor = MetricsProcessor.Config(
+            loggers=[StdoutJsonLogger.Config()]
+        ).build(log_dir="unused")
         # Rollouts arrive tagged v1 (the initial weights); 4 steps later they
         # are 4 steps stale, still within max_staleness=4 -> nothing dropped.
         r._queue_client = _InfiniteQueueClient(version=1)
@@ -1085,7 +1290,7 @@ def test_train_end_to_end_pure_learner_on_fakes():
         versions = itertools.count(1)
         offered = []
 
-        async def publish_to_relay(*, version, relay_urls, num_shards):
+        async def publish_to_relay(*, version, relay_urls, num_shards, full_copy_every):
             offered.append(version)
             return {"started": True, "reports": []}
 

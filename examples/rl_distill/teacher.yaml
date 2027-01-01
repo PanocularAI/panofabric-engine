@@ -1,0 +1,15 @@
+# The teacher: Qwen3-1.7B served as an endpoint of your workspace. Start it first and
+# wait until it answers; the student run names it by this `name`.
+#
+#   panofabric run submit teacher.yaml
+name: qwen3-1-7b-teacher
+workload:
+  kind: inference
+  max_model_len: 4096   # a GSM8K prompt and a 1024-token answer fit
+model:
+  hf_model: Qwen/Qwen3-1.7B
+fabric:
+  islands:
+    - count: 1
+      resources:
+        accelerators: "L40S:1"

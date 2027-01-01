@@ -20,9 +20,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiohttp.test_utils import TestServer
+from torchtitan.rl.observability.metrics import MetricsProcessor
+from torchtitan.rl.rollout.types import RolloutStatus
 
 from panoengine.decentralized.parameter_server import _watch_and_publish
 from panoengine.decentralized.relay import RelayClient, RelayServer
+from panoengine.train.metrics import StdoutJsonLogger
 from panoengine.train.rl.config_registry import base_rl_config, wrap_replica
 from panoengine.train.rl.replicas import HeLoCoAsyncInferenceReplica
 
@@ -285,7 +288,10 @@ def _e2e_group(num_tokens=5, reward=0.5):
         prompt_token_ids=[0, 0], completion_token_ids=[0] * (num_tokens - 1),
         metrics=[],
     )
-    return SimpleNamespace(rollouts=[SimpleNamespace(turns=[turn], reward=reward, logs={})])
+    rollout = SimpleNamespace(
+        turns=[turn], reward=reward, logs={}, status=RolloutStatus.COMPLETED
+    )
+    return SimpleNamespace(rollouts=[rollout])
 
 
 class _InfiniteQueueClient:
@@ -300,6 +306,10 @@ class _InfiniteQueueClient:
     async def pop(self):
         self.pops += 1
         return (0, self.version, [_e2e_group() for _ in range(self.groups_per_batch)])
+
+    async def generator_metrics(self):
+        """Two workers, one three times as fast as the other (rollout_queue)."""
+        return {"generator_share/0": 0.75, "generator_share/1": 0.25, "finish_spread_s": 0.5}
 
 
 def test_train_end_to_end_pure_learner_on_fakes(caplog):
@@ -322,6 +332,10 @@ def test_train_end_to_end_pure_learner_on_fakes(caplog):
         r._producers_started = False
         r._pull_task = None
         r._rollouter = SimpleNamespace(state_dict=dict)
+        # As the engine's loader leaves every run's metrics processor.
+        r.metrics_processor = MetricsProcessor.Config(
+            loggers=[StdoutJsonLogger.Config()]
+        ).build(log_dir="unused")
         # Rollouts arrive tagged v1; the trainer's freshness reference is v1
         # too, so nothing is dropped for staleness.
         r._last_known_revision = 1
@@ -408,6 +422,9 @@ def test_train_end_to_end_pure_learner_on_fakes(caplog):
             assert payload["groups_consumed"] == 2
             assert payload["dropped_stale"] == 0
             assert payload["dropped_zero_std"] == 0
+            # The pool's split, as the rollout queue reports it.
+            assert payload["generator_share/1"] == 0.25
+            assert payload["finish_spread_s"] == 0.5
         # read-and-reset: nothing carries over past the last window
         assert r._window_yield_snapshot() is None
 

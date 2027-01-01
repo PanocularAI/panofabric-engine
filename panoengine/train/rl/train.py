@@ -35,7 +35,9 @@ import sys
 from torchtitan.observability.logging import init_logger
 
 from panoengine.train.cli import EngineConfigLoader
+from panoengine.train.rl.environment import use_environment
 from panoengine.train.rl.rewards import contain_rewards
+from panoengine.train.rl.teacher import use_teacher
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +58,9 @@ _ENV_OVERRIDES = {
 def load_config(env_overrides: dict) -> object:
     """The run's config: the preset plus its flags (EngineConfigLoader), then
     the launch plumbing from ``env_overrides``' environment variables. Its own
-    reward code is set up to run in a reward process (rewards.py)."""
+    reward code is set up to run in a reward process (rewards.py), a teacher it names to
+    distill from is put in place (teacher.py), and the commands of its agent episodes
+    run in boxes (sandbox.py)."""
     config = EngineConfigLoader().load()
     for field, (env_names, cast) in env_overrides.items():
         if not hasattr(config, field):
@@ -65,7 +69,13 @@ def load_config(env_overrides: dict) -> object:
             if os.environ.get(env_name):
                 setattr(config, field, cast(os.environ[env_name]))
                 break
+    use_environment(config)  # a public environment it names replaces the preset's task
     contain_rewards(config)
+    use_teacher(config)  # after: the task's own rewards keep their reward process
+    if "verifiers.v1" in sys.modules:  # an agent run: its preset loaded Verifiers
+        from panoengine.train.rl.sandbox import box_commands
+
+        box_commands(config)
     return config
 
 

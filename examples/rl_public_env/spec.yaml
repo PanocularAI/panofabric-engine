@@ -1,0 +1,36 @@
+# RL on a public Verifiers environment, named instead of uploaded: grade-school math
+# word problems (gsm8k, from the Prime Environments Hub) on Qwen3-0.6B, one island.
+#
+# Submit with:
+#   panofabric run submit spec.yaml
+#
+# No --code: the control plane installs the environment's package on the island,
+# at the exact version below, and the engine loads it by name.
+name: rl-public-env
+workload:
+  kind: rl
+  sync:
+    method: none            # one island training by itself (rl_solo_*)
+  environment:
+    # owner/name on the Prime Environments Hub, or a package's name on PyPI.
+    name: primeintellect/gsm8k
+    # One exact version: required. The control plane pins the file it resolves to
+    # (url + sha256, added to the stored spec), so a rerun installs the same bytes.
+    version: 0.1.4
+    # The environment's own settings: the fields of its taskset config.
+    args:
+      split: train
+model:
+  module: decentralized_rl
+  # Any RL preset: the environment replaces the preset's own task.
+  preset: rl_solo_qwen3_0_6b
+  hf_model: Qwen/Qwen3-0.6B
+training:
+  steps: 20
+metrics:
+  log_freq: 5               # steps per window: the validation and logging cadence
+fabric:
+  islands:
+    - count: 1
+      resources:
+        accelerators: "H100:2"   # split between the trainer and the generator

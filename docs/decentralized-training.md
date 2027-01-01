@@ -70,6 +70,14 @@ Useful knobs on the same config node:
 | `--fault_tolerance.fragment_update_alpha` | Mixes local and global parameters after a sync. 0.0 = take the global parameters, keeping replicas identical. |
 | `--fault_tolerance.rank0_synchronization_only` | Only rank 0 of a replica joins the exchange. Required for islands of differing size. |
 
+One flow over a long link often carries only part of what the link can. Set
+`PF_HUB_CONNECTIONS=K` in an island's environment to split each parameter-server push and pull,
+and each relay fetch, over `K` connections. The bytes are the same; only the number of flows
+changes. The default is 1 and the most is 32. A parameter-server transfer under 16 MiB stays on
+one connection, since splitting it costs a round trip. An older parameter server that cannot
+split transfers is used over one connection, with one warning in the log. The control plane
+sets it per island from the measured link to the hub.
+
 ## Where the implementations live
 
 These algorithms are **not** in this repo. They subclass upstream internals, so they live in

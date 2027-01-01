@@ -32,7 +32,7 @@ import ssl
 import sys
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from panoengine.serve.gateway.app import MIN_CONNECTIONS, READ_TIMEOUT_S, Gateway, bind
 from panoengine.serve.gateway.bodies import BODY_MEMORY, MAX_BODY
@@ -46,7 +46,7 @@ from panoengine.serve.gateway.cost import PRICES_ENV, Prices, parse_prices
 from panoengine.serve.gateway.fleet import LoadBy
 from panoengine.serve.gateway.latency import Slo
 from panoengine.serve.gateway.prefix import PREFIX_CHARS
-from panoengine.serve.gateway.rewrite import Rewrites, rewrites_from
+from panoengine.serve.gateway.rewrite import Rewrites, read_sampling, rewrites_from
 from panoengine.serve.gateway.sessions import AGENT_HEADERS
 from panoengine.serve.gateway.sleep import SLEEP_ENV
 from panoengine.serve.gateway.tls import (
@@ -203,9 +203,10 @@ def _rewrites(p: argparse.ArgumentParser, env: Mapping[str, str]) -> Rewrites:
     """What the environment asks the gateway to change in requests (see rewrite.py).
     A value that does not read exits naming it."""
     try:
-        return rewrites_from(env)
+        rewrites = rewrites_from(env)
     except ValueError as err:
         p.error(str(err))
+    return replace(rewrites, sampling=read_sampling(env))
 
 
 async def _serve(host: str, port: int, gw: Gateway, tether: TetherConfig | None = None) -> None:

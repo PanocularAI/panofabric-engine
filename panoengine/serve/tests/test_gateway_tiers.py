@@ -1,7 +1,8 @@
 # Copyright (c) Panocular AI.
 #
 # What the gateway changes in a request (gateway/rewrite.py): the priority a key's
-# tier sets, the effort levels a model lacks, and the adapter a request is metered under; and the prices a key's tier
+# tier sets, the effort levels a model lacks, the sampling settings a request leaves out,
+# and the adapter a request is metered under; and the prices a key's tier
 # pays (cost.py).
 # A fake backend over real sockets records the bodies it gets.
 
@@ -10,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from dataclasses import dataclass
 
 import pytest
@@ -24,9 +26,14 @@ from panoengine.serve.gateway.cost import COST_HEADER, MAX_PRICE, Prices, parse_
 from panoengine.serve.gateway.rewrite import (
     ADAPTERS_ENV,
     EFFORTS_ENV,
+    MODEL_ENV,
     PRIORITY_ENV,
+    REVISION_ENV,
+    VLLM_SAMPLING,
     Rewrites,
+    read_sampling,
     rewrites_from,
+    sampling_from,
 )
 from panoengine.serve.gateway.routes import BODY_PRIORITY_ROUTES, SCHEDULED_ROUTES
 from panoengine.serve.tests.test_gateway_routing import ADMIN, KEY, _serve
@@ -496,6 +503,134 @@ def test_a_request_with_no_effort_to_change_goes_as_it_came(path, body, rewrites
         assert seen[0].raw == json.dumps(body).encode()
 
     _with(scenario, rewrites=rewrites)
+
+
+# ------------------------------------------------------- sampling settings -- #
+
+# A maker's values: every setting a request may leave out.
+MAKER = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "max_tokens": 1024}
+SAMPLING = Rewrites(sampling=MAKER)
+
+
+@pytest.mark.parametrize(("sent", "forwarded"), [
+    ({}, MAKER),
+    ({"temperature": 0, "top_k": 5}, {**MAKER, "temperature": 0, "top_k": 5}),
+    ({"temperature": None}, MAKER),   # null is left out, as vLLM reads it
+    ({"max_completion_tokens": 9}, {**MAKER, "max_tokens": None, "max_completion_tokens": 9}),
+])
+def test_a_chat_request_gets_the_settings_it_leaves_out(sent, forwarded):
+    async def scenario(s, base, gw, seen):
+        assert await _post(s, base, CHAT, {"model": "m", **sent}, STANDARD) == 200
+        assert seen[0].body == {"model": "m", **{k: v for k, v in forwarded.items()
+                                                  if v is not None}}
+
+    _with(scenario, rewrites=SAMPLING)
+
+
+@pytest.mark.parametrize(("sent", "max_tokens"), [
+    ({}, 16),                      # vLLM's own for this route
+    ({"max_tokens": None}, 1024),  # unset: the maker's, as vLLM reads it
+    ({"max_tokens": 3}, 3),
+])
+def test_a_text_completion_gets_vllms_max_tokens_for_its_route(sent, max_tokens):
+    async def scenario(s, base, gw, seen):
+        assert await _post(s, base, "/v1/completions", {"prompt": "a", **sent}, STANDARD) == 200
+        assert seen[0].body == {"prompt": "a", **MAKER, "max_tokens": max_tokens}
+
+    _with(scenario, rewrites=SAMPLING)
+
+
+@pytest.mark.parametrize(("path", "rewrites"), [
+    (MESSAGES, SAMPLING),   # names its settings apart
+    ("/v1/responses", SAMPLING),
+    (CHAT, Rewrites()),     # no settings read
+])
+def test_a_request_with_no_settings_to_fill_goes_as_it_came(path, rewrites):
+    async def scenario(s, base, gw, seen):
+        assert await _post(s, base, path, {"model": "m"}, STANDARD) == 200
+        assert seen[0].raw == b'{"model": "m"}'
+
+    _with(scenario, rewrites=rewrites)
+
+
+@pytest.mark.parametrize(("config", "values"), [
+    ({}, VLLM_SAMPLING),
+    ({"temperature": 0.7, "top_p": 0.8, "top_k": 20, "max_new_tokens": 2048,
+      "repetition_penalty": 1.05, "do_sample": True, "eos_token_id": [1, 2]},
+     {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "max_tokens": 2048,
+      "repetition_penalty": 1.05}),
+    ({"temperature": "hot", "top_k": True, "top_p": None, "min_p": float("nan")},
+     VLLM_SAMPLING),   # not a number: vLLM's own stands
+])
+def test_the_settings_are_vllms_with_the_makers_over_them(config, values):
+    assert sampling_from(config) == values
+
+
+def test_a_generation_config_that_is_no_object_is_refused():
+    with pytest.raises(ValueError, match="not a JSON object"):
+        sampling_from([1])
+
+
+def test_the_settings_are_read_from_the_models_directory(tmp_path):
+    (tmp_path / "generation_config.json").write_text('{"temperature": 0.6}')
+    assert read_sampling({MODEL_ENV: str(tmp_path)}) == {**VLLM_SAMPLING, "temperature": 0.6}
+    assert launch_from(TARGETS, {MODEL_ENV: str(tmp_path)}).gateway.rewrites.sampling == {
+        **VLLM_SAMPLING, "temperature": 0.6}
+
+
+def test_a_model_without_a_generation_config_gets_vllms_settings(tmp_path):
+    assert read_sampling({MODEL_ENV: str(tmp_path)}) == VLLM_SAMPLING
+
+
+@pytest.fixture
+def hub():
+    """The Hub client the engine image has; these tests replace its download."""
+    return pytest.importorskip("huggingface_hub")
+
+
+def test_a_hub_model_is_read_at_its_revision(hub, tmp_path, monkeypatch):
+    asked: list[tuple] = []
+
+    def download(repo, filename, *, revision):
+        asked.append((repo, filename, revision))
+        (tmp_path / filename).write_text('{"top_k": 20}')
+        return str(tmp_path / filename)
+
+    monkeypatch.setattr(hub, "hf_hub_download", download)
+    env = {MODEL_ENV: "org/model", REVISION_ENV: "abc123"}
+    assert read_sampling(env) == {**VLLM_SAMPLING, "top_k": 20}
+    assert asked == [("org/model", "generation_config.json", "abc123")]
+
+
+def test_a_hub_model_without_a_generation_config_gets_vllms_settings(hub, monkeypatch):
+    def download(repo, filename, *, revision):
+        raise missing.__new__(missing)   # the Hub's 404, without the response it reads
+
+    missing = pytest.importorskip("huggingface_hub.errors").RemoteEntryNotFoundError
+
+    monkeypatch.setattr(hub, "hf_hub_download", download)
+    assert read_sampling({MODEL_ENV: "org/model"}) == VLLM_SAMPLING
+
+
+@pytest.mark.parametrize("fault", [OSError("the Hub is unreachable"), None])
+def test_a_generation_config_that_cannot_be_read_fills_nothing(fault, hub, tmp_path,
+                                                               monkeypatch, caplog):
+    """Unreachable, or not JSON: no settings, rather than ones the replicas do not use."""
+    (tmp_path / "generation_config.json").write_text("{not json")
+
+    def download(repo, filename, *, revision):
+        if fault is not None:
+            raise fault
+        return str(tmp_path / filename)
+
+    monkeypatch.setattr(hub, "hf_hub_download", download)
+    with caplog.at_level(logging.WARNING):
+        assert read_sampling({MODEL_ENV: "org/model"}) == {}
+    assert "org/model" in caplog.text
+
+
+def test_without_a_model_no_settings_are_read():
+    assert read_sampling({}) == {}
 
 
 # --------------------------------------------------------- the key's header -- #

@@ -26,18 +26,48 @@
 # names). A request whose body the gateway reads (routes.SCHEDULED_ROUTES) is metered
 # under that body's `model` when it is one of them, else under the base model's served
 # name, so a client cannot make up rows.
+#
+# Sampling settings (PANOFABRIC_GATEWAY_MODEL, the model the endpoint serves: a Hub repo
+# or a directory; PANOFABRIC_GATEWAY_MODEL_REVISION, its revision). A chat or text
+# completion that leaves out a sampling setting gets the value the gateway holds, so
+# every engine behind the name samples alike: vLLM fills in the model maker's values from
+# its generation_config.json, llama.cpp's server and mlx-lm values of their own. The values
+# are vLLM's own (temperature 1, top_p 1, top_k 0 = off, min_p 0) with the ones the
+# maker's file sets over them, as vLLM reads that file (its temperature, top_p, top_k,
+# min_p, the three penalties, and max_new_tokens as max_tokens), so a vLLM replica answers
+# a filled-in request as it answered the bare one. Without the maker's max_new_tokens,
+# max_tokens stays unset: vLLM's own is the rest of the context, which only the server can
+# count; a text completion that leaves max_tokens out gets vLLM's 16 for that route
+# (OpenAI's old default). A value the client sent is never changed; null counts as left
+# out, as vLLM counts it, and a chat request's max_completion_tokens as its max_tokens.
+# The file is read once at launch, as the server reads it: the Hub's cache and settings
+# (HF_HOME, HF_TOKEN, HF_ENDPOINT, HF_HUB_OFFLINE) apply. A file that cannot be read
+# leaves every request as it came (with a warning in the log); a model that has none gets
+# vLLM's values. The small model in front (model_routing.py) gets the same values: one
+# name, one set of settings. A companion model never does.
+# shortcut: chat and text completions only; the Messages and Responses APIs name their
+# settings apart, add them when an engine other than vLLM serves those routes.
+# shortcut: a repo without generation_config.json gets vLLM's values, though vLLM reads
+# the rare sampling setting of an old model's config.json; read that file too if one needs it.
 
 from __future__ import annotations
 
 import json
+import logging
+import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from panoengine.serve.gateway.routes import BODY_PRIORITY_ROUTES
+
+logger = logging.getLogger(__name__)
 
 PRIORITY_ENV = "PANOFABRIC_GATEWAY_PRIORITY"
 ADAPTERS_ENV = "PANOFABRIC_GATEWAY_ADAPTERS"
 EFFORTS_ENV = "PANOFABRIC_GATEWAY_EFFORTS"
+MODEL_ENV = "PANOFABRIC_GATEWAY_MODEL"
+REVISION_ENV = "PANOFABRIC_GATEWAY_MODEL_REVISION"
 
 PRIORITY_HEADER = "X-Vllm-Priority"
 TIERS = ("fast", "flex")
@@ -48,17 +78,31 @@ EFFORT_SCALE = ("minimal", "low", "medium", "high", "xhigh", "max")
 _EFFORT_FIELD = {"/v1/chat/completions": (None, "reasoning_effort"),
                  "/v1/responses": ("reasoning", "effort"),
                  "/v1/messages": ("output_config", "effort")}
+# Sampling settings (see the module comment): the routes that get them, vLLM's values for a
+# request and a model that set none, and what vLLM takes from generation_config.json
+# (its name there: the request's).
+_COMPLETIONS = "/v1/completions"
+_SAMPLING_ROUTES = frozenset({"/v1/chat/completions", _COMPLETIONS})
+_COMPLETION_MAX_TOKENS = 16
+VLLM_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0}
+_FROM_GENERATION_CONFIG = {
+    **{name: name for name in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
+                               "presence_penalty", "frequency_penalty")},
+    "max_new_tokens": "max_tokens",
+}
 
 
 @dataclass(frozen=True)
 class Rewrites:
     """What the gateway changes in a request (see the module comment): whether it sets
-    `priority`, the served names of the adapters it meters apart, and the efforts the
-    model takes (empty: not known, so none is changed)."""
+    `priority`, the served names of the adapters it meters apart, the efforts the
+    model takes (empty: not known, so none is changed) and its sampling settings."""
 
     priority: bool = False
     adapters: frozenset[str] = frozenset()
     efforts: tuple[str, ...] = ()
+    # The sampling settings a request that leaves them out gets (empty: none).
+    sampling: Mapping[str, float] = field(default_factory=dict)
 
     def reads(self, path: str) -> bool:
         """Whether a POST to `path` has its body read for its priority (the generation
@@ -75,7 +119,8 @@ class Rewrites:
         forwarded; None when it goes as it came."""
         if not isinstance(req, dict):
             return None
-        edits = {**self._priority_edit(path, req, tier), **self._effort_edit(path, req)}
+        edits = {**self._priority_edit(path, req, tier), **self._effort_edit(path, req),
+                 **self._sampling_edit(path, req)}
         return {**req, **edits} if edits else None
 
     def _priority_edit(self, path: str, req: dict, tier: str | None) -> dict:
@@ -97,6 +142,18 @@ class Rewrites:
         if want == sent:
             return {}
         return {field: want} if holder is None else {holder: {**inside, field: want}}
+
+    def _sampling_edit(self, path: str, req: dict) -> dict:
+        """The sampling settings `req` leaves out, with their values."""
+        if path not in _SAMPLING_ROUTES or not self.sampling:
+            return {}
+        values = dict(self.sampling)
+        if path == _COMPLETIONS and "max_tokens" not in req:
+            values["max_tokens"] = _COMPLETION_MAX_TOKENS
+        sent = {k for k, v in req.items() if v is not None}
+        if "max_completion_tokens" in sent:   # what vLLM reads first
+            sent.add("max_tokens")
+        return {k: v for k, v in values.items() if k not in sent}
 
     def metered_model(self, req: object, base: str) -> str:
         """The model a request whose parsed body is `req` is metered under: its `model`
@@ -124,6 +181,52 @@ def rewrites_from(env: Mapping[str, str]) -> Rewrites:
                     adapters=frozenset(_names(env, ADAPTERS_ENV, "served names",
                                               "support-bot")),
                     efforts=_efforts(env))
+
+
+def read_sampling(env: Mapping[str, str]) -> dict[str, float]:
+    """The sampling settings of the model MODEL_ENV names (see the module comment);
+    empty when it names none, or its generation_config.json cannot be read."""
+    model = env.get(MODEL_ENV)
+    if not model:
+        return {}
+    try:
+        config = _generation_config(model, env.get(REVISION_ENV) or None)
+    except (OSError, ValueError, RecursionError, ImportError) as err:
+        logger.warning("sampling settings: %s's generation_config.json cannot be read (%s); "
+                       "requests go as they came", model, err)
+        return {}
+    return sampling_from(config)
+
+
+def sampling_from(config: object) -> dict[str, float]:
+    """The sampling settings from a generation_config.json's contents: vLLM's, with each
+    number the file sets over them. Raises ValueError for a file that is not an object."""
+    if not isinstance(config, dict):
+        raise ValueError("generation_config.json is not a JSON object")
+    given = {name: config[key] for key, name in _FROM_GENERATION_CONFIG.items()
+             if _a_number(config.get(key))}
+    return {**VLLM_SAMPLING, **given}
+
+
+def _a_number(value: object) -> bool:
+    return (isinstance(value, int | float) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def _generation_config(model: str, revision: str | None) -> object:
+    """`model`'s generation_config.json, parsed: from its directory, else through the
+    Hub's cache. {} when the model has none."""
+    if Path(model).is_dir():
+        path = Path(model) / "generation_config.json"
+        return json.loads(path.read_text()) if path.is_file() else {}
+    # imported here: only a model named by its Hub repo needs them
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import RemoteEntryNotFoundError
+    try:
+        path = Path(hf_hub_download(model, "generation_config.json", revision=revision))
+    except RemoteEntryNotFoundError:   # the Hub says the repo has none
+        return {}
+    return json.loads(path.read_text())
 
 
 def _efforts(env: Mapping[str, str]) -> tuple[str, ...]:

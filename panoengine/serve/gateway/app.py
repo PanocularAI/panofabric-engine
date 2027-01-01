@@ -86,8 +86,8 @@
 # the prices its key's tier pays. A non-streaming JSON answer is then read whole before
 # it is relayed, so its cost header can go out first.
 #
-# Rewrites (rewrite.py): the priority a key's tier sets, and which adapter a request is
-# metered under.
+# Rewrites (rewrite.py): the priority a key's tier sets, which adapter a request is
+# metered under, and the sampling settings a request leaves out.
 #
 # Model routing (model_routing.py; on with small targets): one served name over a small
 # model's fleet and the large one's, with a request escalated to the large model when the
@@ -1360,7 +1360,9 @@ class Gateway:
         record = None if aside is not None else self.capture.record(
             request.path, req, request.headers, size=len(body),
             request_id=backend_id, key_id=meter_id, model=model)
-        rewrites = self.rewrites if aside is None else replace(self.rewrites, efforts=())
+        # A companion is another model: not the endpoint's efforts nor its sampling settings.
+        rewrites = (self.rewrites if aside is None
+                    else replace(self.rewrites, efforts=(), sampling={}))
         if (edited := rewrites.rewritten(request.path, req, tier=entry.tier)) is not None:
             req = edited
         strip = Strip.NONE

@@ -30,6 +30,11 @@ repo, or the local copy at ``--dataset_path``), else the last ``HELD_OUT_PERCENT
 a dataset read by index, which training then leaves out. A held-out set that is the
 training set is refused.
 
+The optimizer inside each island: the preset's AdamW, or Muon on the hidden weight
+matrices with that AdamW for the rest (``panoengine.train.strategies.muon``):
+
+    --optimizer=<adamw | muon>
+
 It also keeps the control plane's batch shape, in samples, which upstream replaced
 with token counts:
 
@@ -57,6 +62,7 @@ import time
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import Literal
 
 from torchtitan.components.data.sources import HuggingFaceRandomAccessSource
 from torchtitan.components.data.text_datasets import DATASETS, TextProcessor
@@ -65,7 +71,7 @@ from torchtitan.experiments.torchft.trainer import FaultTolerantTrainer
 from torchtitan_recipes.data import c4_document_capacity
 
 from panoengine.tokenize import check_tokenizer
-from panoengine.train import dpo, resume, save_upload
+from panoengine.train import dpo, resume, save_upload, strategies
 from panoengine.train.held_out import HeldOutValidator
 from panoengine.train.export import (
     UPLOAD_WAIT_S,
@@ -95,6 +101,10 @@ class EngineTrainer(FaultTolerantTrainer):
 
         lr: float | None = None
         """Learning rate for every optimizer the preset builds."""
+
+        optimizer: Literal["adamw", "muon"] = "adamw"
+        """The optimizer inside each island. ``muon`` puts Muon on the hidden weight
+        matrices and keeps the preset's AdamW for the rest."""
 
         enable_checkpoint: bool = False
         """Checkpointing is on only when set; the preset's ``checkpointer`` block
@@ -340,17 +350,16 @@ def apply_cli_knobs(config: EngineTrainer.Config) -> EngineTrainer.Config:
         changes["dataloader"] = _with_dataset(
             config.dataloader, config.dataset, config.dataset_path
         )
+    optimizer = config.optim.optimizer
+    if config.optimizer == "muon":
+        optimizer = strategies.muon(config.model, optimizer, config.parallelism)
     if config.lr is not None:
-        optimizer = config.optim.optimizer
-        changes["optim"] = dataclasses.replace(
-            config.optim,
-            optimizer=dataclasses.replace(
-                optimizer,
-                optimizers=[
-                    dataclasses.replace(o, lr=config.lr) for o in optimizer.optimizers
-                ],
-            ),
+        optimizer = dataclasses.replace(
+            optimizer,
+            optimizers=[dataclasses.replace(o, lr=config.lr) for o in optimizer.optimizers],
         )
+    if optimizer is not config.optim.optimizer:
+        changes["optim"] = dataclasses.replace(config.optim, optimizer=optimizer)
     if not config.enable_checkpoint:
         changes["checkpointer"] = None
     training = _with_batch_shape(config)

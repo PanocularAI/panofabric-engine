@@ -39,7 +39,8 @@ def _no_backoff(monkeypatch):
 
 
 def _model() -> nn.Module:
-    model = nn.Sequential(nn.Linear(3, 4), nn.Linear(4, 2))
+    """Eight parameter tensors, so up to eight fragments of one each."""
+    model = nn.Sequential(nn.Linear(3, 4), nn.Linear(4, 2), nn.Linear(2, 2), nn.Linear(2, 2))
     with torch.no_grad():
         for p in model.parameters():
             p.zero_()
@@ -679,33 +680,61 @@ def test_a_worker_or_server_from_before_push_ids(tmp_path):
 # --------------------------------------------------------------------------- #
 
 
-def _trainers(server, num_fragments, count=2):
+def _trainers(server, num_fragments, count=2, sync_every=2, **kwargs):
     """AsyncDiLoCo as the training loop drives it, a window of two steps."""
     models = [_model() for _ in range(count)]
     return [
         AsyncDiLoCo(
-            server.address(), m, optim.SGD(m.parameters(), lr=1.0), sync_every=2,
-            wire_bf16=False, num_fragments=num_fragments,
+            server.address(), m, optim.SGD(m.parameters(), lr=1.0), sync_every=sync_every,
+            wire_bf16=False, num_fragments=num_fragments, **kwargs,
         )
         for m in models
     ]
 
 
 def _train_step(trainer, v, trained):
-    """One inner step that moves every parameter by ``v``, except the
-    fragment in flight: its adopt overwrites what is trained on it meanwhile
-    (by design, with no blend). ``trained[f]`` sums what fragment f moved:
-    the oracle."""
-    busy = trainer._inflight.fragment if trainer._inflight is not None else None
-    frags = trainer._num_fragments
+    """One inner step that moves every parameter by ``v``, the fragment in
+    flight too: its take carries that over. ``trained[f]`` sums what
+    fragment f moved: the oracle."""
     trainer._inner_optimizer.zero_grad()
-    for f in range(frags):
-        g = 0.0 if f == busy else v
-        for name in trainer._scope_names(f if frags > 1 else None):
-            p = trainer._params_by_name[name]
-            p.grad = torch.full_like(p, g)
-        trained[f] += g
+    for p in trainer._params_by_name.values():
+        p.grad = torch.full_like(p, v)
+    trained[:] = [t + v for t in trained]
     trainer._inner_optimizer.step()
+
+
+def _unsent(trainer, fragment, drained=None):
+    """Per tensor of ``fragment``, flat: what ``trainer`` trained on it since
+    its last push (its baseline minus its parameters, less that push's own
+    part while it is the ``drained`` one). With three fragments or more a run
+    ends before some fragments' next push, so that is never sent."""
+    out = [
+        (trainer._global_params[n] - trainer._params_by_name[n].detach()).reshape(-1)
+        for n in trainer._scope_names(fragment)
+    ]
+    if drained is not None and drained.local is not None and drained.fragment == (fragment or 0):
+        out = [c - s for c, s in zip(out, drained.local.split([c.numel() for c in out]))]
+    return out
+
+
+def _drained(trainers):
+    """The push each worker's exit will drain: it lands, but is never taken
+    back, so that fragment's baseline stays where it was before the push."""
+    return [t._inflight for t in trainers]
+
+
+def _sent(trained, trainers, drained):
+    """``trained`` less what the workers trained and never sent."""
+    frags = len(trained)
+    out = []
+    for f in range(frags):
+        unsent = 0.0
+        for t, d in zip(trainers, drained):
+            vals = torch.cat(_unsent(t, f if frags > 1 else None, d)).unique()
+            assert vals.numel() == 1, vals
+            unsent += float(vals[0])
+        out.append(trained[f] - unsent)
+    return out
 
 
 def _assert_trained(server, trainers, trained):
@@ -716,18 +745,28 @@ def _assert_trained(server, trainers, trained):
         assert got == -trained[f], f"fragment {f}: {got} vs {-trained[f]}"
 
 
-@pytest.mark.parametrize("num_fragments", [1, 2])
-def test_the_training_loop_worker_through_a_restart(num_fragments, tmp_path):
+# One fragment per tensor: eight fragments, one sent every two steps, taken back
+# at the next send or one step after their own; 20 rounds, so the pushes the
+# restart lost go with their fragment's next push.
+_LOOPS = [(1, 2, 0, 10), (2, 2, 0, 10), (8, 16, 0, 20), (8, 16, 1, 20)]
+
+
+@pytest.mark.parametrize("num_fragments, sync_every, delay, rounds", _LOOPS)
+def test_the_training_loop_worker_through_a_restart(
+    num_fragments, sync_every, delay, rounds, tmp_path
+):
     """AsyncDiLoCo (whole model and fragments): every step it trains lands
     exactly once across a restart."""
     path = str(tmp_path / "s.pt")
     server = _server(path, num_fragments=num_fragments)
-    trainers, trained = _trainers(server, num_fragments), [0.0] * num_fragments
-    v = 0.0
+    trainers = _trainers(
+        server, num_fragments, sync_every=sync_every, fragment_sync_delay=delay
+    )
+    trained, v = [0.0] * num_fragments, 0.0
     try:
         for t in trainers:
             t.__enter__()
-        for round_ in range(10):
+        for round_ in range(rounds):
             if round_ == 3:
                 server.save_checkpoint(path)
             if round_ == 6:
@@ -735,14 +774,15 @@ def test_the_training_loop_worker_through_a_restart(num_fragments, tmp_path):
                     server, path, "sgd", *trainers, num_fragments=num_fragments
                 )
             for t in trainers:
-                for _ in range(2):  # one window
+                for _ in range(2):  # one window (of a fragment, with eight)
                     v += 1.0
                     _train_step(t, v, trained)
+        drained = _drained(trainers)
     finally:
         for t in trainers:
             t.__exit__(None, None, None)
     try:
-        _assert_trained(server, trainers, trained)
+        _assert_trained(server, trainers, _sent(trained, trainers, drained))
     finally:
         server.shutdown()
 
@@ -776,11 +816,12 @@ def test_what_a_worker_still_owes_is_sent_at_its_end(tmp_path):
     """With fragments, a fragment's next push may not come before the end:
     on a clean exit the worker sends what it owes once more, exactly once."""
     server, trainers, trained = _owing_at_the_end(tmp_path)
+    drained = _drained(trainers)
     for t in trainers:
         t.__exit__(None, None, None)
     try:
         assert all(not t._owed and t._unacked is None for t in trainers)
-        _assert_trained(server, trainers, trained)
+        _assert_trained(server, trainers, _sent(trained, trainers, drained))
     finally:
         server.shutdown()
 

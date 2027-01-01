@@ -263,8 +263,8 @@ def test_the_grace_window_is_fixed_while_no_worker_is_known_by_name():
 def _fragment_clients(server, n: int, **kwargs) -> list:
     names, shapes, dtypes = param_metadata(_model())
     clients = [
-        HeLoCoRLClient(server.address(), names, shapes, dtypes, num_fragments=2,
-                       wire_bf16=False, **kwargs)
+        HeLoCoRLClient(server.address(), names, shapes, dtypes,
+                       num_fragments=server._num_fragments, wire_bf16=False, **kwargs)
         for _ in range(n)
     ]
     for c in clients:
@@ -291,15 +291,15 @@ def _push_all(clients, fragment: int, offset: float = 0.05) -> list:
     return out
 
 
-@pytest.mark.parametrize("fragment", [0, 1])
-def test_fragment_pushes_batch_and_close_once_every_worker_pushed(fragment):
+@pytest.mark.parametrize("num_fragments, fragment", [(2, 0), (2, 1), (8, 0), (8, 7)])
+def test_fragment_pushes_batch_and_close_once_every_worker_pushed(num_fragments, fragment):
     """Grace batching with fragments: both workers' pushes of one fragment are
     one batch (the same revision back), and the batch closes as soon as the
     second arrives, far inside the 5 s window."""
     model = _model()
     server = AsyncDiLoCoServer(
         model, optim.SGD(model.parameters(), lr=1.0), port=0,
-        num_fragments=2, grace_period=5.0,
+        num_fragments=num_fragments, grace_period=5.0,
     )
     try:
         clients = _fragment_clients(server, 2)

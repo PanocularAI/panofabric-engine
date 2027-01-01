@@ -534,6 +534,26 @@ def _sparse_push(fraction: Optional[float], numels: List[int]) -> float:
     return fraction
 
 
+def _fragment_sync_delay(
+    delay: Optional[int], sync_every: int, num_fragments: int
+) -> int:
+    """A worker's ``fragment_sync_delay``: the inner steps it trains after
+    sending a fragment before it takes the merged fragment back; ``None``
+    reads ``$PF_FRAGMENT_SYNC_DELAY``. 0 waits the whole fragment window."""
+    delay = _env_number("PF_FRAGMENT_SYNC_DELAY") if delay is None else delay
+    window = sync_every // num_fragments
+    if delay != int(delay) or not 0 <= delay <= window or (delay and num_fragments < 2):
+        raise ValueError(
+            f"fragment_sync_delay (PF_FRAGMENT_SYNC_DELAY) is how many steps a "
+            f"worker trains after it sends a fragment before it takes the merged "
+            f"fragment back: a whole number up to the {window} steps between two "
+            f"fragment sends (sync_every / num_fragments), and 0 for all of them. "
+            f"It needs num_fragments of 2 or more. Got {delay} with "
+            f"{num_fragments} fragment(s)"
+        )
+    return int(delay)
+
+
 def _parts(nbytes: int, connections: int) -> int:
     """How many ranges a staged exchange splits ``nbytes`` into: one per
     connection, none smaller than _PART_BYTES (so 0 or 1 for a small body)."""
@@ -2233,6 +2253,10 @@ class _InflightPush:
     # (flat_params, new_steps, revision, applied) from _session_roundtrip
     result: Optional[Tuple[torch.Tensor, int, int, bool]] = None
     error: Optional[BaseException] = None
+    # The push's own part (baseline minus parameters at the send), kept so
+    # the take can carry over what was trained since. None once the baseline
+    # itself was moved to the parameters at the send (_shift_baseline).
+    local: Optional[torch.Tensor] = None
 
 
 @dataclasses.dataclass
@@ -2411,6 +2435,7 @@ class AsyncDiLoCo:
         tokens_per_step: Optional[int] = None,
         train_below_min_s: Optional[float] = None,
         sparse_push: Optional[float] = None,
+        fragment_sync_delay: Optional[int] = None,
     ) -> None:
         """
         Args:
@@ -2425,6 +2450,8 @@ class AsyncDiLoCo:
                 sync: ``p = (1 - alpha) * global + alpha * local``.
                 ``alpha=0`` (default): full reset to global params (standard DiLoCo).
                 ``alpha=1``: keep fully local params (outer optimizer has no effect).
+                With fragments, ``global`` also holds what was trained on the
+                fragment since its send (see ``fragment_sync_delay``).
             heartbeat_address: URL returned by
                 :py:meth:`AsyncDiLoCoServer.heartbeat_address`.
                 When provided, a daemon thread pings this endpoint every
@@ -2486,7 +2513,8 @@ class AsyncDiLoCo:
                 in a BACKGROUND thread; its merged result is adopted at the
                 NEXT fragment boundary while the next fragment's exchange is
                 in flight — the roundtrip has a full fragment-window of steps
-                to complete before anything blocks on it. Requires
+                to complete before anything blocks on it (fewer with
+                ``fragment_sync_delay``). Requires
                 ``sync_every % num_fragments == 0`` and must match the
                 server's ``num_fragments``. 1 (default) is the legacy
                 synchronous whole-model sync, byte-for-byte.
@@ -2520,6 +2548,17 @@ class AsyncDiLoCo:
                 that takes sparse pushes; an older one gets whole pushes.
                 ``None`` reads ``$PF_SPARSE_PUSH``; unset or 0, pushes are
                 whole.
+            fragment_sync_delay: With ``num_fragments`` of 2 or more, how many
+                inner steps this worker trains after it sends a fragment
+                before it waits for the reply and takes the merged fragment
+                back, from 1 to ``sync_every / num_fragments``. What it trained
+                on that fragment meanwhile is carried over onto the merged
+                fragment and goes with its next push. A shorter delay gives
+                the exchange less time: the link must move a fragment's push
+                and pull in that many steps or training waits. ``None`` reads
+                ``$PF_FRAGMENT_SYNC_DELAY``; unset or 0, the whole window up
+                to the next fragment send (torchft's ``fragment_sync_delay=0``
+                is the opposite: it waits at once).
         """
         if num_fragments < 1:
             raise ValueError(
@@ -2570,6 +2609,7 @@ class AsyncDiLoCo:
         self._reset_inner_state = reset_inner_state
         self._sync_timeout = sync_timeout
         self._local_step = 0
+        self._inner_steps = 0  # every inner step trained: the comm metrics' step
         # Communication accounting for the metrics sink (see _emit_comm_metrics):
         # per-exchange bytes and wall time, plus running totals, so a run reports
         # what it actually moved rather than an estimate.
@@ -2610,6 +2650,10 @@ class AsyncDiLoCo:
         ]
         self._frag_idx: int = 0
         self._inflight: Optional[_InflightPush] = None
+        self._sync_delay = _fragment_sync_delay(
+            fragment_sync_delay, sync_every, num_fragments
+        )
+        self._said_delay_too_long = False  # see _apply_dylu
         self._params_by_name: Dict[str, torch.Tensor] = dict(
             model.named_parameters()
         )
@@ -2859,12 +2903,13 @@ class AsyncDiLoCo:
         # Fragment mode: drain (never adopt) an in-flight exchange — the
         # process is shutting down and replica followers couldn't join the
         # adopt broadcast anyway.
-        inflight, self._inflight = self._inflight, None
+        inflight = self._inflight
         thread = inflight.thread if inflight is not None else None
         if thread is not None:
             # Capped independently of _sync_timeout: that bounds a stall
             # mid-transfer (minutes), this is a discard on the way out.
             thread.join(timeout=min(self._sync_timeout, 60.0))
+        self._inflight = None
         if exc_type is None and thread is not None and thread.is_alive():
             self._warn_dropped("its last push got no answer in time")
         elif exc_type is None:
@@ -2973,10 +3018,14 @@ class AsyncDiLoCo:
         _kwargs: Dict[str, Any],
     ) -> None:
         self._local_step += 1
+        self._inner_steps += 1
         # Fragment mode shortens the boundary cadence: one fragment syncs per
         # sync_every/P window, so a full rotation still moves the whole model
         # every sync_every steps (P=1: the legacy whole-model boundary).
-        if self._local_step < self._sync_every // self._num_fragments:
+        window = self._sync_every // self._num_fragments
+        if self._local_step == self._sync_delay < window:
+            self._take_inflight()
+        if self._local_step < window:
             return
 
         # Lighthouse parity: min_replicas gates EVERY quorum there, so re-check the
@@ -3098,6 +3147,16 @@ class AsyncDiLoCo:
                 f"{self._sync_every} → {new_steps}"
             )
             self._sync_every = new_steps
+            window = new_steps // self._num_fragments
+            if window < self._sync_delay and not self._said_delay_too_long:
+                self._said_delay_too_long = True
+                logger.warning(
+                    "AsyncDiLoCo: the parameter server shortened the window to "
+                    "%d steps per fragment, fewer than fragment_sync_delay (%d). "
+                    "Each fragment now comes back at the next send. Said once.",
+                    window,
+                    self._sync_delay,
+                )
 
     def _fragment_pseudo_grad(self, fragment: int) -> torch.Tensor:
         """Δ = θ_baseline − θ_local over ONE fragment's parameters, flat fp32
@@ -3117,7 +3176,7 @@ class AsyncDiLoCo:
     ) -> None:
         """Start one fragment exchange in the background. The 503 busy-retry
         loop lives inside _session_roundtrip and works unchanged there."""
-        inflight = _InflightPush(fragment=fragment)
+        inflight = _InflightPush(fragment=fragment, local=flat_grads)
         tokens = self._window_tokens()
 
         def _run() -> None:
@@ -3139,10 +3198,12 @@ class AsyncDiLoCo:
         if the roundtrip was slower than one fragment-window of training) and
         adopt its merged fragment. Returns False when this boundary must not
         launch a new push (failure or rejection → whole-model resync)."""
-        inflight, self._inflight = self._inflight, None
+        inflight = self._inflight
         if inflight is None:
             return True  # first boundary of the pipeline: nothing in flight
         inflight.thread.join()
+        # Cleared only now: until its push is done, _shift_baseline finds it.
+        self._inflight = None
         if isinstance(inflight.error, ParameterServerSavesFailing):
             raise inflight.error
         if inflight.error is not None:
@@ -3166,7 +3227,9 @@ class AsyncDiLoCo:
             self._skip_speed_report = True
             self._enter_resync()
             return False
-        self._adopt_fragment(inflight.fragment, flat_params, revision, new_steps)
+        self._adopt_fragment(
+            inflight.fragment, flat_params, revision, new_steps, inflight.local
+        )
         return True
 
     def _adopt_fragment(
@@ -3175,14 +3238,18 @@ class AsyncDiLoCo:
         flat_params: torch.Tensor,
         revision: int,
         new_steps: int,
+        local: Optional[torch.Tensor],
     ) -> None:
-        """Install one merged fragment into the model and the baseline backup.
+        """Install one merged fragment into the baseline backup, and into the
+        model with what this worker trained on it since its send carried over:
+        ``p = merged + (p_now - p_send)``, ``p_send`` being the baseline minus
+        the push's own part ``local`` (the baseline itself when None). That
+        progress goes with the fragment's next push, so every step still
+        lands once.
 
-        With ``fragment_update_alpha`` > 0 the merge lerps toward the
-        parameter's CURRENT local value — the steps trained while the
-        exchange was in flight — which is Streaming DiLoCo's merge semantics
-        (at P=1 push-time and adopt-time locals coincide, so this matches the
-        legacy blend exactly).
+        With ``fragment_update_alpha`` > 0 the result lerps toward the
+        parameter's current local value, which leaves the legacy blend
+        between the merge and the parameters at the send, plus the carry.
         """
         a, b = self._frag_bounds[fragment]
         alpha = self._fragment_update_alpha
@@ -3192,18 +3259,43 @@ class AsyncDiLoCo:
                 p = self._params_by_name[name]
                 n = p.numel()
                 chunk = flat_params[offset : offset + n].view(p.shape)
+                p.data.add_(
+                    self._merged_since_send(name, chunk, local, offset).to(p.device),
+                    alpha=1.0 - alpha,
+                )
                 offset += n
                 self._global_params[name].copy_(chunk)
-                if alpha > 0.0:
-                    local_prev = p.data.clone()
-                p.data.copy_(chunk.to(p.device))
-                if alpha > 0.0:
-                    p.data.lerp_(local_prev, alpha)
         self._baseline_revision = revision
         if self._reset_inner_state and fragment == self._num_fragments - 1:
             # Opt-in reset keeps its once-per-full-cycle cadence.
             self._inner_optimizer.state.clear()
         self._apply_dylu(new_steps)
+
+    def _merged_since_send(
+        self,
+        name: str,
+        merged: torch.Tensor,
+        local: Optional[torch.Tensor],
+        offset: int,
+    ) -> torch.Tensor:
+        """``merged - p_send`` for one parameter of the fragment taken back:
+        what the merge moved it by from where this worker's push left off
+        (see :meth:`_adopt_fragment`). Lead only."""
+        sent_from = self._global_params[name]
+        if local is not None:
+            part = local[offset : offset + sent_from.numel()]
+            sent_from = sent_from - part.view(sent_from.shape)
+        return merged - sent_from
+
+    def _take_inflight(self) -> None:
+        """Adopt the fragment in flight ``fragment_sync_delay`` steps after
+        its send, before the next fragment boundary. A failed exchange leaves
+        the resync to that boundary. Replica mode: every rank calls this at
+        the same step, so the lead's outcome broadcast stays lockstep."""
+        if self._replica_pg is not None:
+            self._join_replica_fragment()
+        else:
+            self._join_and_adopt_inflight()
 
     def _boundary_fragment(self) -> None:
         """One fragment boundary (single-process): adopt the previous
@@ -3351,19 +3443,49 @@ class AsyncDiLoCo:
 
     def _boundary_fragment_replica(self) -> None:
         """One fragment boundary in replica mode. Phase 1 joins and adopts
-        the previous fragment's exchange (every branch keys off broadcast
-        words — per-rank decisions would diverge and deadlock the next
-        collective). Phase 2 gathers this fragment's pseudo-gradient with
-        collectives on the MAIN thread, then only the lead's HTTP roundtrip
-        runs in the background."""
+        the previous fragment's exchange. Phase 2 gathers this fragment's
+        pseudo-gradient with collectives on the MAIN thread, then only the
+        lead's HTTP roundtrip runs in the background."""
+        if not self._join_replica_fragment():
+            return  # the resync path takes over at the next boundary
+
+        fragment = self._frag_idx
+        self._frag_idx = (fragment + 1) % self._num_fragments
+        a, b = self._frag_bounds[fragment]
+        grad_chunks: List[torch.Tensor] = []
+        with torch.no_grad():
+            for name in self._param_names[a:b]:
+                # Collective for sharded params — every rank participates in
+                # the same order, only the lead consumes the value.
+                full = _full_value(self._params_by_name[name])
+                if self._is_lead:
+                    grad_chunks.append(
+                        (self._global_params[name] - full.detach().cpu())
+                        .reshape(-1)
+                        .float()
+                    )
+                del full
+        if self._is_lead:
+            self._launch_push(
+                fragment, self._window_speed(), torch.cat(grad_chunks)
+            )
+
+    def _join_replica_fragment(self) -> bool:
+        """Replica-mode :meth:`_join_and_adopt_inflight`: the lead joins the
+        outstanding fragment exchange and every rank adopts its result (every
+        branch keys off broadcast words — per-rank decisions would diverge and
+        deadlock the next collective). Returns False when the exchange failed
+        or was rejected (whole-model resync)."""
         out, new_steps, frag_prev = self._OUT_NONE, 0, 0
         revision = 0
         flat_params: Optional[torch.Tensor] = None
+        local: Optional[torch.Tensor] = None
         if self._is_lead:
-            inflight, self._inflight = self._inflight, None
+            inflight = self._inflight
             if inflight is not None:
                 inflight.thread.join()
-                frag_prev = inflight.fragment
+                self._inflight = None  # only now, as in _join_and_adopt_inflight
+                frag_prev, local = inflight.fragment, inflight.local
                 if isinstance(inflight.error, ParameterServerSavesFailing):
                     out = self._OUT_ABORT
                 elif inflight.error is not None:
@@ -3395,31 +3517,9 @@ class AsyncDiLoCo:
             raise ParameterServerSavesFailing(self._ABORT_MSG)
         if out == self._OUT_ADOPT:
             self._adopt_replica_fragment(
-                frag_prev, flat_params, revision, new_steps
+                frag_prev, flat_params, revision, new_steps, local
             )
-        elif out == self._OUT_FAIL:
-            return  # the resync path takes over at the next boundary
-
-        fragment = self._frag_idx
-        self._frag_idx = (fragment + 1) % self._num_fragments
-        a, b = self._frag_bounds[fragment]
-        grad_chunks: List[torch.Tensor] = []
-        with torch.no_grad():
-            for name in self._param_names[a:b]:
-                # Collective for sharded params — every rank participates in
-                # the same order, only the lead consumes the value.
-                full = _full_value(self._params_by_name[name])
-                if self._is_lead:
-                    grad_chunks.append(
-                        (self._global_params[name] - full.detach().cpu())
-                        .reshape(-1)
-                        .float()
-                    )
-                del full
-        if self._is_lead:
-            self._launch_push(
-                fragment, self._window_speed(), torch.cat(grad_chunks)
-            )
+        return out != self._OUT_FAIL
 
     def _adopt_replica_fragment(
         self,
@@ -3427,11 +3527,13 @@ class AsyncDiLoCo:
         flat_params: Optional[torch.Tensor],
         revision: int,
         new_steps: int,
+        local: Optional[torch.Tensor],
     ) -> None:
-        """Fragment-scoped :meth:`_adopt_replica`: broadcast the merged
-        fragment parameter-by-parameter; each rank installs its own slice.
-        Blend (alpha > 0) lerps toward the rank's CURRENT local shard — the
-        in-flight training progress (see :meth:`_adopt_fragment`)."""
+        """Fragment-scoped :meth:`_adopt_replica`: the lead broadcasts, per
+        parameter, what the merge moved it by from where the push left off
+        (:meth:`_merged_since_send`, from its own ``local``); each rank adds
+        its slice to its shard, carrying over what it trained since the send
+        (see :meth:`_adopt_fragment`, alpha included)."""
         alpha = self._fragment_update_alpha
         a, b = self._frag_bounds[fragment]
         with torch.no_grad():
@@ -3441,7 +3543,9 @@ class AsyncDiLoCo:
                 numel = p.numel()
                 shape = tuple(p.shape)
                 if self._is_lead:
-                    full = flat_params[offset : offset + numel].view(shape)
+                    merged = flat_params[offset : offset + numel].view(shape)
+                    full = self._merged_since_send(name, merged, local, offset).float()
+                    self._global_params[name].copy_(merged)
                 else:
                     full = torch.empty(shape, dtype=torch.float32)
                 offset += numel
@@ -3449,21 +3553,15 @@ class AsyncDiLoCo:
                     full, src=self._lead_rank, group=self._replica_pg
                 )
                 if isinstance(p, DTensor):
-                    local = p.to_local()
+                    shard = p.to_local()
                     chunk = (
                         full
-                        if tuple(local.shape) == shape
+                        if tuple(shard.shape) == shape
                         else full[_local_shard_slices(p)]
                     )
                 else:
-                    local, chunk = p.data, full
-                if alpha > 0.0:
-                    prev = local.clone()
-                local.copy_(chunk)
-                if alpha > 0.0:
-                    local.lerp_(prev, alpha)
-                if self._is_lead:
-                    self._global_params[name].copy_(full)
+                    shard, chunk = p.data, full
+                shard.add_(chunk.to(shard.device), alpha=1.0 - alpha)
                 del full
         if self._is_lead:
             self._baseline_revision = revision
@@ -3601,7 +3699,10 @@ class AsyncDiLoCo:
         self._comm_bytes_down_total += bytes_down
         total = bytes_up + bytes_down
         payload = {
-            "step": self._sync_every * self._exchange_count,
+            # The inner steps trained when the exchange ended (0: the first
+            # pull). A driver without inner steps (HeLoCoRLClient) counts
+            # exchanges.
+            "step": getattr(self, "_inner_steps", self._exchange_count),
             "comm/exchange": self._exchange_count,
             "comm/seconds": round(seconds, 4),
             "comm/bytes_up": bytes_up,
@@ -4073,6 +4174,9 @@ class AsyncDiLoCo:
                 base.sub_(chunk.to(base.dtype))  # baseline - delta = local then
         # No longer a snapshot the server holds: the next download is full.
         self._have_baseline = False
+        inflight = getattr(self, "_inflight", None)  # None: HeLoCoRLClient
+        if inflight is not None and inflight.local is local:
+            inflight.local = None  # its take carries over from this baseline
 
     def _resend_unacked(self) -> None:
         """Send the push whose reply never came again, as it was. Raises while

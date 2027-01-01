@@ -31,13 +31,16 @@ from panoengine.decentralized.async_diloco import (
 )
 from panoengine.decentralized.heloco import HeLoCoOptimizer, HeLoCoServer
 from panoengine.decentralized.tests.rejoin_test import (  # noqa: F401 (_no_backoff: autouse)
+    _LOOPS,
     _client,
+    _drained,
     _digits,
     _model,
     _no_backoff,
     _restart,
     _server,
     _unanswered_push,
+    _unsent,
     _Windows,
 )
 from panoengine.decentralized.tests.ride_out_test import _leave, _worker
@@ -475,72 +478,85 @@ def test_sparse_pushes_are_weighted_once_by_their_tokens():
         server.shutdown()
 
 
-def _trainers(server, num_fragments):
+def _trainers(server, num_fragments, sync_every=2, **kwargs):
     """rejoin_test's training-loop workers, a window of two steps, sparse."""
     models = [_model() for _ in range(2)]
     return [
         async_diloco.AsyncDiLoCo(
-            server.address(), m, torch.optim.SGD(m.parameters(), lr=1.0), sync_every=2,
-            wire_bf16=False, num_fragments=num_fragments, sparse_push=0.5,
+            server.address(), m, torch.optim.SGD(m.parameters(), lr=1.0),
+            sync_every=sync_every, wire_bf16=False, num_fragments=num_fragments,
+            sparse_push=0.5, **kwargs,
         )
         for m in models
     ]
 
 
 def _loop_step(trainer, v, big, small) -> None:
-    """One inner step: ``_pattern(127 * v)`` on every fragment but the one in
-    flight (its adopt overwrites what is trained on it meanwhile). ``big[f]``
-    and ``small[f]`` sum what fragment f's halves moved: the oracle."""
-    busy = trainer._inflight.fragment if trainer._inflight is not None else None
-    frags = trainer._num_fragments
+    """One inner step: ``_pattern(127 * v)`` on every fragment, the one in
+    flight too (its take carries that over). ``big[f]`` and ``small[f]`` sum
+    what fragment f's halves moved: the oracle."""
     trainer._inner_optimizer.zero_grad()
-    for f in range(frags):
-        on = f != busy
-        for name in trainer._scope_names(f if frags > 1 else None):
-            p = trainer._params_by_name[name]
-            p.grad = _pattern(p, 127.0 * v * on, float(on))
-        big[f] += 127.0 * v * on
-        small[f] += on
+    for p in trainer._params_by_name.values():
+        p.grad = _pattern(p, 127.0 * v, 1.0)
+    big[:] = [b + 127.0 * v for b in big]
+    small[:] = [s + 1.0 for s in small]
     trainer._inner_optimizer.step()
 
 
-def _assert_trained(server, trainers, big, small) -> None:
+def _assert_trained(server, trainers, big, small, drained=()) -> None:
     """First halves: every step exactly once. Second halves: on the server
-    (sent whole at the end) or still kept, each step once."""
+    (sent whole at the end) or still kept, each step once. Less what was
+    trained and never sent (rejoin_test's _sent, with the pushes each
+    worker's exit ``drained``)."""
     frags = trainers[0]._num_fragments
     for f in range(frags):
         frag = f if frags > 1 else None
         first, second = _halves(server, trainers[0], frag)
-        assert first == -big[f], f
-        assert -second + sum(_kept(t, frag) for t in trainers) == small[f], f
+        unsent = [
+            _unsent(t, frag, d) for t, d in zip(trainers, drained or [None] * len(trainers))
+        ]
+        big_unsent = sum(_one([c[: c.numel() // 2] for c in u]) for u in unsent)
+        small_unsent = sum(_one([c[c.numel() // 2 :] for c in u]) for u in unsent)
+        assert first == -(big[f] - big_unsent), f
+        kept = sum(_kept(t, frag) for t in trainers)
+        assert -second + kept == small[f] - small_unsent, f
 
 
-@pytest.mark.parametrize("num_fragments", [1, 2])
-def test_the_training_loop_worker_sends_sparse_through_a_restart(num_fragments, tmp_path):
+def _one(chunks) -> float:
+    vals = torch.cat(chunks).unique()
+    assert vals.numel() == 1, vals
+    return float(vals[0])
+
+
+@pytest.mark.parametrize("num_fragments, sync_every, delay, rounds", _LOOPS)
+def test_the_training_loop_worker_sends_sparse_through_a_restart(
+    num_fragments, sync_every, delay, rounds, tmp_path
+):
     """rejoin_test's training-loop worker (whole model and fragments) with
     sparse pushes: every step's first halves land exactly once across a
     restart, and the residuals hold every second half trained."""
     path = str(tmp_path / "s.pt")
     server = _server(path, num_fragments=num_fragments)
-    trainers = _trainers(server, num_fragments)
+    trainers = _trainers(server, num_fragments, sync_every, fragment_sync_delay=delay)
     big, small, v = [0.0] * num_fragments, [0.0] * num_fragments, 0.0
     try:
         for t in trainers:
             t.__enter__()
-        for round_ in range(10):
+        for round_ in range(rounds):
             if round_ == 3:
                 server.save_checkpoint(path)
             if round_ == 6:
                 server = _restart(server, path, "sgd", *trainers, num_fragments=num_fragments)
             for t in trainers:
-                for _ in range(2):  # one window
+                for _ in range(2):  # one window (of a fragment, with eight)
                     v += 1.0
                     _loop_step(t, v, big, small)
+        drained = _drained(trainers)
     finally:
         for t in trainers:
             t.__exit__(None, None, None)
     try:
-        _assert_trained(server, trainers, big, small)
+        _assert_trained(server, trainers, big, small, drained)
     finally:
         server.shutdown()
 
@@ -570,11 +586,12 @@ def test_what_a_sparse_worker_still_owes_is_sent_whole_at_its_end(tmp_path):
         t._inflight.thread.join()
         assert len(t._owed) == 1  # the other fragment's wait for its next push
     owed = [next(iter(t._owed)) for t in trainers]
+    drained = _drained(trainers)
     for t in trainers:
         t.__exit__(None, None, None)
     try:
         assert all(not t._owed and t._unacked is None for t in trainers)
         assert all(f not in t._residual for t, f in zip(trainers, owed))
-        _assert_trained(server, trainers, big, small)
+        _assert_trained(server, trainers, big, small, drained)
     finally:
         server.shutdown()

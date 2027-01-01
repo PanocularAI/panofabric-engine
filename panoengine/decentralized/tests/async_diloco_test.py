@@ -1532,16 +1532,19 @@ class TestReplicaMode(TestCase):
             server.shutdown()
 
     def test_replica_fragment_rotation(self) -> None:
-        server = self._server(num_fragments=2)
-        try:
-            self._spawn(_replica_fragment_child, server.address())
-            self.assertEqual(server.status()["applied_pushes"], 4)
-        finally:
-            server.shutdown()
+        # 0: a fragment comes back at the next boundary; 1: a step after its send.
+        for delay in (0, 1):
+            with self.subTest(fragment_sync_delay=delay):
+                server = self._server(num_fragments=2)
+                try:
+                    self._spawn(_replica_fragment_child, server.address(), delay)
+                    self.assertEqual(server.status()["applied_pushes"], 4)
+                finally:
+                    server.shutdown()
 
 
 def _replica_fragment_child(
-    rank: int, dist_port: int, server_addr: str
+    rank: int, dist_port: int, server_addr: str, delay: int
 ) -> None:
     """Child for test_replica_fragment_rotation: fragment boundaries must
     stay lockstep across ranks — the pseudo-gradient gathers and adopt
@@ -1554,7 +1557,7 @@ def _replica_fragment_child(
         opt = optim.SGD(model.parameters(), lr=0.1)
         client = _fp32_client(
             server_addr, model, opt, sync_every=4, num_fragments=2,
-            replica_pg=pt_dist.group.WORLD,
+            replica_pg=pt_dist.group.WORLD, fragment_sync_delay=delay,
         )
         with client:
             # sync_every=4, P=2 → a fragment boundary every 2 steps; 8 steps
@@ -1567,6 +1570,11 @@ def _replica_fragment_child(
             rank,
             client._baseline_revision,
         )
+        # f0 (weight) came back from push 3 with the two steps every rank
+        # trained on its own shard since that send carried over.
+        server_params, _, _, _ = push_pull(server_addr, model, full_sync=False)
+        expect = server_params["weight"][_local_shard_slices(model.weight)] - 2 * 0.1
+        assert torch.allclose(model.weight.to_local(), expect), rank
     finally:
         pt_dist.destroy_process_group()
 
@@ -1837,14 +1845,18 @@ class TestFragmentSync(TestCase):
             # Adopted pushes 1..3 (revisions 1..3); push 4 drained at exit.
             self.assertEqual(client._baseline_revision, 3)
             self.assertFalse(client._pending_resync)
-            # f0 (weight) was last committed by push 3 and adopted at the
+            # f0 (weight) was last committed by push 3 and taken back at the
             # final boundary; push 4 only touched f1 — so the client's
-            # weight must equal the server's CURRENT weight exactly.
+            # baseline is the server's CURRENT weight exactly, and its weight
+            # that plus the two steps trained since push 3's send.
             server_params, _, _, _ = push_pull(
                 server.address(), model, full_sync=False
             )
             self.assertTrue(
-                torch.equal(model.weight.data, server_params["weight"])
+                torch.equal(client._global_params["weight"], server_params["weight"])
+            )
+            self.assertTrue(
+                torch.allclose(model.weight.data, server_params["weight"] - 2 * 0.1)
             )
         finally:
             server.shutdown()

@@ -47,6 +47,42 @@ Streaming DiLoCo). Two rules:
 Fragments also cut the parameter server's peak memory, since it holds one fragment in flight
 rather than a whole model.
 
+## When the parameter server restarts
+
+A push whose reply never arrives is sent again under the same push id, and the server applies
+each id once, so a dropped connection costs no window and applies none twice. While the
+server is down, islands train on and keep the failed push to send again.
+
+Started with `--checkpoint_path`, the server saves every `--checkpoint_every` revisions and
+tells the islands, in each reply, which revision its last finished save holds. Each island
+keeps its own pushes that no finished save holds yet. Started again on the same path, the
+server resumes from its last save and refuses each island's next push once, saying which
+revision it restored. The island then sends its own pushes after that revision, and the
+refused one, again as one push. Its other fragments' lost pushes go with their next push.
+
+What holds:
+
+- Every window an island pushed is applied exactly once, across any number of restarts, as
+  long as the island's process lives. An island that joined after the last save is covered.
+- With fragments, a fragment's lost pushes wait for its next push, which may not come before
+  the island stops. On a clean stop the island makes one short try to send what it still
+  owes (and a push whose reply never came). What does not get through is named in a warning
+  and lost.
+- This is for pretraining islands. An RL trainer does not train on through a long outage: it
+  stops once its pushes keep failing, so a server restart does not save its run.
+- An island restarted under a new id has lost that memory: its windows since the server's
+  last save are lost. None is applied twice.
+- A server restored from an older copy than its last local save (say, from the bucket after
+  its disk was lost) loses the windows in between. None is applied twice.
+- With the default bf16 wire, a window sent again is rounded once more on the way.
+- The memory this costs an island: its unsaved pushes, summed in float32. Normally up to two
+  copies of the model, only when the server saves. A save that fails adds one copy until a
+  later save succeeds; after two failed saves in a row the island stops with a plain error
+  instead of growing further, since a restart would then cost those windows.
+
+Without `--checkpoint_path`, a restarted server starts again from its initial model; each
+island sends only the push the restart refused, and the rest of its progress is lost.
+
 ## Choosing at launch, not in the recipe
 
 The strategy is **not** a property of a recipe. Every recipe in `panoengine/train/` carries the

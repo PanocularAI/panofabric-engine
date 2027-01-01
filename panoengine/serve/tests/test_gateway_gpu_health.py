@@ -144,11 +144,20 @@ def test_the_last_healthy_replica_is_not_held_until_another_is_there():
         await gw.probe_once()
         assert not gw.fleet.held
         assert (await _chat(s, base))[1]["backend"] == "sick"
+
+        async def said() -> tuple:
+            target = (await _health(s, base))["targets"][sick.url]
+            return target["draining"], target["drain_reason"], target["gpu_fault"]
+
+        # not held, but its fault is there for the control plane to read
+        assert await said() == (False, None, "gpu_ecc")
+        assert (await _health(s, base))["targets"][well.url]["gpu_fault"] is None
         well.health_status = 200
         await gw.probe_once()   # `sick` is probed before `well` is seen healthy again
         assert not gw.fleet.held
         await gw.probe_once()
-        assert sick.url in gw.fleet.held
+        assert sick.url in gw.fleet.held and not gw.fleet.spared
+        assert await said() == (True, "gpu_ecc", "gpu_ecc")
         assert (await _chat(s, base))[1]["backend"] == "well"
 
     _run(scenario, _pair)
@@ -183,11 +192,18 @@ def test_an_older_replica_or_an_unknown_report_holds_nothing():
     async def scenario(s, base, gw, fleet):
         sick, well = fleet
         too_big = {"state": "unhealthy", "fault": "gpu_ecc", "detail": "x" * 70_000}
-        for report in (None, {"state": "unknown", "fault": None},
-                       {"state": "unhealthy", "fault": "gpu_on_fire"}, too_big):
+        reports = (None, {"state": "unknown", "fault": None},
+                   {"state": "unhealthy", "fault": "gpu_on_fire"}, too_big)
+        for report in reports:
             sick.gpu = report
             await gw.probe_once()
             assert not gw.fleet.held
+        well.health_status = 503   # `sick` is the last one left: nor is a fault reported
+        for report in reports:
+            sick.gpu = report
+            await gw.probe_once()
+            assert not gw.fleet.spared
+            assert (await _health(s, base))["targets"][sick.url]["gpu_fault"] is None
 
     _run(scenario, _pair)
 

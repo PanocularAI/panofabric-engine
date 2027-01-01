@@ -57,7 +57,9 @@
 # one-way: it ends only when the target is dropped. A faulty replica still answers
 # better than none: the last healthy target is never held (it is, on a later probe,
 # once another healthy one is there), and should every healthy target left be held,
-# they take requests again, nothing ended at their deadline.
+# they take requests again, nothing ended at their deadline. One not held still shows
+# its fault's code as `gpu_fault` in /gateway/health (until it is held or dropped), so
+# the control plane can start another replica beside it before it takes it out.
 #
 # Upstream keys (serve/upstream_guard.py): a fleet that checks keys reads each healthy
 # target's open GET /panoengine/upstream-key until it answers for sure, and again each
@@ -253,11 +255,12 @@ class Fleet:
         # Draining target -> when it is dropped whatever is still in flight.
         self.draining: dict[str, float] = {}
         # Targets held for a GPU fault (see the module comment), and those a fault
-        # could not hold because no other target could take their requests.
+        # could not hold because no other target could take their requests (their
+        # fault's code).
         self.held: dict[str, Held] = {}
+        self.spared: dict[str, str] = {}
         # How hard each target's GPUs work, by its last probe (gpu_loads).
         self.gpus: dict[str, list[dict[str, float | None]]] = {}
-        self._spared: set[str] = set()
         self._turn = 0   # rotates picks among equally loaded targets
         # Picks by prefix that went to the prefix's home, and those that did not.
         self.prefix_hits = 0
@@ -345,7 +348,7 @@ class Fleet:
         self._key_wait.pop(target, None)
         self._key_after.pop(target, None)
         self._epochs[target] += 1
-        self._spared.discard(target)
+        self.spared.pop(target, None)
         self.gpus.pop(target, None)
         self.latency.forget(target)
         self.goodput.forget(target)
@@ -651,13 +654,13 @@ class Fleet:
         if target not in self.healthy:
             return   # dropped by a retarget during the probe
         if target in self.targets and not self._serving_others(target):
-            if target not in self._spared:
-                self._spared.add(target)
+            if target not in self.spared:
+                self.spared[target] = fault
                 logger.warning("target %s reports a GPU fault (%s: %s), but no other "
                                "target can take its requests: not held", target, fault,
                                detail)
             return
-        self._spared.discard(target)
+        self.spared.pop(target, None)
         self.held[target] = Held(fault, detail, self._clock() + self.drain_s)
         logger.warning("target %s held: GPU fault %s (%s); %d request(s) in flight "
                        "finish", target, fault, detail, self.inflight.get(target, 0))

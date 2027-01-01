@@ -14,7 +14,7 @@ TORCHTITAN_DIR ?= $(FORKS_DIR)/torchtitan
 TORCHFT_DIR    ?= $(FORKS_DIR)/torchft
 TORCHTITAN_URL ?= https://github.com/PanocularAI/torchtitan.git
 TORCHFT_URL    ?= https://github.com/PanocularAI/torchft.git
-TORCHTITAN_REF ?= b8927b0d2145714d529bcf418d9969bce570d218
+TORCHTITAN_REF ?= 32aaa8f23c42eb681b05682a9d32977132168389
 TORCHFT_REF    ?= 716bff9584a9e0613dd07f1837a63a9f2e3583b4
 
 # The torch nightly of every env, so that two nodes set up weeks apart run the same one.

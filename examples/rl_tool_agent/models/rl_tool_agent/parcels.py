@@ -84,6 +84,13 @@ class ParcelTask(vf.Task[ParcelData]):
     async def tool_errors(self, trace: vf.Trace) -> float:
         return -TOOL_ERROR_PENALTY * trace.info.get("tool_errors", 0)
 
+    async def validate(self, trace: vf.Trace) -> bool:
+        """The reference answer, for ``python -m panoengine.eval.validate``: the exact
+        total, submitted with no tool errors, must score 1."""
+        trace.info.update(submitted=[self.data.total_kg], tool_errors=0)
+        await self.score(trace)
+        return trace.reward >= 1.0
+
 
 class ParcelTasksetConfig(vf.TasksetConfig):
     num_tasks: int = 512

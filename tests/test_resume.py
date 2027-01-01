@@ -654,3 +654,137 @@ def test_without_a_bucket_nodes_start_from_the_newest_step_all_of_them_have(tmp_
     _local_steps(tmp_path / "node0", 3, 5)
     _local_steps(tmp_path / "node1", 3, 4)
     assert _seed_two_nodes(tmp_path) == [[None, 3], [None, 3]]
+
+
+# ------------------------------------------------------------ an RL trainer
+
+
+class RLEngine(FakeEngine):
+    """An RL trainer's engine as its actor sees it: no fault tolerance, and no data
+    loader state (the controller's prompt stream rides each save as ``resume``)."""
+
+    def __init__(self, folder: Path):
+        super().__init__(folder)
+        self.checkpointer.states = {"model": None, "resume": None}
+        self.checkpointer.exclude_from_loading = []
+        self.checkpointer._find_load_step = Checkpointer(folder)._find_load_step
+        self.parallelism_context = SimpleNamespace(dp_enabled=False)
+        self.config = SimpleNamespace(checkpointer=SimpleNamespace(load_step=-1))
+        self.loads = 0
+
+    def load_checkpoint(self):
+        self.loads += 1
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier()  # dcp.load is a collective of every rank
+
+
+def _rl_trainer(folder: Path):
+    """The RL trainer actor right after torchtitan's own load, with its saves kept."""
+    from panoengine.train.rl.actors import ServingExportTrainer
+
+    actor = object.__new__(ServingExportTrainer)
+    actor.engine = RLEngine(folder)
+    actor._push_model_state_dict_stream = None  # a CPU trainer
+    return actor, actor._keep_saves()
+
+
+def test_a_restarted_rl_trainer_goes_on_from_the_run_s_newest_save(tmp_path, monkeypatch):
+    for name, value in _env(tmp_path / "bucket" / "run").items():
+        monkeypatch.setenv(name, value)
+    first, keeper = _rl_trainer(tmp_path / "first")
+    assert first.engine.loads == 0  # nothing to go on from: it trains from its weights
+    first.engine.step(2)
+    keeper.drain()
+
+    again, _ = _rl_trainer(tmp_path / "again")  # a new machine: its disk is empty
+    assert again.engine.loads == 1  # the save it fetched, loaded over the first load
+    assert (tmp_path / "again" / "step-2" / ".metadata").is_file()
+    on_its_disk, _ = _rl_trainer(tmp_path / "again")  # torchtitan's own load found it there
+    assert on_its_disk.engine.loads == 0
+
+
+@pytest.mark.parametrize("dest", ["s3", "file"])
+def test_an_rl_trainer_rank_loads_again_when_the_ranks_settle_on_another_step(
+    tmp_path, monkeypatch, impatient, dest
+):
+    """Optional saves on two machines: this rank loaded its step 2, which the other one
+    lacks. On its own disk the step is set aside; in a shared folder every rank is told
+    step 1. Either way it loads again, so both train on from step 1."""
+    env = {**_env(tmp_path / "bucket" / "run"), **OPTIONAL, "PF_CKPT_DEST": dest}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    _local_steps(tmp_path / "ckpt", 1, 2)
+    _see_different_steps(monkeypatch, [1])
+    actor, _ = _rl_trainer(tmp_path / "ckpt")
+    assert actor.engine.loads == 1
+    from panoengine.train.rl.actors import _step_to_load
+
+    assert _step_to_load(actor.engine) == 1
+
+
+def _rl_rank(rank: int, root: Path) -> None:
+    """One rank of a two-rank RL trainer, each on its own node, with optional saves: rank 0
+    loaded its step 2, which rank 1 lacks. Writes how often it loaded again, and the step
+    it then loads."""
+    import os
+
+    import torch.distributed as dist
+
+    from panoengine.train import save_upload
+    from panoengine.train.rl.actors import _step_to_load
+
+    for name, seconds in _MOMENTS.items():
+        setattr(resume, name, seconds)
+    os.environ.update(PF_CKPT_DEST="s3", PF_CKPT_REMOTE=str(root / "bucket"), **OPTIONAL)
+    save_upload.install_from_env = lambda engine: None  # no uploads here
+    dist.init_process_group("gloo", init_method=f"file://{root / 'store'}", rank=rank, world_size=2)
+    try:
+        folder = root / f"node{rank}"
+        _local_steps(folder, *([1, 2] if rank == 0 else [1]))
+        actor, _ = _rl_trainer(folder)
+        out = [actor.engine.loads, _step_to_load(actor.engine)]
+        (root / f"rank{rank}.json").write_text(json.dumps(out))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_every_rank_of_an_rl_trainer_loads_again_or_none_does(tmp_path):
+    """The load is a collective: rank 1, whose step stayed, loads again with rank 0, whose
+    step 2 was set aside. A rank that loaded alone would wait for the other for good."""
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_rl_rank, args=(r, tmp_path)) for r in (0, 1)]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join(120)
+        assert [p.exitcode for p in procs] == [0, 0]  # None: a rank hung
+    finally:
+        for p in procs:
+            p.kill()
+    assert [json.loads((tmp_path / f"rank{r}.json").read_text()) for r in (0, 1)] == [[1, 1]] * 2
+
+
+def test_an_rl_trainer_keeps_saves_only_when_its_controller_says_so(tmp_path, monkeypatch):
+    """The environment alone does nothing: an engine that knows the controller's switch
+    is one that keeps the saves the environment asks for."""
+    from torchtitan.rl.actors.monarch.trainer import TrainerActor
+
+    from panoengine.train.rl.actors import ServingExportTrainer
+
+    for name, value in _env(tmp_path / "bucket" / "run").items():
+        monkeypatch.setenv(name, value)
+
+    def bare(self, *args, **kwargs):
+        self.engine = RLEngine(tmp_path / "ckpt")
+        self._push_model_state_dict_stream = None
+
+    monkeypatch.setattr(TrainerActor, "__init__", bare)
+    kept = []
+    for storage_saves in (False, True):
+        actor = object.__new__(ServingExportTrainer)
+        ServingExportTrainer.__init__(actor, storage_saves=storage_saves)
+        kept.append(actor._save_upload is not None)
+    assert kept == [False, True]

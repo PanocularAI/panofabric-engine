@@ -24,6 +24,7 @@ import pytest
 import torch
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from torchtitan.rl.observability.metrics import MetricsProcessor
 
 import panoengine.decentralized.relay as relay_mod
 import panoengine.train.rl.worker as worker_mod
@@ -45,6 +46,7 @@ from panoengine.decentralized.rollout_queue import (
     RolloutQueueServer,
 )
 from panoengine.decentralized.wire_format import WireFormatError
+from panoengine.train.metrics import StdoutJsonLogger
 from panoengine.train.rl.replicas import AsyncInferenceReplica
 from panoengine.train.rl.rollout_format import encode
 from panoengine.train.rl.worker import AsyncInferenceWorker
@@ -188,6 +190,68 @@ def test_relay_server_publish_and_fetch_round_trip(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_relay_fetch_splits_shards_over_its_connections(monkeypatch):
+    ranges = []
+    serve = relay_mod._handle_get_shard
+
+    async def recording(request):
+        ranges.append(request.headers.get("Range"))
+        return await serve(request)
+
+    monkeypatch.setattr(relay_mod, "_handle_get_shard", recording)
+
+    async def scenario():
+        relay, server, base_url = await _start_relay()
+        try:
+            sd = _state_dict()
+            shards = shard_state_dict(sd, num_shards=2)
+            await RelayClient([base_url]).publish(3, shards, build_manifest(3, shards))
+            version, restored = await RelayClient([base_url], connections=8).fetch_latest()
+        finally:
+            await server.close()
+        assert version == 3
+        assert all(torch.equal(restored[name], sd[name]) for name in sd)
+
+    asyncio.run(scenario())
+    assert len(ranges) == 8 and all(r and r.startswith("bytes=") for r in ranges)
+
+
+def test_a_failed_relay_fetch_stops_its_other_downloads():
+    """One shard failing ends the fetch: nothing keeps downloading that version
+    while the caller moves on to the next relay."""
+    shards = shard_state_dict(_state_dict(), num_shards=4)
+    manifest = build_manifest(1, shards)
+    started = []
+
+    async def shard(request):
+        idx = int(request.match_info["idx"])
+        started.append(idx)
+        if idx == 0:
+            return web.Response(status=500)
+        await asyncio.sleep(0.2)
+        return web.Response(body=bytes(shards[idx]))
+
+    async def scenario():
+        app = web.Application()
+        app.router.add_get("/shard/{version}/{idx}", shard)
+        server = TestServer(app)
+        await server.start_server()
+        url = str(server.make_url("")).rstrip("/")
+        try:
+            async with aiohttp.ClientSession() as session:
+                got = await RelayClient([url], connections=1)._fetch_shards(
+                    session, url, manifest)
+                at_return = len(started)
+                await asyncio.sleep(1.0)
+        finally:
+            await server.close()
+        return got, at_return
+
+    got, at_return = asyncio.run(scenario())
+    assert got is None
+    assert len(started) == at_return, started
+
+
 def test_relay_spools_shards_to_disk_and_evicts_them(tmp_path, monkeypatch):
     """Shards live on disk, not in the relay's memory: a 9B checkpoint is ~18 GB
     per version and the in-memory store OOM-killed a 16 GB hub mid-publish. A
@@ -251,6 +315,39 @@ def test_relay_spools_in_ram_only_when_it_fits(tmp_path, monkeypatch):
     assert relay.shard_path(2, 0).is_relative_to(disk)
     assert relay.get_shard(2, 0) == shards[0]
     assert not list(ram.glob("pf-relay-*/1"))  # v1 evicted from RAM
+
+
+@pytest.mark.parametrize(
+    ("cgroup", "files", "room"),
+    [
+        # A Slurm job under cgroup v2 sees the host's tree: its limit sits deep in it.
+        ("0::/slurm/job_7/step_0\n",
+         {"slurm/job_7/memory.max": "1000", "slurm/job_7/memory.current": "300",
+          "slurm/job_7/step_0/memory.max": "max"}, [700]),
+        # v1's memory controller, listed before a hybrid host's v2 line.
+        ("4:memory:/slurm/job_7\n0::/user.slice\n",
+         {"memory/slurm/job_7/memory.limit_in_bytes": "1000",
+          "memory/slurm/job_7/memory.usage_in_bytes": "100"}, [900]),
+        # A container without a cgroup namespace of its own: its cgroup is the root.
+        ("0::/docker/abc\n", {"memory.max": "500", "memory.current": "200"}, [300]),
+        ("0::/user.slice\n", {"user.slice/memory.max": "max"}, []),
+    ],
+)
+def test_relay_ram_room_reads_the_limits_on_its_own_cgroup(tmp_path, cgroup, files, room):
+    (tmp_path / "cgroup").write_text(cgroup)
+    for rel, text in files.items():
+        (tmp_path / "fs" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "fs" / rel).write_text(text)
+    assert relay_mod._cgroup_headroom(tmp_path / "cgroup", tmp_path / "fs") == room
+
+
+def test_relay_spools_on_disk_when_its_memory_limits_cannot_be_read(tmp_path, monkeypatch):
+    (tmp_path / "cgroup").write_text("3:cpu,cpuacct:/job_7\n")  # no memory controller
+    real = relay_mod._cgroup_headroom
+    with pytest.raises(ValueError, match="no memory cgroup"):
+        real(tmp_path / "cgroup", tmp_path)
+    monkeypatch.setattr(relay_mod, "_cgroup_headroom", lambda: real(tmp_path / "cgroup", tmp_path))
+    assert relay_mod._ram_room() == 0
 
 
 def _site_sd():
@@ -431,6 +528,11 @@ def test_worker_site_cache_dir(monkeypatch):
     monkeypatch.delenv("PF_ENV_CACHE_DIR")
     monkeypatch.setenv("HOME", "/root")                                  # a cloud VM
     assert worker_mod._site_relay_cache() is None
+
+
+def test_worker_refuses_a_site_relay_without_its_site():
+    with pytest.raises(ValueError, match="needs site"):
+        AsyncInferenceWorker(SimpleNamespace(site_relay_host="10.0.0.7", site=""))
 
 
 def test_relay_advertises_only_complete_versions():
@@ -661,14 +763,14 @@ def make_async_inference_replica():
     acts like SnapshotPolicyTrainer.publish_to_relay: it starts an upload when
     the previous one finished (``r.upload_done``) and reports finished ones."""
     r = object.__new__(AsyncInferenceReplica)
-    r.config = SimpleNamespace(replica_id=0, num_shards=2)
+    r.config = SimpleNamespace(replica_id=0, num_shards=2, full_copy_every=10)
     r._relay_urls = ["http://relay"]
     r._latest_published = r._window_published = 0
     r._policy_version = r._version_base = 0
     r.offered, r.started, r.upload_done = [], [], True
     pending = []
 
-    async def publish_to_relay(*, version, relay_urls, num_shards):
+    async def publish_to_relay(*, version, relay_urls, num_shards, full_copy_every):
         r.offered.append(version)
         reports = []
         if r.upload_done and pending:
@@ -726,7 +828,7 @@ def test_background_publisher_uploads_off_the_caller_and_reports(tmp_path):
             gate = threading.Event()
             real_upload = pub._upload
             pub._upload = lambda *a: (gate.wait(5), real_upload(*a))
-            pub.start(7, [base_url], 2)
+            pub.start(7, [base_url], 2, 1)  # full copies only: the buffers are reused
             assert pub.busy()
             with pytest.raises(RuntimeError, match="previous upload"):
                 pub.stage("layer.bias", sd["layer.bias"])
@@ -742,7 +844,7 @@ def test_background_publisher_uploads_off_the_caller_and_reports(tmp_path):
             pub.stage("layer.weight", sd["layer.weight"] + 1)  # reused, not regrown
             assert pub._buffers["layer.weight"] is buf
             pub._upload = real_upload
-            pub.start(8, ["http://127.0.0.1:9"], 1)  # nothing listens there
+            pub.start(8, ["http://127.0.0.1:9"], 1, 1)  # nothing listens there
             await asyncio.to_thread(pub.join)
             [report] = pub.take_reports()
             assert report["version"] == 8 and "error" in report
@@ -1067,6 +1169,7 @@ def test_train_end_to_end_pure_learner_on_fakes():
             queue_poll_interval_s=0,
             rollout_stall_timeout_s=0,
             num_shards=2,
+            full_copy_every=10,
         )
         r._policy_version = r._version_base = 0
         r._num_dropped = 0
@@ -1077,6 +1180,10 @@ def test_train_end_to_end_pure_learner_on_fakes():
         r._producers_started = False
         r._pull_task = None
         r._rollouter = SimpleNamespace(state_dict=dict)
+        # As the engine's loader leaves every run's metrics processor.
+        r.metrics_processor = MetricsProcessor.Config(
+            loggers=[StdoutJsonLogger.Config()]
+        ).build(log_dir="unused")
         # Rollouts arrive tagged v1 (the initial weights); 4 steps later they
         # are 4 steps stale, still within max_staleness=4 -> nothing dropped.
         r._queue_client = _InfiniteQueueClient(version=1)
@@ -1084,7 +1191,7 @@ def test_train_end_to_end_pure_learner_on_fakes():
         versions = itertools.count(1)
         offered = []
 
-        async def publish_to_relay(*, version, relay_urls, num_shards):
+        async def publish_to_relay(*, version, relay_urls, num_shards, full_copy_every):
             offered.append(version)
             return {"started": True, "reports": []}
 

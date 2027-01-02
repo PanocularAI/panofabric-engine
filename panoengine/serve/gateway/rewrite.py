@@ -34,17 +34,19 @@
 # its generation_config.json, llama.cpp's server and mlx-lm values of their own. The values
 # are vLLM's own (temperature 1, top_p 1, top_k 0 = off, min_p 0) with the ones the
 # maker's file sets over them, as vLLM reads that file (its temperature, top_p, top_k,
-# min_p, the three penalties, and max_new_tokens as max_tokens), so a vLLM replica answers
-# a filled-in request as it answered the bare one. Without the maker's max_new_tokens,
-# max_tokens stays unset: vLLM's own is the rest of the context, which only the server can
-# count; a text completion that leaves max_tokens out gets vLLM's 16 for that route
-# (OpenAI's old default). A value the client sent is never changed; null counts as left
-# out, as vLLM counts it, and a chat request's max_completion_tokens as its max_tokens.
+# min_p and the three penalties), so a vLLM replica answers a filled-in request as it
+# answered the bare one. The answer's length (max_tokens) is never filled in: vLLM caps
+# its own to what the context has left after the prompt, and refuses a value sent in its
+# place that does not fit. A value the client sent is never changed; null counts as left
+# out, as vLLM counts it.
 # The file is read once at launch, as the server reads it: the Hub's cache and settings
 # (HF_HOME, HF_TOKEN, HF_ENDPOINT, HF_HUB_OFFLINE) apply. A file that cannot be read
 # leaves every request as it came (with a warning in the log); a model that has none gets
 # vLLM's values. The small model in front (model_routing.py) gets the same values: one
 # name, one set of settings. A companion model never does.
+# shortcut: max_tokens is left to the engine, which is right for vLLM only; an engine with
+# a short default of its own needs the maker's max_new_tokens, capped to the context the
+# prompt leaves, once the control plane launches one.
 # shortcut: chat and text completions only; the Messages and Responses APIs name their
 # settings apart, add them when an engine other than vLLM serves those routes.
 # shortcut: a repo without generation_config.json gets vLLM's values, though vLLM reads
@@ -79,17 +81,11 @@ _EFFORT_FIELD = {"/v1/chat/completions": (None, "reasoning_effort"),
                  "/v1/responses": ("reasoning", "effort"),
                  "/v1/messages": ("output_config", "effort")}
 # Sampling settings (see the module comment): the routes that get them, vLLM's values for a
-# request and a model that set none, and what vLLM takes from generation_config.json
-# (its name there: the request's).
-_COMPLETIONS = "/v1/completions"
-_SAMPLING_ROUTES = frozenset({"/v1/chat/completions", _COMPLETIONS})
-_COMPLETION_MAX_TOKENS = 16
+# request and a model that set none, and what vLLM takes from generation_config.json.
+_SAMPLING_ROUTES = frozenset({"/v1/chat/completions", "/v1/completions"})
 VLLM_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0}
-_FROM_GENERATION_CONFIG = {
-    **{name: name for name in ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
-                               "presence_penalty", "frequency_penalty")},
-    "max_new_tokens": "max_tokens",
-}
+_FROM_GENERATION_CONFIG = ("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
+                           "presence_penalty", "frequency_penalty")
 
 
 @dataclass(frozen=True)
@@ -145,15 +141,9 @@ class Rewrites:
 
     def _sampling_edit(self, path: str, req: dict) -> dict:
         """The sampling settings `req` leaves out, with their values."""
-        if path not in _SAMPLING_ROUTES or not self.sampling:
+        if path not in _SAMPLING_ROUTES:
             return {}
-        values = dict(self.sampling)
-        if path == _COMPLETIONS and "max_tokens" not in req:
-            values["max_tokens"] = _COMPLETION_MAX_TOKENS
-        sent = {k for k, v in req.items() if v is not None}
-        if "max_completion_tokens" in sent:   # what vLLM reads first
-            sent.add("max_tokens")
-        return {k: v for k, v in values.items() if k not in sent}
+        return {k: v for k, v in self.sampling.items() if req.get(k) is None}
 
     def metered_model(self, req: object, base: str) -> str:
         """The model a request whose parsed body is `req` is metered under: its `model`
@@ -203,8 +193,8 @@ def sampling_from(config: object) -> dict[str, float]:
     number the file sets over them. Raises ValueError for a file that is not an object."""
     if not isinstance(config, dict):
         raise ValueError("generation_config.json is not a JSON object")
-    given = {name: config[key] for key, name in _FROM_GENERATION_CONFIG.items()
-             if _a_number(config.get(key))}
+    given = {name: config[name] for name in _FROM_GENERATION_CONFIG
+             if _a_number(config.get(name))}
     return {**VLLM_SAMPLING, **given}
 
 

@@ -507,35 +507,30 @@ def test_a_request_with_no_effort_to_change_goes_as_it_came(path, body, rewrites
 
 # ------------------------------------------------------- sampling settings -- #
 
-# A maker's values: every setting a request may leave out.
-MAKER = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "max_tokens": 1024}
+# A maker's values: every setting a request may leave out (an answer length is none).
+MAKER = sampling_from({"temperature": 0.6, "top_p": 0.95, "top_k": 20, "max_new_tokens": 1024})
 SAMPLING = Rewrites(sampling=MAKER)
 
 
 @pytest.mark.parametrize(("sent", "forwarded"), [
-    ({}, MAKER),
+    ({}, MAKER),   # no max_tokens: the engine caps its own to the context
     ({"temperature": 0, "top_k": 5}, {**MAKER, "temperature": 0, "top_k": 5}),
     ({"temperature": None}, MAKER),   # null is left out, as vLLM reads it
-    ({"max_completion_tokens": 9}, {**MAKER, "max_tokens": None, "max_completion_tokens": 9}),
 ])
 def test_a_chat_request_gets_the_settings_it_leaves_out(sent, forwarded):
     async def scenario(s, base, gw, seen):
         assert await _post(s, base, CHAT, {"model": "m", **sent}, STANDARD) == 200
-        assert seen[0].body == {"model": "m", **{k: v for k, v in forwarded.items()
-                                                  if v is not None}}
+        assert seen[0].body == {"model": "m", **forwarded}
 
     _with(scenario, rewrites=SAMPLING)
 
 
-@pytest.mark.parametrize(("sent", "max_tokens"), [
-    ({}, 16),                      # vLLM's own for this route
-    ({"max_tokens": None}, 1024),  # unset: the maker's, as vLLM reads it
-    ({"max_tokens": 3}, 3),
-])
-def test_a_text_completion_gets_vllms_max_tokens_for_its_route(sent, max_tokens):
+@pytest.mark.parametrize("sent", [{}, {"max_tokens": None}, {"max_tokens": 3}])
+def test_a_text_completions_answer_length_goes_as_it_came(sent):
+    """Left to the engine: vLLM refuses a filled-in length the context cannot hold."""
     async def scenario(s, base, gw, seen):
         assert await _post(s, base, "/v1/completions", {"prompt": "a", **sent}, STANDARD) == 200
-        assert seen[0].body == {"prompt": "a", **MAKER, "max_tokens": max_tokens}
+        assert seen[0].body == {"prompt": "a", **MAKER, **sent}
 
     _with(scenario, rewrites=SAMPLING)
 
@@ -557,8 +552,8 @@ def test_a_request_with_no_settings_to_fill_goes_as_it_came(path, rewrites):
     ({}, VLLM_SAMPLING),
     ({"temperature": 0.7, "top_p": 0.8, "top_k": 20, "max_new_tokens": 2048,
       "repetition_penalty": 1.05, "do_sample": True, "eos_token_id": [1, 2]},
-     {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "max_tokens": 2048,
-      "repetition_penalty": 1.05}),
+     {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0.0,
+      "repetition_penalty": 1.05}),   # no answer length: the engine's own
     ({"temperature": "hot", "top_k": True, "top_p": None, "min_p": float("nan")},
      VLLM_SAMPLING),   # not a number: vLLM's own stands
 ])

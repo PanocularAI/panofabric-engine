@@ -58,7 +58,7 @@ def test_a_cached_model_is_named_by_the_hubs_hashes_and_its_commit(tmp_path):
     assert found["template"] is not None
     assert (found["quantization"], found["dtype"], found["kv_cache_dtype"]) == (
         None, "auto", "fp8")
-    assert found["engine"] and found["speculative"] is None
+    assert "engine" not in found and found["speculative"] is None
     # a file swapped in the cache is another blob, so another fingerprint
     other = _snapshot(tmp_path / "2", {"model.safetensors": b"x" * 11, "config.json": b"{}",
                                        "chat_template.jinja": b"{{ messages }}"})
@@ -84,6 +84,34 @@ def test_quantization_comes_from_the_flag_then_the_config_then_a_gguf_file(tmp_p
     gguf = tmp_path / "model-Q4_K_M.gguf"
     gguf.write_bytes(b"GGUF")
     assert identity(["--model", str(gguf)])["quantization"] == "gguf"
+
+
+@pytest.mark.parametrize(("config", "reported"), [
+    ({"quant_method": "gptq", "bits": 4}, "gptq 4-bit"),
+    ({"quant_method": "compressed-tensors",
+      "config_groups": {"group_0": {"weights": {"num_bits": 8}}}}, "compressed-tensors 8-bit"),
+    ({"quant_method": "fp8"}, "fp8"),
+])
+def test_quantization_names_the_weight_bits_where_the_config_does(tmp_path, config, reported):
+    """A 4-bit compressed-tensors file and an 8-bit one name the same method: the bits
+    tell them apart."""
+    folder = _folder(tmp_path / "m", {
+        "config.json": json.dumps({**CONFIG, "quantization_config": config}).encode(),
+        "model.safetensors": b"w"})
+    assert identity(["--model", str(folder)])["quantization"] == reported
+
+
+@pytest.mark.parametrize("name", ["generation_config.json", "tokenizer.json"])
+def test_the_fingerprint_covers_the_generation_config_and_tokenizer(tmp_path, name):
+    files = {"model.safetensors": b"w", "config.json": b"{}", name: b"{}"}
+    a = identity(["--model", str(_folder(tmp_path / "a", files))])["weights"]
+    b = identity(["--model", str(_folder(tmp_path / "b", {**files, name: b"{ }"}))])["weights"]
+    assert a != b
+
+
+def test_an_inline_template_longer_than_a_path_may_be_is_the_template(tmp_path):
+    long = "{{ messages }}" * 1000
+    assert identity(["--model", str(tmp_path), "--chat-template", long])["template"] is not None
 
 
 def test_the_template_is_the_flags_else_the_tokenizer_configs(tmp_path):

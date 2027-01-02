@@ -9,16 +9,23 @@
 #       --middleware panoengine.serve.identity.IdentityRoute
 #
 # adds GET /panoengine/identity, which answers 200 with
-#   {"weights": <sha256 over the weight files and config.json> | null,
+#   {"weights": <sha256 over the weight, config, generation config and tokenizer files> | null,
 #    "revision": <the commit the files come from> | null,
-#    "engine": <digest of this engine's serving code>, "vllm": <vLLM's version> | null,
-#    "template": <sha256 of the chat template> | null,
-#    "quantization": <method> | null, "dtype": <--dtype>, "kv_cache_dtype": <...>,
+#    "vllm": <vLLM's version> | null, "template": <sha256 of the chat template> | null,
+#    "quantization": <method, and its weight bits where the config says> | null,
+#    "dtype": <--dtype>, "kv_cache_dtype": <...>,
 #    "speculative": <--speculative-config as given> | null}
 # Listed before the key guard, the route asks for the key like every other. The gateway
 # reads it each time a replica comes up and reports it in /gateway/health.
 #
-# Weights: a file in the Hub's cache is a link to a blob named by the Hub's own hash of
+# Only what can change an answer is in it. Not the engine's own code: in the replica's
+# process it guards requests (the key guard, the hang watch, the GPU health route, image
+# type narrowing) or caches them (the disk tier under the KV cache) and never picks a
+# token; the one part of it that shapes an answer, the chat template it ships, is
+# `template`. So a replica on a newer engine build with the same vLLM, files and settings
+# reports the same identity.
+#
+# Files: a file in the Hub's cache is a link to a blob named by the Hub's own hash of
 # it (sha256 for a large file), so nothing is read. Any other file (a folder of weights, a
 # verified download) counts by its size and the sha256 of its first MiB, which tells
 # another file (a 4-bit one for an 8-bit one) from the same without reading gigabytes.
@@ -26,7 +33,9 @@
 # whole files if that ever matters.
 #
 # `quantization` is --quantization, else the method in the model's config.json, else
-# "gguf" for a GGUF file: null is a model served as its maker published it, unquantized.
+# "gguf" for a GGUF file, with the weight bits the config's quantization_config names
+# ("gptq 4-bit"; compressed-tensors names them per group): null is a model served as its
+# maker published it, unquantized.
 # The identity is worked out once, at the first request (the model is loaded by then).
 
 from __future__ import annotations
@@ -42,6 +51,11 @@ from typing import Any
 
 ROUTE = "/panoengine/identity"
 _WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
+# The other files that decide an answer: the model's settings, its default sampling and
+# its tokenizer.
+_MODEL_FILES = frozenset({
+    "config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+    "tokenizer.model", "vocab.json", "merges.txt", "special_tokens_map.json"})
 _HEAD_BYTES = 1 << 20
 # The most a gateway reads of an identity, and keeps of its fields.
 REPORT_LIMIT = 16 * 1024
@@ -93,11 +107,11 @@ def _file_hash(path: Path) -> str:
 
 
 def weights_fingerprint(path: Path) -> str | None:
-    """One sha256 over the weight files (and config.json) at `path`: a folder's top level,
+    """One sha256 over the weight files and _MODEL_FILES at `path`: a folder's top level,
     as vLLM loads it, or one file. None when it holds none or they cannot be read."""
     files = [path] if path.is_file() else [
         f for f in path.iterdir()
-        if f.is_file() and (f.suffix in _WEIGHT_SUFFIXES or f.name == "config.json")]
+        if f.is_file() and (f.suffix in _WEIGHT_SUFFIXES or f.name in _MODEL_FILES)]
     try:
         lines = sorted(f"{f.name} {_file_hash(f)}" for f in files)
     except OSError:
@@ -118,8 +132,11 @@ def template_hash(given: str | None, path: Path | None) -> str | None:
     template itself), else the model's chat_template.jinja or its tokenizer config's."""
     text = None
     if given is not None:
-        file = Path(given)
-        text = file.read_text() if file.is_file() else given
+        try:
+            is_file = Path(given).is_file()
+        except OSError:  # longer than a path may be (ENAMETOOLONG): the template itself
+            is_file = False
+        text = Path(given).read_text() if is_file else given
     elif path is not None and path.is_dir():
         jinja = path / "chat_template.jinja"
         if jinja.is_file():
@@ -129,26 +146,31 @@ def template_hash(given: str | None, path: Path | None) -> str | None:
     return _sha256(text.encode()) if text is not None else None
 
 
+def _bits(config: dict) -> object:
+    """The weight bits a quantization_config names: its `bits` (GPTQ, AWQ), else its first
+    group's `weights.num_bits` (compressed-tensors); None when it names none."""
+    if "bits" in config:
+        return config["bits"]
+    groups = config.get("config_groups")
+    for group in groups.values() if isinstance(groups, dict) else ():
+        weights = group.get("weights") if isinstance(group, dict) else None
+        if isinstance(weights, dict) and "num_bits" in weights:
+            return weights["num_bits"]
+    return None
+
+
 def quantization(given: str | None, path: Path | None) -> str | None:
     """See the module comment."""
-    if given is not None:
-        return given
-    if path is None:
+    found = _read_json(path / "config.json").get("quantization_config") \
+        if path is not None and path.is_dir() else None
+    config = found if isinstance(found, dict) else {}
+    gguf = path is not None and path.is_file() and path.suffix == ".gguf"
+    method = given or config.get("quant_method") or ("gguf" if gguf else None)
+    if method is None:
         return None
-    if path.is_file():
-        return "gguf" if path.suffix == ".gguf" else None
-    method = _read_json(path / "config.json").get("quantization_config", {})
-    return str(method["quant_method"]) if isinstance(method, dict) and "quant_method" in method \
-        else None
-
-
-def engine_digest() -> str:
-    """A digest of this engine's serving code: replicas on one engine build share it."""
-    root = Path(__file__).parent
-    h = hashlib.sha256()
-    for f in sorted(root.rglob("*.py")):
-        h.update(f.relative_to(root).as_posix().encode() + b"\0" + f.read_bytes())
-    return h.hexdigest()[:12]
+    bits = _bits(config)
+    return f"{method} {bits}-bit" if isinstance(bits, int) and not isinstance(bits, bool) \
+        else str(method)
 
 
 def _vllm_version() -> str | None:
@@ -166,7 +188,6 @@ def identity(argv: list[str]) -> dict[str, str | None]:
     return {
         "weights": weights_fingerprint(path) if path is not None else None,
         "revision": path.name if cached else revision,
-        "engine": engine_digest(),
         "vllm": _vllm_version(),
         "template": template_hash(flag(argv, "--chat-template"), path),
         "quantization": quantization(flag(argv, "--quantization", "-q"), path),

@@ -267,6 +267,7 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "gpu-health", "lone-gpu-fault",
                                         "goodput",
                                         "target-weights",
+                                        "target-caps", "away-replicas",
                                         "pooling",
                                         "session-count",
                                         "trace-capture", "samples", "request-list", "key-networks",

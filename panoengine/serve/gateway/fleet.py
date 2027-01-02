@@ -11,6 +11,20 @@
 # that failed 3 probes in a row loses the requests that have heard nothing from it
 # for 15 s (each gets a 502).
 #
+# Machines that come and go (a PC switched off, a laptop asleep): a target that
+# answered its probes once and then fails one is AWAY. Its requests that have had no
+# answer yet are ended at once when they have somewhere else to go (another healthy
+# target, or for a fleet that `spills`, the model it spills to): the gateway sends them
+# there (app.py), so nobody waits out the three probes. Like any unhealthy target it is
+# not picked while another is healthy. One missed probe never turns a fleet away: only
+# once every routable target that answered before has failed 3 probes in a row (GONE)
+# does pick() find none, and the gateway answers 503 with Retry-After (sleep.py's
+# `away`) instead of sending requests into machines that are not there, until a probe
+# finds one back.
+#
+# Admission caps: the gateway's cap (--max-inflight-per-target) holds for every target,
+# and a targets push may give a target one of its own (CAPS: a small card takes fewer).
+#
 # Routing: a request carrying `X-Session-ID` goes to the same replica while that
 # replica stays healthy and has room (rendezvous hashing over the routable
 # targets, so a fleet change moves only the sessions of the replica that left).
@@ -203,8 +217,8 @@ def gpu_fault(report: dict) -> tuple[str, str] | None:
 class InFlight:
     """One request in flight to a target: the deadline that ends it early (see
     Fleet._end_requests), when it was sent, when its backend last sent it a byte (and
-    its first body byte: None before one), and its size (its body's bytes: see the
-    module comment)."""
+    its first body byte: None before one), its size (its body's bytes: see the
+    module comment), and whether its backend's answer has begun (its status line)."""
 
     target: str
     deadline: asyncio.Timeout
@@ -212,6 +226,7 @@ class InFlight:
     last_byte: float
     size: int = 0
     first_byte: float | None = None
+    answered: bool = False
 
 
 class Fleet:
@@ -224,9 +239,10 @@ class Fleet:
                  probe_headers: dict[str, str] | None = None,
                  load_by: LoadBy = "requests", slo: Slo = Slo(),
                  check_keys: bool = False, key_with: tuple[str, ...] = (),
-                 may_empty: bool = False) -> None:
+                 may_empty: bool = False, spills: bool = False) -> None:
         self.drain_s = drain_s
         self._may_empty = may_empty   # an endpoint that may sleep (sleep.py)
+        self._spills = spills   # its requests have another model to go to (model routing)
         self._proven: set[str] = set()   # targets that were healthy since they joined
         # Upstream keys (see the module comment): whether probes read the switch route,
         # and the keys a target is keyed with, the first its own (empty: none).
@@ -252,6 +268,7 @@ class Fleet:
         self.inflight_bytes: dict[str, int] = {}   # their bodies' bytes
         self.healthy: dict[str, bool] = {}
         self.weights: dict[str, float] = {}   # routable targets' weights (default 1)
+        self.caps: dict[str, int] = {}   # routable targets' own admission caps
         # Draining target -> when it is dropped whatever is still in flight.
         self.draining: dict[str, float] = {}
         # Targets held for a GPU fault (see the module comment), and those a fault
@@ -276,7 +293,8 @@ class Fleet:
 
     def retarget(self, targets: list[str],
                  draining: tuple[str, ...] | list[str] = (),
-                 weights: Mapping[str, float] | None = None) -> None:
+                 weights: Mapping[str, float] | None = None,
+                 caps: Mapping[str, int] | None = None) -> None:
         """Atomically replace the backend set — the control plane pushes the
         REAL island addresses here once they're provisioned (plan-time
         targets are loopback placeholders on cloud launches) and re-points
@@ -291,7 +309,8 @@ class Fleet:
         other target left out is dropped at once.
 
         `weights` gives targets theirs (see the module comment); a target it does not
-        name, and every target of a push without it, weighs 1."""
+        name, and every target of a push without it, weighs 1. `caps` gives targets
+        admission caps of their own; one it does not name takes the gateway's."""
         clean = [t.rstrip("/") for t in targets]
         if not clean and not self._may_empty:
             raise ValueError("gateway needs at least one target")
@@ -299,6 +318,9 @@ class Fleet:
         bad = [t for t, w in given.items() if not (math.isfinite(w) and w > 0)]
         if bad:
             raise ValueError(f"a target weight must be a positive number: {', '.join(bad)}")
+        own = {t.rstrip("/"): c for t, c in (caps or {}).items()}
+        if bad := [t for t, c in own.items() if type(c) is not int or c < 1]:
+            raise ValueError(f"a target cap must be a whole number above 0: {', '.join(bad)}")
         drain = {d.rstrip("/") for d in draining} - set(clean)
         deadline = self._clock() + self.drain_s
         self.draining = {
@@ -312,6 +334,7 @@ class Fleet:
         self.inflight_bytes = {t: self.inflight_bytes.get(t, 0) for t in known}
         self.healthy = {t: self.healthy.get(t, False) for t in known}
         self.weights = {t: given.get(t, 1.0) for t in clean}
+        self.caps = {t: own[t] for t in clean if t in own}
         self.targets = clean
         for t in gone:
             self._forget(t)
@@ -446,14 +469,32 @@ class Fleet:
         """The targets pick() chooses from (see there); no side effects."""
         pool = [t for t in self.targets if t not in exclude and self.holds_key(t)]
         pool = ([t for t in pool if self.healthy[t] and t not in self.held]
-                or [t for t in pool if self.healthy[t]] or pool)
-        return [t for t in pool if not cap or self.inflight[t] < cap]
+                or [t for t in pool if self.healthy[t]]
+                or [t for t in pool if not self._gone(t)])
+        return [t for t in pool if not cap or self.inflight[t] < self._cap(t, cap)]
+
+    def _cap(self, target: str, cap: int) -> int:
+        """`target`'s admission cap: its own from a push, else the gateway's `cap`."""
+        return self.caps.get(target, cap)
+
+    def _away(self, target: str, misses: int = 1) -> bool:
+        """Whether `target` answered its probes once and failed the last `misses` in a
+        row (see the module comment)."""
+        return target in self._proven and self._misses.get(target, 0) >= misses
+
+    def _gone(self, target: str) -> bool:
+        """Whether `target` is away for the last _DEAD_AFTER_PROBES probes."""
+        return self._away(target, _DEAD_AFTER_PROBES)
+
+    def all_gone(self) -> bool:
+        """Whether every routable target is gone, so that pick() has none."""
+        return bool(self.targets) and all(self._gone(t) for t in self.targets)
 
     def slots(self, cap: int) -> tuple[int, int]:
         """(free, in all): the requests the targets pick() would choose from may take now,
-        at most `cap` in flight each."""
-        pool = self._room(frozenset(), 0)
-        return sum(max(0, cap - self.inflight[t]) for t in pool), cap * len(pool)
+        at most `cap` in flight each (or a target's own cap)."""
+        caps = {t: self._cap(t, cap) for t in self._room(frozenset(), 0)}
+        return sum(max(0, c - self.inflight[t]) for t, c in caps.items()), sum(caps.values())
 
     # ------------------------ requests in flight ------------------------ #
 
@@ -524,6 +565,8 @@ class Fleet:
             # that stays dead must not hang either.
             if self._misses[t] >= _DEAD_AFTER_PROBES:
                 self._end_requests(t, silent_s=_STALLED_S)
+            elif not up and self._away(t) and (self._spills or self._serving_others(t)):
+                self._end_unanswered(t)
             elif up:
                 report = await self._gpu_report(t)
                 if t in self.healthy:   # not dropped while it was asked
@@ -679,6 +722,19 @@ class Fleet:
         logger.warning("target %s: ending %d request(s) in flight", target, len(stalled))
         when = asyncio.get_running_loop().time()
         for f in stalled:
+            f.deadline.reschedule(when)
+
+    def _end_unanswered(self, target: str) -> None:
+        """End what is in flight to `target` and has had no answer from it yet: those the
+        gateway may send elsewhere (see the module comment)."""
+        flights = self._requests.get(target, set())
+        waiting = {f for f in flights if not f.answered}
+        if not waiting:
+            return
+        flights -= waiting
+        logger.warning("target %s is away: %d request(s) sent elsewhere", target, len(waiting))
+        when = asyncio.get_running_loop().time()
+        for f in waiting:
             f.deadline.reschedule(when)
 
     async def health_loop(self) -> None:

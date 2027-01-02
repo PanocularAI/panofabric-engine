@@ -692,7 +692,7 @@ def test_a_stream_cut_when_its_target_is_dropped_counts_as_an_error_and_incomple
 
 def test_a_draining_target_is_still_probed():
     """A draining replica that dies must not hold its last requests (and the
-    drain) until the drain runs out of time."""
+    drain) until the drain runs out of time: one it never answered goes to another."""
     clock = Clock()
 
     async def scenario(s, base, gw, fleet):
@@ -706,7 +706,7 @@ def test_a_draining_target_is_still_probed():
         clock.now = 60.0
         for _ in range(3):
             await gw.probe_once()
-        assert (await asyncio.wait_for(slow, 5))[0] == 502
+        assert (await asyncio.wait_for(slow, 5))[:2] == (200, {"backend": "new"})
         assert old.url not in (await _health(s, base))["targets"]
         old.hold.set()
 

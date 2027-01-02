@@ -569,6 +569,13 @@ def conversation_of(request: web.Request, req: object) -> str | None:
             or prefix_key(request.path, req, chars=PREFIX_CHARS))
 
 
+def _url(request: web.Request, target: str) -> URL:
+    """Where `request` goes at `target`: the (canonical) path the gateway decided on, and
+    the query as the client sent it."""
+    query = request.rel_url.raw_query_string
+    return URL(f"{target}{request.path}{'?' if query else ''}{query}", encoded=True)
+
+
 @dataclass(frozen=True)
 class _Upstream:
     """What one client request sends to whichever target serves it."""
@@ -1753,9 +1760,7 @@ class Gateway:
         it holds that answer, for the client if nothing else can take the request. With
         `up.check`, an answer that fails it is a _Failed too (see _held)."""
         fleet = fleet or self.fleet
-        # The (canonical) path the gateway decided on, and the query as the client sent it.
-        query = request.rel_url.raw_query_string
-        url = URL(f"{target}{request.path}{'?' if query else ''}{query}", encoded=True)
+        url = _url(request, target)
         counts = up.counts
         flight = fleet.begin(target, up.body.size)
         if up.row is not None:

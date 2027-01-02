@@ -321,6 +321,9 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # replicas that report a GPU fault are held (fleet.py), shown in
                 # /gateway/health as draining with a `drain_reason`
                 "gpu-health",
+                # a replica that reports a GPU fault but is not held, as no other can
+                # take its requests, shows its fault's code as `gpu_fault` (fleet.py)
+                "lone-gpu-fault",
                 # each timed answer judged against first-token and per-token
                 # targets (latency.py)
                 "goodput",
@@ -1895,7 +1898,9 @@ class Gateway:
     async def handle_health(self, request: web.Request) -> web.Response:
         """Per-target detail (backend addresses) — the control plane's view. A
         draining target is listed until it is dropped; one held for a GPU fault
-        shows as draining, with the fault's code as `drain_reason`."""
+        shows as draining, with the fault's code as `drain_reason`. `gpu_fault` is the
+        code of a fault a target reports, held for it or not (the last healthy target
+        is not: fleet.py)."""
         if (denied := self._require_admin(request)) is not None:
             return denied
         fleet = self.fleet
@@ -1910,6 +1915,7 @@ class Gateway:
                             "draining": t in fleet.draining or t in fleet.held,
                             "drain_reason": held.fault if (held := fleet.held.get(t))
                             else None,
+                            "gpu_fault": held.fault if held else fleet.spared.get(t),
                             "weight": fleet.weights.get(t, 1.0),
                             "keyed": fleet.holds_key(t),
                             "switchable": fleet.can_switch(t),

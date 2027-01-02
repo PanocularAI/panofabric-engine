@@ -264,7 +264,7 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "latency", "cost", "cached-usage", "priority-tiers",
                                         "adapter-metering", "tls", "splice-tools",
                                         "chat-templates", "answer-checks", "probe",
-                                        "gpu-health",
+                                        "gpu-health", "lone-gpu-fault",
                                         "goodput",
                                         "target-weights",
                                         "pooling",

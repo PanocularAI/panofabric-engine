@@ -278,6 +278,19 @@ def test_one_keys_escalation_never_moves_another_keys_turns():
     _run(scenario, key_set=KEY_SET)
 
 
+def test_the_size_rule_reads_the_clients_body_not_the_rewrites():
+    """A body just under the limit stays small though the filled-in settings pass it."""
+    maker = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
+
+    async def scenario(s, base, gw, seen):
+        ask = "x" * (400 - len(json.dumps(
+            {"model": "served", "messages": [{"role": "user", "content": ""}]})))
+        assert (await _chat(s, base, ask))[0] == "small"
+        assert len(json.dumps(seen["small bodies"][0])) > 400
+
+    _run(scenario, rewrites=Rewrites(sampling=maker))
+
+
 def test_a_probe_reaches_both_models_and_keeps_the_small_ones_apart():
     async def scenario(s, base, gw, seen):
         async with s.post(f"{base}/gateway/probe", json=PROBE, headers=ADMIN) as r:

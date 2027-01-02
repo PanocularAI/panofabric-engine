@@ -1359,8 +1359,9 @@ class Gateway:
         if part is not None:
             return self._refused(counts, self._refused_part(*part))
         # The client's own request, before the rewrites (which build new objects).
+        size = len(body)
         record = None if aside is not None else self.capture.record(
-            request.path, req, request.headers, size=len(body),
+            request.path, req, request.headers, size=size,
             request_id=backend_id, key_id=meter_id, model=model)
         # A companion is another model: not the endpoint's efforts nor its sampling settings.
         rewrites = (self.rewrites if aside is None
@@ -1401,7 +1402,8 @@ class Gateway:
                                   or self.companions) else None, aside=aside is not None)
         conversation = None if aside is not None else self._conversation(request, req,
                                                                           meter_id)
-        route = None if aside is not None else self._model_route(request, req, held.size,
+        # The size rule reads the client's body, not the bytes the rewrites add.
+        route = None if aside is not None else self._model_route(request, req, size,
                                                                   conversation)
         if route is None:   # a routed request is counted under the model that answers it
             self._count_request(request, meter_id, model, model)

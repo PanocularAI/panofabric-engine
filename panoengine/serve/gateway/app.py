@@ -1399,7 +1399,8 @@ class Gateway:
                              models=self._names_for(entry) if request.path == _MODELS
                              and (entry.models is not None or self.names.names
                                   or self.companions) else None, aside=aside is not None)
-        conversation = None if aside is not None else self._conversation(request, req)
+        conversation = None if aside is not None else self._conversation(request, req,
+                                                                          meter_id)
         route = None if aside is not None else self._model_route(request, req, held.size,
                                                                   conversation)
         if route is None:   # a routed request is counted under the model that answers it
@@ -1460,12 +1461,15 @@ class Gateway:
         return [self.served_name, *self.companions,
                 *sorted(self.rewrites.adapters | self.names.names.keys())]
 
-    def _conversation(self, request: web.Request, req: object) -> str | None:
+    def _conversation(self, request: web.Request, req: object,
+                      meter_id: str | None) -> str | None:
         """The conversation of a chat completion model routing may send to the small
-        model (conversation_of); None for any other request."""
+        model (conversation_of), within the key `meter_id` it is metered under: one key's
+        escalation never moves another key's turns. None for any other request."""
         if self.small is None or request.path != CHAT:
             return None
-        return conversation_of(request, req)
+        key = conversation_of(request, req)
+        return None if key is None else f"{meter_id}\0{key}"
 
     def _model_route(self, request: web.Request, req: object, size: int,
                      conversation: str | None) -> Route | None:

@@ -21,8 +21,10 @@
 # A conversation that was escalated stays with the large model: its later turns go there
 # whatever their size (unless the client asks for `small`). A conversation is what names
 # routing takes it to be (app.py): its session (sessions.py), else its opening
-# (prefix.py). The gateway remembers the last MAX_ESCALATED of them, each as a digest of
-# its key (a session id is the client's to choose, of any length).
+# (prefix.py), each within the inference key that sends it, so one key's escalation
+# never moves another's turns nor tells it what another sent. The gateway remembers the
+# last MAX_ESCALATED of them, each as a digest of its key (a session id is the client's
+# to choose, of any length).
 #
 # The small model's answers are metered under SMALL_PREFIX + the served name, its own row,
 # so each model's answer checks (answers.py) and tokens are counted apart. A session is

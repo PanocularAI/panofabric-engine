@@ -22,6 +22,7 @@ from panoengine.serve.gateway.cli import launch_from
 from panoengine.serve.gateway.model_routing import ModelRouting, calls_a_tool
 from panoengine.serve.gateway.rewrite import Rewrites
 from panoengine.serve.tests.test_gateway_probe import BODY as PROBE
+from panoengine.serve.tests.test_gateway_tiers import FAST, KEY_SET, STANDARD
 
 ADMIN = {"Authorization": "Bearer adm"}
 USAGE = {"prompt_tokens": 7, "completion_tokens": 3}
@@ -260,6 +261,21 @@ def test_a_session_both_models_answered_counts_once():
         assert rows == {"small/served": (1, 0), "served": (1, 1)}
 
     _run(scenario)
+
+
+def test_one_keys_escalation_never_moves_another_keys_turns():
+    async def scenario(s, base, gw, seen):
+        asked = {"X-Session-ID": "s1"}
+        assert (await _chat(s, base, "prose", tools=TOOLS, headers={**FAST, **asked}))[0] \
+            == "escalated"
+        assert (await _chat(s, base, "new", headers={**STANDARD, **asked}))[0] == "small"
+        assert (await _chat(s, base, "new", headers={**FAST, **asked}))[0] == "large"
+        # the same opening, with no session
+        assert (await _chat(s, base, "prose", tools=TOOLS, headers=FAST))[0] == "escalated"
+        assert (await _chat(s, base, "prose", headers=STANDARD))[0] == "small"
+        assert (await _chat(s, base, "prose", headers=FAST))[0] == "large"
+
+    _run(scenario, key_set=KEY_SET)
 
 
 def test_a_probe_reaches_both_models_and_keeps_the_small_ones_apart():

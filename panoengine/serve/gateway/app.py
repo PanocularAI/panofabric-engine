@@ -247,6 +247,7 @@ from panoengine.serve.gateway.routes import (
 from panoengine.serve.gateway.rules import read_body
 from panoengine.serve.gateway.sessions import AGENT_HEADERS, SESSION_HEADER, session_of
 from panoengine.serve.gateway.sleep import (
+    RETRY_AFTER_S,
     UNAVAILABLE_HEADER,
     Sleep,
     model_entry,
@@ -465,7 +466,7 @@ _RETRY_STATUSES = frozenset({502, 503})
 _CONNECT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 # How long a connection to a replica may take: a machine that is gone never refuses one.
 _CONNECT_S = 3
-_AWAY = "No replica of this endpoint answers now. Try again in a minute."
+_AWAY = f"No replica of this endpoint answers now. Try again in {RETRY_AFTER_S} seconds."
 _RETRY_AFTER_S = 1
 # The part of the fleet's slots kept for keys below their share, and how long after its
 # last request a key counts among those that share them (see _over_share).

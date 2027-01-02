@@ -123,7 +123,7 @@ def test_a_fleet_whose_every_replica_is_gone_answers_503_with_retry_after():
         assert status == 503
         assert body["error"]["type"] == "endpoint_unavailable"
         assert headers[UNAVAILABLE_HEADER] == "away"
-        assert int(headers["Retry-After"]) > 0
+        assert f"in {int(headers['Retry-After'])} seconds" in body["error"]["message"]
         assert pc.seen == seen   # nothing more was sent into a machine that is not there
 
     _run(scenario, [Backend("pc")])

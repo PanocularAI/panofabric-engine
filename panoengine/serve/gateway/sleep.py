@@ -35,7 +35,7 @@ UNAVAILABLE_HEADER = "X-PanoFabric-Unavailable"
 Unavailable = Literal["starting", "full", "away"]
 # When a client may ask again: a model takes one to several minutes to load, and clients
 # that wait as told give up after a number of tries.
-_RETRY_AFTER_S = 20
+RETRY_AFTER_S = 20
 _STARTING = "This endpoint was asleep and is starting now. Try again in a few minutes."
 _CANNOT_START = "This endpoint is asleep and can't start now: {note}"
 
@@ -77,7 +77,7 @@ def not_now(path: str, message: str, kind: str,
     else:
         body = {"error": {"message": message, "type": kind}}
     return web.json_response(body, status=503,
-                             headers={"Retry-After": str(_RETRY_AFTER_S), **headers})
+                             headers={"Retry-After": str(RETRY_AFTER_S), **headers})
 
 
 def models_answer(names: list[str]) -> web.Response:

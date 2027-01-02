@@ -42,6 +42,7 @@ from panoengine.serve.gateway.colocated import (
     split_backend_argv,
     start_tether,
 )
+from panoengine.serve.gateway.continuation import CONTINUE_ENV
 from panoengine.serve.gateway.cost import PRICES_ENV, Prices, parse_prices
 from panoengine.serve.gateway.fleet import LoadBy
 from panoengine.serve.gateway.latency import Slo
@@ -397,6 +398,7 @@ def launch_from(argv: list[str], env: Mapping[str, str]) -> Launch:
         prefill_targets=[t for t in args.prefill_targets.split(",") if t.strip()],
         capture_dir=env.get(CAPTURE_DIR_ENV) or None,
         may_sleep=_on(p, env, SLEEP_ENV),
+        continue_answers=_on(p, env, CONTINUE_ENV),
         max_connections=_at_least(p, env, _CONNECTIONS_ENV, args.max_connections,
                                   "--max-connections", 0),
         body_memory=_at_least(p, env, _BODY_MEMORY_ENV, args.body_memory_mb,

@@ -55,7 +55,9 @@
 # request id), so a support report leads to the backend's logs.
 #
 # Retries and admission: a connect error, or a 502/503 before any byte reached the
-# client, is retried on another target, at most twice. With
+# client, is retried on another target, at most twice. A chat stream whose replica fails
+# after that is cut, or, with PANOFABRIC_GATEWAY_CONTINUE_ANSWERS=on, goes on once at
+# another replica in the same stream (continuation.py). With
 # `--max-inflight-per-target N` (or env PANOFABRIC_GATEWAY_MAX_INFLIGHT) a request
 # that finds every replica at N in-flight gets 429 + Retry-After instead of
 # queueing without bound (admin READS are exempt, so the dashboard still sees a
@@ -179,6 +181,7 @@ from panoengine.serve.gateway.bodies import (
 )
 from panoengine.serve.gateway.capture import OPT_OUT_HEADER, Capture, Record, capture_push
 from panoengine.serve.gateway.connections import Connections, Runner
+from panoengine.serve.gateway.continuation import Events, Sent
 from panoengine.serve.gateway.cost import COST_HEADER, Prices, cost_text, priced_body
 from panoengine.serve.gateway.disagg import SPLIT_PATHS, TRANSFER, Prefill, prefill_request
 from panoengine.serve.gateway.fleet import DRAIN_S, Fleet, InFlight, LoadBy, counted
@@ -306,7 +309,8 @@ READ_TIMEOUT_S = 1800.0
 GATEWAY_VERSION = 7
 # What this gateway does, by name, in /gateway/health: the control plane requires
 # the ones a run uses before it announces the endpoint. Features are announced here;
-# the version moves only with a new contract. `prefix-routing` is added when on.
+# the version moves only with a new contract. `prefix-routing` and `continue-answers`
+# are added when on.
 CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "upstream-guard", "budget-block", "latency", "cost", "cached-usage",
                 "priority-tiers", "adapter-metering", "tls",
@@ -811,7 +815,7 @@ class Gateway:
                  prefill_targets: list[str] | None = None,
                  capture_dir: str | None = None,
                  max_connections: int = 0, body_memory: int = BODY_MEMORY,
-                 may_sleep: bool = False,
+                 may_sleep: bool = False, continue_answers: bool = False,
                  clock: Callable[[], float] = time.monotonic):
         if may_sleep and (small_targets or prefill_targets or companions):
             raise ValueError("an endpoint with a small model, a companion or a prefill server "
@@ -855,6 +859,10 @@ class Gateway:
                              else CAPABILITIES)
         if tether_targets:  # replicas reached through the tether (tls.py)
             self.capabilities = (*self.capabilities, "tether-targets")
+        # Cut answers continued on another replica (continuation.py).
+        self.continue_answers = continue_answers
+        if continue_answers:
+            self.capabilities = (*self.capabilities, "continue-answers")
         self.prices = prices   # None: answers carry no cost
         self.rewrites = rewrites
         # The coding agents' session headers read (sessions.py; empty: X-Session-ID only).
@@ -1736,7 +1744,7 @@ class Gateway:
         while True:
             tried.add(target)
             resp = await self._forward(request, target, upstream,
-                                       retries_left=_MAX_RETRIES + 1 - len(tried))
+                                       retries_left=_MAX_RETRIES + 1 - len(tried), cap=cap)
             if not isinstance(resp, _Failed):
                 return resp
             # Picked only now: the fleet may have filled up while that attempt ran. A
@@ -1752,13 +1760,14 @@ class Gateway:
             target = nxt
 
     async def _forward(self, request: web.Request, target: str, up: _Upstream, *,
-                       retries_left: int,
-                       fleet: Fleet | None = None) -> web.StreamResponse | _Failed:
+                       retries_left: int, fleet: Fleet | None = None,
+                       cap: int = 0) -> web.StreamResponse | _Failed:
         """Send the request to one target of `fleet` (the gateway's own by default) and
         relay its answer. A _Failed means the target failed before answering anything
         (a connect error, or a 502/503 status) with `retries_left` to try another one:
         it holds that answer, for the client if nothing else can take the request. With
-        `up.check`, an answer that fails it is a _Failed too (see _held)."""
+        `up.check`, an answer that fails it is a _Failed too (see _held). `cap`: the
+        in-flight cap of a replica a cut answer may go on at (see _continued)."""
         fleet = fleet or self.fleet
         url = _url(request, target)
         counts = up.counts
@@ -1807,6 +1816,10 @@ class Gateway:
                         return _Failed(upstream.status, out_headers, b"")
                     kind = answer_kind(up.path, upstream.status, upstream.content_type)
                     chunks, usage = self._chunks(upstream, flight, kind, fleet), None
+                    if (self.continue_answers and kind == "stream" and up.path == CHAT
+                            and fleet is self.fleet and not up.split):
+                        flight.close = upstream.close   # ended by the fleet: continued too
+                        chunks = self._continued(request, up, flight, chunks, cap)
                     if up.check is not None:
                         if (held := await _held(upstream, chunks, up.check)) is None:
                             return _Failed(upstream.status, out_headers, b"")
@@ -1829,7 +1842,9 @@ class Gateway:
                     await resp.write_eof()
                     if up.row is not None:
                         up.row.cut = False
-                    if kind is not None and usage is not None and not up.aside:
+                    # A continued answer's times are two replicas': judged for neither.
+                    if (kind is not None and usage is not None and not up.aside
+                            and flight.target == target):
                         self.fleet.judge(flight, kind, usage_tokens(usage)[1])
                     return resp
         except asyncio.CancelledError:
@@ -1874,7 +1889,7 @@ class Gateway:
         finally:
             if (row := up.row) is not None and row.stream and flight.first_byte is not None:
                 row.first_ms = round((flight.first_byte - row.started) * 1000.0, 1)
-            fleet.end(target, flight)
+            fleet.end(flight.target, flight)   # where its answer came from last
 
     async def _prefilled(self, up: _Upstream, prefill: Prefill) -> dict | None:
         """The transfer parameters a prefill server answers `up`'s request with, None when
@@ -1913,6 +1928,64 @@ class Gateway:
             yield chunk
         if kind == "whole":
             fleet.observe(flight, kind)
+
+    async def _continued(self, request: web.Request, up: _Upstream, flight: InFlight,
+                         chunks: AsyncIterator[bytes], cap: int) -> AsyncIterator[bytes]:
+        """A chat stream (`chunks`) in whole events, continued once on another replica
+        (under `cap` in flight) should its own fail after it began, or be ended by the
+        fleet (`flight.close`, see Fleet._end_requests): continuation.py. When it can't
+        be, the failure goes on as it came, and the stream is cut."""
+        sent, events = Sent(), Events()
+        try:
+            async for chunk in chunks:
+                whole = events.feed(chunk)
+                for event in whole:
+                    sent.see(event)
+                if whole:
+                    yield b"".join(whole)
+            if rest := events.rest():
+                yield rest
+            return
+        except aiohttp.ClientError as exc:
+            cut = exc
+        gone = request.transport is None or request.transport.is_closing()
+        body = None if gone or up.body.dropped else sent.request(up.body.data)
+        nxt = None if body is None else self.fleet.pick(exclude=frozenset({flight.target}),
+                                                        cap=cap)
+        if nxt is None or not self.fleet.healthy.get(nxt):
+            raise cut
+        logger.warning("request %s: continuing on %s after %s failed: %s",
+                       request.get("request_id", "-"), nxt, flight.target, cut)
+        if flight.target in self.fleet.healthy:   # never resurrect a dropped target
+            self.fleet.healthy[flight.target] = False
+        self.num_retries += 1
+        flight.close = None   # the fleet ends the second replica's answer as any other
+        self.fleet.move(flight, nxt)
+        if up.row is not None:
+            up.row.replica = nxt
+        copy = Body(self.bodies, up.body.owner)
+        copy.set(body)
+        try:
+            more, data = copy.outgoing()
+            async with self._http().post(
+                    _url(request, nxt), headers={**up.headers, **more}, data=data,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=None, connect=10,
+                                                  sock_read=self.read_timeout_s),
+            ) as upstream:
+                if upstream.status != 200 or upstream.content_type != "text/event-stream":
+                    logger.warning("request %s: %s answered %d to the continuation",
+                                   request.get("request_id", "-"), nxt, upstream.status)
+                    raise cut
+                events = Events()
+                async for chunk in upstream.content.iter_any():
+                    flight.last_byte = self._clock()
+                    if whole := events.feed(chunk):
+                        yield b"".join(map(sent.resumed, whole))
+                if rest := events.rest():
+                    yield rest
+        finally:
+            copy.drop()
 
     async def _relay(self, upstream: aiohttp.ClientResponse, resp: web.StreamResponse,
                      up: _Upstream, chunks: AsyncIterator[bytes],

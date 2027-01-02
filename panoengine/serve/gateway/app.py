@@ -359,7 +359,10 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # a name's `rules`: requests with pictures, a long prompt or a certain
                 # header go to an endpoint of their own (rules.py); those a `judge` finds to
                 # be of a kind, too (judge.py)
-                "name-rules", "name-judge")
+                "name-rules", "name-judge",
+                # each target's build identity, read when it comes up (fleet.py,
+                # serve/identity.py), is its `identity` in /gateway/health
+                "identity")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.
@@ -1962,7 +1965,8 @@ class Gateway:
                             "keyed": fleet.holds_key(t),
                             "switchable": fleet.can_switch(t),
                             "latency": fleet.latency.report(t),
-                            "goodput": fleet.goodput.report(t)}
+                            "goodput": fleet.goodput.report(t),
+                            "identity": fleet.identity.get(t) or None}
                         for t in [*fleet.targets, *fleet.draining]},
             "goodput_targets": fleet.goodput.targets_report(),
             "requests": self.num_requests,

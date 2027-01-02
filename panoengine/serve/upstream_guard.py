@@ -30,6 +30,12 @@
 # --data-parallel-size: a replica behind the gateway sets neither above 1 (the
 # `python -m vllm.entrypoints.openai.api_server` form above always runs one).
 # Requests and websocket sessions admitted before a switch run until they end.
+#
+# Sharing weights: with the key, GET and HEAD under /panoengine/weights/ are answered
+# here from the replica's copy of its model (manifest.json, then each file it lists;
+# weights.py WeightsShare), for a replica of the same fleet that starts: it fetches the
+# model from a live one before the Hub (weights.py from_peers). Without the key they get
+# the usual 401; without VLLM_API_KEY they reach the app like any other route.
 
 from __future__ import annotations
 
@@ -39,6 +45,8 @@ import logging
 import os
 from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Any
+
+from panoengine.serve.weights import WeightsShare
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
@@ -75,6 +83,7 @@ class UpstreamKeyGuard:
         # What vLLM checks (fixed at launch), and what the guard checks (switches).
         self._launch = f"Bearer {key}".encode() if key else b""
         self._expected = self._launch
+        self._share = WeightsShare()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if not self._expected or scope["type"] not in ("http", "websocket"):
@@ -87,6 +96,8 @@ class UpstreamKeyGuard:
                 await self._switch(scope, receive, send)
         elif self._is_open(scope):
             await self.app(scope, receive, send)
+        elif WeightsShare.wants(scope) and self._has_key(scope):
+            await self._share(scope, send)
         elif self._has_key(scope):
             headers = [(k, v) for k, v in scope.get("headers", ())
                        if k.lower() != b"authorization"]

@@ -32,7 +32,7 @@
 # Requests and websocket sessions admitted before a switch run until they end.
 #
 # Sharing weights: with the key, GET and HEAD under /panoengine/weights/ are answered
-# here from the replica's copy of its model (manifest.json, then each file it lists;
+# here from the replica's copy of its model (the list of its files, then each file;
 # weights.py WeightsShare), for a replica of the same fleet that starts: it fetches the
 # model from a live one before the Hub (weights.py from_peers). Without the key they get
 # the usual 401; without VLLM_API_KEY they reach the app like any other route.
@@ -97,7 +97,7 @@ class UpstreamKeyGuard:
         elif self._is_open(scope):
             await self.app(scope, receive, send)
         elif WeightsShare.wants(scope) and self._has_key(scope):
-            await self._share(scope, send)
+            await self._share(scope, receive, send)
         elif self._has_key(scope):
             headers = [(k, v) for k, v in scope.get("headers", ())
                        if k.lower() != b"authorization"]

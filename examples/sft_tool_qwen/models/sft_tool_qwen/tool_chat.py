@@ -141,8 +141,19 @@ class ToolChatProcessor(ChatProcessor):
         return sequence
 
 
+_JSON_SUFFIXES = (".json", ".jsonl")
+
+
+def _json_rows(file: Path) -> list:
+    """The conversations of one local file: a JSON list, or one JSON object per line."""
+    if file.suffix == ".jsonl":
+        return [json.loads(line) for line in file.read_text().splitlines() if line.strip()]
+    return json.loads(file.read_text())
+
+
 def load_conversations(dataset_path: str, **load_kwargs):
-    """Load conversations from a local JSON/JSONL file or any HF dataset id.
+    """Load conversations from a local JSON/JSONL file, a local folder of them, or
+    any HF dataset id.
 
     A hub id (or anything else `datasets` understands) is passed straight to
     load_dataset as a map-style Dataset; the Grain pipeline shuffles, shards
@@ -156,13 +167,21 @@ def load_conversations(dataset_path: str, **load_kwargs):
     Encoding each row as a JSON string keeps the data exactly as authored.
     Hub datasets are unaffected -- they carry their own declared schema, and
     the ones that ship tool schemas usually ship them as a JSON string too.
+
+    A local folder is read the same way: its ``*.json`` and ``*.jsonl`` files,
+    in name order (not those in its subfolders), as one dataset. A dataset
+    pushed to the workspace's bucket reaches the trainer as such a folder.
     """
     path = Path(dataset_path)
-    if path.suffix in (".json", ".jsonl"):
-        if path.suffix == ".jsonl":
-            rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-        else:
-            rows = json.loads(path.read_text())
+    if path.is_dir() or path.suffix in _JSON_SUFFIXES:
+        files = [path]
+        if path.is_dir():
+            files = sorted(
+                f for f in path.iterdir() if f.is_file() and f.suffix in _JSON_SUFFIXES
+            )
+            if not files:
+                raise ValueError(f"{path} holds no .json or .jsonl file of conversations")
+        rows = [row for file in files for row in _json_rows(file)]
         return Dataset.from_list(
             [{"conversation": json.dumps(row)} for row in rows],
             features=Features({"conversation": Value("string")}),

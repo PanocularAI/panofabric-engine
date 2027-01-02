@@ -89,13 +89,14 @@ The launcher then fetches `Qwen/Qwen3-4B` (tokenizer **and** safetensors) into
 
 ## Bringing your own data
 
-Three sources, all through the same loader:
+Four sources, all through the same loader:
 
 | source | how |
 |---|---|
 | the packaged `data.json` | the default; travels inside the overlay |
 | a hub dataset, streamed | `sft_tool_qwen_hermes` — torchtitan's `HuggingFaceStreamingSource` |
-| a path on shared storage | `data.dataset_path` in the spec, or in the preset |
+| a path on shared storage | `data.dataset_path` in the spec, or in the preset: a `.json` or `.jsonl` file, or a folder of them |
+| a dataset pushed to the workspace's bucket | `data.dataset_ref` in the spec: the trainer reads its folder |
 
 `data.json` ships inside the overlay only because it is tiny — the upload cap is
 10 MiB compressed and the allowed extensions are `.py .json .toml .yaml .txt

@@ -8,7 +8,9 @@ that nothing else is, and that the packaged data all renders.
 """
 
 import importlib.util
+import json
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -65,7 +67,32 @@ def _spans(labels):
     return out
 
 
+def check_folder() -> None:
+    """A folder is read as its .json and .jsonl files, in name order. Needs no
+    tokenizer: `python -c 'import test_tool_chat as t; t.check_folder()'`."""
+    chat = {"messages": [{"role": "user", "content": "hi"},
+                         {"role": "assistant", "content": "hello"}]}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "b.jsonl").write_text(json.dumps({**chat, "tools": []}) + "\n\n")
+        (root / "a.json").write_text(json.dumps([chat, chat]))
+        (root / "notes.txt").write_text("not data")
+        (root / "sub").mkdir()
+        (root / "sub" / "c.jsonl").write_text(json.dumps(chat) + "\n")
+        rows = [conversation_processor(r) for r in load_conversations(str(root))]
+        assert rows == [chat, chat, {**chat, "tools": []}], rows
+        (root / "none").mkdir()
+        try:
+            load_conversations(str(root / "none"))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a folder with no data file must raise")
+    print("folder: OK")
+
+
 def main() -> None:
+    check_folder()
     tk = _tokenizer()
     header = assistant_header_ids(tk)
     assert header, "empty assistant header"

@@ -16,6 +16,7 @@ from panoengine.serve.gateway import Gateway, key_digest
 from panoengine.serve.gateway.app import app_runner
 from panoengine.serve.gateway.cli import launch_from
 from panoengine.serve.gateway.cost import parse_prices
+from panoengine.serve.gateway.rewrite import Rewrites
 
 KEYS = {"set_hash": "h", "keys": [
     {"key_id": "all", "sha256": key_digest("all")},
@@ -29,6 +30,7 @@ class Endpoint:
 
     async def __aenter__(self) -> Endpoint:
         self.got: list[tuple[str, str, dict]] = []   # (who, path, headers)
+        self.bodies: list[tuple[str, dict]] = []   # (who, body)
         self.servers: dict[str, TestServer] = {}
         for who in ("main", "embed", "rank"):
             self.servers[who] = await self._server(who)
@@ -49,6 +51,7 @@ class Endpoint:
     async def _server(self, who: str) -> TestServer:
         async def answer(request: web.Request) -> web.Response:
             self.got.append((who, request.path, dict(request.headers)))
+            self.bodies.append((who, await request.json()))
             return web.json_response({"from": who, "usage": USAGE})
 
         app = web.Application()
@@ -98,6 +101,18 @@ def test_a_request_goes_to_the_model_it_names_and_is_metered_under_it():
         # the endpoint's prices are its own model's
         assert "X-PanoFabric-Cost" not in (await e.ask(model="embed"))[2]
         assert e.gw.fleet.inflight == {t: 0 for t in e.gw.fleet.targets}
+
+    _run(scenario)
+
+
+def test_a_companion_gets_none_of_the_endpoints_sampling_settings():
+    """They are the endpoint's own model's (rewrite.py); another model has its own."""
+    async def scenario(e):
+        e.gw.rewrites = Rewrites(sampling={"temperature": 0.6})
+        for model in ("rank", "main"):
+            await e.ask("/v1/chat/completions", model=model, messages=[])
+        assert [(who, b.get("temperature")) for who, b in e.bodies] == [
+            ("rank", None), ("main", 0.6)]
 
     _run(scenario)
 

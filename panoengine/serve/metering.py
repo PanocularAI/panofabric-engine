@@ -4,8 +4,9 @@
 #
 # The gateway counts every request it forwards per (inference key, served model):
 # requests, errors, prompt / completion / cached tokens, and what its finished
-# answers looked like (gateway/answers.py). The counters are
-# CUMULATIVE since the gateway booted and carry a per-boot `instance` id, so the
+# answers looked like (gateway/answers.py). A small model in front of the endpoint's
+# own has rows of its own (gateway/model_routing.py), but its sessions are counted under
+# the endpoint's own row. The counters are CUMULATIVE since the gateway booted and carry a per-boot `instance` id, so the
 # control plane can pull them as often as it likes. It stores the last snapshot and
 # adds `now - last`, which makes a repeated or retried pull add zero, and a new
 # `instance` tells it the counters restarted from zero.

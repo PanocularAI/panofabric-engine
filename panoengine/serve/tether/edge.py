@@ -590,7 +590,10 @@ def main(argv: list[str] | None = None) -> None:
                    help="failures at the edge's own name, and hello timeouts, a second per "
                         "source address, over --burst-per-ip, before its new connections "
                         "to the edge's own name are closed")
-    p.add_argument("--burst-per-ip", type=float, default=100.0)
+    p.add_argument("--burst-per-ip", type=float, default=100.0,
+                   help="keep it above --max-pending-per-ip: connections evicted from a "
+                        "full pending pool are charged, and an address that shares many "
+                        "agents should not run out in one round of evictions")
     args = p.parse_args(argv)
     secrets = [s.strip() for s in os.environ.get(SECRETS_ENV, "").split(",") if s.strip()]
     if not secrets:

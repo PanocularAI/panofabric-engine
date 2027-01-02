@@ -93,6 +93,8 @@ from typing import Literal
 import aiohttp
 
 from panoengine.serve.gateway.latency import Goodput, Kind, Latency, Slo
+from panoengine.serve.identity import ROUTE as IDENTITY_ROUTE
+from panoengine.serve.identity import REPORT_LIMIT, identity_report
 from panoengine.serve.upstream_guard import SWITCH_PATH
 
 logger = logging.getLogger(__name__)
@@ -257,6 +259,9 @@ class Fleet:
         self.held: dict[str, Held] = {}
         # How hard each target's GPUs work, by its last probe (gpu_loads).
         self.gpus: dict[str, list[dict[str, float | None]]] = {}
+        # Each target's build identity (serve/identity.py), read once each time it comes
+        # up: {} from a replica that has none (an older engine).
+        self.identity: dict[str, dict[str, str | None]] = {}
         self._spared: set[str] = set()
         self._turn = 0   # rotates picks among equally loaded targets
         # Picks by prefix that went to the prefix's home, and those that did not.
@@ -347,6 +352,7 @@ class Fleet:
         self._epochs[target] += 1
         self._spared.discard(target)
         self.gpus.pop(target, None)
+        self.identity.pop(target, None)
         self.latency.forget(target)
         self.goodput.forget(target)
         self._end_requests(target, silent_s=0.0)
@@ -511,6 +517,7 @@ class Fleet:
             if up and not self.healthy[t]:   # perhaps a new process: asked again
                 self._settled.discard(t)
                 self._put_refused.discard(t)
+                self.identity.pop(t, None)
             if up != self.healthy[t]:
                 logger.info("target %s -> %s", t, "up" if up else "down")
             self.healthy[t] = up
@@ -527,6 +534,8 @@ class Fleet:
                     self.gpus[t] = gpu_loads(report)
                 if t not in self.held and (fault := gpu_fault(report)):
                     self._hold(t, *fault)
+                if t not in self.identity:
+                    await self._read_identity(t)
             if up and self.check_keys:
                 await self._check_key(t)
 
@@ -549,6 +558,29 @@ class Fleet:
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return {}
         return gpu_report(body)
+
+    async def _read_identity(self, target: str) -> None:
+        """Keep what `target`'s identity route answers ({} for an answer that is not 200);
+        a read that fails is tried again at the next probe."""
+        epoch = self._epochs[target]
+        try:
+            async with self._probe_http().get(
+                f"{target}{IDENTITY_ROUTE}", headers=self._probe_headers,
+                timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S),
+            ) as resp:
+                if resp.status == 401:   # the route sits behind the key guard
+                    self.key_refused(target)
+                    return
+                body = b""
+                async for chunk in resp.content.iter_chunked(8192):
+                    body += chunk
+                    if len(body) > REPORT_LIMIT:
+                        break
+                found = identity_report(body) if resp.status == 200 else {}
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return
+        if self._same(target, epoch):
+            self.identity[target] = found
 
     # ------------------------- upstream keys -------------------------- #
 

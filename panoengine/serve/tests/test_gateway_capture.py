@@ -1096,6 +1096,81 @@ def test_delete_removes_the_trace_file_and_capture_goes_on(tmp_path):
     _run(tmp_path, scenario)
 
 
+# ------------------------------------------------------------- handover -- #
+
+HI = {"stream": True, "messages": [{"role": "user", "content": "Hi"}]}
+
+
+async def _take(s, base) -> tuple[int, str | None, bytes]:
+    async with s.post(f"{base}/gateway/capture/take", headers=ADMIN) as r:
+        return r.status, r.headers.get("X-PanoFabric-Batch"), await r.read()
+
+
+async def _drop(s, base, batch: str) -> dict:
+    async with s.delete(f"{base}/gateway/capture/take/{batch}", headers=ADMIN) as r:
+        assert r.status == 200
+        return (await r.json())["capture"]
+
+
+def test_a_take_hands_over_the_file_until_it_is_dropped(tmp_path):
+    trace = tmp_path / "traces.jsonl"
+
+    async def scenario(s, base, gw, replica):
+        assert (await _take(s, base))[0] == 204  # nothing captured yet
+        await _push(s, base)
+        await _send(s, base, HI)
+        await _until(lambda: gw.capture.captured == 1)
+        first = trace.read_bytes()
+        status, batch, body = await _take(s, base)
+        assert (status, body) == (200, first) and not trace.exists()
+        await _send(s, base, HI)  # the next line starts a new file
+        await _until(lambda: gw.capture.captured == 2)
+        second = trace.read_bytes()
+        assert gw.capture.status()["bytes"] == len(first) + len(second)
+        assert await _take(s, base) == (200, batch, first)  # a lost reply loses nothing
+        assert (await _drop(s, base, batch))["bytes"] == len(second)
+        assert not (tmp_path / f"batch-{batch}.jsonl").exists()
+        assert (await _drop(s, base, batch))["bytes"] == len(second)  # once only
+        status, again, body = await _take(s, base)
+        assert (status, body) == (200, second) and again != batch
+
+    _run(tmp_path, scenario)
+
+
+def test_a_batch_counts_toward_the_cap_until_it_is_dropped(tmp_path):
+    async def scenario(s, base, gw, replica):
+        await _push(s, base)
+        await _send(s, base, HI)
+        await _until(lambda: gw.capture.captured == 1)
+        size = gw.capture.bytes
+        await _push(s, base, cap=size + 10)
+        _, batch, _ = await _take(s, base)
+        await _send(s, base, HI)
+        await _until(lambda: gw.capture.status()["state"] == "cap_reached")
+        assert gw.capture.captured == 1
+        assert (await _drop(s, base, batch))["state"] == "capturing"
+        await _send(s, base, HI)
+        await _until(lambda: gw.capture.captured == 2)
+
+    _run(tmp_path, scenario)
+
+
+def test_a_restart_finds_its_batch_and_a_delete_removes_it(tmp_path):
+    batch = tmp_path / "batch-0123456789abcdef.jsonl"
+    batch.write_text('{"messages": []}\n')
+    (tmp_path / "traces.jsonl").write_text('{"messages": [1]}\n')
+
+    async def scenario(s, base, gw, replica):
+        assert gw.capture.status()["bytes"] == 35
+        assert await _take(s, base) == (200, "0123456789abcdef", batch.read_bytes())
+        async with s.delete(f"{base}/gateway/capture", headers=ADMIN) as r:
+            assert (await r.json())["capture"]["bytes"] == 0
+        assert list(tmp_path.iterdir()) == []
+        assert (await _take(s, base))[0] == 204
+
+    _run(tmp_path, scenario)
+
+
 # ------------------------------------------------------------- the file -- #
 
 

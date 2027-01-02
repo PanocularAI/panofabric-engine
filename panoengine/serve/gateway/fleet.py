@@ -202,7 +202,9 @@ class InFlight:
     """One request in flight to a target: the deadline that ends it early (see
     Fleet._end_requests), when it was sent, when its backend last sent it a byte (and
     its first body byte: None before one), and its size (its body's bytes: see the
-    module comment)."""
+    module comment). `close`, when set, ends it in place of the deadline: it closes the
+    backend's answer, so an answer that may go on at another replica does
+    (continuation.py)."""
 
     target: str
     deadline: asyncio.Timeout
@@ -210,6 +212,7 @@ class InFlight:
     last_byte: float
     size: int = 0
     first_byte: float | None = None
+    close: Callable[[], None] | None = None
 
 
 class Fleet:
@@ -481,6 +484,15 @@ class Fleet:
         live (entered)."""
         self._requests.setdefault(target, set()).add(flight)
 
+    def move(self, flight: InFlight, target: str) -> None:
+        """`flight` goes on at `target` (an answer continued there: continuation.py): in
+        flight there from now, not at its first target, and ended as one of `target`'s."""
+        self.end(flight.target, flight)
+        self.inflight[target] = self.inflight.get(target, 0) + 1
+        self.inflight_bytes[target] = self.inflight_bytes.get(target, 0) + flight.size
+        flight.target, flight.last_byte = target, self._clock()
+        self.track(target, flight)
+
     def end(self, target: str, flight: InFlight) -> None:
         """`flight` is over, however it ended. A retarget mid-request drops this
         target from the counters (the scheduler re-points the fleet after every
@@ -664,9 +676,10 @@ class Fleet:
 
     def _end_requests(self, target: str, *, silent_s: float) -> None:
         """End what is in flight to `target` and has had no byte from it for
-        `silent_s` (each gets a 502, see Gateway._forward): a wedged backend keeps its
-        connections open and would pin those requests, and their in-flight
-        slots, forever. A dropped target's requests all go (silent_s=0)."""
+        `silent_s` (each gets a 502, see Gateway._forward; one with a `close` may go on
+        at another replica): a wedged backend keeps its connections open and would pin
+        those requests, and their in-flight slots, forever. A dropped target's requests
+        all go (silent_s=0)."""
         flights = self._requests.get(target, set())
         now = self._clock()
         stalled = {f for f in flights if now - f.last_byte >= silent_s}
@@ -676,7 +689,10 @@ class Fleet:
         logger.warning("target %s: ending %d request(s) in flight", target, len(stalled))
         when = asyncio.get_running_loop().time()
         for f in stalled:
-            f.deadline.reschedule(when)
+            if f.close is not None:
+                f.close()
+            else:
+                f.deadline.reschedule(when)
 
     async def health_loop(self) -> None:
         while True:

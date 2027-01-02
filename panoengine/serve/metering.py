@@ -312,7 +312,7 @@ def _with_cost(event: dict, cost: float) -> dict:
 _EVENT_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
 
 
-def _event_end(buf: bytes) -> int:
+def event_end(buf: bytes) -> int:
     """Where the first event in `buf` ends (past its blank line), or -1: found with a
     plain search when `buf` has no carriage return, as vLLM's streams have none."""
     if b"\r" not in buf:
@@ -366,7 +366,7 @@ class SseUsageFilter:
             return chunk
         self._buf += chunk
         out: list[bytes] = []
-        while (end := _event_end(self._buf)) > 0:
+        while (end := event_end(self._buf)) > 0:
             event, self._buf = self._buf[:end], self._buf[end:]
             if self._watch is not None:
                 self._watch(event)

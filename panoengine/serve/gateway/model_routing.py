@@ -25,7 +25,8 @@
 # its key (a session id is the client's to choose, of any length).
 #
 # The small model's answers are metered under SMALL_PREFIX + the served name, its own row,
-# so each model's answer checks (answers.py) and tokens are counted apart.
+# so each model's answer checks (answers.py) and tokens are counted apart. A session is
+# counted under the served name's row whichever model answered it, as one session.
 #
 # ponytail: a body-size rule, not a classifier; a small classifier on the prompt is the
 # upgrade once routed traffic shows where size misjudges.

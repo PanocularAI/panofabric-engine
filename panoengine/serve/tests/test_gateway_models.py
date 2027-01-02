@@ -249,6 +249,19 @@ def test_an_escalated_conversation_stays_with_the_large_model():
     _run(scenario)
 
 
+def test_a_session_both_models_answered_counts_once():
+    """Under the served name's row: the control plane adds the rows up."""
+    async def scenario(s, base, gw, seen):
+        asked = {"X-Session-ID": "s1"}
+        assert (await _chat(s, base, "hi", headers=asked))[0] == "small"
+        assert (await _chat(s, base, "x" * 500, headers=asked))[0] == "large"
+        rows = {c["model"]: (c["requests"], c["sessions"])
+                for c in gw.meter.snapshot()["counters"]}
+        assert rows == {"small/served": (1, 0), "served": (1, 1)}
+
+    _run(scenario)
+
+
 def test_a_probe_reaches_both_models_and_keeps_the_small_ones_apart():
     async def scenario(s, base, gw, seen):
         async with s.post(f"{base}/gateway/probe", json=PROBE, headers=ADMIN) as r:

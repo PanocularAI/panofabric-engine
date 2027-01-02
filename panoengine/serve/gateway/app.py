@@ -1403,7 +1403,7 @@ class Gateway:
         route = None if aside is not None else self._model_route(request, req, held.size,
                                                                   conversation)
         if route is None:   # a routed request is counted under the model that answers it
-            self._count_request(request, meter_id, model)
+            self._count_request(request, meter_id, model, model)
         # Freed before the next big body is parsed (see _CHECKS), as nothing awaited since
         # this one was. A "checked" answer still needs the tools the request offered.
         req = ({k: req.get(k) for k in ("tools", "tool_choice")} if route == "checked"
@@ -1420,7 +1420,7 @@ class Gateway:
                                                     conversation=conversation,
                                                     row=partial(counts_for, small))
                 finally:   # under the model that answered, or was answering a client that left
-                    self._count_request(request, meter_id, small if request.get(
+                    self._count_request(request, meter_id, model, small if request.get(
                         "model_route") == "small" else model)
                 if answered is not None:
                     return answered
@@ -1513,12 +1513,14 @@ class Gateway:
         self.routes.small += 1
         return answer
 
-    def _count_request(self, request: web.Request, meter_id: str | None, model: str) -> None:
-        """Count a metered request (`meter_id` None: it is not), and the session it
-        names, under `model`."""
+    def _count_request(self, request: web.Request, meter_id: str | None, model: str,
+                       row: str) -> None:
+        """Count a metered request (`meter_id` None: it is not) under `row`, and the
+        session it names under `model`, the endpoint's own: a session whose turns both
+        models answered is one session."""
         if meter_id is None:
             return
-        self.meter.counts(meter_id, model).requests += 1
+        self.meter.counts(meter_id, row).requests += 1
         # Counted whatever routes (metering.py): all the agents' headers are read.
         if (seen := session_of(request.headers, AGENT_HEADERS)) is not None:
             self.meter.saw_session(meter_id, model, seen)

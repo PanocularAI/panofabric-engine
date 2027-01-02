@@ -165,11 +165,16 @@ class Sent:
 
     def resumed(self, event: bytes) -> bytes:
         """A continuation's event as the client gets it: the first answer's id, `created`
-        and `model`, and usage that counts the prompt once and every token sent."""
+        and `model`, no role, and usage that counts the prompt once and every token sent."""
         obj = _data(event)
         if obj is None or not self._head:
             return event
         obj.update(self._head)
+        # The client had the role at the start: the OpenAI SDK's stream helper joins every
+        # delta's role, and would read "assistantassistant".
+        for choice in obj["choices"] if isinstance(obj.get("choices"), list) else ():
+            if isinstance(choice, dict) and isinstance(choice.get("delta"), dict):
+                choice["delta"].pop("role", None)
         if self._pending:
             self._trim(obj)
         # Over by the one to three tokens the client never got: held back by the first

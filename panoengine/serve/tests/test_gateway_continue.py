@@ -145,6 +145,9 @@ def test_a_stream_cut_off_mid_answer_is_finished_on_another_replica():
         assert _text(events) == "t1t2t3t4"
         assert events[-1] == "[DONE]" and events.count("[DONE]") == 1
         assert {(e["id"], e["created"]) for e in events if isinstance(e, dict)} == {("a", 1)}
+        # Once: the OpenAI SDK's stream helper joins every delta's role into one string.
+        assert [e["choices"][0]["delta"].get("role") for e in events
+                if isinstance(e, dict) and e["choices"]].count("assistant") == 1
         assert not any("usage" in e for e in events if isinstance(e, dict))   # not asked
         cont = b.asked[0]
         assert cont["messages"] == [*ASK["messages"],

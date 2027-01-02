@@ -16,8 +16,10 @@ Every connection's ClientHello is peeked first, and routes it:
 - anything else, no SNI, a hello over 16 KiB or slower than 5 s: closed.
 
 Registrations are checked against the secrets in PANOFABRIC_TETHER_SECRETS (current
-first, then older ones during a rotation), so the edge never calls anyone. Per route the
-highest generation wins; a route with no connection for 10 minutes is forgotten.
+first, then older ones during a rotation), so the edge never calls anyone. Its status
+says which one each route last registered with (`secret`: 0 is the current one), so a
+rotation can tell when no route needs an older one. Per route the highest generation
+wins; a route with no connection for 10 minutes is forgotten.
 
 Per source address, failures at the edge's own name (a failed TLS handshake, a missing
 or bad first line, a registration or status read refused for its version, name or
@@ -27,6 +29,11 @@ name are closed. Its open connections, and its clients of live routes (capped by
 --max-active-per-route), are left alone. Unknown names, and anything that is not a
 ClientHello, are closed with no charge. Connections that still owe their hello or first
 control line are capped in all (--max-pending) and per address (--max-pending-per-ip).
+Once every such slot is taken, a new connection from an address that owes fewer than the
+address owing the most takes that one's oldest slot: the slots are shared fairly between
+addresses. A connection ended that way is charged only when it owed its first control
+line, like any silent one. After its hello a client takes a slot of its own route only
+(--max-active-per-route), and waits for that route's agent connections only.
 On SIGTERM the edge drains: it stops listening, tells idle agents `bye draining`, lets
 active clients finish up to --drain-timeout, and exits 0.
 """
@@ -35,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hmac
 import os
 import resource
@@ -96,6 +104,7 @@ class _Route:
     gen: int
     registered_at: float
     agent: str = ""
+    secret: int = 0  # which secret its last registration was made with: 0, the current one
     idle: deque[_Conn] = field(default_factory=deque)
     active: int = 0
     waiters: deque[asyncio.Future] = field(default_factory=deque)
@@ -181,7 +190,10 @@ class Edge:
         self.max_pending = max_pending
         self.max_pending_per_ip = max_pending_per_ip
         self.pending = 0
-        self._owing: dict[str, int] = {}  # address: its pending connections
+        # address: its pending connections, oldest first
+        self._owing: dict[str, dict[socket.socket, None]] = {}
+        # n: the addresses with n pending connections, in the order they got there
+        self._owing_n: dict[int, dict[str, None]] = {}
         self.failures = _Buckets(rate_per_ip, burst_per_ip)
         self.routes: dict[str, _Route] = {}
         self.draining = False
@@ -229,22 +241,54 @@ class Edge:
             except OSError:  # out of file descriptors, say: don't spin
                 await asyncio.sleep(0.1)
                 continue
-            if (self.pending >= self.max_pending
-                    or self._owing.get(addr[0], 0) >= self.max_pending_per_ip):
+            if (len(self._owing.get(addr[0], ())) >= self.max_pending_per_ip
+                    or self.pending >= self.max_pending and not self._evict_for(addr[0])):
                 sock.close()
                 continue
-            self._owe(addr[0])  # counted here: a burst is accepted before any task runs
+            self._owe(addr[0], sock)  # counted here: a burst is accepted before any task runs
             self._spawn(self._handle(sock, addr[0]))
 
-    def _owe(self, addr: str) -> None:
-        """One more connection from `addr` owes its hello or first control line."""
+    def _owe(self, addr: str, sock: socket.socket) -> None:
+        """`sock`, from `addr`, owes its hello or first control line."""
+        socks = self._owing.setdefault(addr, {})
+        self._recount(addr, len(socks), len(socks) + 1)
+        socks[sock] = None
         self.pending += 1
-        self._owing[addr] = self._owing.get(addr, 0) + 1
 
-    def _paid(self, addr: str) -> None:
+    def _paid(self, addr: str, sock: socket.socket) -> bool:
+        """`sock` owes nothing more. False when it was evicted (or paid) before."""
+        socks = self._owing.get(addr)
+        if socks is None or sock not in socks:
+            return False
+        del socks[sock]
         self.pending -= 1
-        if left := self._owing.pop(addr) - 1:
-            self._owing[addr] = left
+        self._recount(addr, len(socks) + 1, len(socks))
+        if not socks:
+            del self._owing[addr]
+        return True
+
+    def _recount(self, addr: str, was: int, now: int) -> None:
+        if was:
+            addrs = self._owing_n[was]
+            del addrs[addr]
+            if not addrs:
+                del self._owing_n[was]
+        if now:
+            self._owing_n.setdefault(now, {})[addr] = None
+
+    def _evict_for(self, addr: str) -> bool:
+        """Every pending slot is taken: free one for a connection from `addr` by ending
+        the oldest pending connection of the address that owes the most, if `addr` owes
+        fewer. False when it does not: its new connection is refused."""
+        most = max(self._owing_n, default=0)
+        if len(self._owing.get(addr, ())) >= most:
+            return False
+        busiest = next(iter(self._owing_n[most]))
+        oldest = next(iter(self._owing[busiest]))
+        self._paid(busiest, oldest)
+        with contextlib.suppress(OSError):
+            oldest.shutdown(socket.SHUT_RDWR)  # its task sees the end and closes it
+        return True
 
     async def _prune(self) -> None:
         while True:
@@ -271,10 +315,13 @@ class Edge:
         except TimeoutError:  # it held a pending slot all along
             self.failures.take(addr)
             name = size = None
-        except (OSError, ValueError):
+        except (OSError, ValueError):  # an evicted one included: it reads an end
             name = size = None
         finally:
-            self._paid(addr)
+            paid = self._paid(addr, sock)
+        if not paid:  # evicted: a peek can still see what came in before its end
+            sock.close()
+            return
         route = self.routes.get(name)
         if name == self.name and self.failures.ok(addr):
             await self._control(sock, addr)
@@ -286,12 +333,12 @@ class Edge:
     # ------------------------------------------------------ agents -- #
 
     async def _control(self, sock: socket.socket, addr: str) -> None:
-        self._owe(addr)  # until its first line is in
+        self._owe(addr, sock)  # until its first line is in
         try:
             try:
                 tune(sock, agent_leg=True)
                 reader, writer = await _accepted(sock, self.ctx)
-            except OSError:  # the handshake failed
+            except OSError:  # the handshake failed, or the connection was evicted
                 sock.close()
                 self.failures.take(addr)
                 return
@@ -301,7 +348,11 @@ class Edge:
             except (OSError, ValueError, TimeoutError):
                 msg = None
         finally:
-            self._paid(addr)
+            paid = self._paid(addr, sock)
+        if not paid:  # evicted: charged like a silent one; a line already in stays unread
+            self.failures.take(addr)
+            writer.close()
+            return
         op = msg["op"] if msg else None
         if op == "register":
             refusal = self._register(msg, reader, writer)
@@ -315,9 +366,13 @@ class Edge:
             self.failures.take(addr)
         writer.close()
 
-    def _valid(self, given: object, expected) -> bool:
-        return isinstance(given, str) and any(
-            hmac.compare_digest(expected(s).encode(), given.encode()) for s in self.secrets)
+    def _secret(self, given: object, expected) -> int | None:
+        """Which secret `given` was made with (0: the current one), None: none of them."""
+        if isinstance(given, str):
+            for n, s in enumerate(self.secrets):
+                if hmac.compare_digest(expected(s).encode(), given.encode()):
+                    return n
+        return None
 
     def _register(self, msg: dict, reader: asyncio.StreamReader,
                   writer: asyncio.StreamWriter) -> str | None:
@@ -332,8 +387,9 @@ class Edge:
             refusal = "version"
         elif not isinstance(name, str) or not self._routable(name.lower()):
             refusal = "bad-name"
-        elif not (isinstance(run, str) and type(gen) is int
-                  and self._valid(msg.get("token"), lambda s: token(s, name, run, gen))):
+        elif not (isinstance(run, str) and type(gen) is int) or (
+                secret := self._secret(msg.get("token"), lambda s: token(s, name, run, gen))
+        ) is None:
             refusal = "bad-token"
         elif route is not None and gen < route.gen:
             refusal = "superseded"
@@ -348,7 +404,7 @@ class Edge:
         if refusal:
             send(writer, {"op": "refused", "reason": refusal})
             return refusal
-        route.agent = str(msg.get("agent", ""))[:200]
+        route.agent, route.secret = str(msg.get("agent", ""))[:200], secret
         conn = _Conn(reader, writer, gen, route.agent)
         route.idle.append(conn)
         conn.keepalive = self._spawn(self._keepalive(route, conn))
@@ -398,12 +454,12 @@ class Edge:
         one line of any length (MAX_LINE does not apply), ended by the close."""
         if msg.get("v") != VERSION:
             refusal = "version"
-        elif not self._valid(msg.get("token"), status_token):
+        elif self._secret(msg.get("token"), status_token) is None:
             refusal = "bad-token"
         else:
             send(writer, {"routes": [
                 {"name": name, "gen": r.gen, "idle": len(r.idle), "active": r.active,
-                 "registered_at": r.registered_at, "agent": r.agent}
+                 "registered_at": r.registered_at, "agent": r.agent, "secret": r.secret}
                 for name, r in sorted(self.routes.items())], "draining": self.draining})
             return None
         send(writer, {"op": "refused", "reason": refusal})
@@ -525,14 +581,19 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--max-active-per-route", type=int, default=4096)
     p.add_argument("--max-idle-per-route", type=int, default=512)
     p.add_argument("--max-pending", type=int, default=1024,
-                   help="connections that may still owe their hello or first control line")
+                   help="connections that may still owe their hello or first control line; "
+                        "when all are taken, a new one from an address owing fewer takes "
+                        "the oldest slot of the address owing the most")
     p.add_argument("--max-pending-per-ip", type=int, default=64,
                    help="the same, per source address")
     p.add_argument("--rate-per-ip", type=float, default=20.0,
                    help="failures at the edge's own name, and hello timeouts, a second per "
                         "source address, over --burst-per-ip, before its new connections "
                         "to the edge's own name are closed")
-    p.add_argument("--burst-per-ip", type=float, default=100.0)
+    p.add_argument("--burst-per-ip", type=float, default=100.0,
+                   help="keep it above --max-pending-per-ip: connections evicted from a "
+                        "full pending pool are charged, and an address that shares many "
+                        "agents should not run out in one round of evictions")
     args = p.parse_args(argv)
     secrets = [s.strip() for s in os.environ.get(SECRETS_ENV, "").split(",") if s.strip()]
     if not secrets:

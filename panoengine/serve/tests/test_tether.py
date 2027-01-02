@@ -413,12 +413,18 @@ def test_registrations_the_edge_refuses(case):
     asyncio.run(main())
 
 
-def test_the_edge_accepts_its_previous_secret():
-    old = secrets.token_hex(32)
+def test_the_edge_accepts_its_previous_secret_and_says_which_each_route_used():
+    new, old = secrets.token_hex(32), secrets.token_hex(32)
+    moved = "ep-moved.example.test"
 
     async def main():
-        async with _edge(secrets_=(secrets.token_hex(32), old)) as (_, port):
-            await _registered(port, secret=old)
+        async with _edge(secrets_=(new, old)) as (_, port):
+            _held = [await _registered(port, secret=old),
+                     await _registered(port, name=moved, secret=old),
+                     await _registered(port, name=moved, gen=2, secret=new)]
+            _, _, answer = await _control(port, {"op": "status", "v": 1,
+                                                 "token": status_token(old)})
+            assert {r["name"]: r["secret"] for r in answer["routes"]} == {NAME: 1, moved: 0}
 
     asyncio.run(main())
 
@@ -433,7 +439,7 @@ def test_the_status_lists_routes_for_the_status_token_only():
             assert answer["draining"] is False
             assert route["registered_at"] > 0
             assert {k: v for k, v in route.items() if k != "registered_at"} == {
-                "name": NAME, "gen": 3, "idle": 1, "active": 0, "agent": "test"}
+                "name": NAME, "gen": 3, "idle": 1, "active": 0, "agent": "test", "secret": 0}
             _, _, answer = await _control(port, {"op": "status", "v": 1,
                                                  "token": status_token("22" * 32)})
             assert answer == {"op": "refused", "reason": "bad-token"}
@@ -653,10 +659,11 @@ def test_a_hello_that_never_comes_is_charged(monkeypatch):
     asyncio.run(main())
 
 
-def test_connections_that_owe_their_hello_are_capped_in_all_and_per_address():
-    async def connect(port: int, source: str):
-        return await asyncio.open_connection("127.0.0.1", port, local_addr=(source, 0))
+async def _connect_from(port: int, source: str):
+    return await asyncio.open_connection("127.0.0.1", port, local_addr=(source, 0))
 
+
+def test_connections_that_owe_their_hello_are_capped_in_all_and_per_address():
     async def main():
         async with _edge(max_pending=2, max_pending_per_ip=1) as (edge, port):
             _, gone = await _registered(port)
@@ -665,20 +672,96 @@ def test_connections_that_owe_their_hello_are_capped_in_all_and_per_address():
             waiting = await _raw_client(port)  # its hello is in: it waits for a connection
             await _until(lambda: edge.routes[NAME].active == 1)
             assert edge.pending == 0
-            silent = [await connect(port, "127.0.0.1")]
+            oldest = await _connect_from(port, "127.0.0.1")
             await _until(lambda: edge.pending == 1)
             started = time.monotonic()
-            r, _ = refused = await connect(port, "127.0.0.1")  # over its address's cap
+            r, refused = await _connect_from(port, "127.0.0.1")  # over its address's cap
             assert await _closed(r)
-            silent.append(await connect(port, "127.0.0.2"))
+            silent = [await _connect_from(port, "127.0.0.2")]
             await _until(lambda: edge.pending == 2)
-            r, _ = refused = await connect(port, "127.0.0.3")  # over the cap in all
+            # All taken: an address owing none takes the oldest slot of one owing the most.
+            silent.append(await _connect_from(port, "127.0.0.3"))
+            assert await _closed(oldest[0])
+            assert edge.pending == 2
+            r, _ = over = await _connect_from(port, "127.0.0.3")  # owes as much as any
             assert await _closed(r) and time.monotonic() - started < 1
-            for _, w in [*silent, refused]:
+            assert edge.pending == 2
+            for _, w in [oldest, *silent, over]:
                 w.close()
+            refused.close()
             await _until(lambda: edge.pending == 0)
             await _control(port, {"op": "status", "v": 1, "token": status_token(SECRET)})
             waiting[1].close()
+
+    asyncio.run(main())
+
+
+def test_a_client_of_a_new_address_is_served_while_pending_slots_are_full():
+    async def main():
+        async with _edge(max_pending=4, max_pending_per_ip=2) as (edge, port):
+            agent = asyncio.create_task(_act(*await _registered(port), "ready"))
+            flood = [await _connect_from(port, f"127.0.0.{n}") for n in (2, 2, 3, 3)]
+            await _until(lambda: edge.pending == 4)
+            r, w = await _connect_from(port, "127.0.0.4")
+            sent = _hello(NAME) + b"payload"
+            w.write(sent)
+            assert await r.readexactly(len(sent)) == sent
+            w.close()
+            assert await agent
+            assert await _closed(flood[0][0])  # the oldest of an address owing the most
+            assert edge.pending == 3
+            for _, fw in flood:
+                fw.close()
+
+    asyncio.run(main())
+
+
+def test_an_evicted_control_connection_is_charged():
+    async def main():
+        async with _edge(max_pending=1, rate_per_ip=0.01, burst_per_ip=1) as (edge, port):
+            r, w = await asyncio.open_connection(  # says nothing after its handshake
+                "127.0.0.1", port, ssl=ssl.create_default_context(cadata=TETHER_CA),
+                server_hostname=TETHER_NAME)
+            assert edge.pending == 1
+            _, evictor = await _connect_from(port, "127.0.0.2")
+            assert await _closed(r)
+            w.close()
+            evictor.close()
+            await _until(lambda: edge.pending == 0)
+            with pytest.raises(OSError):  # like any silent one: the bucket of one is empty
+                await _control(port, _register_msg())
+
+    asyncio.run(main())
+
+
+def test_an_evicted_connection_with_its_hello_in_is_not_passed_on():
+    async def main():
+        async with _edge(max_pending=1, rate_per_ip=0.01, burst_per_ip=1) as (edge, port):
+            s = socket.create_connection(("127.0.0.1", port))
+            await _until(lambda: edge.pending == 1)
+            s.sendall(_hello(TETHER_NAME))  # in the edge's socket, not yet peeked
+            assert edge._evict_for("127.0.0.2")  # a newcomer is accepted first
+            await asyncio.sleep(0.5)
+            assert edge.pending == 0
+            s.close()
+            assert edge.failures.ok("127.0.0.1")  # it owed its hello: no charge
+
+    asyncio.run(main())
+
+
+def test_an_evicted_client_with_its_hello_in_takes_no_agent_connection():
+    async def main():
+        async with _edge(max_pending=1) as (edge, port):
+            agent = asyncio.create_task(_act(*await _registered(port), "ready"))
+            await _until(lambda: edge.pending == 0)
+            s = socket.create_connection(("127.0.0.1", port))
+            await _until(lambda: edge.pending == 1)
+            s.sendall(_hello(NAME) + b"payload")
+            assert edge._evict_for("127.0.0.2")
+            await asyncio.sleep(0.5)
+            s.close()
+            assert edge.routes[NAME].idle
+            agent.cancel()
 
     asyncio.run(main())
 

@@ -413,12 +413,18 @@ def test_registrations_the_edge_refuses(case):
     asyncio.run(main())
 
 
-def test_the_edge_accepts_its_previous_secret():
-    old = secrets.token_hex(32)
+def test_the_edge_accepts_its_previous_secret_and_says_which_each_route_used():
+    new, old = secrets.token_hex(32), secrets.token_hex(32)
+    moved = "ep-moved.example.test"
 
     async def main():
-        async with _edge(secrets_=(secrets.token_hex(32), old)) as (_, port):
-            await _registered(port, secret=old)
+        async with _edge(secrets_=(new, old)) as (_, port):
+            _held = [await _registered(port, secret=old),
+                     await _registered(port, name=moved, secret=old),
+                     await _registered(port, name=moved, gen=2, secret=new)]
+            _, _, answer = await _control(port, {"op": "status", "v": 1,
+                                                 "token": status_token(old)})
+            assert {r["name"]: r["secret"] for r in answer["routes"]} == {NAME: 1, moved: 0}
 
     asyncio.run(main())
 
@@ -433,7 +439,7 @@ def test_the_status_lists_routes_for_the_status_token_only():
             assert answer["draining"] is False
             assert route["registered_at"] > 0
             assert {k: v for k, v in route.items() if k != "registered_at"} == {
-                "name": NAME, "gen": 3, "idle": 1, "active": 0, "agent": "test"}
+                "name": NAME, "gen": 3, "idle": 1, "active": 0, "agent": "test", "secret": 0}
             _, _, answer = await _control(port, {"op": "status", "v": 1,
                                                  "token": status_token("22" * 32)})
             assert answer == {"op": "refused", "reason": "bad-token"}

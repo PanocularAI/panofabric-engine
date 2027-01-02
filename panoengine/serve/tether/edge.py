@@ -16,8 +16,10 @@ Every connection's ClientHello is peeked first, and routes it:
 - anything else, no SNI, a hello over 16 KiB or slower than 5 s: closed.
 
 Registrations are checked against the secrets in PANOFABRIC_TETHER_SECRETS (current
-first, then older ones during a rotation), so the edge never calls anyone. Per route the
-highest generation wins; a route with no connection for 10 minutes is forgotten.
+first, then older ones during a rotation), so the edge never calls anyone. Its status
+says which one each route last registered with (`secret`: 0 is the current one), so a
+rotation can tell when no route needs an older one. Per route the highest generation
+wins; a route with no connection for 10 minutes is forgotten.
 
 Per source address, failures at the edge's own name (a failed TLS handshake, a missing
 or bad first line, a registration or status read refused for its version, name or
@@ -102,6 +104,7 @@ class _Route:
     gen: int
     registered_at: float
     agent: str = ""
+    secret: int = 0  # which secret its last registration was made with: 0, the current one
     idle: deque[_Conn] = field(default_factory=deque)
     active: int = 0
     waiters: deque[asyncio.Future] = field(default_factory=deque)
@@ -363,9 +366,13 @@ class Edge:
             self.failures.take(addr)
         writer.close()
 
-    def _valid(self, given: object, expected) -> bool:
-        return isinstance(given, str) and any(
-            hmac.compare_digest(expected(s).encode(), given.encode()) for s in self.secrets)
+    def _secret(self, given: object, expected) -> int | None:
+        """Which secret `given` was made with (0: the current one), None: none of them."""
+        if isinstance(given, str):
+            for n, s in enumerate(self.secrets):
+                if hmac.compare_digest(expected(s).encode(), given.encode()):
+                    return n
+        return None
 
     def _register(self, msg: dict, reader: asyncio.StreamReader,
                   writer: asyncio.StreamWriter) -> str | None:
@@ -380,8 +387,9 @@ class Edge:
             refusal = "version"
         elif not isinstance(name, str) or not self._routable(name.lower()):
             refusal = "bad-name"
-        elif not (isinstance(run, str) and type(gen) is int
-                  and self._valid(msg.get("token"), lambda s: token(s, name, run, gen))):
+        elif not (isinstance(run, str) and type(gen) is int) or (
+                secret := self._secret(msg.get("token"), lambda s: token(s, name, run, gen))
+        ) is None:
             refusal = "bad-token"
         elif route is not None and gen < route.gen:
             refusal = "superseded"
@@ -396,7 +404,7 @@ class Edge:
         if refusal:
             send(writer, {"op": "refused", "reason": refusal})
             return refusal
-        route.agent = str(msg.get("agent", ""))[:200]
+        route.agent, route.secret = str(msg.get("agent", ""))[:200], secret
         conn = _Conn(reader, writer, gen, route.agent)
         route.idle.append(conn)
         conn.keepalive = self._spawn(self._keepalive(route, conn))
@@ -446,12 +454,12 @@ class Edge:
         one line of any length (MAX_LINE does not apply), ended by the close."""
         if msg.get("v") != VERSION:
             refusal = "version"
-        elif not self._valid(msg.get("token"), status_token):
+        elif self._secret(msg.get("token"), status_token) is None:
             refusal = "bad-token"
         else:
             send(writer, {"routes": [
                 {"name": name, "gen": r.gen, "idle": len(r.idle), "active": r.active,
-                 "registered_at": r.registered_at, "agent": r.agent}
+                 "registered_at": r.registered_at, "agent": r.agent, "secret": r.secret}
                 for name, r in sorted(self.routes.items())], "draining": self.draining})
             return None
         send(writer, {"op": "refused", "reason": refusal})

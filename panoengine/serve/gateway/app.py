@@ -110,7 +110,8 @@
 # control plane turns it on with PUT /gateway/capture): each chat or Messages answer that
 # finished on its own is written as a fine-tuning line, from the client's own request and
 # the answer as relayed. DELETE /gateway/capture deletes the file; GET /gateway/usage
-# reports its state as `capture`.
+# reports its state as `capture`; POST /gateway/capture/take hands the lines to the
+# control plane, and DELETE /gateway/capture/take/<id> deletes them once it kept them.
 #
 # Open connections and request bodies are bounded (connections.py, bodies.py): how many
 # connections are open, how long a request's headers and body may take to arrive, and how
@@ -333,6 +334,9 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # PUT/DELETE /gateway/capture: chat answers saved as fine-tuning lines,
                 # their state in /gateway/usage (capture.py)
                 "trace-capture",
+                # POST /gateway/capture/take and DELETE /gateway/capture/take/<id>: the
+                # control plane takes the lines to keep itself (capture.py)
+                "capture-take",
                 # GET /gateway/samples and POST /gateway/requests: each replica's last
                 # minute with its GPUs' load, and the last requests (recent.py)
                 "samples", "request-list",
@@ -2230,6 +2234,33 @@ class Gateway:
         logger.info("trace capture: deleted %s", self.capture.path)
         return web.json_response({"capture": self.capture.status()})
 
+    async def handle_capture_take(self, request: web.Request) -> web.StreamResponse:
+        """The batch of lines for the control plane to keep (capture.py), its id in
+        X-PanoFabric-Batch; 204 when there is none."""
+        if (denied := self._require_admin(request)) is not None:
+            return denied
+        try:
+            taken = await self.capture.take()
+        except OSError as exc:
+            return web.json_response(
+                {"error": f"cannot take {self.capture.path}: {exc.strerror or exc}"}, status=500)
+        if taken is None:
+            return web.Response(status=204)
+        return web.FileResponse(taken[1], headers={
+            "X-PanoFabric-Batch": taken[0], "Content-Type": "application/x-ndjson"})
+
+    async def handle_capture_taken(self, request: web.Request) -> web.Response:
+        """Delete a batch the control plane has kept (capture.py)."""
+        if (denied := self._require_admin(request)) is not None:
+            return denied
+        try:
+            await self.capture.drop(request.match_info["batch"])
+        except OSError as exc:
+            return web.json_response(
+                {"error": f"cannot delete the batch: {exc.strerror or exc}",
+                 "capture": self.capture.status()}, status=500)
+        return web.json_response({"capture": self.capture.status()})
+
     async def handle_probe(self, request: web.Request) -> web.Response:
         """One chat request to every healthy target that is not draining, for the
         control plane's own checks (probe.py): unmetered, outside admission."""
@@ -2278,6 +2309,8 @@ class Gateway:
             web.get("/gateway/samples", self.handle_samples),
             web.put("/gateway/capture", self.handle_capture),
             web.delete("/gateway/capture", self.handle_capture_delete),
+            web.post("/gateway/capture/take", self.handle_capture_take),
+            web.delete("/gateway/capture/take/{batch}", self.handle_capture_taken),
             web.post("/gateway/probe", self.handle_probe),
             web.put("/gateway/tls/chain", self.handle_tls_chain),
             web.get("/metrics", self.handle_metrics),

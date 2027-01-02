@@ -53,6 +53,14 @@
 # status's reason, never a failed request. At the size cap writing stops (cap_reached)
 # until the cap is raised or the file is deleted; after a restart the cap counts what is
 # on disk already.
+#
+# Handing the lines over: the control plane keeps them itself, so the file need not
+# outlive the machine. POST /gateway/capture/take renames the file to
+# batch-<id>.jsonl and sends it; the next line starts a new traces.jsonl. One batch at a
+# time: a take before it is dropped sends the same batch again, so a reply lost on the
+# way loses nothing. DELETE /gateway/capture/take/<id> deletes the batch once the control
+# plane has kept it. A batch counts toward the cap until then, and a delete removes it
+# too.
 
 from __future__ import annotations
 
@@ -62,6 +70,8 @@ import datetime
 import json
 import logging
 import os
+import re
+import secrets
 import time
 from dataclasses import dataclass, field
 
@@ -75,6 +85,8 @@ logger = logging.getLogger(__name__)
 CAPTURE_DIR_ENV = "PANOFABRIC_GATEWAY_CAPTURE_DIR"
 OPT_OUT_HEADER = "X-PanoFabric-Capture"
 TRACE_FILE = "traces.jsonl"
+# A batch handed to the control plane and not yet dropped: batch-<id>.jsonl.
+_BATCH = re.compile(r"batch-([0-9a-f]{16})\.jsonl")
 CHAT = "/v1/chat/completions"
 MESSAGES = "/v1/messages"
 # The longest line written; a longer one is dropped, never cut.
@@ -416,9 +428,16 @@ class Capture:
         self.cap_bytes = 0
         self.set_hash: str | None = None
         self.bytes = 0  # what is on disk already counts toward the cap
+        # The batch taken and not yet dropped, (id, bytes): one left by a restart too.
+        self.batch: tuple[str, int] | None = None
         if self.path:
             with contextlib.suppress(OSError):
                 self.bytes = os.stat(self.path).st_size
+            with contextlib.suppress(OSError):
+                for entry in os.scandir(self.dir):
+                    if found := _BATCH.fullmatch(entry.name):
+                        self.batch = (found[1], entry.stat().st_size)
+                        break
         self.error: str | None = None
         self.captured = 0
         self.skipped_opt_out = 0
@@ -439,8 +458,13 @@ class Capture:
         return self.dir is not None
 
     @property
+    def held(self) -> int:
+        """The bytes on disk: the file and the batch taken from it."""
+        return self.bytes + (self.batch[1] if self.batch else 0)
+
+    @property
     def cap_reached(self) -> bool:
-        return self._full or self.bytes >= self.cap_bytes
+        return self._full or self.held >= self.cap_bytes
 
     def status(self) -> dict:
         """What /gateway/usage reports as `capture`."""
@@ -462,7 +486,7 @@ class Capture:
             "state": state,
             "reason": reason,
             "path": self.path,
-            "bytes": self.bytes,
+            "bytes": self.held,
             "cap_bytes": self.cap_bytes,
             "captured": self.captured,
             "skipped_opt_out": self.skipped_opt_out,
@@ -560,12 +584,37 @@ class Capture:
                     self._failed(err)
 
     async def delete(self) -> None:
-        """Delete the trace file (only that), queued lines included; capture stays on
-        or off. Raises OSError when the file is there and cannot be deleted."""
+        """Delete the trace file and its batch (only those), queued lines included;
+        capture stays on or off. Raises OSError when one is there and cannot be
+        deleted."""
         self._generation += 1
         async with self._lock:
             await asyncio.to_thread(self._remove)
             self.bytes, self._full = 0, False
+            if self.batch:
+                await asyncio.to_thread(self._unlink, self._batch_path(self.batch[0]))
+                self.batch = None
+
+    async def take(self) -> tuple[str, str] | None:
+        """The batch for the control plane, (id, path): the one taken before while it
+        is not dropped, else the file renamed to a new one. None when there is nothing
+        to take (no file, an empty one, or no directory)."""
+        async with self._lock:
+            if self.batch is None and self.path and self.bytes > 0:
+                batch_id = secrets.token_hex(8)
+                await asyncio.to_thread(self._rename, self._batch_path(batch_id))
+                self.batch, self.bytes = (batch_id, self.bytes), 0
+            return (
+                (self.batch[0], self._batch_path(self.batch[0])) if self.batch else None
+            )
+
+    async def drop(self, batch_id: str) -> None:
+        """Delete batch `batch_id`, which the control plane has kept; another id (one
+        dropped already) changes nothing. Raises OSError when it cannot be deleted."""
+        async with self._lock:
+            if self.batch and self.batch[0] == batch_id:
+                await asyncio.to_thread(self._unlink, self._batch_path(batch_id))
+                self.batch, self._full = None, False
 
     async def close(self) -> None:
         """On shutdown: write what is queued (for a few seconds at most), then stop."""
@@ -601,8 +650,9 @@ class Capture:
                     ]
                     if lines:
                         cap = self.cap_bytes
+                        room = cap - (self.held - self.bytes)  # the batch counts
                         wrote = await asyncio.to_thread(
-                            self._append, lines, self.bytes, cap
+                            self._append, lines, self.bytes, room
                         )
                         self.bytes = wrote.size
                         self.captured += wrote.lines
@@ -650,8 +700,21 @@ class Capture:
         """(Thread.)"""
         self._close()
         if self.path:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(self.path)
+            self._unlink(self.path)
+
+    @staticmethod
+    def _unlink(path: str) -> None:
+        """(Thread.)"""
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+
+    def _batch_path(self, batch_id: str) -> str:
+        return os.path.join(self.dir, f"batch-{batch_id}.jsonl")
+
+    def _rename(self, to: str) -> None:
+        """(Thread.) The file becomes `to`; the writer's next line opens a new one."""
+        self._close()
+        os.rename(self.path, to)
 
     def _append(self, lines: list[dict], size: int, cap: int) -> _Wrote:
         """(Thread.) Append `lines` to the file, `size` bytes long, up to `cap` bytes. A

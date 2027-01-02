@@ -153,8 +153,7 @@ def test_the_last_healthy_replica_is_not_held_until_another_is_there():
         assert await said() == (False, None, "gpu_ecc")
         assert (await _health(s, base))["targets"][well.url]["gpu_fault"] is None
         well.health_status = 200
-        await gw.probe_once()   # `sick` is probed before `well` is seen healthy again
-        assert not gw.fleet.held
+        await gw.probe_once()   # probed at once, `sick` may be asked before `well` is back
         await gw.probe_once()
         assert sick.url in gw.fleet.held and not gw.fleet.spared
         assert await said() == (True, "gpu_ecc", "gpu_ecc")

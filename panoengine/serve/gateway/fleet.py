@@ -12,11 +12,14 @@
 # for 15 s (each gets a 502).
 #
 # Machines that come and go (a PC switched off, a laptop asleep): a target that
-# answered its probes once and then fails one is AWAY. Its requests that have had no
-# answer yet are ended at once when they have somewhere else to go (another healthy
+# answered its probes once and then fails one is AWAY. When that probe could not even
+# connect (probes keep no connection open: app.py probe_http), its requests that have
+# had no answer yet are ended at once if they have somewhere else to go (another healthy
 # target, or for a fleet that `spills`, the model it spills to): the gateway sends them
-# there (app.py), so nobody waits out the three probes. Like any unhealthy target it is
-# not picked while another is healthy. One missed probe never turns a fleet away: only
+# there (app.py), so nobody waits out the three probes. A probe that connects but is
+# answered late or badly ends nothing early: a busy replica, or a short network hiccup,
+# keeps its requests, and only the three-probe rule above applies. Like any unhealthy
+# target it is not picked while another is healthy. One missed probe never turns a fleet away: only
 # once every routable target that answered before has failed 3 probes in a row (GONE)
 # does pick() find none, and the gateway answers 503 with Retry-After (sleep.py's
 # `away`) instead of sending requests into machines that are not there, until a probe
@@ -119,6 +122,12 @@ logger = logging.getLogger(__name__)
 _DEAD_AFTER_PROBES = 3
 _STALLED_S = 15.0
 PROBE_TIMEOUT_S = 4.0
+# How long a probe may take to connect: a machine that is off never refuses one.
+_PROBE_CONNECT_S = 3.0
+# A probe that connects to nothing (refused, no route, or no answer in _PROBE_CONNECT_S).
+_UNREACHABLE = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
+# Probes a pass runs at once: a machine that is off then delays no other target's answer.
+_PROBES_AT_ONCE = 32
 # The longest wait before a target that refused every key is tried again.
 _KEY_BACKOFF_MAX_S = 60.0
 
@@ -218,7 +227,9 @@ class InFlight:
     """One request in flight to a target: the deadline that ends it early (see
     Fleet._end_requests), when it was sent, when its backend last sent it a byte (and
     its first body byte: None before one), its size (its body's bytes: see the
-    module comment), and whether its backend's answer has begun (its status line)."""
+    module comment), whether its backend's answer has begun (its status line), and
+    whether the fleet ended it because its target could not be reached (the gateway
+    then sends it to another)."""
 
     target: str
     deadline: asyncio.Timeout
@@ -227,6 +238,7 @@ class InFlight:
     size: int = 0
     first_byte: float | None = None
     answered: bool = False
+    unreachable: bool = False
 
 
 class Fleet:
@@ -540,41 +552,53 @@ class Fleet:
 
     async def probe_once(self) -> None:
         # Draining targets too: one that dies must not hold its last requests.
-        for t in [*self.targets, *self.draining]:
-            try:
-                async with self._probe_http().get(
-                    f"{t}/health", timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S)
-                ) as resp:
-                    up = resp.status == 200
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                up = False
-            # a retarget during the await may have dropped this target:
-            # don't resurrect it, and don't abort the rest of the pass
-            if t not in self.healthy:
-                continue
-            if up and not self.healthy[t]:   # perhaps a new process: asked again
-                self._settled.discard(t)
-                self._put_refused.discard(t)
-            if up != self.healthy[t]:
-                logger.info("target %s -> %s", t, "up" if up else "down")
-            self.healthy[t] = up
-            if up:
-                self._proven.add(t)
-            self._misses[t] = 0 if up else self._misses.get(t, 0) + 1
-            # Every failed probe from the third on: a request sent to a target
-            # that stays dead must not hang either.
-            if self._misses[t] >= _DEAD_AFTER_PROBES:
-                self._end_requests(t, silent_s=_STALLED_S)
-            elif not up and self._away(t) and (self._spills or self._serving_others(t)):
-                self._end_unanswered(t)
-            elif up:
-                report = await self._gpu_report(t)
-                if t in self.healthy:   # not dropped while it was asked
-                    self.gpus[t] = gpu_loads(report)
-                if t not in self.held and (fault := gpu_fault(report)):
-                    self._hold(t, *fault)
-            if up and self.check_keys:
-                await self._check_key(t)
+        gate = asyncio.Semaphore(_PROBES_AT_ONCE)
+
+        async def probe(target: str) -> None:
+            async with gate:
+                await self._probe(target)
+
+        await asyncio.gather(*(probe(t) for t in [*self.targets, *self.draining]))
+
+    async def _probe(self, t: str) -> None:
+        """Ask target `t` whether it is healthy, and act on its answer."""
+        unreachable = False
+        try:
+            async with self._probe_http().get(
+                f"{t}/health",
+                timeout=aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S, connect=_PROBE_CONNECT_S),
+            ) as resp:
+                up = resp.status == 200
+        except _UNREACHABLE:
+            up, unreachable = False, True
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            up = False
+        # a retarget during the await may have dropped this target: don't resurrect it
+        if t not in self.healthy:
+            return
+        if up and not self.healthy[t]:   # perhaps a new process: asked again
+            self._settled.discard(t)
+            self._put_refused.discard(t)
+        if up != self.healthy[t]:
+            logger.info("target %s -> %s", t, "up" if up else "down")
+        self.healthy[t] = up
+        if up:
+            self._proven.add(t)
+        self._misses[t] = 0 if up else self._misses.get(t, 0) + 1
+        # Every failed probe from the third on: a request sent to a target
+        # that stays dead must not hang either.
+        if self._misses[t] >= _DEAD_AFTER_PROBES:
+            self._end_requests(t, silent_s=_STALLED_S)
+        elif unreachable and self._away(t) and (self._spills or self._serving_others(t)):
+            self._end_unanswered(t)
+        elif up:
+            report = await self._gpu_report(t)
+            if t in self.healthy:   # not dropped while it was asked
+                self.gpus[t] = gpu_loads(report)
+            if t not in self.held and (fault := gpu_fault(report)):
+                self._hold(t, *fault)
+        if up and self.check_keys:
+            await self._check_key(t)
 
     async def _gpu_report(self, target: str) -> dict:
         """What `target`'s /gpu/health answers, {} when it does not."""
@@ -725,8 +749,8 @@ class Fleet:
             f.deadline.reschedule(when)
 
     def _end_unanswered(self, target: str) -> None:
-        """End what is in flight to `target` and has had no answer from it yet: those the
-        gateway may send elsewhere (see the module comment)."""
+        """End what is in flight to `target`, which a probe could not reach, and has had no
+        answer from it yet: those the gateway sends elsewhere (see the module comment)."""
         flights = self._requests.get(target, set())
         waiting = {f for f in flights if not f.answered}
         if not waiting:
@@ -735,6 +759,7 @@ class Fleet:
         logger.warning("target %s is away: %d request(s) sent elsewhere", target, len(waiting))
         when = asyncio.get_running_loop().time()
         for f in waiting:
+            f.unreachable = True
             f.deadline.reschedule(when)
 
     async def health_loop(self) -> None:

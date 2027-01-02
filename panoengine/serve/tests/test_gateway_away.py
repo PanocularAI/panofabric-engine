@@ -1,9 +1,10 @@
 # Copyright (c) Panocular AI.
 #
 # Machines that come and go (gateway/fleet.py): a replica that answered its probes once
-# and then fails one is away. Its requests with no answer yet go to another replica at
-# once, it is skipped until a probe finds it back, a fleet whose every replica has failed
-# three probes answers 503 with Retry-After, and a targets push may give a replica its own
+# and then fails one is away. When the probe could not connect, its requests with no
+# answer yet go to another replica at once; a probe answered late ends nothing early. It
+# is skipped until a probe finds it back, a fleet whose every replica has failed three
+# probes answers 503 with Retry-After, and a targets push may give a replica its own
 # admission cap. Fake backends over real sockets; needs only aiohttp (no torch).
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import asyncio
 import pytest
 
 from panoengine.serve.gateway import Gateway
+from panoengine.serve.gateway import fleet as fleet_mod
 from panoengine.serve.gateway.sleep import UNAVAILABLE_HEADER
 from panoengine.serve.tests.test_gateway_routing import (
     ADMIN,
@@ -28,6 +30,12 @@ def _pair() -> list[Backend]:
     return [Backend("pc"), Backend("other")]
 
 
+async def _switch_off(backend: Backend) -> None:
+    """Its machine goes away: nothing takes a new connection (what it holds stays)."""
+    for site in list(backend.server.runner.sites):
+        await site.stop()
+
+
 def test_a_request_to_a_replica_that_went_away_is_answered_by_another_at_once():
     async def scenario(s, base, gw, fleet):
         pc, other = fleet
@@ -37,14 +45,54 @@ def test_a_request_to_a_replica_that_went_away_is_answered_by_another_at_once():
         waiting = asyncio.ensure_future(_chat(s, base))
         await _until(lambda: pc.seen == 1)
         gw.inflight[other.url] = 0
-        pc.health_status = 503   # switched off: its first failed probe, not its third
-        await gw.probe_once()
+        await _switch_off(pc)
+        await gw.probe_once()   # its first failed probe, not its third
         status, body, _ = await asyncio.wait_for(waiting, 5)
         assert (status, body) == (200, {"backend": "other"})
         assert (await _chat(s, base))[1] == {"backend": "other"}   # skipped while away
         pc.hold.set()
 
     _run(scenario, _pair)
+
+
+def test_a_replica_that_answers_its_probe_late_keeps_its_requests(monkeypatch):
+    """A busy card, or a network hiccup: it is still working on the request, so sending
+    it elsewhere would only compute it twice."""
+    monkeypatch.setattr(fleet_mod, "PROBE_TIMEOUT_S", 0.2)
+
+    async def scenario(s, base, gw, fleet):
+        pc, other = fleet
+        await gw.probe_once()
+        gw.inflight[other.url] = 1
+        pc.hold.clear()
+        waiting = asyncio.ensure_future(_chat(s, base))
+        await _until(lambda: pc.seen == 1)
+        pc.health_hold.clear()
+        await gw.probe_once()   # times out: a miss, but it connected
+        assert gw.healthy[pc.url] is False
+        await asyncio.sleep(0.05)
+        assert not waiting.done()
+        pc.health_hold.set()
+        pc.hold.set()
+        assert (await asyncio.wait_for(waiting, 5))[:2] == (200, {"backend": "pc"})
+        assert other.seen == 0
+
+    _run(scenario, _pair)
+
+
+def test_a_probe_that_hangs_does_not_delay_another_targets_miss():
+    async def scenario(s, base, gw, fleet):
+        slow, off = fleet   # probed in this order
+        await gw.probe_once()
+        slow.health_hold.clear()
+        await _switch_off(off)
+        probing = asyncio.ensure_future(gw.probe_once())
+        await asyncio.wait_for(_until(lambda: gw.healthy[off.url] is False), 2)
+        assert not probing.done()   # the slow one is still being asked
+        slow.health_hold.set()
+        await probing
+
+    _run(scenario, lambda: [Backend("slow"), Backend("off")])
 
 
 def test_a_replica_that_comes_back_takes_requests_again():
@@ -121,7 +169,7 @@ def test_a_small_model_that_went_away_hands_its_request_to_the_large_one():
         small.hold.clear()
         waiting = asyncio.ensure_future(_chat(s, base))
         await _until(lambda: small.seen == 1)
-        small.health_status = 503
+        await _switch_off(small)
         await gw.small.probe_once()
         status, body, headers = await asyncio.wait_for(waiting, 5)
         assert (status, body) == (200, {"backend": "large"})

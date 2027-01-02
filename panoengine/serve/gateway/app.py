@@ -56,8 +56,8 @@
 #
 # Retries and admission: a connect error, or a 502/503 before any byte reached the
 # client, is retried on another target, at most twice; so is a request ended before its
-# answer began because its replica stopped answering (fleet.py, "Machines that come and
-# go"). A request while every replica is gone gets 503 + Retry-After. With
+# answer began because a probe could not reach its replica (fleet.py, "Machines that
+# come and go"). A request while every replica is gone gets 503 + Retry-After. With
 # `--max-inflight-per-target N` (or env PANOFABRIC_GATEWAY_MAX_INFLIGHT, or a target's
 # own cap from a targets push) a request
 # that finds every replica at N in-flight gets 429 + Retry-After instead of
@@ -460,8 +460,8 @@ _MAX_RETRIES = 2
 _RETRY_STATUSES = frozenset({502, 503})
 # Only these failures provably never reached a backend's model: retrying a read
 # timeout or a dropped connection could run a completion twice. So may a request the
-# fleet ended before its answer began because its target stopped answering (fleet.py):
-# whatever that target computed can no longer come back.
+# fleet ended before its answer began because a probe could not reach its target
+# (fleet.py): whatever that target computed can no longer come back.
 _CONNECT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
 # How long a connection to a replica may take: a machine that is gone never refuses one.
 _CONNECT_S = 3
@@ -548,11 +548,14 @@ def request_ids(request: web.Request) -> tuple[str, str]:
 
 
 def _uncapped_session(upstream_tls: ssl.SSLContext | None,
-                      tether: TetherTargets | None = None) -> aiohttp.ClientSession:
+                      tether: TetherTargets | None = None, *,
+                      force_close: bool = False) -> aiohttp.ClientSession:
     """A session to the backends; https:// ones are checked with `upstream_tls`, and
-    tethered ones dialed through the tether (tls.py)."""
+    tethered ones dialed through the tether (tls.py). `force_close`: no connection is kept
+    for the next request."""
     return aiohttp.ClientSession(connector=aiohttp.TCPConnector(
-        limit=0, ssl=upstream_tls or True, resolver=TetherResolver(tether) if tether else None))
+        limit=0, ssl=upstream_tls or True, resolver=TetherResolver(tether) if tether else None,
+        force_close=force_close))
 
 
 async def _read_up_to(content: aiohttp.StreamReader, limit: int,
@@ -971,9 +974,12 @@ class Gateway:
 
     def probe_http(self) -> aiohttp.ClientSession:
         """Health probes' and metrics scrapes' own session, so a busy fleet's
-        requests never hold them up."""
+        requests never hold them up. It keeps no connection between two requests: a
+        probe to a machine that went away then fails to connect, where it would time out
+        on a connection kept from before (fleet.py, "Machines that come and go")."""
         if self._probe_session is None or self._probe_session.closed:
-            self._probe_session = _uncapped_session(self._upstream_tls, self._tether_targets)
+            self._probe_session = _uncapped_session(self._upstream_tls, self._tether_targets,
+                                                    force_close=True)
         return self._probe_session
 
     async def close(self) -> None:
@@ -1811,7 +1817,6 @@ class Gateway:
                 # The CLIENT hung up mid-response (aiohttp raises a failed
                 # write to it as a ClientError too): the backend is fine.
                 return resp
-            gone = fleet.healthy.get(target) is False   # it stopped answering its probes
             if target in fleet.healthy:   # never resurrect a dropped target
                 fleet.healthy[target] = False   # re-probed by the health loop
             # Every timeout is a TimeoutError: which one fired decides the answer.
@@ -1820,7 +1825,7 @@ class Gateway:
             logger.warning("request %s: target %s failed: %s", request.get("request_id", "-"),
                            target, "ended" if ended else exc)
             if (resp is None and retries_left
-                    and (gone if ended else isinstance(exc, _CONNECT_ERRORS))):
+                    and (flight.unreachable if ended else isinstance(exc, _CONNECT_ERRORS))):
                 body = json.dumps({"error": self._unavailable(target)}).encode()
                 return _Failed(502, {"Content-Type": "application/json"}, body)
             if counts is not None and (resp is None or resp.status < 400):

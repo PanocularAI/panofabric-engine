@@ -30,7 +30,8 @@ KEY = {"Authorization": "Bearer k"}
 
 class Backend:
     """A fake replica: answers chat, messages and responses with its name (or
-    `status`), holds a request while `hold` is clear, and serves `metrics` on
+    `status`), holds a request while `hold` is clear (and a health probe while
+    `health_hold` is), and serves `metrics` on
     /metrics and a model list on /v1/models. /v1/completions sends its headers, then
     one event once `first` is set, a second once `tick` is, and ends once `hold` is.
     `ended` counts the requests whose caller hung up before their answer was done
@@ -47,12 +48,15 @@ class Backend:
         self.tick = asyncio.Event()
         self.tick.set()
         self.health_status = 200
+        self.health_hold = asyncio.Event()
+        self.health_hold.set()
         self.seen = 0
         self.ended = 0
         self.server = TestServer(self._app())   # cancels a handler whose caller left
 
     def _app(self) -> web.Application:
         async def health(request):
+            await self.health_hold.wait()
             return web.Response(status=self.health_status)
 
         async def chat(request):
@@ -692,7 +696,7 @@ def test_a_stream_cut_when_its_target_is_dropped_counts_as_an_error_and_incomple
 
 def test_a_draining_target_is_still_probed():
     """A draining replica that dies must not hold its last requests (and the
-    drain) until the drain runs out of time: one it never answered goes to another."""
+    drain) until the drain runs out of time."""
     clock = Clock()
 
     async def scenario(s, base, gw, fleet):
@@ -706,7 +710,7 @@ def test_a_draining_target_is_still_probed():
         clock.now = 60.0
         for _ in range(3):
             await gw.probe_once()
-        assert (await asyncio.wait_for(slow, 5))[:2] == (200, {"backend": "new"})
+        assert (await asyncio.wait_for(slow, 5))[0] == 502
         assert old.url not in (await _health(s, base))["targets"]
         old.hold.set()
 

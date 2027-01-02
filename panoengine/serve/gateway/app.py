@@ -357,7 +357,11 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 # a name's `rules`: requests with pictures, a long prompt or a certain
                 # header go to an endpoint of their own (rules.py); those a `judge` finds to
                 # be of a kind, too (judge.py)
-                "name-rules", "name-judge")
+                "name-rules", "name-judge",
+                # a fleet replica shares its model files with the replicas of its
+                # fleet that start, and takes its own from them before the Hub
+                # (serve/weights.py, behind this gateway, from the same engine)
+                "weights-from-peers")
 
 # The encoding_format values whose pooling answer is JSON with a usage record (see
 # routes.py); any other is refused. A tuple: a client's value may be unhashable.

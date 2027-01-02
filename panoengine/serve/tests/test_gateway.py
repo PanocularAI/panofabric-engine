@@ -274,7 +274,7 @@ def test_admin_health_names_the_gateways_capabilities():
                                         "key-models",
                                         "upstream-key-switch",
                                         "key-limits", "sleep", "names", "name-rules", "name-judge",
-                                        "prefix-routing"]
+                                        "weights-from-peers", "prefix-routing"]
 
     _run(scenario)
 

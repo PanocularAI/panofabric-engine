@@ -18,8 +18,9 @@
 # way (fleet.py), so one missed health check never turns an endpoint away.
 #
 # UNAVAILABLE_HEADER goes on every answer that says "not now" for the endpoint's own
-# reasons (`starting` here, `full` when every slot is taken), never for the key's limits or
-# the request's faults: what a caller with somewhere else to go may go by.
+# reasons (`starting` here, `full` when every slot is taken, `away` when every replica
+# stopped answering, fleet.py), never for the key's limits or the request's faults: what a
+# caller with somewhere else to go may go by.
 
 from __future__ import annotations
 
@@ -31,10 +32,10 @@ from aiohttp import web
 
 SLEEP_ENV = "PANOFABRIC_GATEWAY_SLEEP"
 UNAVAILABLE_HEADER = "X-PanoFabric-Unavailable"
-Unavailable = Literal["starting", "full"]
+Unavailable = Literal["starting", "full", "away"]
 # When a client may ask again: a model takes one to several minutes to load, and clients
 # that wait as told give up after a number of tries.
-_RETRY_AFTER_S = 20
+RETRY_AFTER_S = 20
 _STARTING = "This endpoint was asleep and is starting now. Try again in a few minutes."
 _CANNOT_START = "This endpoint is asleep and can't start now: {note}"
 
@@ -76,7 +77,7 @@ def not_now(path: str, message: str, kind: str,
     else:
         body = {"error": {"message": message, "type": kind}}
     return web.json_response(body, status=503,
-                             headers={"Retry-After": str(_RETRY_AFTER_S), **headers})
+                             headers={"Retry-After": str(RETRY_AFTER_S), **headers})
 
 
 def models_answer(names: list[str]) -> web.Response:

@@ -55,8 +55,11 @@
 # request id), so a support report leads to the backend's logs.
 #
 # Retries and admission: a connect error, or a 502/503 before any byte reached the
-# client, is retried on another target, at most twice. With
-# `--max-inflight-per-target N` (or env PANOFABRIC_GATEWAY_MAX_INFLIGHT) a request
+# client, is retried on another target, at most twice; so is a request ended before its
+# answer began because a probe could not reach its replica (fleet.py, "Machines that
+# come and go"). A request while every replica is gone gets 503 + Retry-After. With
+# `--max-inflight-per-target N` (or env PANOFABRIC_GATEWAY_MAX_INFLIGHT, or a target's
+# own cap from a targets push) a request
 # that finds every replica at N in-flight gets 429 + Retry-After instead of
 # queueing without bound (admin READS are exempt, so the dashboard still sees a
 # saturated fleet; playground chats are not).
@@ -244,6 +247,7 @@ from panoengine.serve.gateway.routes import (
 from panoengine.serve.gateway.rules import read_body
 from panoengine.serve.gateway.sessions import AGENT_HEADERS, SESSION_HEADER, session_of
 from panoengine.serve.gateway.sleep import (
+    RETRY_AFTER_S,
     UNAVAILABLE_HEADER,
     Sleep,
     model_entry,
@@ -329,6 +333,10 @@ CAPABILITIES = ("keys-digest", "usage", "draining", "rate-limit", "request-id",
                 "goodput",
                 # a targets push may weigh its targets (fleet.py)
                 "target-weights",
+                # a targets push may give its targets admission caps of their own, and a
+                # replica that stops answering has its waiting requests sent to another
+                # at once, or a 503 once none has answered for a while (fleet.py)
+                "target-caps", "away-replicas",
                 # a pooling model's routes are forwarded and metered (routes.py)
                 "pooling",
                 # usage counters count each key's sessions per model (metering.py)
@@ -452,8 +460,13 @@ def _plain_questions(questions: object) -> bool:
 _MAX_RETRIES = 2
 _RETRY_STATUSES = frozenset({502, 503})
 # Only these failures provably never reached a backend's model: retrying a read
-# timeout or a dropped connection could run a completion twice.
+# timeout or a dropped connection could run a completion twice. So may a request the
+# fleet ended before its answer began because a probe could not reach its target
+# (fleet.py): whatever that target computed can no longer come back.
 _CONNECT_ERRORS = (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)
+# How long a connection to a replica may take: a machine that is gone never refuses one.
+_CONNECT_S = 3
+_AWAY = f"No replica of this endpoint answers now. Try again in {RETRY_AFTER_S} seconds."
 _RETRY_AFTER_S = 1
 # The part of the fleet's slots kept for keys below their share, and how long after its
 # last request a key counts among those that share them (see _over_share).
@@ -536,11 +549,14 @@ def request_ids(request: web.Request) -> tuple[str, str]:
 
 
 def _uncapped_session(upstream_tls: ssl.SSLContext | None,
-                      tether: TetherTargets | None = None) -> aiohttp.ClientSession:
+                      tether: TetherTargets | None = None, *,
+                      force_close: bool = False) -> aiohttp.ClientSession:
     """A session to the backends; https:// ones are checked with `upstream_tls`, and
-    tethered ones dialed through the tether (tls.py)."""
+    tethered ones dialed through the tether (tls.py). `force_close`: no connection is kept
+    for the next request."""
     return aiohttp.ClientSession(connector=aiohttp.TCPConnector(
-        limit=0, ssl=upstream_tls or True, resolver=TetherResolver(tether) if tether else None))
+        limit=0, ssl=upstream_tls or True, resolver=TetherResolver(tether) if tether else None,
+        force_close=force_close))
 
 
 async def _read_up_to(content: aiohttp.StreamReader, limit: int,
@@ -871,7 +887,7 @@ class Gateway:
         self.small = (Fleet(small_targets, drain_s=drain_s,
                             health_interval_s=health_interval_s, clock=clock,
                             probe_http=self.probe_http, load_by=load_by, slo=slo,
-                            probe_headers=self._upstream_auth())
+                            probe_headers=self._upstream_auth(), spills=True)
                       if small_targets else None)
         self.model_routing = ModelRouting(small_max_bytes)
         self.routes = RouteCounts()
@@ -959,9 +975,12 @@ class Gateway:
 
     def probe_http(self) -> aiohttp.ClientSession:
         """Health probes' and metrics scrapes' own session, so a busy fleet's
-        requests never hold them up."""
+        requests never hold them up. It keeps no connection between two requests: a
+        probe to a machine that went away then fails to connect, where it would time out
+        on a connection kept from before (fleet.py, "Machines that come and go")."""
         if self._probe_session is None or self._probe_session.closed:
-            self._probe_session = _uncapped_session(self._upstream_tls, self._tether_targets)
+            self._probe_session = _uncapped_session(self._upstream_tls, self._tether_targets,
+                                                    force_close=True)
         return self._probe_session
 
     async def close(self) -> None:
@@ -1416,6 +1435,9 @@ class Gateway:
                     "This endpoint is full, and this key has its share of it in use; "
                     "retry shortly.")))
             target = (aside or self.fleet).pick(session, prefix=prefix, cap=cap, size=held.size)
+            if target is None and (aside or self.fleet).all_gone():
+                return self._no_slot(entry, counts, not_now(
+                    request.path, _AWAY, "endpoint_unavailable", {UNAVAILABLE_HEADER: "away"}))
             if target is None:
                 return self._overloaded(entry, counts)
             if aside is not None:
@@ -1734,10 +1756,10 @@ class Gateway:
                     # sock_read: between two bytes, so only a backend that sends
                     # nothing at all for that long times out. connect: DNS and TCP
                     # (the pool has no cap, so nothing waits for a free connection).
-                    timeout=aiohttp.ClientTimeout(total=None, connect=10,
+                    timeout=aiohttp.ClientTimeout(total=None, connect=_CONNECT_S,
                                                   sock_read=self.read_timeout_s),
                 ) as upstream:
-                    flight.last_byte = self._clock()
+                    flight.last_byte, flight.answered = self._clock(), True
                     out_headers = {k: v for k, v in upstream.headers.items()
                                    if k.lower() not in _DROPPED_HEADERS}
                     # A replica refusing a keying gateway's key holds an older one:
@@ -1803,8 +1825,8 @@ class Gateway:
             read_timeout = not ended and isinstance(exc, aiohttp.SocketTimeoutError)
             logger.warning("request %s: target %s failed: %s", request.get("request_id", "-"),
                            target, "ended" if ended else exc)
-            if (resp is None and retries_left and not ended
-                    and isinstance(exc, _CONNECT_ERRORS)):
+            if (resp is None and retries_left
+                    and (flight.unreachable if ended else isinstance(exc, _CONNECT_ERRORS))):
                 body = json.dumps({"error": self._unavailable(target)}).encode()
                 return _Failed(502, {"Content-Type": "application/json"}, body)
             if counts is not None and (resp is None or resp.status < 400):
@@ -2126,7 +2148,7 @@ class Gateway:
         try:
             body = await request.json()
             self.fleet.retarget(list(body["targets"]), list(body.get("draining") or []),
-                                dict(body.get("weights") or {}))
+                                dict(body.get("weights") or {}), dict(body.get("caps") or {}))
             if self.sleep is not None:
                 self.sleep.note = str(body.get("note") or "")
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError) as exc:

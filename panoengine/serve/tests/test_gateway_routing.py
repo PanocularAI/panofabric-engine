@@ -30,7 +30,8 @@ KEY = {"Authorization": "Bearer k"}
 
 class Backend:
     """A fake replica: answers chat, messages and responses with its name (or
-    `status`), holds a request while `hold` is clear, and serves `metrics` on
+    `status`), holds a request while `hold` is clear (and a health probe while
+    `health_hold` is), and serves `metrics` on
     /metrics and a model list on /v1/models. /v1/completions sends its headers, then
     one event once `first` is set, a second once `tick` is, and ends once `hold` is.
     `ended` counts the requests whose caller hung up before their answer was done
@@ -47,12 +48,15 @@ class Backend:
         self.tick = asyncio.Event()
         self.tick.set()
         self.health_status = 200
+        self.health_hold = asyncio.Event()
+        self.health_hold.set()
         self.seen = 0
         self.ended = 0
         self.server = TestServer(self._app())   # cancels a handler whose caller left
 
     def _app(self) -> web.Application:
         async def health(request):
+            await self.health_hold.wait()
             return web.Response(status=self.health_status)
 
         async def chat(request):
